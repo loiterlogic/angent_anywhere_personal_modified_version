@@ -1,0 +1,97 @@
+package com.agentsanywhere.app.feature.devices
+
+import com.agentsanywhere.app.api.ApiException
+import com.agentsanywhere.app.api.RemoteDeviceCpuMetrics
+import com.agentsanywhere.app.api.RemoteDeviceMetrics
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
+
+class DeviceMetricsControllerTest {
+    @Test
+    fun pollsUntilStopped() = runBlocking {
+        val operations = FakeDeviceMetricsOperations()
+        val controller = DeviceMetricsController(operations, pollIntervalMillis = 10L)
+        val job = launch { controller.start(this, "conn_x") }
+
+        waitUntil { operations.calls.get() >= 3 }
+        controller.stop()
+        val callsAtStop = operations.calls.get()
+        delay(60L)
+
+        assertEquals(callsAtStop, operations.calls.get())
+        assertEquals("conn_x", operations.lastConnectorId)
+        assertNotNull(controller.state.metrics)
+        assertNull(controller.state.error)
+        job.cancel()
+    }
+
+    @Test
+    fun reportsStatusOfFailedPoll() = runBlocking {
+        val operations = FakeDeviceMetricsOperations(
+            failure = ApiException("Connector is offline.", statusCode = 409),
+        )
+        val controller = DeviceMetricsController(operations)
+
+        controller.refresh("conn_x")
+
+        assertEquals(409, controller.state.errorStatus)
+        assertEquals("Connector is offline.", controller.state.error)
+        assertNull(controller.state.metrics)
+    }
+
+    @Test
+    fun failedPollKeepsTheLastSample() = runBlocking {
+        val operations = FakeDeviceMetricsOperations()
+        val controller = DeviceMetricsController(operations)
+
+        controller.refresh("conn_x")
+        val firstSample = controller.state.metrics
+        operations.failure = ApiException("bad payload", statusCode = 502)
+        controller.refresh("conn_x")
+
+        assertEquals(firstSample, controller.state.metrics)
+        assertEquals(502, controller.state.errorStatus)
+        assertTrue(controller.state.lastUpdatedAt != null)
+    }
+
+    private suspend fun waitUntil(condition: () -> Boolean) {
+        repeat(200) {
+            if (condition()) return
+            delay(5L)
+        }
+    }
+
+    private class FakeDeviceMetricsOperations(
+        @Volatile var failure: ApiException? = null,
+    ) : DeviceMetricsOperations {
+        val calls = AtomicInteger()
+        @Volatile var lastConnectorId: String? = null
+
+        override suspend fun getDeviceMetrics(connectorId: String): Result<RemoteDeviceMetrics> {
+            calls.incrementAndGet()
+            lastConnectorId = connectorId
+            failure?.let { return Result.failure(it) }
+            return Result.success(
+                RemoteDeviceMetrics(
+                    connectorId = connectorId,
+                    capturedAt = "2026-12-08T06:57:03.725395Z",
+                    cpu = RemoteDeviceCpuMetrics(percent = 12.5, cores = 32),
+                    memory = null,
+                    battery = null,
+                    temperature = null,
+                    fans = null,
+                    platformSystem = "linux",
+                    serverTime = null,
+                ),
+            )
+        }
+    }
+}

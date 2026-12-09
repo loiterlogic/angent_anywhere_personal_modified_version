@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Agents Anywhere · 账号登录</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f7f6f3;
+    --card: #ffffff;
+    --ink: #26251f;
+    --muted: #6f6d63;
+    --line: #e4e1d9;
+    --accent: #2d5bd1;
+    --accent-ink: #ffffff;
+    --danger: #b42318;
+    --field: #faf9f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121211;
+      --card: #1c1c1a;
+      --ink: #f2f1ec;
+      --muted: #a3a19a;
+      --line: #30302d;
+      --accent: #7b9cf5;
+      --accent-ink: #10131a;
+      --danger: #f97066;
+      --field: #232321;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+  main {
+    width: 100%;
+    max-width: 400px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 26px 24px 24px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.06);
+  }
+  .brand { font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin: 0 0 18px; }
+  h1 { font-size: 21px; line-height: 1.3; margin: 0 0 6px; font-weight: 600; }
+  .sub { margin: 0 0 20px; color: var(--muted); font-size: 14px; }
+  label { display: block; font-size: 13px; color: var(--muted); margin: 14px 0 6px; }
+  input {
+    width: 100%;
+    height: 42px;
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--field);
+    color: var(--ink);
+    font: inherit;
+  }
+  input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
+  button {
+    width: 100%;
+    height: 42px;
+    margin-top: 18px;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.55; cursor: default; }
+  .primary { background: var(--accent); color: var(--accent-ink); }
+  .secondary { background: transparent; border-color: var(--line); color: var(--ink); }
+  .ghost { background: transparent; border-color: transparent; color: var(--muted); margin-top: 8px; }
+  .row { display: flex; gap: 10px; }
+  .row > button { flex: 1; }
+  .account {
+    margin: 4px 0 18px;
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--field);
+  }
+  .account .caption { font-size: 12px; color: var(--muted); margin: 0 0 2px; }
+  .account .name { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+  .error { color: var(--danger); font-size: 13.5px; margin: 14px 0 0; }
+  .hint { color: var(--muted); font-size: 12.5px; margin: 10px 0 0; }
+  .spinner { display: inline-block; width: 14px; height: 14px; margin-right: 8px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin 0.7s linear infinite; vertical-align: -2px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <p class="brand">Agents Anywhere</p>
+  <section id="view" aria-live="polite"></section>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  var API = "/api/v2";
+  var CLIENTS = {
+    "agents-anywhere-mobile": { kind: "mobile", redirect: "agents-anywhere://oauth/callback", requireState: false },
+    "agents-anywhere-desktop": { kind: "desktop", redirect: "agents-anywhere-desktop://oauth/callback", requireState: false },
+    "agents-anywhere-dsh-plugin": { kind: "plugin", redirect: null, requireState: true }
+  };
+  var PBKDF2_ITERATIONS = 120000;
+
+  var view = document.getElementById("view");
+  var config = null;
+  var params = null;
+  var accessToken = null;
+  var account = null;
+  var busy = false;
+
+  function el(tag, props, children) {
+    var node = document.createElement(tag);
+    if (props) {
+      Object.keys(props).forEach(function (key) {
+        if (key === "text") node.textContent = props[key];
+        else if (key === "class") node.className = props[key];
+        else node.setAttribute(key, props[key]);
+      });
+    }
+    (children || []).forEach(function (child) { node.appendChild(child); });
+    return node;
+  }
+
+  function clear() { while (view.firstChild) view.removeChild(view.firstChild); }
+
+  function showMessage(title, body, error) {
+    clear();
+    view.appendChild(el("h1", { text: title }));
+    view.appendChild(el("p", { class: error ? "error" : "sub", text: body }));
+  }
+
+  function showLoading(label) {
+    clear();
+    view.appendChild(el("h1", { text: label || "正在加载…" }));
+    var line = el("p", { class: "sub" });
+    line.appendChild(el("span", { class: "spinner" }));
+    line.appendChild(document.createTextNode("请稍候"));
+    view.appendChild(line);
+  }
+
+  function messageFor(detail, fallback) {
+    var text = "";
+    if (typeof detail === "string") text = detail;
+    else if (detail && typeof detail === "object") text = detail.message || detail.code || "";
+    var known = {
+      "invalid credentials": "邮箱或密码不正确。",
+      "invalid or expired setup token — find the current token in the server log": "初始化令牌无效或已过期，请查看服务器日志里的最新令牌。",
+      "registration is closed": "该服务器已关闭注册。",
+      "email verification required": "需要邮箱验证码。"
+    };
+    return known[text] || text || fallback;
+  }
+
+  function request(method, path, body, token) {
+    var headers = { "Accept": "application/json" };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (token) headers["Authorization"] = "Bearer " + token;
+    return fetch(API + path, {
+      method: method,
+      headers: headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: "omit"
+    }).then(function (response) {
+      return response.text().then(function (raw) {
+        var data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch (_) { data = null; }
+        if (!response.ok) {
+          var detail = data && (data.detail !== undefined ? data.detail : data);
+          throw new Error(messageFor(detail, "请求失败（" + response.status + "）"));
+        }
+        return data;
+      });
+    });
+  }
+
+  function parseFlow() {
+    var hash = String(window.location.hash || "").replace(/^#\/?/, "");
+    var parts = hash.split("?");
+    var route = (parts[0] || "").replace(/\/+$/, "");
+    var search = new URLSearchParams(parts.slice(1).join("?"));
+    if (route === "onboarding") {
+      return { route: route, params: null };
+    }
+    if (route !== "plugin-oauth" && route !== "mobile-oauth" && route !== "desktop-oauth") {
+      return { route: route, params: null };
+    }
+    var p = {
+      response_type: search.get("response_type") || "",
+      client_id: search.get("client_id") || "",
+      redirect_uri: search.get("redirect_uri") || "",
+      code_challenge: search.get("code_challenge") || "",
+      code_challenge_method: search.get("code_challenge_method") || "S256",
+      scope: search.get("scope") || "",
+      state: search.get("state") || ""
+    };
+    var client = CLIENTS[p.client_id];
+    if (!client) return { route: route, params: null, invalid: true };
+    if (p.response_type !== "code") return { route: route, params: null, invalid: true };
+    if (p.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(p.code_challenge)) {
+      return { route: route, params: null, invalid: true };
+    }
+    if (!validRedirect(client, p.redirect_uri)) return { route: route, params: null, invalid: true };
+    if (client.requireState && !/^[A-Za-z0-9_-]{32,128}$/.test(p.state)) return { route: route, params: null, invalid: true };
+    return { route: route, params: p };
+  }
+
+  function validRedirect(client, uri) {
+    if (client.redirect) return uri === client.redirect;
+    var match = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/oauth\/callback$/.exec(uri);
+    if (!match) return false;
+    var port = Number(match[1]);
+    return port >= 1024 && port <= 65535;
+  }
+
+  function authorize(approved) {
+    if (!params || !accessToken || busy) return;
+    busy = true;
+    renderConsent(approved ? "正在授权…" : "正在取消…");
+    request("POST", "/oauth/authorize", {
+      approved: approved,
+      response_type: params.response_type,
+      client_id: params.client_id,
+      redirect_uri: params.redirect_uri,
+      code_challenge: params.code_challenge,
+      code_challenge_method: params.code_challenge_method,
+      scope: params.scope,
+      state: params.state || null
+    }, accessToken).then(function (result) {
+      if (!result || !result.redirectUrl) throw new Error("服务器没有返回跳转地址。");
+      window.location.assign(result.redirectUrl);
+    }).catch(function (error) {
+      busy = false;
+      renderConsent(null, error.message);
+    });
+  }
+
+  function start(oAuthParams) {
+    params = oAuthParams;
+    showLoading("正在继续本机设置…");
+    request("GET", "/auth/config").then(function (data) {
+      config = data || {};
+      if (config.needsBootstrap) renderBootstrap();
+      else renderLogin();
+    }).catch(function (error) {
+      showMessage("无法连接服务器", error.message, true);
+    });
+  }
+
+  function field(labelText, type, id, autocomplete) {
+    var input = el("input", { id: id, type: type, required: "required", autocomplete: autocomplete || "off" });
+    return { label: el("label", { for: id, text: labelText }), input: input };
+  }
+
+  function formError(node) { return node; }
+
+  function renderBootstrap(error) {
+    clear();
+    view.appendChild(el("h1", { text: "初始化服务器" }));
+    view.appendChild(el("p", { class: "sub", text: "这台服务器还没有账号。用服务器日志里的初始化令牌创建第一个管理员。" }));
+
+    var email = field("邮箱", "email", "bootstrap-email", "username");
+    var name = field("显示名称（可选）", "text", "bootstrap-name", "name");
+    var password = field("密码（至少 8 位）", "password", "bootstrap-password", "new-password");
+    var token = field("初始化令牌", "text", "bootstrap-token", "off");
+
+    var submit = el("button", { class: "primary", type: "submit", text: "创建并继续" });
+    var form = el("form", { novalidate: "novalidate" }, [
+      email.label, email.input, name.label, name.input, password.label, password.input,
+      token.label, token.input, submit
+    ]);
+    if (error) form.appendChild(el("p", { class: "error", text: error }));
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      if (busy) return;
+      if (!email.input.value.trim() || password.input.value.length < 8 || !token.input.value.trim()) {
+        showFormError(form, "请填写邮箱、至少 8 位的密码和初始化令牌。");
+        return;
+      }
+      busy = true;
+      submit.disabled = true;
+      submit.textContent = "正在创建…";
+      request("POST", "/auth/register", {
+        email: email.input.value.trim(),
+        displayName: name.input.value.trim() || null,
+        password: password.input.value,
+        setupToken: token.input.value.trim()
+      }).then(function (data) {
+        busy = false;
+        accessToken = data && data.accessToken;
+        account = data || {};
+        if (accessToken) renderConsent();
+        else renderLogin();
+      }).catch(function (err) {
+        busy = false;
+        submit.disabled = false;
+        submit.textContent = "创建并继续";
+        showFormError(form, err.message);
+      });
+    });
+    view.appendChild(form);
+  }
+
+  function showFormError(form, text) {
+    var existing = form.querySelector(".error");
+    if (existing) existing.textContent = text;
+    else form.appendChild(el("p", { class: "error", text: text }));
+  }
+
+  function renderLogin(error) {
+    clear();
+    view.appendChild(el("h1", { text: "登录并授权" }));
+    view.appendChild(el("p", { class: "sub", text: "用这台服务器的账号登录，授权当前设备连接。" }));
+
+    var email = field("邮箱", "email", "login-email", "username");
+    var password = field("密码", "password", "login-password", "current-password");
+    var submit = el("button", { class: "primary", type: "submit", text: "登录" });
+    var form = el("form", { novalidate: "novalidate" }, [email.label, email.input, password.label, password.input, submit]);
+    if (error) form.appendChild(el("p", { class: "error", text: error }));
+
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      if (busy) return;
+      var emailValue = email.input.value.trim();
+      var passwordValue = password.input.value;
+      if (!emailValue || !passwordValue) {
+        showFormError(form, "请输入邮箱和密码。");
+        return;
+      }
+      busy = true;
+      submit.disabled = true;
+      submit.textContent = "正在登录…";
+      signIn(emailValue, passwordValue).then(function (data) {
+        busy = false;
+        accessToken = data.accessToken;
+        account = data;
+        renderConsent();
+      }).catch(function (err) {
+        busy = false;
+        submit.disabled = false;
+        submit.textContent = "登录";
+        showFormError(form, err.message);
+      });
+    });
+    view.appendChild(form);
+    if (!config || config.registrationOpen === false) return;
+    view.appendChild(el("p", { class: "hint", text: "这个页面只用于 DSH 插件/客户端授权。没有账号时，请在服务器日志里找到初始化令牌后重新打开。" }));
+  }
+
+  function base64Url(bytes) {
+    var binary = "";
+    for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function signIn(email, password) {
+    var subtle = window.crypto && window.crypto.subtle;
+    if (!subtle) {
+      // Plain HTTP origins cannot use SubtleCrypto. The transport is already
+      // unencrypted there, so send the password once and let the server hash it.
+      return request("POST", "/auth/login", { email: email, password: password });
+    }
+    return request("POST", "/auth/password-salt", { email: email }).then(function (saltResponse) {
+      var salt = saltResponse && saltResponse.salt;
+      if (!salt) throw new Error("服务器没有返回密码盐。");
+      var encoder = new TextEncoder();
+      return subtle.importKey("raw", encoder.encode(password), "PBKDF2", false, ["deriveBits"]).then(function (key) {
+        return subtle.deriveBits({
+          name: "PBKDF2", hash: "SHA-256", salt: encoder.encode(salt), iterations: PBKDF2_ITERATIONS
+        }, key, 256);
+      }).then(function (bits) {
+        return request("POST", "/auth/login", {
+          email: email,
+          passwordVerifier: base64Url(new Uint8Array(bits))
+        });
+      });
+    });
+  }
+
+  function renderConsent(pendingLabel, error) {
+    clear();
+    var name = (account && (account.displayName || account.email)) || "";
+    view.appendChild(el("h1", { text: pendingLabel || "连接这台电脑" }));
+    if (pendingLabel) {
+      var waiting = el("p", { class: "sub" });
+      if (!error) waiting.appendChild(el("span", { class: "spinner" }));
+      waiting.appendChild(document.createTextNode(error ? "请稍候…" : "正在与服务器通信"));
+      view.appendChild(waiting);
+      if (error) view.appendChild(el("p", { class: "error", text: error }));
+      return;
+    }
+    view.appendChild(el("p", { class: "sub", text: "授权 DSH 插件连接你的账号，之后由本机 Connector 提供会话。" }));
+    view.appendChild(el("div", { class: "account" }, [
+      el("p", { class: "caption", text: "当前账号" }),
+      el("p", { class: "name", text: name || "已登录账号" })
+    ]));
+
+    var approve = el("button", { class: "primary", type: "button", text: "授权并继续" });
+    var cancel = el("button", { class: "secondary", type: "button", text: "取消" });
+    var switchAccount = el("button", { class: "ghost", type: "button", text: "使用其他账号" });
+    approve.addEventListener("click", function () { authorize(true); });
+    cancel.addEventListener("click", function () { authorize(false); });
+    switchAccount.addEventListener("click", function () {
+      accessToken = null;
+      account = null;
+      renderLogin();
+    });
+    view.appendChild(approve);
+    view.appendChild(cancel);
+    view.appendChild(switchAccount);
+    if (error) view.appendChild(el("p", { class: "error", text: error }));
+  }
+
+  function boot() {
+    var flow = parseFlow();
+    if (flow.route === "onboarding" || flow.route === "") {
+      showMessage("这里是插件登录页", "请在 DSH 插件的「连接这台电脑」里点击登录按钮重新打开。Web 控制台已停用。");
+      return;
+    }
+    if (!flow.params) {
+      showMessage("授权链接无效", "请回到 DSH 插件重新开始登录。");
+      return;
+    }
+    start(flow.params);
+  }
+
+  window.addEventListener("hashchange", boot);
+  boot();
+})();
+</script>
+</body>
+</html>

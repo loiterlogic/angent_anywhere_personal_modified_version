@@ -1,0 +1,36 @@
+.DS_Store
+xcuserdata/
+*.xcuserstate
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.testmondata*
+.test-results/
+.ruff_cache/
+.venv/
+.env.local
+.env.*.local
+
+# Dependency lockfiles are intentionally not committed in this repo.
+# Cross-platform package managers rewrite them frequently, creating noise.
+uv.lock
+
+# Local Claude tooling (launch.json, transcripts, worktree metadata)
+.claude/
+.codex-run/
+.worktrees/
+# Local editor/agent project marker (per-machine UUID)
+.freebuff/
+agent-server/*-review.html
+
+# Local runtime state
+.local-dev/
+*.sqlite
+*.sqlite3
+*.db
+agent-server/agent-server.files/
+
+# 构建产物
+dist/
+yarn-env.sh
+android/local.properties

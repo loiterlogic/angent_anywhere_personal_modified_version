@@ -1,0 +1,1 @@
+{"args": ["main.mjs"], "command": "node", "description": "Lets Agents Anywhere drive this Antigravity desktop from your phone. Tasks always run in the official Antigravity runtime.", "display_name": "Agents Anywhere Bridge", "has_web_ui": false, "restart_policy": "always"}

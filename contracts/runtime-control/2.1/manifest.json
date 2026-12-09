@@ -1,0 +1,89 @@
+{
+  "artifacts": [
+    {
+      "direction": "ingress",
+      "model": "RuntimeDiscoverRequest",
+      "path": "schemas/runtime-discover-request.schema.json",
+      "rpcMethod": "runtime.discover",
+      "rpcPart": "params",
+      "sha256": "3c7f22c391f4a1ac96a1d856f4e6175b8d60dbc929061a99e6191bf871a5332f",
+      "slug": "runtime-discover-request"
+    },
+    {
+      "direction": "egress",
+      "model": "RuntimeDiscoverResponse",
+      "path": "schemas/runtime-discover-response.schema.json",
+      "rpcMethod": "runtime.discover",
+      "rpcPart": "result",
+      "sha256": "597e477f549d0e747a6b9825482f4a59a7b380ae226ce57e261381bc641b9de7",
+      "slug": "runtime-discover-response"
+    },
+    {
+      "direction": "bidirectional",
+      "model": "RuntimeInstanceSpec",
+      "path": "schemas/runtime-instance-spec.schema.json",
+      "sha256": "2e31befd7efba9ba56d0d67af8d75fda4885c055b484474bea8fdc702c703e78",
+      "slug": "runtime-instance-spec"
+    },
+    {
+      "direction": "egress",
+      "model": "RuntimeInstanceStatus",
+      "path": "schemas/runtime-instance-status.schema.json",
+      "sha256": "78327ebe122436ce0fa6dd6432414386e4e590b262904831012ec79187470297",
+      "slug": "runtime-instance-status"
+    },
+    {
+      "direction": "bidirectional",
+      "model": "RuntimeScope",
+      "path": "schemas/runtime-scope.schema.json",
+      "sha256": "77a32e2386980ba7c2f1b489f37697c524805f68eb114e99dda594cc97bcfaec",
+      "slug": "runtime-scope"
+    },
+    {
+      "direction": "ingress",
+      "model": "RuntimeStartParams",
+      "path": "schemas/runtime-start-params.schema.json",
+      "rpcMethod": "runtime.start",
+      "rpcPart": "params",
+      "sha256": "02c55f4d18810adca93a29538855f89a2508a13c6f2ecc0390be3e8fd53a064b",
+      "slug": "runtime-start-params"
+    },
+    {
+      "direction": "egress",
+      "model": "RuntimeStartResult",
+      "path": "schemas/runtime-start-result.schema.json",
+      "rpcMethod": "runtime.start",
+      "rpcPart": "result",
+      "sha256": "d2123fc49e48b7e2055216834bf2675076fd3d3f37e04ffa3710397355f45e6b",
+      "slug": "runtime-start-result"
+    },
+    {
+      "direction": "ingress",
+      "model": "RuntimeStopParams",
+      "path": "schemas/runtime-stop-params.schema.json",
+      "rpcMethod": "runtime.stop",
+      "rpcPart": "params",
+      "sha256": "7249452cd6207dd26fbe85fc7a51eb4017deaa914d541cc7b5a689b64f890f0f",
+      "slug": "runtime-stop-params"
+    },
+    {
+      "direction": "egress",
+      "model": "RuntimeTypeDescriptor",
+      "path": "schemas/runtime-type-descriptor.schema.json",
+      "sha256": "2fef34075f9fe5fecd4b32f0e7b8f65bc9ca7245c40428866d447498b0f787b5",
+      "slug": "runtime-type-descriptor"
+    },
+    {
+      "direction": "ingress",
+      "model": "RuntimeValidateConfigParams",
+      "path": "schemas/runtime-validate-config-params.schema.json",
+      "rpcMethod": "runtime.validateConfig",
+      "rpcPart": "params",
+      "sha256": "009973229872cefbe67a896ed9cf43df6b8a424890cbf32fd38088f226efa91f",
+      "slug": "runtime-validate-config-params"
+    }
+  ],
+  "jsonSchemaDraft": "https://json-schema.org/draft/2020-12/schema",
+  "runtimeControlVersion": "2.1",
+  "source": "contracts/runtime-control/2.1"
+}

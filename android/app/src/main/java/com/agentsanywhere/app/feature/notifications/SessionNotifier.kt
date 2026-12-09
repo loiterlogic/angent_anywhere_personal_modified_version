@@ -1,0 +1,91 @@
+package com.agentsanywhere.app.feature.notifications
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
+import com.agentsanywhere.app.MainActivity
+import com.agentsanywhere.app.R
+
+/**
+ * Posts session notifications and owns their channel.
+ *
+ * Tapping a notification opens [MainActivity] with the session id, which the
+ * activity forwards to the same navigation path a tap in the session list uses.
+ */
+internal class SessionNotifier(private val context: Context) {
+    private val manager = context.getSystemService(NotificationManager::class.java)
+
+    fun ensureChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            context.getString(R.string.session_notification_channel_name),
+            // Default, not low: the point of these is to be noticed.
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = context.getString(R.string.session_notification_channel_description)
+            setShowBadge(true)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    /** True when the user has both granted the runtime permission and left the channel on. */
+    fun canPost(): Boolean {
+        val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        val channel = manager.getNotificationChannel(CHANNEL_ID) ?: return true
+        return channel.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    fun post(notification: SessionNotification) {
+        if (!canPost()) return
+        ensureChannel()
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_SESSION_ID, notification.sessionId)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            context,
+            notification.sessionId.hashCode(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val title = when (notification.kind) {
+            SessionNotificationKind.Completed -> R.string.session_notification_completed_title
+            SessionNotificationKind.Failed -> R.string.session_notification_failed_title
+            SessionNotificationKind.WaitingForInput -> R.string.session_notification_waiting_title
+        }
+        val body = notification.title.takeIf { it.isNotBlank() }
+            ?: context.getString(R.string.session_notification_untitled)
+        val built: Notification = Notification.Builder(context, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle(context.getString(title))
+            .setContentText(body)
+            // Without a style the body is ellipsised to one line, and session
+            // titles are often long paths or prompts.
+            .setStyle(Notification.BigTextStyle().bigText(body))
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .setCategory(Notification.CATEGORY_MESSAGE)
+            .build()
+        // One notification per session: a new event replaces the previous one
+        // for the same session instead of stacking duplicates.
+        manager.notify(notification.sessionId.hashCode(), built)
+    }
+
+    companion object {
+        const val CHANNEL_ID = "session_updates"
+        const val EXTRA_SESSION_ID = "com.agentsanywhere.app.extra.SESSION_ID"
+    }
+}

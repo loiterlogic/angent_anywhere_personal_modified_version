@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Launcher shim for the Antigravity desktop bridge ACP adapter.
+
+Installed by antigravity-bridge/install.sh to
+~/.agents-anywhere/bin/aa-antigravity-acp. Finds the adapter shipped with the
+AA source checkout (or an explicit override) and runs it with the Connector's
+own Python, so no extra runtime is required.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+OVERRIDE = os.environ.get("AA_ANTIGRAVITY_ADAPTER")
+
+
+def find_adapter() -> Path | None:
+    if OVERRIDE:
+        p = Path(OVERRIDE).expanduser()
+        return p if p.is_file() else None
+    here = Path(__file__).resolve()
+    # Standard install keeps a pointer next to the shim.
+    pointer = here.with_name("aa-antigravity-adapter.path")
+    if pointer.is_file():
+        p = Path(pointer.read_text().strip()).expanduser()
+        if p.is_file():
+            return p
+    return None
+
+
+def main() -> None:
+    adapter = find_adapter()
+    if adapter is None:
+        print(
+            "aa-antigravity-acp: adapter not found. Run antigravity-bridge/install.sh "
+            "from the Agents Anywhere checkout, or set AA_ANTIGRAVITY_ADAPTER.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    os.execv(sys.executable, [sys.executable, str(adapter), *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    main()
