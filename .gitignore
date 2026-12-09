@@ -42,3 +42,6 @@ package-lock.json
 .env
 .env.*
 !.env.example
+
+# 交付用 APK（构建产物，不入库）
+*.apk
