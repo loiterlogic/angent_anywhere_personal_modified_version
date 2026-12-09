@@ -1,0 +1,6 @@
+{
+  "name": "Agents Anywhere",
+  "description": "Self-hosted Agents Anywhere personal edition workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

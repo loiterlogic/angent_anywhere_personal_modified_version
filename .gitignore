@@ -34,3 +34,11 @@ agent-server/agent-server.files/
 dist/
 yarn-env.sh
 android/local.properties
+
+# AI Studio 前端（根目录 src/、vite）依赖与本地环境
+node_modules/
+pnpm-lock.yaml
+package-lock.json
+.env
+.env.*
+!.env.example

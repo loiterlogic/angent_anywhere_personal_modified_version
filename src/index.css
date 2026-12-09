@@ -1,0 +1,175 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* ============================================================================
+   QUIET MONOCHROME EDITORIAL SYSTEM — REFINED CONTRAST & SEMANTIC TINTS
+   ============================================================================ */
+:root {
+  --aa-canvas: #f7f7f5;
+  --aa-surface: #ffffff;
+  --aa-surface-elevated: #ffffff;
+  --aa-subtle: #eeeeea;
+  --aa-well: #f2f2ee;
+  --aa-border: rgba(17, 17, 19, 0.085);
+  --aa-border-strong: rgba(17, 17, 19, 0.16);
+  --aa-specular: transparent;
+
+  /* WCAG AA verified text ladder on #f7f7f5 & #ffffff */
+  --aa-ink: #111113;
+  --aa-ink-soft: #323238;
+  --aa-muted: #5a5a63;
+  --aa-faint: #6c6c75;
+
+  /* Crisp monochrome primary CTA */
+  --aa-accent: #111113;
+  --aa-accent-bright: #242428;
+  --aa-accent-soft: rgba(17, 17, 19, 0.065);
+  --aa-accent-glow: transparent;
+  --aa-accent-ink: #ffffff;
+
+  /* Disciplined semantic signals + subtle surface tints for high-priority focus */
+  --aa-signal-live: #15803d;
+  --aa-signal-live-soft: rgba(21, 128, 61, 0.08);
+  --aa-signal-warm: #b45309;
+  --aa-signal-warm-soft: rgba(180, 83, 9, 0.065);
+  --aa-signal-warm-border: rgba(180, 83, 9, 0.24);
+  --aa-signal-info: #3f3f46;
+  --aa-signal-danger: #b91c1c;
+  --aa-signal-danger-soft: rgba(185, 28, 28, 0.075);
+  --aa-signal-danger-border: rgba(185, 28, 28, 0.24);
+
+  --aa-studio-bg: #ecece6;
+  --aa-studio-card: #f7f7f5;
+  --aa-card-shadow: 0 1px 2px rgba(17, 17, 19, 0.035);
+}
+
+html.dark {
+  --aa-canvas: #0b0b0d;
+  --aa-surface: #131317;
+  --aa-surface-elevated: #1a1a20;
+  --aa-subtle: #1c1c22;
+  --aa-well: #15151a;
+  --aa-border: rgba(255, 255, 255, 0.085);
+  --aa-border-strong: rgba(255, 255, 255, 0.155);
+  --aa-specular: rgba(255, 255, 255, 0.045);
+
+  /* Optical compensation: elevated contrast for outdoor mobile legibility (all >= 4.5:1) */
+  --aa-ink: #f5f5f7;
+  --aa-ink-soft: #d4d4dc;
+  --aa-muted: #9c9ca8;
+  --aa-faint: #848492;
+
+  /* Crisp ivory primary CTA */
+  --aa-accent: #f5f5f7;
+  --aa-accent-bright: #ffffff;
+  --aa-accent-soft: rgba(255, 255, 255, 0.09);
+  --aa-accent-glow: transparent;
+  --aa-accent-ink: #0b0b0d;
+
+  /* Disciplined semantic signals + subtle dark tints */
+  --aa-signal-live: #34d399;
+  --aa-signal-live-soft: rgba(52, 211, 153, 0.11);
+  --aa-signal-warm: #fbbf24;
+  --aa-signal-warm-soft: rgba(251, 191, 36, 0.085);
+  --aa-signal-warm-border: rgba(251, 191, 36, 0.28);
+  --aa-signal-info: #a1a1aa;
+  --aa-signal-danger: #f87171;
+  --aa-signal-danger-soft: rgba(248, 113, 113, 0.11);
+  --aa-signal-danger-border: rgba(248, 113, 113, 0.28);
+
+  --aa-studio-bg: #050506;
+  --aa-studio-card: #0b0b0d;
+  --aa-card-shadow: none;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  font-family: var(--font-sans);
+  background-color: var(--aa-studio-bg);
+  color: var(--aa-ink);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Mobile Safe-Area helpers (apply cleanly on real mobile viewports) */
+.aa-pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.aa-pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Crisp Hairline Card — single elevation level */
+.aa-surface-card {
+  background-color: var(--aa-surface);
+  border: 1px solid var(--aa-border);
+  box-shadow: var(--aa-card-shadow);
+}
+
+/* Focused Warm Approval Surface — high-priority attention without thick left borders */
+.aa-approval-surface {
+  background-color: var(--aa-signal-warm-soft);
+  border: 1px solid var(--aa-signal-warm-border);
+}
+
+/* Clean Primary Action Button */
+.aa-accent-button {
+  background-color: var(--aa-accent);
+  color: var(--aa-accent-ink);
+  transition: opacity 0.16s ease, transform 0.16s ease;
+}
+
+.aa-accent-button:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+/* Quiet Recessed Track */
+.aa-recess {
+  background-color: var(--aa-subtle);
+  border: 1px solid var(--aa-border);
+}
+
+/* Consistent accessible focus ring */
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid var(--aa-ink);
+  outline-offset: 2px;
+}
+
+/* Subtle custom scrollbars */
+.aa-scroll::-webkit-scrollbar {
+  width: 3px;
+  height: 3px;
+}
+
+.aa-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.aa-scroll::-webkit-scrollbar-thumb {
+  background: rgba(140, 140, 152, 0.25);
+  border-radius: 999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

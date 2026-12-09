@@ -20,6 +20,7 @@ Apache-2.0 项目，已裁剪成**单人自用的自托管部署**。
 | --- | --- | --- |
 | `server/` | API、实时通道、存储，部署在 VM 上 | Python 3.12、FastAPI、PostgreSQL、Redis、Alembic、uv |
 | `server/agent_server/web/` | DSH 插件用的账号登录/授权页（单文件 HTML，Server 同源提供） | 原生 HTML/CSS/JS |
+| `src/`、`index.html`、`vite.config.ts`、`DESIGN.md` | AI Studio 一起迭代的 Web 工作台前端原型（根目录，独立于 `server/`） | React 19、Vite、Tailwind v4、TypeScript |
 | `connector/` | 工作设备侧进程，连接 Server 并驱动 Runtime | Python、uv |
 | `android/` | Android 客户端，日常使用的主入口 | Kotlin、Gradle、JDK 17 |
 | `contracts/` | 跨端契约，Connector 与 Server 的类型/协议基准 | JSON Schema |
@@ -31,8 +32,12 @@ Electron 桌面端整体删除）、`ios/`、`web-v3/`、`desktop-v3/`、`connec
 `desktop-next/`、`dsh-bridge/`、`dsh-bridge-next/`、`vendor/`、
 `devtools/`、`_deprecated/`、`_reference/`、`.github/`。
 
-Web 端没有替代品：**唯一保留的网页是插件登录页**。它只做三件事：账号登录、
+Web 端只剩两处：根目录的 AI Studio 前端原型（`src/`，界面与交互以 `DESIGN.md` 为基准，
+与 `server/` 无构建耦合）和插件登录页。插件登录页只做三件事：账号登录、
 初始化（首个管理员）、OAuth 授权回调跳转。不要给它加控制台/会话界面。
+
+根目录前端的命令（依赖用 pnpm 装，`node_modules/`、`pnpm-lock.yaml` 不入库）：
+`pnpm dev`（3000 端口）、`pnpm build`、`pnpm lint`（`tsc --noEmit`）。
 
 ## 动手前必读的三个机制
 
@@ -70,9 +75,10 @@ CLI 手动启动             → connector/.venv/bin/anywhere-cli start
 
 每个子项目单独安装依赖、单独检查，**没有统一构建命令**。
 
-- **不提交 lockfile**（`yarn.lock`、`uv.lock` 等已被 `.gitignore` 忽略），不要加回来。
-- Android 构建前按 PROJECT.md 设置 `JAVA_HOME`；本仓库已没有 JS 前端，不需要 `yarn-env.sh`。
+- **不提交 lockfile**（`yarn.lock`、`uv.lock`、`pnpm-lock.yaml` 等已被 `.gitignore` 忽略），不要加回来。
+- Android 构建前按 PROJECT.md 设置 `JAVA_HOME`。
 - 只运行和修改有关的 headless 检查：
+  - 根目录前端：`pnpm lint && pnpm build`
   - Server：`cd server && uv run ruff check . --exclude .venv && uv run pytest -q`
     （需要 `AGENT_SERVER_TEST_DB_URL` 指向名字含 `test` 的一次性库）
   - Connector：`cd connector && uv run ruff check connector tests && uv run pytest -q`
