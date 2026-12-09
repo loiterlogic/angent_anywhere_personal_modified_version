@@ -41,7 +41,7 @@ fun BackIconButton(
     enabled: Boolean = true,
 ) {
     val colors = LocalAAColors.current
-    val borderColor = if (colors.canvas == Color(0xFF09090B)) colors.border else Color(0xFFE7E6E2)
+    val borderColor = if (colors.isDark) colors.border else LocalAAColors.current.border
     Box(
         modifier = modifier
             .size(40.dp)

@@ -99,7 +99,7 @@ fun NewSessionScreen(
     },
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val context = LocalContext.current
     val preferenceStore = remember(context, serverUrl, userId) { NewSessionPreferenceStore(context, serverUrl, userId) }
     val initialPreference = remember(preferenceStore) { preferenceStore.read() }
@@ -864,7 +864,7 @@ fun NewSessionScreen(
                 darkMode = darkMode,
                 canUseCurrent = directoryReady,
                 collapsible = true,
-                directoryBorderColor = Color(0xFFE7E6E2).takeUnless { darkMode },
+                directoryBorderColor = LocalAAColors.current.border.takeUnless { darkMode },
                 enabled = selectedDevice != null && !projectCreating,
                 modifier = Modifier.weight(1f),
                 onBack = null,
@@ -931,7 +931,7 @@ fun NewSessionScreen(
             ) {
                 NewSessionConfigurationCard(
                     fields = configurationFields,
-                    modifier = if (darkMode) Modifier else Modifier.border(1.dp, Color(0xFFE7E6E2), RoundedCornerShape(18.dp)),
+                    modifier = if (darkMode) Modifier else Modifier.border(1.dp, LocalAAColors.current.border, RoundedCornerShape(18.dp)),
                     expanded = expandedConfiguration,
                     onToggle = { key ->
                         expandedConfiguration = if (expandedConfiguration == key) null else key
@@ -980,7 +980,7 @@ fun NewSessionScreen(
                         error = pathError,
                         darkMode = darkMode,
                         canUseCurrent = canUseCurrentPath,
-                        directoryBorderColor = Color(0xFFE7E6E2).takeUnless { darkMode },
+                        directoryBorderColor = LocalAAColors.current.border.takeUnless { darkMode },
                         modifier = Modifier.weight(1f),
                         onBack = { choosePath = false },
                         onParent = {

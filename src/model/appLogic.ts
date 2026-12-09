@@ -1,4 +1,4 @@
-import { MODEL_CATALOG, PERMISSION_CATALOG } from './seedData';
+import { MODEL_CATALOG, PERMISSION_CATALOG } from './seedData.ts';
 import type {
   AgentDevice,
   AgentProject,
@@ -11,7 +11,7 @@ import type {
   RuntimeType,
   TimelineApproval,
   TimelineItem,
-} from './types';
+} from './types.ts';
 
 export function formatPercent(value: number | null | undefined): string {
   if (value == null || Number.isNaN(value)) return '—';

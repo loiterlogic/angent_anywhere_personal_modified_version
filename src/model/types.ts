@@ -1,7 +1,5 @@
 export type AppearanceMode = 'light' | 'dark' | 'system';
 
-export type VisualStyleMode = 'linear' | 'raycast' | 'claude' | 'classic';
-
 export type RuntimeType = 'antigravity-desktop' | 'codex' | 'claude' | 'dsh';
 
 export type SessionStatus = 'idle' | 'running' | 'waiting_approval' | 'unread' | 'error';
@@ -173,7 +171,6 @@ export interface UserProfile {
 
 export interface AppState {
   appearance: AppearanceMode;
-  visualStyle: VisualStyleMode;
   profile: UserProfile;
   devices: AgentDevice[];
   projects: AgentProject[];

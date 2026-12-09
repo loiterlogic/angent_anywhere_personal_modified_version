@@ -30,7 +30,6 @@ import type {
   TimelineApproval,
   TimelineAttachment,
   TimelineToolCall,
-  VisualStyleMode,
 } from '../model/types';
 import { RuntimeBadgeIcon, runtimeDisplayName } from './AgentGlyph';
 import { useEscapeKey } from './ConfirmDialog';
@@ -40,7 +39,6 @@ interface SessionDetailScreenProps {
   session: AgentSession;
   project?: AgentProject;
   deviceOnline: boolean;
-  visualStyle: VisualStyleMode;
   onBack: () => void;
   onSendMessage: (
     sessionId: string,

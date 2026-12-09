@@ -264,7 +264,7 @@ private fun PreviewWebView(
     host: FilePreviewHost,
     modifier: Modifier,
 ) {
-    val canvas = if (darkMode) Color(0xFF09090B) else Color(0xFFF1F0ED)
+    val canvas = if (darkMode) LocalAAColors.current.canvas else LocalAAColors.current.subtle
     val currentServe by rememberUpdatedState(serveResource)
     val currentHost by rememberUpdatedState(host)
     AndroidView(
@@ -409,7 +409,7 @@ private fun PdfFilePreview(file: File, name: String, modifier: Modifier) {
     }
     val listState = rememberLazyListState()
     val currentPage by remember { derivedStateOf { listState.firstVisibleItemIndex + 1 } }
-    BoxWithConstraints(modifier = modifier.fillMaxSize().background(if (colors.isDark) Color(0xFF09090B) else Color(0xFFF1F0ED))) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize().background(if (colors.isDark) LocalAAColors.current.canvas else LocalAAColors.current.subtle)) {
         val pageWidthPx = with(LocalDensity.current) { (maxWidth - 24.dp).roundToPx() }.coerceIn(200, 2000)
         LazyColumn(
             state = listState,

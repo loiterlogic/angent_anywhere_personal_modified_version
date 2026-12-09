@@ -6,7 +6,7 @@ import type {
   ModelCatalogItem,
   PermissionCatalogItem,
   RemoteFileEntry,
-} from './types';
+} from './types.ts';
 
 export const MODEL_CATALOG: ModelCatalogItem[] = [
   {
@@ -568,7 +568,6 @@ export const INITIAL_SESSIONS: AgentSession[] = [
 
 export const INITIAL_APP_STATE: AppState = {
   appearance: 'light',
-  visualStyle: 'linear',
   profile: {
     displayName: 'Chen',
     email: 'admin@local.test',

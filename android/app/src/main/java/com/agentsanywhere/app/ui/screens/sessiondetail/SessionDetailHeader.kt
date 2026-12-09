@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -22,10 +23,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 
@@ -37,39 +40,27 @@ internal fun SessionDetailHeader(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAAColors.current
-    val surface = if (darkMode) colors.raisedSurface else Color(0xF2FFFFFF)
-    val border = if (darkMode) colors.border else Color(0xFFE8E5DE)
-    val text = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF2F302D)
 
+    // DESIGN.md §5.1.1: frosted header — canvas tint, hairline bottom border,
+    // title centred, 44dp icon targets. No floating pill capsule.
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(58.dp)
-            .padding(horizontal = 18.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+            .heightIn(min = 54.dp)
+            .padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .height(42.dp)
-                .shadow(18.dp, CircleShape, ambientColor = Color(0x0A000000), spotColor = Color(0x0A000000))
-                .clip(CircleShape)
-                .background(surface)
-                .border(1.dp, border, CircleShape)
-                .padding(horizontal = 18.dp),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = title,
-                color = text,
-                fontSize = 15.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+        Box(modifier = Modifier.size(44.dp))
+        Text(
+            text = title,
+            modifier = Modifier.weight(1f),
+            style = AAText.pageTitle,
+            color = colors.ink,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         HeaderImageButton(
             resId = if (darkMode) {
                 R.drawable.ic_session_agent_button_dark
@@ -87,7 +78,7 @@ internal fun HeaderVeil(
     darkMode: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val base = if (darkMode) Color(0xFF09090B) else Color(0xFFFDFCFB)
+    val base = LocalAAColors.current.canvas
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -109,15 +100,10 @@ private fun HeaderImageButton(
     onClick: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val surface = if (darkMode) colors.raisedSurface else Color(0xF2FFFFFF)
-    val border = if (darkMode) colors.border else Color(0xFFE8E5DE)
     Box(
         modifier = Modifier
             .size(44.dp)
-            .shadow(14.dp, CircleShape, ambientColor = Color(0x0A000000), spotColor = Color(0x0A000000))
             .clip(CircleShape)
-            .background(surface)
-            .border(1.dp, border, CircleShape)
             .noRippleClickable(onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {

@@ -95,6 +95,7 @@
     <string name="home_tab_active">Active</string>
     <string name="home_tab_archived">Archived</string>
     <string name="home_tab_devices">Devices</string>
+    <string name="home_tab_all">All</string>
     <string name="home_devices_empty">No devices yet. Pair one to start connecting agents.</string>
     <string name="home_pair_device_first">Pair a device first, then you can start sessions there.</string>
     <string name="home_pair_new_device">Pair a new device</string>

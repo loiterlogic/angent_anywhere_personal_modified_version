@@ -21,8 +21,8 @@ import {
   sortSessions,
   toggleDeviceInhibit,
   updateDevicePowerProfile,
-} from './appLogic';
-import { INITIAL_DEVICES, INITIAL_PROJECTS, INITIAL_SESSIONS } from './seedData';
+} from './appLogic.ts';
+import { INITIAL_DEVICES, INITIAL_PROJECTS, INITIAL_SESSIONS } from './seedData.ts';
 
 test('telemetry formatters return em-dash instead of zero for missing sensors', () => {
   assert.equal(formatPercent(null), '—');

@@ -1,15 +1,15 @@
 package com.agentsanywhere.app.ui.designsystem
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.SnackbarData
 import androidx.compose.material3.SnackbarDuration
@@ -19,24 +19,32 @@ import androidx.compose.material3.SnackbarVisuals
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
+/**
+ * `PhoneToast` from DESIGN.md §5.1.4: an inverted capsule pinned near the top of
+ * the screen (`top-[62px]` in the prototype), never at the bottom where it would
+ * cover the composer or the FAB. Undoable actions carry an inline 撤销 button.
+ */
 @Composable
 fun AAToastHost(
     hostState: SnackbarHostState,
     modifier: Modifier = Modifier,
 ) {
     Box(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
         contentAlignment = Alignment.TopCenter,
     ) {
         SnackbarHost(hostState = hostState) { data ->
@@ -55,70 +63,49 @@ fun AAToastHost(
 @Composable
 private fun AAToast(data: SnackbarData) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
     val visuals = data.visuals as? AAToastVisuals
     val isError = visuals?.isError == true
-    val container = when {
-        isError && darkMode -> colors.errorSurface
-        isError -> Color(0xFFFFF4F1)
-        darkMode -> Color(0xFF242426)
-        else -> Color.White
-    }
-    val border = when {
-        isError && darkMode -> colors.errorBorder
-        isError -> Color(0xFFFFD3CB)
-        darkMode -> Color(0xFF303033)
-        else -> Color(0xFFEDEDED)
-    }
-    val content = when {
-        isError && darkMode -> colors.errorText
-        isError -> Color(0xFFB42318)
-        darkMode -> Color(0xFFEDEDEF)
-        else -> Color(0xFF2A2A2A)
-    }
-    val actionColor = if (isError) content else Color(0xFF4CAF50)
-    val successColor = Color(0xFF4CAF50)
+
+    // Inverted capsule: ink background, canvas-colored text (DESIGN.md §5.1.4).
+    // Errors keep the danger tint so failures stay visually distinct.
+    val container = if (isError) colors.signalDanger else colors.ink
+    val content = if (isError) colors.onPrimaryAction else colors.canvas
+    val actionColor = if (isError) colors.onPrimaryAction else colors.canvas
+
+    val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
 
     Row(
         modifier = Modifier
             .widthIn(max = 340.dp)
-            .shadow(14.dp, RoundedCornerShape(18.dp), ambientColor = Color(0x22000000), spotColor = Color(0x22000000))
-            .clip(RoundedCornerShape(18.dp))
+            .shadow(
+                elevation = if (colors.isDark) 0.dp else 8.dp,
+                shape = RoundedCornerShape(999.dp),
+                ambientColor = colors.appShadow,
+                spotColor = colors.appShadow,
+            )
+            .clip(RoundedCornerShape(999.dp))
             .background(container)
-            .border(1.dp, border, RoundedCornerShape(18.dp))
-            .padding(horizontal = 18.dp, vertical = 12.dp),
+            .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        if (!isError) {
-            Box(
-                modifier = Modifier
-                    .size(22.dp)
-                    .clip(CircleShape)
-                    .border(2.dp, successColor, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
-                CheckGlyph(color = successColor)
-            }
-        }
         Text(
             text = data.visuals.message,
+            style = AAText.secondary.copy(fontWeight = FontWeight.Medium),
             color = content,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = 19.sp,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
         )
         data.visuals.actionLabel?.let { label ->
             Text(
                 text = label,
+                style = AAText.label,
                 color = actionColor,
-                fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .noRippleClickable { data.performAction() }
+                    .noRippleClickable(interactionSource = interaction) { data.performAction() }
                     .padding(horizontal = 4.dp, vertical = 2.dp),
             )
         }

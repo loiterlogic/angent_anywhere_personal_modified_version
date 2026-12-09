@@ -49,7 +49,7 @@ internal fun ArchivedProjectSelector(
         },
         shape = RoundedCornerShape(18.dp),
         color = colors.raisedSurface,
-        border = if (colors.isDark) null else BorderStroke(1.dp, Color(0xFFE7E6E2)),
+        border = if (colors.isDark) null else BorderStroke(1.dp, LocalAAColors.current.border),
     ) {
         Row(
             modifier = Modifier.heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 12.dp),

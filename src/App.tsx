@@ -7,7 +7,8 @@ import { SPRING_NAVIGATION } from './components/MotionPrimitives';
 import { NewSessionScreen } from './components/NewSessionScreen';
 import { ArchivedSessionsScreen, ProfileDrawer } from './components/ProfileDrawer';
 import { SessionDetailScreen } from './components/SessionDetailScreen';
-import { StudioShell, type ToastNotice } from './components/StudioShell';
+import { StudioShell } from './components/StudioShell';
+import type { ToastNotice } from './components/types';
 import {
   appendMetricsHistory,
   buildInterruptedTimelineItem,
@@ -34,11 +35,9 @@ import type {
   RuntimeType,
   TimelineApproval,
   TimelineAttachment,
-  VisualStyleMode,
 } from './model/types';
 
 const STORAGE_KEY = 'agents-anywhere-mobile-preview-v5';
-const VALID_PRESETS: VisualStyleMode[] = ['linear', 'raycast', 'claude', 'classic'];
 
 function loadInitialState(): AppState {
   try {
@@ -48,13 +47,9 @@ function loadInitialState(): AppState {
     if (!Array.isArray(parsed.devices) || !Array.isArray(parsed.sessions)) {
       return INITIAL_APP_STATE;
     }
-    const visualStyle = VALID_PRESETS.includes(parsed.visualStyle as VisualStyleMode)
-      ? (parsed.visualStyle as VisualStyleMode)
-      : INITIAL_APP_STATE.visualStyle;
     return {
       ...INITIAL_APP_STATE,
       ...parsed,
-      visualStyle,
     };
   } catch {
     return INITIAL_APP_STATE;
@@ -186,9 +181,6 @@ export default function App() {
     updatePersistedState((prev) => ({ ...prev, appearance }));
   };
 
-  const handleVisualStyleChange = (visualStyle: VisualStyleMode) => {
-    updatePersistedState((prev) => ({ ...prev, visualStyle }));
-  };
 
   const handleToggleProjectExpanded = (projectId: string) => {
     updatePersistedState((prev) => {
@@ -610,7 +602,6 @@ export default function App() {
       expandedProjectIds={state.expandedProjectIds}
       statusFilter={state.sessionStatusFilter}
       selectedRuntimeFilter={state.selectedRuntimeFilter}
-      visualStyle={state.visualStyle}
       nowMillis={nowMillis}
       userInitial={state.profile.displayName.slice(0, 1).toUpperCase()}
       onOpenProfile={() => setProfileOpen(true)}
@@ -680,8 +671,7 @@ export default function App() {
           session={session}
           project={project}
           deviceOnline={device?.online ?? true}
-          visualStyle={state.visualStyle}
-          onBack={() => {
+              onBack={() => {
             if (screen.returnTo === 'archived') {
               setScreen({ type: 'archived' });
             } else if (screen.returnTo === 'devices') {
@@ -743,8 +733,7 @@ export default function App() {
         <DeviceDetailScreen
           device={device}
           sessions={state.sessions}
-          visualStyle={state.visualStyle}
-          nowMillis={nowMillis}
+              nowMillis={nowMillis}
           onBack={() =>
             setScreen(screen.returnTo === 'home' ? { type: 'home' } : { type: 'devices' })
           }
@@ -840,45 +829,8 @@ export default function App() {
 
   return (
     <StudioShell
-      screen={screen}
-      profileOpen={profileOpen}
-      appearance={state.appearance}
-      effectiveDark={effectiveDark}
-      visualStyle={state.visualStyle}
-      clockLabel={clockLabel}
       toast={toast}
       onDismissToast={dismissToast}
-      onAppearanceChange={handleAppearanceChange}
-      onVisualStyleChange={handleVisualStyleChange}
-      onJumpHome={() => {
-        setProfileOpen(false);
-        setScreen({ type: 'home' });
-      }}
-      onJumpSession={() => {
-        setProfileOpen(false);
-        const firstActive = state.sessions.find((s) => !s.archived) ?? state.sessions[0];
-        if (firstActive) setScreen({ type: 'session', sessionId: firstActive.id, returnTo: 'home' });
-      }}
-      onJumpDevice={() => {
-        setProfileOpen(false);
-        setScreen({ type: 'devices' });
-      }}
-      onJumpNewSession={() => {
-        setProfileOpen(false);
-        setScreen({ type: 'newSession' });
-      }}
-      onJumpProfile={() => {
-        setProfileOpen(true);
-      }}
-      onResetDemo={() => {
-        clearAllReplyTimers();
-        localStorage.removeItem(STORAGE_KEY);
-        setState(INITIAL_APP_STATE);
-        setPersistRevision(0);
-        setProfileOpen(false);
-        setScreen({ type: 'home' });
-        showToast('已重置演示数据');
-      }}
     >
       <div className="relative h-full w-full overflow-hidden">
         <AnimatePresence mode="popLayout" initial={false}>

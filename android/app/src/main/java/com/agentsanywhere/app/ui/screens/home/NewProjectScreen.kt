@@ -60,7 +60,7 @@ internal fun NewProjectScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val fieldShape = RoundedCornerShape(18.dp)
     val fieldBorder = if (colors.isDark) Modifier
-        else Modifier.border(1.dp, Color(0xFFE7E6E2), fieldShape)
+        else Modifier.border(1.dp, LocalAAColors.current.border, fieldShape)
     ScreenScaffold {
         Column(
             Modifier.fillMaxSize().imePadding().pointerInput(focus, keyboard) {

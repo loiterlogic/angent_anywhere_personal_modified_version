@@ -52,6 +52,7 @@ import com.agentsanywhere.app.feature.sessiondetail.AttachmentImageRequest
 import com.agentsanywhere.app.feature.sessiondetail.SessionDetailController
 import com.agentsanywhere.app.feature.sessiondetail.TimelineAttachment
 import com.agentsanywhere.app.ui.designsystem.AAToastHost
+import com.agentsanywhere.app.ui.designsystem.AgentsAnywhereColors
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.composables.icons.lucide.Download
@@ -152,7 +153,7 @@ internal fun AttachmentPreviewDialog(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val palette = attachmentPreviewPalette(colors.isDark)
+    val palette = attachmentPreviewPalette(colors.isDark, colors)
     val previewItems = remember(preview, sessionImages) {
         (sessionImages + preview).distinctBy(AttachmentPreview::stableId)
     }
@@ -471,7 +472,7 @@ private data class AttachmentPreviewPalette(
     val fallbackText: Color,
 )
 
-private fun attachmentPreviewPalette(darkMode: Boolean): AttachmentPreviewPalette {
+private fun attachmentPreviewPalette(darkMode: Boolean, colors: AgentsAnywhereColors): AttachmentPreviewPalette {
     return if (darkMode) {
         AttachmentPreviewPalette(
             background = Color.Black,
@@ -483,12 +484,12 @@ private fun attachmentPreviewPalette(darkMode: Boolean): AttachmentPreviewPalett
         )
     } else {
         AttachmentPreviewPalette(
-            background = Color(0xFFFDFCFB),
+            background = colors.canvas,
             actionSurface = Color(0xE6E7E5E0),
             actionContent = Color(0xFF4B4B47),
-            thumbnailSurface = Color(0xFFF1F0ED),
+            thumbnailSurface = colors.subtle,
             selectionBorder = Color(0xFF4B4B47),
-            fallbackText = Color(0xFF777777),
+            fallbackText = colors.muted,
         )
     }
 }

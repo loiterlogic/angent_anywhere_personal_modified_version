@@ -8,11 +8,12 @@ import androidx.compose.ui.composed
 
 fun Modifier.noRippleClickable(
     enabled: Boolean = true,
+    interactionSource: MutableInteractionSource? = null,
     onClick: () -> Unit,
 ): Modifier = composed {
     clickable(
         enabled = enabled,
-        interactionSource = remember { MutableInteractionSource() },
+        interactionSource = interactionSource ?: remember { MutableInteractionSource() },
         indication = null,
         onClick = onClick,
     )

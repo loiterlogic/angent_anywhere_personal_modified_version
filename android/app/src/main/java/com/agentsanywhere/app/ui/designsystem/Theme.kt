@@ -12,25 +12,60 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.text.font.FontFamily
+
 import androidx.core.view.WindowCompat
 
+/**
+ * Design tokens mirror [DESIGN.md] §2 (Quiet Monochrome Editorial).
+ * Values are kept 1:1 with the `--aa-*` CSS custom properties in `src/index.css`
+ * so the Android client and the web prototype stay visually identical.
+ */
 object AAColor {
-    val Canvas = Color(0xFFFDFCFB)
-    val Ink = Color(0xFF0A0A0B)
-    val InkSoft = Color(0xFF2B2B2B)
-    val Muted = Color(0xFF777777)
-    val Faint = Color(0xFFAAA8A2)
-    val Border = Color(0xFFE7E5E0)
-    val Subtle = Color(0xFFF1F0ED)
-    val ToolSurface = Color(0xFFECECEA)
-    val Done = Color(0xFFE4E2DD)
-    val UserBubble = Color(0xFFF0EFEB)
+    // Surface ladder (§2.1)
+    val Canvas = Color(0xFFF7F7F5)
+    val Surface = Color(0xFFFFFFFF)
+    val SurfaceElevated = Color(0xFFFFFFFF)
+    val Subtle = Color(0xFFEEEEEA)
+    val Well = Color(0xFFF2F2EE)
+    val Border = Color(0x16111113)
+    val BorderStrong = Color(0x29111113)
+
+    // Text ladder (§2.2)
+    val Ink = Color(0xFF111113)
+    val InkSoft = Color(0xFF323238)
+    val Muted = Color(0xFF5A5A63)
+    val Faint = Color(0xFF6C6C75)
+
+    // Monochrome primary CTA (§2.3)
+    val Accent = Color(0xFF111113)
+    val AccentInk = Color(0xFFFFFFFF)
+    val AccentSoft = Color(0x11111113)
+
+    // Semantic signals (§2.4)
+    val SignalLive = Color(0xFF15803D)
+    val SignalLiveSoft = Color(0x1415803D)
+    val SignalWarm = Color(0xFFB45309)
+    val SignalWarmSoft = Color(0x10B45309)
+    val SignalWarmBorder = Color(0x3DB45309)
+    val SignalInfo = Color(0xFF3F3F46)
+    val SignalDanger = Color(0xFFB91C1C)
+    val SignalDangerSoft = Color(0x13B91C1C)
+    val SignalDangerBorder = Color(0x3DB91C1C)
+
+    // Legacy aliases kept for existing call sites.
+    val ToolSurface = Well
+    val Done = Subtle
+    val UserBubble = Well
 }
 
 data class AgentsAnywhereColors(
     val isDark: Boolean,
+    // Surface ladder
     val canvas: Color,
+    val surface: Color,
+    val well: Color,
+    val borderStrong: Color,
+    // Text ladder
     val ink: Color,
     val inkSoft: Color,
     val muted: Color,
@@ -40,15 +75,29 @@ data class AgentsAnywhereColors(
     val raisedSurface: Color,
     val dialogSurface: Color,
     val onRaisedSurface: Color,
+    // Primary CTA
     val primaryAction: Color,
     val onPrimaryAction: Color,
+    val accentSoft: Color,
     val secondaryActionSurface: Color,
     val secondaryActionBorder: Color,
     val matchedAccountSurface: Color,
+    // Semantic signals
+    val signalLive: Color,
+    val signalLiveSoft: Color,
+    val signalWarm: Color,
+    val signalWarmSoft: Color,
+    val signalWarmBorder: Color,
+    val signalInfo: Color,
+    val signalDanger: Color,
+    val signalDangerSoft: Color,
+    val signalDangerBorder: Color,
+    // Error surfaces
     val errorSurface: Color,
     val errorBorder: Color,
     val errorText: Color,
     val errorIcon: Color,
+    // Runtime + status
     val runtimeRunning: Color,
     val runtimeTransitioning: Color,
     val runtimeActive: Color,
@@ -72,86 +121,112 @@ data class AgentsAnywhereColors(
 
 private val LightAgentsAnywhereColors = AgentsAnywhereColors(
     isDark = false,
-    canvas = Color(0xFFFDFCFB),
-    ink = Color(0xFF0A0A0B),
-    inkSoft = Color(0xFF2B2B2B),
-    muted = Color(0xFF777777),
-    faint = Color(0xFFAAA8A2),
-    border = Color(0xFFE7E5E0),
-    subtle = Color(0xFFF1F0ED),
-    raisedSurface = Color.White,
-    dialogSurface = Color.White,
-    onRaisedSurface = Color(0xFF111111),
-    primaryAction = Color(0xFF0A0A0B),
-    onPrimaryAction = Color.White,
-    secondaryActionSurface = Color(0xFFF3F3F3),
-    secondaryActionBorder = Color(0xFF0A0A0B),
-    matchedAccountSurface = Color(0xFFF6F6F3),
-    errorSurface = Color(0xFFFFF4F4),
-    errorBorder = Color(0xFFF4C7C7),
-    errorText = Color(0xFFB42318),
-    errorIcon = Color(0xFFB42318),
-    runtimeRunning = Color(0xFF10B981),
-    runtimeTransitioning = Color(0xFF3B82F6),
-    runtimeActive = Color(0xFFF59E0B),
-    runtimeInactive = Color(0x66777777),
-    runtimeSwitchCheckedTrack = Color(0xFF171717),
-    runtimeSwitchUncheckedTrack = Color(0xFFE5E5E5),
-    runtimeSwitchCheckedThumb = Color.White,
-    runtimeSwitchUncheckedThumb = Color.White,
-    sessionStatusAccent = Color(0xFF18866A),
-    sessionStatusAccentText = Color(0xFF146B56),
-    noticeWarning = Color(0xFFD97706),
-    noticeSuccess = Color(0xFF16A34A),
-    sessionMessageBubble = Color(0xFFF1F0ED),
-    sessionMessageText = Color(0xFF242522),
-    sessionTimelineActivitySurface = Color(0x14F1F0ED),
-    sessionCodeSurface = Color(0xB8FFFFFF),
-    sessionStatusNeutralSurface = Color(0xFFE4E2DD),
-    sessionStatusNeutralText = Color(0xFF6F6E69),
-    appShadow = Color(0x22000000),
+    canvas = Color(0xFFF7F7F5),
+    surface = Color(0xFFFFFFFF),
+    well = Color(0xFFF2F2EE),
+    borderStrong = Color(0x29111113),
+    ink = Color(0xFF111113),
+    inkSoft = Color(0xFF323238),
+    muted = Color(0xFF5A5A63),
+    faint = Color(0xFF6C6C75),
+    border = Color(0x16111113),
+    subtle = Color(0xFFEEEEEA),
+    raisedSurface = Color(0xFFFFFFFF),
+    dialogSurface = Color(0xFFFFFFFF),
+    onRaisedSurface = Color(0xFF111113),
+    primaryAction = Color(0xFF111113),
+    onPrimaryAction = Color(0xFFFFFFFF),
+    accentSoft = Color(0x11111113),
+    secondaryActionSurface = Color(0xFFEEEEEA),
+    secondaryActionBorder = Color(0x29111113),
+    matchedAccountSurface = Color(0xFFF2F2EE),
+    signalLive = Color(0xFF15803D),
+    signalLiveSoft = Color(0x1415803D),
+    signalWarm = Color(0xFFB45309),
+    signalWarmSoft = Color(0x10B45309),
+    signalWarmBorder = Color(0x3DB45309),
+    signalInfo = Color(0xFF3F3F46),
+    signalDanger = Color(0xFFB91C1C),
+    signalDangerSoft = Color(0x13B91C1C),
+    signalDangerBorder = Color(0x3DB91C1C),
+    errorSurface = Color(0x13B91C1C),
+    errorBorder = Color(0x3DB91C1C),
+    errorText = Color(0xFFB91C1C),
+    errorIcon = Color(0xFFB91C1C),
+    runtimeRunning = Color(0xFF15803D),
+    runtimeTransitioning = Color(0xFF3F3F46),
+    runtimeActive = Color(0xFFB45309),
+    runtimeInactive = Color(0x996C6C75),
+    runtimeSwitchCheckedTrack = Color(0xFF111113),
+    runtimeSwitchUncheckedTrack = Color(0xFFEEEEEA),
+    runtimeSwitchCheckedThumb = Color(0xFFFFFFFF),
+    runtimeSwitchUncheckedThumb = Color(0xFFFFFFFF),
+    sessionStatusAccent = Color(0xFF15803D),
+    sessionStatusAccentText = Color(0xFF15803D),
+    noticeWarning = Color(0xFFB45309),
+    noticeSuccess = Color(0xFF15803D),
+    sessionMessageBubble = Color(0xFFF2F2EE),
+    sessionMessageText = Color(0xFF111113),
+    sessionTimelineActivitySurface = Color(0xFFF2F2EE),
+    sessionCodeSurface = Color(0xFFF2F2EE),
+    sessionStatusNeutralSurface = Color(0xFFEEEEEA),
+    sessionStatusNeutralText = Color(0xFF5A5A63),
+    appShadow = Color(0x0D111113),
 )
 
 private val DarkAgentsAnywhereColors = AgentsAnywhereColors(
     isDark = true,
-    canvas = Color(0xFF09090B),
-    ink = Color(0xFFFAFAFA),
-    inkSoft = Color(0xFFE5E5E5),
-    muted = Color(0xFFA3A3A3),
-    faint = Color(0xFF737373),
-    border = Color.Transparent,
-    subtle = Color(0xFF292929),
-    raisedSurface = Color(0xFF1F1F1F),
-    dialogSurface = Color(0xFF242424),
-    onRaisedSurface = Color(0xFFFAFAFA),
-    primaryAction = Color(0xFFFAFAFA),
-    onPrimaryAction = Color(0xFF09090B),
-    secondaryActionSurface = Color(0xFF424242),
-    secondaryActionBorder = Color.Transparent,
-    matchedAccountSurface = Color(0xFF191919),
-    errorSurface = Color(0xFF2A1214),
-    errorBorder = Color(0xFF5F2429),
-    errorText = Color(0xFFFCA5A5),
-    errorIcon = Color(0xFFF97066),
-    runtimeRunning = Color(0xFF10B981),
-    runtimeTransitioning = Color(0xFF3B82F6),
-    runtimeActive = Color(0xFFF59E0B),
-    runtimeInactive = Color(0x66A1A1AA),
-    runtimeSwitchCheckedTrack = Color(0xFFE5E5E5),
-    runtimeSwitchUncheckedTrack = Color(0x26FFFFFF),
-    runtimeSwitchCheckedThumb = Color(0xFF171717),
-    runtimeSwitchUncheckedThumb = Color(0xFFFAFAFA),
-    sessionStatusAccent = Color(0xFF39A887),
-    sessionStatusAccentText = Color(0xFF65C4A6),
-    noticeWarning = Color(0xFFF59E0B),
-    noticeSuccess = Color(0xFF22C55E),
-    sessionMessageBubble = Color(0xFF2A2A2A),
-    sessionMessageText = Color(0xFFF4F4F5),
-    sessionTimelineActivitySurface = Color(0x1018181B),
-    sessionCodeSurface = Color(0xFF111113),
-    sessionStatusNeutralSurface = Color(0xFF2D2D2D),
-    sessionStatusNeutralText = Color(0xFFD4D4D8),
-    appShadow = Color(0x52000000),
+    canvas = Color(0xFF0B0B0D),
+    surface = Color(0xFF131317),
+    well = Color(0xFF15151A),
+    borderStrong = Color(0x28FFFFFF),
+    ink = Color(0xFFF5F5F7),
+    inkSoft = Color(0xFFD4D4DC),
+    muted = Color(0xFF9C9CA8),
+    faint = Color(0xFF848492),
+    border = Color(0x16FFFFFF),
+    subtle = Color(0xFF1C1C22),
+    raisedSurface = Color(0xFF131317),
+    dialogSurface = Color(0xFF1A1A20),
+    onRaisedSurface = Color(0xFFF5F5F7),
+    primaryAction = Color(0xFFF5F5F7),
+    onPrimaryAction = Color(0xFF0B0B0D),
+    accentSoft = Color(0x17FFFFFF),
+    secondaryActionSurface = Color(0xFF1C1C22),
+    secondaryActionBorder = Color(0x28FFFFFF),
+    matchedAccountSurface = Color(0xFF15151A),
+    signalLive = Color(0xFF34D399),
+    signalLiveSoft = Color(0x1C34D399),
+    signalWarm = Color(0xFFFBBF24),
+    signalWarmSoft = Color(0x16FBBF24),
+    signalWarmBorder = Color(0x47FBBF24),
+    signalInfo = Color(0xFFA1A1AA),
+    signalDanger = Color(0xFFF87171),
+    signalDangerSoft = Color(0x1CF87171),
+    signalDangerBorder = Color(0x47F87171),
+    errorSurface = Color(0x1CF87171),
+    errorBorder = Color(0x47F87171),
+    errorText = Color(0xFFF87171),
+    errorIcon = Color(0xFFF87171),
+    runtimeRunning = Color(0xFF34D399),
+    runtimeTransitioning = Color(0xFFA1A1AA),
+    runtimeActive = Color(0xFFFBBF24),
+    runtimeInactive = Color(0x99848492),
+    runtimeSwitchCheckedTrack = Color(0xFFF5F5F7),
+    runtimeSwitchUncheckedTrack = Color(0xFF1C1C22),
+    runtimeSwitchCheckedThumb = Color(0xFF0B0B0D),
+    runtimeSwitchUncheckedThumb = Color(0xFF848492),
+    sessionStatusAccent = Color(0xFF34D399),
+    sessionStatusAccentText = Color(0xFF34D399),
+    noticeWarning = Color(0xFFFBBF24),
+    noticeSuccess = Color(0xFF34D399),
+    sessionMessageBubble = Color(0xFF15151A),
+    sessionMessageText = Color(0xFFF5F5F7),
+    sessionTimelineActivitySurface = Color(0xFF15151A),
+    sessionCodeSurface = Color(0xFF15151A),
+    sessionStatusNeutralSurface = Color(0xFF1C1C22),
+    sessionStatusNeutralText = Color(0xFF9C9CA8),
+    appShadow = Color(0x00000000),
 )
 
 val LocalAAColors = staticCompositionLocalOf { LightAgentsAnywhereColors }
@@ -167,7 +242,7 @@ private val LightAgentsAnywhereColorScheme = lightColorScheme(
     onPrimary = Color.White,
     background = AAColor.Canvas,
     onBackground = AAColor.Ink,
-    surface = AAColor.Canvas,
+    surface = AAColor.Surface,
     onSurface = AAColor.Ink,
     surfaceVariant = AAColor.Subtle,
     outline = AAColor.Border,
@@ -178,20 +253,36 @@ private val DarkAgentsAnywhereColorScheme = darkColorScheme(
     onPrimary = DarkAgentsAnywhereColors.canvas,
     background = DarkAgentsAnywhereColors.canvas,
     onBackground = DarkAgentsAnywhereColors.ink,
-    surface = DarkAgentsAnywhereColors.canvas,
+    surface = DarkAgentsAnywhereColors.surface,
     onSurface = DarkAgentsAnywhereColors.ink,
     surfaceVariant = DarkAgentsAnywhereColors.subtle,
     outline = DarkAgentsAnywhereColors.border,
 )
 
-private val AgentsAnywhereTypography = Typography(
-    displayLarge = Typography().displayLarge.copy(fontFamily = FontFamily.SansSerif),
-    headlineLarge = Typography().headlineLarge.copy(fontFamily = FontFamily.SansSerif),
-    titleLarge = Typography().titleLarge.copy(fontFamily = FontFamily.SansSerif),
-    bodyLarge = Typography().bodyLarge.copy(fontFamily = FontFamily.SansSerif),
-    bodyMedium = Typography().bodyMedium.copy(fontFamily = FontFamily.SansSerif),
-    labelLarge = Typography().labelLarge.copy(fontFamily = FontFamily.SansSerif),
-)
+/**
+ * Default Material typography is replaced wholesale with Plus Jakarta Sans
+ * (DESIGN.md §3.1) so every `Text` that does not opt into mono picks up the
+ * design-system family automatically.
+ */
+private val AgentsAnywhereTypography = Typography().let { base ->
+    Typography(
+        displayLarge = base.displayLarge.copy(fontFamily = AAFont.Sans),
+        displayMedium = base.displayMedium.copy(fontFamily = AAFont.Sans),
+        displaySmall = base.displaySmall.copy(fontFamily = AAFont.Sans),
+        headlineLarge = base.headlineLarge.copy(fontFamily = AAFont.Sans),
+        headlineMedium = base.headlineMedium.copy(fontFamily = AAFont.Sans),
+        headlineSmall = base.headlineSmall.copy(fontFamily = AAFont.Sans),
+        titleLarge = base.titleLarge.copy(fontFamily = AAFont.Sans),
+        titleMedium = base.titleMedium.copy(fontFamily = AAFont.Sans),
+        titleSmall = base.titleSmall.copy(fontFamily = AAFont.Sans),
+        bodyLarge = base.bodyLarge.copy(fontFamily = AAFont.Sans),
+        bodyMedium = base.bodyMedium.copy(fontFamily = AAFont.Sans),
+        bodySmall = base.bodySmall.copy(fontFamily = AAFont.Sans),
+        labelLarge = base.labelLarge.copy(fontFamily = AAFont.Sans),
+        labelMedium = base.labelMedium.copy(fontFamily = AAFont.Sans),
+        labelSmall = base.labelSmall.copy(fontFamily = AAFont.Sans),
+    )
+}
 
 @Composable
 fun AgentsAnywhereTheme(

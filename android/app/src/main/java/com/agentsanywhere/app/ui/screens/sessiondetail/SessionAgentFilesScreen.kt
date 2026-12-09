@@ -727,7 +727,7 @@ private fun PreviewBreadcrumb(
     darkMode: Boolean,
     onBackToFiles: () -> Unit,
 ) {
-    val chipBackground = if (darkMode) LocalAAColors.current.subtle else Color(0xFFF1F0ED)
+    val chipBackground = if (darkMode) LocalAAColors.current.subtle else LocalAAColors.current.subtle
     val chipText = if (darkMode) Color(0xFFE4E4E7) else Color(0xFF444540)
     val pathText = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF686862)
     Row(
@@ -786,7 +786,7 @@ private fun PreviewCard(
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var copied by remember(file.path) { mutableStateOf(false) }
-    val cardBackground = if (darkMode) Color(0xFF09090B) else Color.White
+    val cardBackground = if (darkMode) LocalAAColors.current.canvas else Color.White
     val border = if (darkMode) Color(0xFF27272A) else Color(0xFFE7E5E0)
     Column(
         modifier = modifier
@@ -1061,7 +1061,7 @@ private fun PreviewMessage(
 ) {
     Text(
         text = message,
-        color = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF777777),
+        color = if (darkMode) Color(0xFFA1A1AA) else LocalAAColors.current.muted,
         fontSize = 13.sp,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
@@ -1078,7 +1078,7 @@ private fun SessionAgentFilesHeader(
             .fillMaxWidth()
             .height(58.dp)
             .zIndex(1f)
-            .background(if (darkMode) Color(0xFF09090B) else Color(0xFFFDFCFB))
+            .background(if (darkMode) LocalAAColors.current.canvas else LocalAAColors.current.canvas)
             .padding(horizontal = 18.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -1122,10 +1122,10 @@ private fun PathBar(
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(13.dp)
-    val background = if (darkMode) colors.raisedSurface else Color(0xFFF1F0ED)
+    val background = if (darkMode) colors.raisedSurface else LocalAAColors.current.subtle
     val border = if (darkMode) colors.border else Color(0xFFE0DED8)
     val textColor = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF242521)
-    val iconBackground = if (darkMode) colors.raisedSurface else Color(0xFFF1F0ED)
+    val iconBackground = if (darkMode) colors.raisedSurface else LocalAAColors.current.subtle
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1392,7 +1392,7 @@ private fun FilesMessage(
 ) {
     Text(
         text = message,
-        color = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF777777),
+        color = if (darkMode) Color(0xFFA1A1AA) else LocalAAColors.current.muted,
         fontSize = 13.sp,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(horizontal = 8.dp, vertical = 16.dp),

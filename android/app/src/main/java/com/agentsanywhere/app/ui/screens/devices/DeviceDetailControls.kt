@@ -31,7 +31,7 @@ internal fun SheetTextButton(
     onClick: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val surface = when {
         primary && darkMode -> Color(0xFFE4E4E7)
         primary -> Color(0xFF181816)
@@ -74,7 +74,7 @@ internal fun RoundIconAction(
     onClick: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val surface = when {
         danger && darkMode -> Color(0xFF2A1418)
         danger -> Color(0xFFFFF5F5)

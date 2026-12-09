@@ -25,7 +25,6 @@ import type {
   AgentSession,
   MetricSamplePoint,
   PowerProfile,
-  VisualStyleMode,
 } from '../model/types';
 import { RuntimeBadgeIcon } from './AgentGlyph';
 import { ConfirmDialog, ModalBottomSheet, useEscapeKey } from './ConfirmDialog';
@@ -34,7 +33,6 @@ import { SPRING_SNAPPY } from './MotionPrimitives';
 interface DeviceDetailScreenProps {
   device: AgentDevice;
   sessions: AgentSession[];
-  visualStyle: VisualStyleMode;
   nowMillis: number;
   onBack: () => void;
   onOpenSession: (sessionId: string) => void;

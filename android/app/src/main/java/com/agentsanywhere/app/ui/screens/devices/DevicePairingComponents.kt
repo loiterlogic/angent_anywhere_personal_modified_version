@@ -47,7 +47,7 @@ import kotlinx.coroutines.delay
 @Composable
 internal fun pairingBorder(): Color {
     val colors = LocalAAColors.current
-    return if (colors.isDark) colors.subtle else Color(0xFFE7E6E2)
+    return if (colors.isDark) colors.subtle else LocalAAColors.current.border
 }
 
 @Composable

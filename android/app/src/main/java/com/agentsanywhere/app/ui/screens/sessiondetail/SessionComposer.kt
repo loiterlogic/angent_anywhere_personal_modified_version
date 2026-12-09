@@ -148,10 +148,15 @@ internal fun MessageComposer(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 104.dp, max = 218.dp)
-                .shadow(28.dp, RoundedCornerShape(22.dp), ambientColor = Color(0x12000000), spotColor = Color(0x12000000))
-                .clip(RoundedCornerShape(22.dp))
+                .shadow(
+                    elevation = if (colors.isDark) 0.dp else 2.dp,
+                    shape = RoundedCornerShape(20.dp),
+                    ambientColor = colors.appShadow,
+                    spotColor = colors.appShadow,
+                )
+                .clip(RoundedCornerShape(20.dp))
                 .background(surface)
-                .border(1.dp, border, RoundedCornerShape(22.dp))
+                .border(1.dp, border, RoundedCornerShape(20.dp))
                 .padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -346,7 +351,7 @@ private fun PendingFileAttachmentCard(
     onRemove: () -> Unit,
     onRetry: () -> Unit,
 ) {
-    val surface = if (darkMode) Color(0xFF27272A) else Color(0xFFF1F0ED)
+    val surface = if (darkMode) Color(0xFF27272A) else LocalAAColors.current.subtle
     val text = if (darkMode) Color(0xFFF4F4F5) else Color(0xFF242522)
     val muted = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF7C7B76)
     val iconRes = if (darkMode) R.drawable.ic_attachment_file_white else R.drawable.ic_attachment_file_black
@@ -497,25 +502,23 @@ private fun ComposerActions(
 ) {
     var showDeliveryMenu by remember { mutableStateOf(false) }
     val offersAlternatives = !showInterrupt && canSend && alternativeDeliveries.isNotEmpty()
-    val surface = if (darkMode) LocalAAColors.current.raisedSurface else Color.White
-    val border = if (darkMode) Color(0xFF27272A) else Color.Transparent
-    val icon = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF2D2E2B)
-    val capsuleText = if (darkMode) Color(0xFFEDEDEF) else Color(0xFF2F302D)
+    val colors = LocalAAColors.current
+    val surface = colors.surface
+    val border = colors.border
+    val icon = colors.inkSoft
+    val capsuleText = colors.inkSoft
     val primaryActionEnabled = if (showInterrupt) !interrupting else canSend
     val primaryActionBusy = sending || interrupting
+    // DESIGN.md §5.2: the send button becomes a real stop button while running.
     val primaryActionSurface = when {
-        showInterrupt -> Color(0xFFEF4444)
-        canSend && darkMode -> Color(0xFFFAFAFA)
-        canSend -> Color(0xFF2B2B2B)
-        darkMode -> Color(0xFF3F3F46)
-        else -> Color(0xFFE2E0DC)
+        showInterrupt -> colors.signalDanger
+        canSend -> colors.primaryAction
+        else -> colors.subtle
     }
     val primaryActionIcon = when {
-        showInterrupt -> Color.White
-        canSend && darkMode -> Color(0xFF09090B)
-        canSend -> Color.White
-        darkMode -> Color(0xFF71717A)
-        else -> Color(0xFFA7A5A0)
+        showInterrupt -> colors.onPrimaryAction
+        canSend -> colors.onPrimaryAction
+        else -> colors.faint
     }
 
     val plusModifier = if (darkMode) {

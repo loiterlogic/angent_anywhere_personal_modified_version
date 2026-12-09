@@ -35,7 +35,6 @@ import type {
   ProjectSessionStatusFilter,
   RuntimeType,
   TimelineApproval,
-  VisualStyleMode,
 } from '../model/types';
 import { RuntimeBadgeIcon, runtimeDisplayName, SessionStatusLabel } from './AgentGlyph';
 import { ConfirmDialog, ModalBottomSheet, useEscapeKey } from './ConfirmDialog';
@@ -48,7 +47,6 @@ interface HomeScreenProps {
   expandedProjectIds: string[];
   statusFilter: ProjectSessionStatusFilter;
   selectedRuntimeFilter: RuntimeType | null;
-  visualStyle: VisualStyleMode;
   nowMillis: number;
   userInitial: string;
   onOpenProfile: () => void;

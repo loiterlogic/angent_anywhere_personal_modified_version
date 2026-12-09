@@ -19,7 +19,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -32,6 +31,9 @@ import com.agentsanywhere.app.api.RemoteDeviceTemperatureMetrics
 import com.agentsanywhere.app.feature.devices.DeviceMetricsController
 import com.agentsanywhere.app.feature.devices.DeviceMetricsFormat
 import com.agentsanywhere.app.feature.devices.DeviceMetricsOperations
+import com.agentsanywhere.app.ui.designsystem.AAMetricCard
+import com.agentsanywhere.app.ui.designsystem.AAMetricSeverityRules
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import java.time.Instant
 import kotlinx.coroutines.delay
@@ -84,16 +86,21 @@ internal fun DeviceMetricsSection(
         nowMillis = nowMillis,
     )
 
+    // Rolling in-memory window for the sparklines: the prototype keeps a short
+    // recent series so the trend line is locally normalised rather than 0..100.
+    val history = remember { DeviceMetricsHistory() }
+    LaunchedEffect(metrics) {
+        metrics?.let { history.record(it) }
+    }
+
     SectionBlock(
         title = stringResource(R.string.device_metrics_section),
         action = {
             metricsAgeLabel(ageSeconds)?.let { age ->
                 Text(
                     text = age,
+                    style = AAText.numeric,
                     color = colors.faint,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                 )
             }
@@ -101,11 +108,76 @@ internal fun DeviceMetricsSection(
     ) {
         when {
             metrics != null -> {
-                metrics.cpu?.let { cpu -> CpuRow(cpu) }
-                metrics.memory?.let { memory -> MemoryRow(memory) }
-                metrics.battery?.let { battery -> BatteryRow(battery) }
-                metrics.temperature?.let { temperature -> TemperatureRow(temperature) }
-                metrics.fans?.let { fans -> FanRow(fans) }
+                // DESIGN.md §5.2: compact two-column cockpit of metric cards with
+                // large mono readouts, local-domain sparklines and thin health bars.
+                // Ring gauges are explicitly avoided.
+                val cpuPercent = metrics.cpu?.percent
+                val memPercent = metrics.memory?.percent
+                val batteryPercent = metrics.battery?.percent
+                val tempCelsius = metrics.temperature?.cpuCelsius ?: metrics.temperature?.celsius
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    AAMetricCard(
+                        label = stringResource(R.string.device_metrics_cpu),
+                        value = DeviceMetricsFormat.percent(cpuPercent) ?: "—",
+                        detail = metrics.cpu?.cores?.let { stringResource(R.string.device_metrics_cores, it) },
+                        fraction = cpuPercent?.let { (it / 100.0).toFloat() },
+                        samples = history.cpu,
+                        severity = AAMetricSeverityRules.cpu(cpuPercent),
+                        modifier = Modifier.weight(1f),
+                    )
+                    AAMetricCard(
+                        label = stringResource(R.string.device_metrics_memory),
+                        value = DeviceMetricsFormat.percent(memPercent) ?: "—",
+                        detail = DeviceMetricsFormat.memoryUsage(
+                            metrics.memory?.totalBytes,
+                            metrics.memory?.usedBytes,
+                        ),
+                        fraction = memPercent?.let { (it / 100.0).toFloat() },
+                        samples = history.memory,
+                        severity = AAMetricSeverityRules.memory(memPercent),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    AAMetricCard(
+                        label = stringResource(R.string.device_metrics_temperature),
+                        value = DeviceMetricsFormat.celsius(tempCelsius) ?: "—",
+                        detail = DeviceMetricsFormat.celsius(metrics.temperature?.gpuCelsius)
+                            ?.let { stringResource(R.string.device_metrics_temperature_gpu, it) },
+                        fraction = tempCelsius?.let { (it / 100.0).toFloat() },
+                        samples = history.temperature,
+                        severity = AAMetricSeverityRules.temperature(tempCelsius),
+                        modifier = Modifier.weight(1f),
+                    )
+                    AAMetricCard(
+                        label = stringResource(R.string.device_metrics_battery),
+                        value = DeviceMetricsFormat.percent(batteryPercent) ?: "—",
+                        detail = when (metrics.battery?.plugged) {
+                            true -> stringResource(R.string.device_metrics_battery_charging)
+                            false -> stringResource(R.string.device_metrics_battery_on_battery)
+                            null -> null
+                        },
+                        fraction = batteryPercent?.let { (it / 100.0).toFloat() },
+                        samples = history.battery,
+                        severity = AAMetricSeverityRules.battery(batteryPercent, metrics.battery?.plugged),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                metrics.fans?.let { fans ->
+                    AAMetricCard(
+                        label = stringResource(R.string.device_metrics_fans),
+                        value = DeviceMetricsFormat.rpm(fans.rpm ?: fans.perFanRpm.maxOrNull()) ?: "—",
+                        samples = history.fans,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 if (metrics.isEmpty) {
                     EmptyText(stringResource(R.string.device_metrics_unavailable))
                 }
@@ -158,115 +230,12 @@ private fun metricsAgeLabel(seconds: Long?): String? {
     }
 }
 
-@Composable
-private fun CpuRow(cpu: RemoteDeviceCpuMetrics) {
-    val percent = DeviceMetricsFormat.percent(cpu.percent)
-    val cores = cpu.cores?.let { stringResource(R.string.device_metrics_cores, it) }
-    MetricsRow(
-        label = stringResource(R.string.device_metrics_cpu),
-        value = percent ?: cores,
-        detail = if (percent != null) cores else null,
-    )
-}
 
-@Composable
-private fun MemoryRow(memory: RemoteDeviceMemoryMetrics) {
-    val percent = DeviceMetricsFormat.percent(memory.percent)
-    val usage = DeviceMetricsFormat.memoryUsage(memory.totalBytes, memory.usedBytes)
-    MetricsRow(
-        label = stringResource(R.string.device_metrics_memory),
-        value = percent ?: usage,
-        detail = if (percent != null) usage else null,
-    )
-}
 
-@Composable
-private fun BatteryRow(battery: RemoteDeviceBatteryMetrics) {
-    val percent = DeviceMetricsFormat.percent(battery.percent)
-    val state = when (battery.plugged) {
-        true -> stringResource(R.string.device_metrics_battery_charging)
-        false -> stringResource(R.string.device_metrics_battery_on_battery)
-        null -> null
-    }
-    MetricsRow(
-        label = stringResource(R.string.device_metrics_battery),
-        value = percent ?: state,
-        detail = if (percent != null) state else null,
-    )
-}
 
-@Composable
-private fun TemperatureRow(temperature: RemoteDeviceTemperatureMetrics) {
-    val cpu = DeviceMetricsFormat.celsius(temperature.cpuCelsius ?: temperature.celsius)
-    val gpu = DeviceMetricsFormat.celsius(temperature.gpuCelsius)
-    MetricsRow(
-        label = stringResource(R.string.device_metrics_temperature),
-        value = cpu ?: gpu,
-        detail = if (cpu != null) {
-            gpu?.let { stringResource(R.string.device_metrics_temperature_gpu, it) }
-        } else {
-            null
-        },
-    )
-}
 
-@Composable
-private fun FanRow(fans: RemoteDeviceFanMetrics) {
-    val rpm = DeviceMetricsFormat.rpm(fans.rpm ?: fans.perFanRpm.maxOrNull())
-    MetricsRow(
-        label = stringResource(R.string.device_metrics_fans),
-        value = rpm,
-    )
-}
 
 /** One metric: label on the left, the reading and its detail on the right. */
-@Composable
-private fun MetricsRow(
-    label: String,
-    value: String?,
-    detail: String? = null,
-) {
-    if (value == null && detail == null) return
-    val colors = LocalAAColors.current
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 44.dp)
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text(
-            text = label,
-            modifier = Modifier.weight(1f),
-            color = colors.muted,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-        )
-        Column(horizontalAlignment = Alignment.End) {
-            value?.let {
-                Text(
-                    text = it,
-                    color = colors.ink,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                )
-            }
-            detail?.let {
-                Text(
-                    text = it,
-                    color = colors.faint,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                )
-            }
-        }
-    }
-}
 
 @Composable
 private fun LoadingRow() {

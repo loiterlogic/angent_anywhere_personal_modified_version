@@ -546,7 +546,7 @@ internal fun HomeProjectActionOverlay(
     onArchive: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val density = LocalDensity.current
     var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
     val menuHeight = 168.dp
@@ -646,7 +646,7 @@ private fun HomeProjectActionCard(
     onArchive: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val surface = if (darkMode) Color(0xFF181818) else Color.White
     val border = if (darkMode) Color(0xFF2D2D2F) else Color(0xFFEFEDE9)
     Column(
@@ -676,7 +676,7 @@ private fun HomeProjectActionRow(
     onClick: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val tint = if (danger) {
         if (darkMode) Color(0xFFF87171) else Color(0xFFB94848)
     } else {
@@ -714,7 +714,7 @@ internal fun HomeProjectEditSheet(
     onSave: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val canSave = !busy && name.trim().isNotEmpty() && name.trim() != project.name
 
     ModalBottomSheet(
@@ -811,7 +811,7 @@ private fun ProjectFieldLabel(label: String) {
 @Composable
 private fun ProjectReadOnlyField(value: String, monospace: Boolean = false) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     Box(
         modifier = Modifier
             .fillMaxWidth()

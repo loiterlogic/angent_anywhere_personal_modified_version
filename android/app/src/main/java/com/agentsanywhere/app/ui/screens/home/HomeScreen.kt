@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -24,8 +25,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.ui.text.style.TextOverflow
-import com.composables.icons.lucide.PanelLeftClose
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
@@ -34,6 +33,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -51,39 +52,44 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.api.ApiException
 import com.agentsanywhere.app.feature.devices.DeviceAgentPreviews
 import com.agentsanywhere.app.feature.devices.DeviceMetricsOperations
-import com.agentsanywhere.app.feature.sessions.SessionsState
-import com.agentsanywhere.app.feature.sessions.projectHasVisibleSessions
-import com.agentsanywhere.app.feature.sessions.projectSessionMatchesStatus
 import com.agentsanywhere.app.feature.sessions.ProjectDeviceAgentFilter
 import com.agentsanywhere.app.feature.sessions.ProjectSessionLoadKey
 import com.agentsanywhere.app.feature.sessions.ProjectSessionStatusFilter
-import com.agentsanywhere.app.feature.sessions.sessionListComparator
+import com.agentsanywhere.app.feature.sessions.SessionsState
 import com.agentsanywhere.app.feature.sessions.availableProjectName
-import androidx.compose.runtime.LaunchedEffect
+import com.agentsanywhere.app.feature.sessions.projectHasVisibleSessions
+import com.agentsanywhere.app.feature.sessions.projectSessionMatchesStatus
+import com.agentsanywhere.app.feature.sessions.sessionListComparator
 import com.agentsanywhere.app.model.AgentDevice
 import com.agentsanywhere.app.model.AgentProject
 import com.agentsanywhere.app.model.AgentSession
 import com.agentsanywhere.app.model.runtimeTypeLabel
 import com.agentsanywhere.app.navigation.AppDestination
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.AAToastHost
+import com.agentsanywhere.app.ui.designsystem.AAUnderlineTabs
 import com.agentsanywhere.app.ui.designsystem.AAToastVisuals
 import com.agentsanywhere.app.ui.designsystem.AAWordmark
 import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.agentsanywhere.app.ui.screens.common.AppEmptyState
 import com.composables.icons.lucide.Folder
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Monitor
+import com.composables.icons.lucide.PanelLeftClose
 import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.UserRound
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 enum class HomeTab { Active, Archived, Devices }
 
@@ -447,7 +453,7 @@ private fun HomeContent(
     onCollapseSidebar: (() -> Unit)?,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val refreshState = rememberPullToRefreshState()
     val indicatorContainer = if (darkMode) Color(0xFF27272A) else Color(0xFFF2F2F2)
     val indicatorColor = if (darkMode) Color(0xFFE4E4E7) else Color(0xFF8E8E93)
@@ -456,14 +462,20 @@ private fun HomeContent(
         modifier = Modifier
             .fillMaxSize()
             .windowInsetsPadding(WindowInsets.statusBars)
-            .padding(start = if (compact) 12.dp else 18.dp, top = 6.dp, end = if (compact) 12.dp else 18.dp),
-        verticalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 15.dp),
+            .padding(
+                start = if (compact) 12.dp else 16.dp,
+                top = 0.dp,
+                end = if (compact) 12.dp else 16.dp,
+            ),
+        verticalArrangement = Arrangement.spacedBy(0.dp),
     ) {
         HomeHeader(
             onProfile = onProfile,
             onDevices = { navigate(AppDestination.Devices) },
             compact = compact,
             onCollapseSidebar = onCollapseSidebar,
+            userInitial = "",
+            hasDeviceAlert = state.devices.any { it.online },
         )
         // The working machine's health, directly under the header: this is the
         // screen the user actually opens, so it must not need a second tap.
@@ -473,6 +485,35 @@ private fun HomeContent(
             compact = compact,
             onOpenDevice = onOpenDevice,
         )
+        // DESIGN.md §5.2: 活跃 / 已归档 / 全部 as underline tabs above the list.
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AAUnderlineTabs(
+                labels = listOf(
+                    stringResource(R.string.home_tab_active),
+                    stringResource(R.string.home_tab_archived),
+                    stringResource(R.string.home_tab_all),
+                ),
+                selectedIndex = when (projectSessionStatus) {
+                    ProjectSessionStatusFilter.Active -> 0
+                    ProjectSessionStatusFilter.Archived -> 1
+                    ProjectSessionStatusFilter.All -> 2
+                },
+                onSelect = { index ->
+                    onProjectSessionStatusChange(
+                        when (index) {
+                            0 -> ProjectSessionStatusFilter.Active
+                            1 -> ProjectSessionStatusFilter.Archived
+                            else -> ProjectSessionStatusFilter.All
+                        },
+                    )
+                },
+            )
+        }
         PullToRefreshBox(
             isRefreshing = isRefreshing,
             state = refreshState,
@@ -609,10 +650,10 @@ private fun HomeHeader(
     onDevices: () -> Unit,
     compact: Boolean,
     onCollapseSidebar: (() -> Unit)?,
+    userInitial: String = "",
+    hasDeviceAlert: Boolean = false,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
-    val icon = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF1C1C1E)
 
     if (compact) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -623,14 +664,14 @@ private fun HomeHeader(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 IconButton(onClick = onProfile, modifier = Modifier.size(48.dp)) {
-                    Icon(Lucide.UserRound, contentDescription = stringResource(R.string.profile_settings), tint = icon)
+                    Icon(Lucide.UserRound, contentDescription = stringResource(R.string.profile_settings), tint = colors.inkSoft)
                 }
                 IconButton(onClick = onDevices, modifier = Modifier.size(48.dp)) {
-                    Icon(Lucide.Monitor, contentDescription = stringResource(R.string.devices_title), tint = icon)
+                    Icon(Lucide.Monitor, contentDescription = stringResource(R.string.devices_title), tint = colors.inkSoft)
                 }
                 if (onCollapseSidebar != null) {
                     IconButton(onClick = onCollapseSidebar, modifier = Modifier.size(48.dp)) {
-                        Icon(Lucide.PanelLeftClose, contentDescription = stringResource(R.string.workspace_collapse_sidebar), tint = icon)
+                        Icon(Lucide.PanelLeftClose, contentDescription = stringResource(R.string.workspace_collapse_sidebar), tint = colors.inkSoft)
                     }
                 }
             }
@@ -638,139 +679,77 @@ private fun HomeHeader(
         return
     }
 
+    // DESIGN.md §5.2: calm editorial top bar, 54dp tall, 16dp horizontal inset,
+    // title centred, profile avatar left, device entry right with a live dot.
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(46.dp),
+            .heightIn(min = 54.dp)
+            .padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        RoundLucideButton(
-            icon = Lucide.UserRound,
-            iconColor = icon,
-            surface = colors.raisedSurface,
-            border = if (darkMode) colors.border else Color(0xFFE7E6E2),
-            onClick = onProfile,
-        )
         Box(
             modifier = Modifier
-                .weight(1f)
-                .height(40.dp),
+                .size(44.dp)
+                .clip(CircleShape)
+                .noRippleClickable(onClick = onProfile),
             contentAlignment = Alignment.Center,
         ) {
-            AAWordmark(
-                color = colors.ink,
-                fontSize = 31.sp,
-                lineHeight = 40.sp,
-            )
-        }
-        RoundLucideButton(
-            icon = Lucide.Monitor,
-            iconColor = icon,
-            surface = Color.Transparent,
-            border = Color.Transparent,
-            onClick = onDevices,
-        )
-    }
-}
-
-@Composable
-private fun HomeTabs(
-    selectedTab: HomeTab,
-    onTabSelected: (HomeTab) -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(42.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
-        HomeTab.entries.forEach { tab ->
-            HomeTabPill(
-                label = homeTabLabel(tab),
-                selected = tab == selectedTab,
-                onClick = { onTabSelected(tab) },
-            )
-        }
-    }
-}
-
-@Composable
-private fun HomeTabPill(label: String, selected: Boolean, onClick: () -> Unit) {
-    val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
-    val haptic = LocalHapticFeedback.current
-    val shape = CircleShape
-    val background = when {
-        selected && darkMode -> Color(0xFF27272A)
-        selected -> Color(0xFFECECE9)
-        else -> Color.Transparent
-    }
-
-    Box(
-        modifier = Modifier
-            .height(34.dp)
-            .clip(shape)
-            .background(background)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(colors.subtle)
+                    .border(1.dp, colors.border, CircleShape),
+                contentAlignment = Alignment.Center,
             ) {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                onClick()
+                Text(
+                    text = userInitial.ifBlank { "AA" },
+                    style = AAText.label,
+                    color = colors.ink,
+                )
             }
-            .padding(horizontal = 14.dp),
-        contentAlignment = Alignment.Center,
-    ) {
+        }
+
         Text(
-            text = label,
-            color = when {
-                selected -> colors.ink
-                darkMode -> Color(0xFFA1A1AA)
-                else -> Color(0xFF8A8A88)
-            },
-            fontSize = 14.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+            text = "Agents Anywhere",
+            modifier = Modifier.weight(1f),
+            style = AAText.pageTitle,
+            color = colors.ink,
+            textAlign = TextAlign.Center,
             maxLines = 1,
         )
+
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .noRippleClickable(onClick = onDevices),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Lucide.Monitor,
+                contentDescription = stringResource(R.string.devices_title),
+                tint = colors.inkSoft,
+                modifier = Modifier.size(18.dp),
+            )
+            if (hasDeviceAlert) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 10.dp, end = 10.dp)
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(colors.signalLive),
+                )
+            }
+        }
     }
 }
 
-@Composable
-private fun homeTabLabel(tab: HomeTab): String = stringResource(
-    when (tab) {
-        HomeTab.Active -> R.string.home_tab_active
-        HomeTab.Archived -> R.string.home_tab_archived
-        HomeTab.Devices -> R.string.home_tab_devices
-    },
-)
 
 
-@Composable
-private fun RoundLucideButton(
-    icon: ImageVector,
-    iconColor: Color,
-    surface: Color,
-    border: Color,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .size(42.dp)
-            .clip(CircleShape)
-            .background(surface)
-            .border(1.dp, border, CircleShape)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(icon, contentDescription = null, tint = iconColor, modifier = Modifier.size(21.dp))
-    }
-}
+
 
 @Composable
 private fun FloatingHomeButton(
@@ -781,26 +760,43 @@ private fun FloatingHomeButton(
     val haptic = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.94f else 1f, label = "home-fab-scale")
+    val scale by animateFloatAsState(if (pressed) 0.96f else 1f, label = "home-fab-scale")
 
-    Box(
+    // DESIGN.md §5.2: monochrome pill FAB with icon + label, not a bare circle.
+    Row(
         modifier = modifier
-            .size(54.dp)
+            .height(48.dp)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
-            .clip(CircleShape)
+            .shadow(
+                elevation = if (colors.isDark) 0.dp else 10.dp,
+                shape = RoundedCornerShape(999.dp),
+                ambientColor = colors.appShadow,
+                spotColor = colors.appShadow,
+            )
+            .clip(RoundedCornerShape(999.dp))
             .background(colors.primaryAction)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-            ) {
+            .noRippleClickable(interactionSource = interactionSource) {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 onClick()
-            },
-        contentAlignment = Alignment.Center,
+            }
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(Lucide.Plus, contentDescription = stringResource(R.string.home_new_session), tint = colors.onPrimaryAction, modifier = Modifier.size(24.dp))
+        Icon(
+            imageVector = Lucide.Plus,
+            contentDescription = null,
+            tint = colors.onPrimaryAction,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = stringResource(R.string.home_new_session),
+            style = AAText.cardTitle,
+            color = colors.onPrimaryAction,
+            maxLines = 1,
+        )
     }
 }

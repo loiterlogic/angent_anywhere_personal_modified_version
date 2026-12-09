@@ -659,7 +659,7 @@ private fun SessionBulkBar(
     onAction: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -748,7 +748,7 @@ private fun SessionDetailRow(
 @Composable
 private fun SelectionCircle(selected: Boolean) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val fill = when {
         selected && darkMode -> Color(0xFFE4E4E7)
         selected -> Color(0xFF181816)
@@ -783,7 +783,7 @@ private fun SessionDivider() {
         modifier = Modifier
             .fillMaxWidth()
             .height(1.dp)
-            .background(if (colors.canvas == Color(0xFF09090B)) Color(0xFF27272A) else Color(0xFFE9E8E5)),
+            .background(if (colors.isDark) Color(0xFF27272A) else Color(0xFFE9E8E5)),
     )
 }
 
@@ -849,7 +849,7 @@ internal fun DetailDivider() {
 @Composable
 private fun DeviceSessionFilterTag(label: String, selected: Boolean, onClick: () -> Unit) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val shape = CircleShape
     val background = when {
         selected && darkMode -> Color(0xFF27272A)
@@ -888,7 +888,7 @@ private fun MiniTextAction(
     onClick: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val surface = when {
         primary && darkMode -> Color(0xFFE4E4E7)
         primary -> Color(0xFF181816)
@@ -970,7 +970,7 @@ internal fun SmallActionButton(
     onClick: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val surface = when {
         danger && darkMode -> Color(0xFF2A1418)
         danger -> Color(0xFFFFF3F3)

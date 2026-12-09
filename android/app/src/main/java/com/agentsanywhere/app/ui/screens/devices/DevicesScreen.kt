@@ -84,7 +84,7 @@ fun DevicesScreen(
     onAddDevice: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val devices = remember(state.devices) { state.devices.sortedForDevicesPage() }
     val refreshState = rememberPullToRefreshState()
     val refreshIndicatorContainer = if (darkMode) Color(0xFF27272A) else Color(0xFFF2F2F2)
@@ -231,7 +231,7 @@ private fun DevicesHeader(
     val colors = LocalAAColors.current
     val iconColor = if (darkMode) Color(0xFFE4E4E7) else Color(0xFF1C1C1E)
     val iconSurface = colors.raisedSurface
-    val iconBorder = if (darkMode) colors.border else Color(0xFFE7E6E2)
+    val iconBorder = if (darkMode) colors.border else LocalAAColors.current.border
 
     Row(
         modifier = Modifier

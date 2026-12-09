@@ -139,7 +139,7 @@ internal fun ArchivedSessionRow(
     )
     Column(
         Modifier.fillMaxWidth().clip(shape).background(colors.raisedSurface)
-            .then(if (colors.isDark) Modifier else Modifier.archivedGroupBorder(first, last)),
+            .then(if (colors.isDark) Modifier else Modifier.archivedGroupBorder(first, last, colors.border)),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
@@ -169,7 +169,11 @@ internal fun ArchivedSessionRow(
 }
 
 // Each lazy row draws only its part of the shared card outline.
-private fun Modifier.archivedGroupBorder(first: Boolean, last: Boolean): Modifier = drawWithCache {
+private fun Modifier.archivedGroupBorder(
+    first: Boolean,
+    last: Boolean,
+    borderColor: androidx.compose.ui.graphics.Color,
+): Modifier = drawWithCache {
     val width = 1.dp.toPx()
     val inset = width / 2f
     val radius = 18.dp.toPx()
@@ -198,7 +202,7 @@ private fun Modifier.archivedGroupBorder(first: Boolean, last: Boolean): Modifie
     }
     onDrawWithContent {
         drawContent()
-        drawPath(outline, Color(0xFFE7E6E2), style = Stroke(width))
+        drawPath(outline, borderColor, style = Stroke(width))
     }
 }
 
@@ -220,7 +224,7 @@ internal fun ArchiveActionButton(
         onClick = onClick,
         enabled = enabled && !busy,
         shape = RoundedCornerShape(12.dp),
-        border = if (filled && !colors.isDark) BorderStroke(1.dp, Color(0xFFE7E6E2)) else null,
+        border = if (filled && !colors.isDark) BorderStroke(1.dp, LocalAAColors.current.border) else null,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
         modifier = modifier.heightIn(min = 44.dp).semantics {
             if (description != null) contentDescription = description

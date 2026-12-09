@@ -292,7 +292,7 @@ private fun PathRow(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF777777),
+            tint = if (darkMode) Color(0xFFA1A1AA) else LocalAAColors.current.muted,
             modifier = Modifier.size(20.dp),
         )
         Text(
@@ -318,7 +318,7 @@ private fun PathRow(
 internal fun PathMessage(message: String, darkMode: Boolean) {
     Text(
         text = message,
-        color = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF777777),
+        color = if (darkMode) Color(0xFFA1A1AA) else LocalAAColors.current.muted,
         fontSize = 14.sp,
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(top = 18.dp, start = 4.dp),

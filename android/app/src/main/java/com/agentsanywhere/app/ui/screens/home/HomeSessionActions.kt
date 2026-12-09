@@ -61,6 +61,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.model.AgentSession
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import kotlin.math.roundToInt
 
@@ -82,7 +83,7 @@ internal fun HomeSessionActionOverlay(
     onToggleArchived: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val density = LocalDensity.current
     var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
     val menuHeight = 168.dp
@@ -159,22 +160,47 @@ internal fun HomeSessionActionOverlay(
 
 @Composable
 internal fun HomeSessionHighlightRow(session: AgentSession, contextLabel: String, darkMode: Boolean) {
-    val title = if (darkMode) Color(0xFFE4E4E7) else Color(0xFF1F201D)
-    val meta = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF8E918A)
-
+    val colors = LocalAAColors.current
     Row(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 12.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = Alignment.Top,
     ) {
-        HomeSessionRowContent(
-            session = session,
-            contextLabel = contextLabel,
-            titleColor = title,
-            metaColor = meta,
+        SessionAgentIcon(
+            runtime = session.runtime,
+            runtimeType = session.runtimeType,
+            modifier = Modifier.padding(top = 2.dp),
         )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = session.title,
+                style = AAText.cardTitle,
+                color = colors.ink,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (session.summary.isNotBlank()) {
+                Text(
+                    text = session.summary,
+                    style = AAText.secondary,
+                    color = colors.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = contextLabel,
+                style = AAText.caption,
+                color = colors.faint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -187,7 +213,7 @@ private fun HomeSessionActionMenuCard(
     onToggleArchived: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val surface = if (darkMode) Color(0xFF181818) else Color.White
     val border = if (darkMode) Color(0xFF2D2D2F) else Color(0xFFEFEDE9)
     val shadow = if (darkMode) Color(0x80000000) else Color(0x1A000000)
@@ -270,10 +296,10 @@ internal fun HomeRenameSessionDialog(
     onSave: (String) -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.canvas == Color(0xFF09090B)
+    val darkMode = colors.isDark
     val shape = RoundedCornerShape(26.dp)
     val surface = colors.dialogSurface
-    val fieldColor = if (darkMode) Color(0xFF09090B) else Color(0xFFF7F7F7)
+    val fieldColor = if (darkMode) LocalAAColors.current.canvas else Color(0xFFF7F7F7)
     val secondaryButton = colors.secondaryActionSurface
     var name by remember(session.id) { mutableStateOf(session.title) }
     var fieldError by remember(session.id, errorMessage) { mutableStateOf(errorMessage) }

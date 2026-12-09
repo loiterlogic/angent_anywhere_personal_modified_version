@@ -1358,7 +1358,7 @@ private fun MarkdownCodePanelContent(label: String, code: String, darkMode: Bool
     val scope = rememberCoroutineScope()
     var copied by remember(code) { mutableStateOf(false) }
     val panelShape = RoundedCornerShape(20.dp)
-    val panelBackground = if (darkMode) LocalAAColors.current.raisedSurface else Color(0xFFECECEA)
+    val panelBackground = if (darkMode) LocalAAColors.current.raisedSurface else LocalAAColors.current.subtle
     val labelColor = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF191A18)
     val copyIcon = if (darkMode) R.drawable.ic_copy_bash_command_light else R.drawable.ic_copy_bash_command_dark
     val shadow = if (darkMode) Color(0x66000000) else Color(0x0A000000)
@@ -1428,7 +1428,7 @@ private fun BashCommandCard(label: String, code: String, darkMode: Boolean, styl
     val scope = rememberCoroutineScope()
     var copied by remember(code) { mutableStateOf(false) }
     val shape = RoundedCornerShape(20.dp)
-    val cardBackground = if (darkMode) LocalAAColors.current.raisedSurface else Color(0xFFECECEA)
+    val cardBackground = if (darkMode) LocalAAColors.current.raisedSurface else LocalAAColors.current.subtle
     val labelColor = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF191A18)
     val copyIcon = if (darkMode) R.drawable.ic_copy_bash_command_light else R.drawable.ic_copy_bash_command_dark
     val shadow = if (darkMode) Color(0x66000000) else Color(0x0A000000)
@@ -1564,7 +1564,7 @@ private fun markdownStyles(darkMode: Boolean, compact: Boolean): MarkdownStyles 
         bodyColor = body,
         muted = muted,
         border = border,
-        codeBackground = if (darkMode) LocalAAColors.current.subtle else Color(0xFFF1F0ED),
+        codeBackground = if (darkMode) LocalAAColors.current.subtle else LocalAAColors.current.subtle,
         codeBorder = if (darkMode) Color(0xFF27272A) else Color(0xFFE4E1DB),
         linkColor = Color(0xFFEBB353),
         body = TextStyle(

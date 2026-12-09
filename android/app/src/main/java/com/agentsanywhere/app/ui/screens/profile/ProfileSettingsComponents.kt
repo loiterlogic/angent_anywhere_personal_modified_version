@@ -273,7 +273,7 @@ internal fun SignOutCard(onClick: () -> Unit) {
 }
 
 private fun isProfileDark(colors: AgentsAnywhereColors): Boolean =
-    colors.canvas == Color(0xFF09090B)
+    colors.isDark
 
 internal fun profilePageBackground(colors: AgentsAnywhereColors): Color =
     if (isProfileDark(colors)) colors.canvas else Color(0xFFF4F3EF)
