@@ -61,7 +61,7 @@
       "model": "ProtocolHandshakeRequest",
       "path": "schemas/handshake-request.schema.json",
       "pydanticMode": "validation",
-      "sha256": "4b3ecb673e0cdf0de8f2e7872dab1e0b7d177bb002dd58cf00a49a4c875c890b",
+      "sha256": "5e617a5c381049500be5f64a153a7c24c71a43c1a95b645f03b15cf7b087e035",
       "slug": "handshake-request"
     },
     {
@@ -77,7 +77,7 @@
       "model": "ProtocolCapabilitySet",
       "path": "schemas/capability-set.schema.json",
       "pydanticMode": "validation",
-      "sha256": "499205f4365bcc36b017e877a93fe015e7c8b7fd9c184a0eaefa91e2ea3de4a8",
+      "sha256": "acfbf62b3bed0d37ac3806fe2979d97ab2a2bc629066a9eae90015f929ca5625",
       "slug": "capability-set"
     },
     {
@@ -85,7 +85,7 @@
       "model": "ProtocolCapabilitiesResponse",
       "path": "schemas/capabilities-response.schema.json",
       "pydanticMode": "serialization",
-      "sha256": "19544e9e32a56b3a3499516dee966812416bc046d6b45fc2bd80aafa7b887f79",
+      "sha256": "073e60bfaaef992ebb5bb71b160d1e67c0733e59ad8b7b2761bc4071b2fecd40",
       "slug": "capabilities-response"
     },
     {
@@ -93,7 +93,7 @@
       "model": "ProtocolModelCatalog",
       "path": "schemas/model-catalog.schema.json",
       "pydanticMode": "validation",
-      "sha256": "36dab5aa9c55e1c537088e2909d1311a7d9102801d6d6eb98afc536e6f29d26c",
+      "sha256": "5baf77adf848056cd8492a67f8a8f0582421b9e5f0fd2f049932d5cbd3c58a53",
       "slug": "model-catalog"
     },
     {
@@ -101,7 +101,7 @@
       "model": "ProtocolModelCatalogResponse",
       "path": "schemas/model-catalog-response.schema.json",
       "pydanticMode": "serialization",
-      "sha256": "d1c2d669c84d22881a2d334a7dda103a3e2911d830304651e0fcfc5a9e834e5a",
+      "sha256": "1dcdfd4f77071abd89080729238c047626da58ee4666f404cf851b4afc206f5b",
       "slug": "model-catalog-response"
     },
     {
@@ -109,7 +109,7 @@
       "model": "ProtocolPermissionCatalog",
       "path": "schemas/permission-catalog.schema.json",
       "pydanticMode": "validation",
-      "sha256": "858d99a6ea0a8913eace426bb5ba42d5a353bd64d926d6007148adab7a2a3b86",
+      "sha256": "13a6794dc16dd8ef86610a359124613721fd575990cee7faaa882d28db3d78e2",
       "slug": "permission-catalog"
     },
     {
@@ -117,7 +117,7 @@
       "model": "ProtocolPermissionCatalogResponse",
       "path": "schemas/permission-catalog-response.schema.json",
       "pydanticMode": "serialization",
-      "sha256": "d1e725eb5603308ec2f06c2facae645edf631b2281e98df791f8558232214d80",
+      "sha256": "bd6ed0ae50f77092d2fe4b4ef3ba4f26133da1a687c13efa1bc76e3b78175c7d",
       "slug": "permission-catalog-response"
     },
     {
@@ -125,7 +125,7 @@
       "model": "ProtocolSessionSnapshotResponse",
       "path": "schemas/session-snapshot-response.schema.json",
       "pydanticMode": "serialization",
-      "sha256": "5f90b693a1a9e8089347dfad36b4c1ae841b7e4bf424a601f4433c544cdd79ca",
+      "sha256": "586e0fb80e43c35c74e497894dbdbbf90adb48bc622ec692b473e557903a483f",
       "slug": "session-snapshot-response"
     },
     {

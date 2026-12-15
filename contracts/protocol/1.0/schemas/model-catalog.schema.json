@@ -181,8 +181,6 @@
     "runtime": {
       "enum": [
         "codex",
-        "claude",
-        "opencode",
         "acp",
         "dsh"
       ],

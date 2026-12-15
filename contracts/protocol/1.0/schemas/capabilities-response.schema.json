@@ -26,8 +26,6 @@
             {
               "enum": [
                 "codex",
-                "claude",
-                "opencode",
                 "acp",
                 "dsh"
               ],

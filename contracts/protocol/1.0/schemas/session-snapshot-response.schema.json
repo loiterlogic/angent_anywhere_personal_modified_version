@@ -156,8 +156,6 @@
         "runtime": {
           "enum": [
             "codex",
-            "claude",
-            "opencode",
             "acp",
             "dsh"
           ],
@@ -767,8 +765,6 @@
             {
               "enum": [
                 "codex",
-                "claude",
-                "opencode",
                 "acp",
                 "dsh"
               ],
@@ -827,8 +823,6 @@
             {
               "enum": [
                 "codex",
-                "claude",
-                "opencode",
                 "acp",
                 "dsh"
               ],
@@ -1171,8 +1165,6 @@
         "runtime": {
           "enum": [
             "codex",
-            "claude",
-            "opencode",
             "acp",
             "dsh"
           ],
@@ -1430,8 +1422,6 @@
         "runtime": {
           "enum": [
             "codex",
-            "claude",
-            "opencode",
             "acp",
             "dsh"
           ],
@@ -1746,8 +1736,6 @@
             {
               "enum": [
                 "codex",
-                "claude",
-                "opencode",
                 "acp",
                 "dsh"
               ],
