@@ -109,6 +109,14 @@ class AcpDialect:
     ) -> None:
         """Reject input before dispatch by raising ``PromptRejectedBeforeDispatch``."""
 
+    def prompt_metadata(self, session_id: str) -> dict[str, Any]:
+        """Extra top-level ``_meta`` fields for every ``session/prompt``.
+
+        Some agents accept per-prompt switches (Raccoon's thinking level) next
+        to the standard ``aa`` metadata rather than in the session binding.
+        """
+        return {}
+
     def verify_session(self, session_id: str, result: dict) -> None:
         """Check a new or resumed session before AA exposes it."""
 
@@ -120,6 +128,20 @@ class AcpDialect:
     ) -> list[dict] | None:
         """Handle an AA-only option; return the Agent's raw options, or ``None`` to send it."""
         return None
+
+    async def activate_creation(
+        self, client: Any, session_id: str, cwd: str, values: dict
+    ) -> str | None:
+        """Apply a creation-time choice the Agent only accepts when opening a session.
+
+        The preparation session already exists by the time the client picks its
+        options, so a dialect that must bind them in ``session/new`` returns the
+        replacement Agent session id; ``None`` keeps the prepared session.
+        """
+        return None
+
+    def restore_configuration(self, session_id: str, options: list[dict]) -> None:
+        """Relearn Agent-side state from the persisted configuration on resume."""
 
     async def extension(
         self, client: Any, session_id: str | None, method: str, values: dict

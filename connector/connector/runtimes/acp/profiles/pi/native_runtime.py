@@ -541,6 +541,10 @@ class NativePiRuntime(AcpRuntime):
             ),
         )
 
+    async def refresh_native_inventory(self) -> None:
+        # The native Pi scanner already polls read-only history in _scan_loop.
+        return None
+
     async def resynchronize(self, session_id=None, external_session_id=None):
         await self.scan(force=True)
         sources = {key for key, _source in self._source_rows()}

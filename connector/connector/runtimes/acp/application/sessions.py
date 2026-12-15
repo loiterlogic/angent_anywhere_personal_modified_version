@@ -286,15 +286,22 @@ class SessionService:
 
     def meta(self, session_id: str) -> dict:
         row = self.store.require("binding", session_id)
+        metadata = {
+            "agentProfileId": row["profile_id"],
+            "componentReleaseId": row["release_id"],
+            "origin": "managed_acp",
+        }
+        parent = row.get("parent_session_id")
+        if isinstance(parent, str) and parent:
+            # A sub-agent is not a chat of its own: the Server lists it inside
+            # its parent only when the row names that parent.
+            metadata["subagent"] = True
+            metadata["parentSession"] = parent
         return {
             "sessionId": session_id,
             "externalSessionId": row["agent_session_id"],
             "cwd": row["workspace"]["registered_path"],
-            "metadata": {
-                "agentProfileId": row["profile_id"],
-                "componentReleaseId": row["release_id"],
-                "origin": "managed_acp",
-            },
+            "metadata": metadata,
         }
 
     def _new_context(self, scope_id: str, workspace: Workspace) -> dict:
@@ -595,6 +602,27 @@ class SessionService:
                         binding.observe(context["generation"], attachment="attached")
                     )
             configuration = values.get("configuration", {})
+            # Some Agents (Raccoon) bind options in session/new and cannot be
+            # reconfigured afterwards; let the dialect reopen the session now
+            # that the client's creation choices are known.
+            replacement = await context["client"].dialect.activate_creation(
+                context["client"],
+                context["agentSessionId"],
+                context["workspace"].canonical_path,
+                values,
+            )
+            if replacement is not None and replacement != context["agentSessionId"]:
+                context["agentSessionId"] = replacement
+                with self.store.transaction():
+                    binding = self._binding(
+                        self.store.require("binding", values["sessionId"])
+                    )
+                    self._save_binding(
+                        binding.observe(
+                            binding.connection_generation,
+                            agent_session_id=replacement,
+                        )
+                    )
             mode = context["client"].dialect.planning_mode
             if mode is not None and mode.config_id in configuration:
                 raise AcpError("planning_unavailable", "请使用会话规划意图设置规划模式。")
@@ -705,6 +733,10 @@ class SessionService:
                 )
                 if result.get("sessionId", binding.agent_session_id) != binding.agent_session_id:
                     raise AcpError("agent_session_mismatch", "恢复返回了不同的原生会话。")
+                context["client"].dialect.restore_configuration(
+                    binding.agent_session_id,
+                    list(self.configurations.snapshot(session_id).options),
+                )
                 # A durable query may resolve an unknown admission, but never retries it.
                 receipts = []
                 if "durable_prompt_receipts" in guarantees:

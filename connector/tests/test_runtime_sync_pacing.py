@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from test_connector_runtime import (
@@ -206,6 +208,25 @@ def test_scan_loop_spreads_its_start_and_interval(monkeypatch):
         assert 0 <= initial <= runtime_sync.INITIAL_SYNC_JITTER_SECONDS
         assert all(interval * 0.8 <= period <= interval * 1.2 for period in periods)
         assert len(set(periods)) > 1
+
+    asyncio.run(run())
+
+
+def test_event_runtime_polls_native_inventory_without_republishing_bindings():
+    async def run() -> None:
+        harness = _Harness()
+        runtime = SimpleNamespace(
+            sync_mode="events", refresh_native_inventory=AsyncMock(), resynchronize=AsyncMock(),
+        )
+        harness.runner.supervisor = SimpleNamespace(
+            runtimes={"native": runtime}, resolve_runtime=lambda _: runtime,
+        )
+        await harness.runner.sync_existing_once()
+        runtime.refresh_native_inventory.assert_awaited_once_with()
+        runtime.resynchronize.assert_not_awaited()
+        await harness.runner.reconnect_event_runtimes()
+        runtime.resynchronize.assert_awaited_once_with()
+        runtime.refresh_native_inventory.assert_awaited_once_with()
 
     asyncio.run(run())
 

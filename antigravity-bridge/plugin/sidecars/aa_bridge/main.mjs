@@ -124,18 +124,31 @@ app.api('/aa/metadata', (data) => metadata(String(data.conversationId)));
 
 app.api('/aa/conversations', () => {
   const summaries = summaryIndex(APP_DATA);
+  const roots = [];
+  const children = [];
+  for (const conversation of listConversations()) {
+    const summary = summaries.get(conversation.conversationId);
+    const row = {
+      ...conversation,
+      title: summary?.title || null,
+      // The desktop never records a workspace for some conversations; report
+      // null rather than a made-up path so callers do not invent a project.
+      workspace: summary?.workspace || null,
+      projectId: summary?.projectId || null,
+      parentConversationId: summary?.parentConversationId || null,
+      nestingDepth: summary?.nestingDepth ?? 0,
+      agentName: summary?.agentName || null,
+    };
+    ((row.nestingDepth > 0) ? children : roots).push(row);
+  }
+  // Parents keep the top-level list even when many sub-agents exist. Children
+  // are still reported — with their parent — so the Connector can archive the
+  // rows an older bridge already imported as independent conversations.
   return {
-    conversations: listConversations().slice(0, 50).map((c) => {
-      const summary = summaries.get(c.conversationId);
-      return {
-        ...c,
-        title: summary?.title || null,
-        // The desktop never records a workspace for some conversations; report
-        // null rather than a made-up path so callers do not invent a project.
-        workspace: summary?.workspace || null,
-        projectId: summary?.projectId || null,
-      };
-    }),
+    conversations: [
+      ...roots.slice(0, 50),
+      ...children.slice(0, 200),
+    ],
   };
 });
 

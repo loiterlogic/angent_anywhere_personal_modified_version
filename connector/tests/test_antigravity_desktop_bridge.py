@@ -320,3 +320,88 @@ def test_observe_reports_running_and_inventory_is_cooperative(monkeypatch, capsy
     assert next(m for m in out if m.get("id") == 1)["result"]["status"] == "running"
     sessions = next(m for m in out if m.get("id") == 2)["result"]["sessions"]
     assert sessions[0]["_meta"]["aa"]["cooperative"] is True
+
+
+def test_subagent_tool_calls_publish_agent_call_metadata() -> None:
+    adapter = _load_adapter()
+    step = {
+        "step_index": 17,
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "tool_calls": [{
+            "name": "invoke_subagent",
+            "args": {
+                "Role": "Ground Safety Code Locator",
+                "Prompt": "read the code",
+                "TypeName": "research",
+                "Model": "inherit",
+            },
+        }],
+    }
+
+    (update,) = adapter._tool_updates(step)
+
+    assert update["title"] == "Ground Safety Code Locator"
+    agent_call = update["_meta"]["aa"]["agentCall"]
+    assert agent_call["action"] == "invoke"
+    assert agent_call["description"] == "Ground Safety Code Locator"
+    assert agent_call["agentType"] == "research"
+    assert agent_call["parentItemId"] == "step-17"
+
+
+def test_inventory_archives_subagent_conversations(monkeypatch, capsys) -> None:
+    adapter = _load_adapter()
+
+    class FakeBridge:
+        def call(self, path, payload, timeout=30):
+            return {
+                "conversations": [
+                    {"conversationId": "parent", "title": "parent", "workspace": "/repo"},
+                    {
+                        "conversationId": "child",
+                        "title": None,
+                        "workspace": "/repo",
+                        "parentConversationId": "parent",
+                        "nestingDepth": 1,
+                        "agentName": "research",
+                    },
+                ]
+            }
+
+    monkeypatch.setattr(adapter, "Bridge", FakeBridge)
+    monkeypatch.setattr(
+        adapter.sys,
+        "stdin",
+        iter(['{"jsonrpc":"2.0","id":1,"method":"session/list","params":{}}\n']),
+    )
+    adapter.main()
+    out = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    sessions = next(m for m in out if m.get("id") == 1)["result"]["sessions"]
+    by_id = {session["sessionId"]: session for session in sessions}
+    assert set(by_id) == {"parent", "child"}
+    assert by_id["child"]["title"] == "子代理 · research"
+    assert by_id["child"]["_meta"]["aa"]["sourceState"] == {
+        "availability": "archived",
+        "reason": "subagent",
+    }
+
+
+def test_native_inventory_reports_the_subagent_parent_link():
+    """A sub-agent row must carry its parent, and a changed link must re-announce it."""
+    from connector.runtime_protocol import SessionMeta
+    from connector.server.runtime_sync import _inventory_fingerprint
+
+    def meta(parent: str | None) -> SessionMeta:
+        metadata = {"readOnly": True}
+        if parent is not None:
+            metadata.update({"subagent": True, "parentSession": parent})
+        return SessionMeta(
+            session_id="acp_native_child",
+            external_session_id="child-native",
+            runtime="antigravity-desktop",
+            metadata=metadata,
+        )
+
+    # The link is part of what a scan reports, so gaining one is a change.
+    assert _inventory_fingerprint((meta(None),)) != _inventory_fingerprint((meta("parent-native"),))
+    assert _inventory_fingerprint((meta("parent-native"),)) == _inventory_fingerprint((meta("parent-native"),))

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+from threading import Event
 from typing import Any
 
 import httpx
@@ -55,13 +57,25 @@ from connector.server.transfers import (
 from connector.server.transfers import (
     upload_prepared_download as upload_backend_prepared_download,
 )
-from connector.server.urls import api_v2_path, device_os
+from connector.server.urls import api_v2_path, api_v2_url, device_os
 from connector.server.urls import (
     ws_url as build_ws_url,
 )
+from connector.usage.record import Record, native_payload
+from connector.usage.source import DesktopSources
+from connector.usage.state import BATCH_SIZE, UsageState
 
 INGEST_ONLY_NOTIFICATION_METHODS = frozenset({"timeline.sync"})
 SYNC_STATE_FLUSH_INTERVAL_SECONDS = 1.0
+# Users expect the usage page to reflect the turn they just finished. A scan is
+# stat-only for unchanged files, so a one-minute cadence costs almost nothing
+# while an active transcript is picked up on the next tick. Deployments that
+# prefer the old hourly sweep can set the environment variable explicitly.
+USAGE_SCAN_INTERVAL_SECONDS = float(
+    os.environ.get("AGENT_CONNECTOR_USAGE_SCAN_INTERVAL_SECONDS", "60")
+)
+USAGE_RETRY_INITIAL_SECONDS = 5.0
+USAGE_RETRY_MAX_SECONDS = 300.0
 
 
 class BackendRpcClient:
@@ -154,6 +168,9 @@ class BackendRpcClient:
         self._http_client = self._new_http_client(timeout=60)
         ingest_flush_task = asyncio.create_task(self._ingest.flush_loop())
         sync_state_flush_task = asyncio.create_task(self._sync_state_flush_loop())
+        usage_task = None
+        if os.environ.get("AGENT_CONNECTOR_USAGE_ENABLED", "1").strip().lower() in {"1", "true", "yes", "on"}:
+            usage_task = asyncio.create_task(self._usage_loop(), name="connector-usage")
         try:
             while True:
                 try:
@@ -217,6 +234,9 @@ class BackendRpcClient:
                     )
                     await asyncio.sleep(self._reconnect_delay())
         finally:
+            if usage_task is not None:
+                usage_task.cancel()
+                await asyncio.gather(usage_task, return_exceptions=True)
             relay_tasks = [task for _, task in self._terminal_relay_tasks.values()]
             for task in relay_tasks:
                 task.cancel()
@@ -423,6 +443,104 @@ class BackendRpcClient:
             logger.debug("sync state changes flushed")
         return flushed
 
+    async def _usage_loop(self) -> None:
+        try:
+            state = await _usage_to_thread(UsageState.for_connector, self.config)
+            sources = await _usage_to_thread(DesktopSources.local)
+            async with self._new_http_client(timeout=30) as http:
+                await self._collect_and_upload_usage(state, sources, http)
+        except Exception as exc:  # noqa: BLE001 - usage must not take the Connector offline
+            logger.error("connector usage worker stopped error_type={}", type(exc).__name__)
+
+    async def _collect_and_upload_usage(
+        self, state: UsageState, sources: DesktopSources, http: httpx.AsyncClient,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        stop_scan = Event()
+        next_scan = next_upload = 0.0
+        attempt = 0
+        while True:
+            if loop.time() >= next_scan:
+                next_scan = loop.time() + USAGE_SCAN_INTERVAL_SECONDS
+                try:
+                    await _usage_to_thread(state.scan, sources, stop_scan, stop_event=stop_scan)
+                except Exception as exc:  # noqa: BLE001 - the durable queue may still be uploadable
+                    logger.warning("connector usage scan failed error_type={}", type(exc).__name__)
+            if loop.time() >= next_upload:
+                try:
+                    batch = await _usage_to_thread(state.batch)
+                    if not batch:
+                        next_upload = next_scan
+                    else:
+                        accepted = await self._post_usage_batch(http, batch)
+                        if accepted is None:
+                            logger.info("backend does not support connector usage; paused until restart")
+                            return
+                        await _usage_to_thread(state.acknowledge, batch[:accepted])
+                    attempt = 0
+                except Exception as exc:  # noqa: BLE001 - never drop a failed batch or expose server/local data in logs
+                    attempt += 1
+                    delay = min(USAGE_RETRY_MAX_SECONDS, USAGE_RETRY_INITIAL_SECONDS * 2 ** min(attempt - 1, 8))
+                    reason = type(exc).__name__
+                    if isinstance(exc, _UsageRetry):
+                        reason = str(exc)
+                        delay = max(delay, exc.minimum_delay)
+                    elif isinstance(exc, httpx.HTTPStatusError):
+                        reason = f"authentication HTTP {exc.response.status_code}"
+                    next_upload = loop.time() + delay
+                    if attempt == 1 or attempt % 10 == 0:
+                        logger.warning("connector usage batch deferred reason={} retry_seconds={}", reason, delay)
+            delay = min(next_scan, next_upload) - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+    async def _post_usage_batch(self, http: httpx.AsyncClient, batch: list[Record]) -> int | None:
+        # There are at most 250 rows. Keep the encoded request within the server's
+        # byte limit even when many workspace paths are long or multibyte.
+        prefix, suffix = b'{"records":[', b"]}"
+        size = len(prefix) + len(suffix)
+        rows: list[bytes] = []
+        for record in batch[:BATCH_SIZE]:
+            row = json.dumps(native_payload(record), ensure_ascii=False, separators=(",", ":")).encode()
+            size += len(row) + bool(rows)
+            if size > 2 * 1024 * 1024:
+                break
+            rows.append(row)
+        if not rows:
+            raise _UsageRetry("invalid batch size", minimum_delay=USAGE_SCAN_INTERVAL_SECONDS)
+        body = prefix + b",".join(rows) + suffix
+        url = api_v2_url(self.config.server_url.rstrip("/"), "/connector/usage")
+
+        async def post(token: str) -> httpx.Response:
+            if not token:
+                raise _UsageRetry("missing connector access token")
+            return await http.post(
+                url, headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                content=body, follow_redirects=False,
+            )
+
+        response = await post(await self.ensure_access_token())
+        if response.status_code == 401:
+            response = await post(await self.ensure_access_token(force=True))
+        status = response.status_code
+        allow = response.headers.get("Allow")
+        if status == 404 or (
+            status == 405 and allow and "POST" not in {method.strip().upper() for method in allow.split(",")}
+        ):
+            return None
+        if not response.is_success:
+            delay = 0.0 if status in (408, 429) or 500 <= status < 600 else USAGE_SCAN_INTERVAL_SECONDS
+            raise _UsageRetry(f"usage HTTP {status}", minimum_delay=delay)
+        try:
+            payload = response.json(object_pairs_hook=_usage_ack_object, parse_constant=_reject_usage_ack_constant)
+        except (ValueError, RecursionError):
+            raise _UsageRetry("invalid usage acknowledgment") from None
+        inserted = payload.get("inserted") if isinstance(payload, dict) else None
+        if type(inserted) is not int or not 0 <= inserted <= len(rows):
+            raise _UsageRetry("invalid usage acknowledgment")
+        # The remainder are idempotent duplicates, also acknowledged by this response.
+        return len(rows)
+
     async def _publish_runtime_status(
         self,
         runtime_type: str,
@@ -541,6 +659,42 @@ class BackendRpcClient:
 
     def _new_http_client(self, timeout: httpx.Timeout | float) -> httpx.AsyncClient:
         return self._egress.http_client(timeout)
+
+
+class _UsageRetry(Exception):
+    def __init__(self, reason: str, *, minimum_delay: float = 0.0) -> None:
+        super().__init__(reason)
+        self.minimum_delay = minimum_delay
+
+
+async def _usage_to_thread[T](fn: Callable[..., T], *args: Any, stop_event: Event | None = None) -> T:
+    # Cancelling to_thread does not stop the underlying operation. Join it so a
+    # replacement worker cannot race the previous scan/SQLite transaction.
+    task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if stop_event is not None:
+            stop_event.set()
+        while not task.done():
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(task)
+        if not task.cancelled():
+            task.exception()
+        raise
+
+
+def _usage_ack_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate usage acknowledgment field")
+        result[key] = value
+    return result
+
+
+def _reject_usage_ack_constant(_: str) -> None:
+    raise ValueError("invalid usage acknowledgment constant")
 
 
 def _is_auth_close(exc: ConnectionClosed) -> bool:

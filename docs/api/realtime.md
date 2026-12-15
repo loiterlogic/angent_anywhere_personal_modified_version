@@ -148,59 +148,30 @@ GET /api/v2/projects
 GET /api/v2/sessions/list
 ```
 
-### Current dashboard behavior
+### Dashboard wire modes
 
-The current dashboard WebSocket sends:
+`WS /api/v2/dashboard/ws?ticket=...` without a recognized `mode` keeps the legacy protocol: an unversioned `dashboard.snapshot` on connect and another complete snapshot on invalidation. Clients may request `&mode=delta-v1`. A delta-capable server acknowledges this by including `dashboardProtocol: "delta-v1"` and `revision: 1` on the first `dashboard.snapshot`. An old server ignores the query parameter and replies with the legacy snapshot; clients then use legacy mode for that socket. Tickets and their scope are unchanged.
 
-```text
-dashboard.snapshot
+A snapshot contains the complete owned `connectors`, `projects`, `sessions` (active and archived), and `runtimes`. Both `sessionPages` report `hasMore: false`. A negotiated connection may share the first snapshot build with other same-account connections that have registered before the build starts; no completed snapshot or previous socket state is reused. The first WS snapshot is still atomic and can be large. This is independent of the HTTP active-page request used for a bounded home first paint.
+
+A negotiated socket then sends either another complete `dashboard.snapshot` (replace all inventories) or a `dashboard.delta`:
+
+```json
+{
+  "type": "dashboard.delta",
+  "dashboardProtocol": "delta-v1",
+  "revision": 2,
+  "sessionsUpsert": [{"id": "session-id", "...": "same fields as snapshot sessions"}],
+  "sessionIdsRemoved": ["another-session-id"],
+  "serverTime": "2026-12-11T00:00:00Z"
+}
 ```
 
-on connect, and sends another full snapshot when a `dashboard.changed` invalidation arrives.
+Revisions are consecutive within one WebSocket, not global DB revisions or resume tokens. `keepalive` does not advance the revision. Upserts replace rows by ID; removals delete IDs. An ID cannot be in both arrays. The initial Server implementation sends an empty removal array: if a targeted row is no longer visible, the Server instead replaces the complete inventory since related device or project visibility may also have changed. Clients apply a frame atomically and must discard the delta baseline and reconnect on a gap, invalid frame, local queue overflow or disconnect. Do not apply a frame to a previous socket's baseline or another account's inventory.
 
-Invalidations are throttled per user on each Server worker. The first change after a
-quiet period is delivered at once; further changes within
-`AGENT_SERVER_DASHBOARD_MIN_INTERVAL_SECONDS` (default 2 seconds) collapse into one
-trailing delivery, and every Dashboard socket of that user on the worker shares one
-snapshot build. A client therefore sees the latest state at most one interval late
-and never misses the final change of a burst.
+Only committed single-session timeline writes use delta scope initially. The Server reads the latest authorized session metadata by ID after the invalidation; it never sends item bodies or event-time copies. Changes to devices, runtime state/lifecycle, projects, grants/revocations, and unknown invalidations fall back to a complete snapshot. Publisher debounce and subscriber throttle union IDs, rather than replacing them with the last ID. The first delivery after a quiet period can go out immediately; changes inside `AGENT_SERVER_DASHBOARD_MIN_INTERVAL_SECONDS` (default 2 seconds) produce a trailing delivery. More than 64 IDs, oversized deltas or unread queue overflow also fall back to a snapshot. Redis subscription loss terminates the socket so reconnect takes a new authoritative snapshot. The negotiated stream also periodically reconciles from a snapshot because Redis Pub/Sub is not durable.
 
-The snapshot also carries the owned runtime instances (`runtimes`).
-
-Each snapshot contains the complete owned project and session metadata inventories,
-including both active and archived sessions. `sessionPages` reports no more pages.
-Web and iOS group, filter and sort these sessions locally. Expanding a project,
-switching a device filter or opening archives does not fetch another session list.
-An explicit HTTP refresh reads `/projects` and `/sessions/list` once each, alongside
-the connector list; it does not issue a request for every project or archive state.
-
-Building the session inventory does not read the timeline. Each timeline write
-stores a summary of the session's newest timeline item (its order, `orderSeq` and
-display time) on the session in the same transaction, and the snapshot reads only
-session rows. `lastItemAt`, `lastItemOrderSeq` and `sortAt` keep their meaning.
-
-Project mutations refresh the shared project list. A session with an unknown or
-missing project binding also triggers a shared project refresh and remains visible
-under ungrouped sessions. Clients coalesce concurrent project reads and remember
-unresolved bindings, so every message on an unassigned session does not cause a new
-request. A failed read can retry after a later update. Newer push or mutation data
-takes precedence over an earlier HTTP read.
-
-This is acceptable as a near-term replacement for polling. If full snapshots become too heavy, the next step is delta events:
-
-```text
-connector.created
-connector.updated
-connector.deleted
-connector.presence.updated
-runtime.updated
-session.created
-session.meta.updated
-session.state.updated
-session.archived
-```
-
-Do not implement delta dashboard events until the snapshot WebSocket path is stable.
+The session inventory uses the newest timeline item's summary stored on the session row in the same transaction. `lastItemAt`, `lastItemOrderSeq` and `sortAt` retain their meaning. Client project/grouping and explicit HTTP refresh behavior do not change.
 
 ## Connector realtime
 
@@ -282,7 +253,7 @@ GET /sessions/{sessionId}/runtime/capabilities
 runtime.capability.updated
 ```
 
-The Server may apply authorization, takeover, connector reachability, and
+The Server may apply authorization, connector reachability, and
 feature policy. It must not infer runtime-owned action availability from
 durable session data.
 

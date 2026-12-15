@@ -12,7 +12,6 @@ Agent 正在运行时，客户端可以继续发送消息。消息由 Server 排
 | --- | --- |
 | Runtime 的 `session.send_message` 为 `supported` | `supported: true`（运行中 `send_message` 的 `available` 为 false，不影响队列） |
 | 设备在线且会话未归档 | `available: true`，否则 `unavailableReason` 为 `connector_offline` / `session_archived` |
-| 接管已开启 | `allowed: true`，否则 `unavailableReason` 为 `session_not_taken_over` |
 
 `metadata.maxItems` 是每个会话最多排队的条数（当前为 20）。客户端只在 `session.queue` 可用时发送 `queue` 字段。
 
@@ -79,7 +78,7 @@ Agent 正在运行时，客户端可以继续发送消息。消息由 Server 排
 
 ## 派发规则
 
-- 会话从忙碌变为空闲、接管重新开启、设备重新上线时，Server 尝试派发队头；另有每 30 秒一次的兜底扫描。派发在后台任务里进行，不阻塞 Connector 通知的处理。
+- 会话从忙碌变为空闲、设备重新上线时，Server 尝试派发队头；另有每 30 秒一次的兜底扫描。派发在后台任务里进行，不阻塞 Connector 通知的处理。
 - 每次只派发队头，并且只在会话为 `idle` 时派发。上一回合以 `error` 结束时队列暂停，用户点「继续发送」（`resume`）、重试或立即发送后才继续。
 - 队头发送失败时变为 `failed`，后面的消息不会越过它，直到用户重试或删除。
 - 多个 Server 进程只会有一个发出同一条消息：Redis 认领之外，数据库里 `queued → sending` 的条件更新是最后一道保证。
@@ -88,11 +87,11 @@ Agent 正在运行时，客户端可以继续发送消息。消息由 Server 排
 
 ## 管理接口
 
-都需要接管已开启，返回整份 `SessionQueueState`：
+都返回整份 `SessionQueueState`：
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/sessions/{id}/runtime/queue` | 读取队列（不要求接管） |
+| GET | `/sessions/{id}/runtime/queue` | 读取队列 |
 | PATCH | `/sessions/{id}/runtime/queue/{messageId}` | 修改 `content` 或 `attachments` |
 | DELETE | `/sessions/{id}/runtime/queue/{messageId}` | 撤回一条 |
 | POST | `/sessions/{id}/runtime/queue/{messageId}/retry` | 失败项重新排队 |

@@ -1,0 +1,1 @@
+"""Desktop model usage collection."""

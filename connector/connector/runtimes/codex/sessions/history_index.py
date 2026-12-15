@@ -51,7 +51,22 @@ def read_native_thread_activity(
     updates while such a turn is running.
     """
 
-    native_source = _native_history_source(thread)
+    return read_thread_sync_source(thread)[1]
+
+
+def read_thread_sync_source(
+    thread: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, NativeThreadActivity | None]:
+    source = source_signature(thread)
+    if source is None:
+        return None, None
+    return source, _read_native_thread_activity(thread, source)
+
+
+def _read_native_thread_activity(
+    thread: Mapping[str, Any], source: dict[str, Any],
+) -> NativeThreadActivity | None:
+    native_source = _native_history_source(thread, source)
     if native_source is None:
         return None
     source, thread_id, database_path = native_source
@@ -228,9 +243,10 @@ def read_history_index(thread: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def _native_history_source(
-    thread: Mapping[str, Any],
+    thread: Mapping[str, Any], source: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str, Path] | None:
-    source = source_signature(thread)
+    if source is None:
+        source = source_signature(thread)
     thread_id = thread.get("id")
     if source is None or not isinstance(thread_id, str) or thread.get("forkedFromId"):
         return None

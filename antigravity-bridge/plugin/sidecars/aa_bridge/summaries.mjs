@@ -44,14 +44,25 @@ export function summaryIndex(appData) {
   let handle;
   try {
     handle = openReadOnly(db);
+    const columns = new Set(
+      handle.prepare('PRAGMA table_info(conversation_summaries)').all().map((row) => row.name)
+    );
+    const column = (name) => (columns.has(name) ? name : 'NULL');
     const rows = handle.prepare(
-      'SELECT conversation_id, title, workspace_uris, project_id FROM conversation_summaries'
+      `SELECT conversation_id, title, workspace_uris, project_id,
+              ${column('parent_conversation_id')} AS parent_conversation_id,
+              ${column('nesting_depth')} AS nesting_depth,
+              ${column('agent_name')} AS agent_name
+       FROM conversation_summaries`
     ).all();
     for (const row of rows) {
       index.set(row.conversation_id, {
         title: row.title ? String(row.title) : null,
         workspace: firstWorkspacePath(row.workspace_uris),
         projectId: row.project_id ? String(row.project_id) : null,
+        parentConversationId: row.parent_conversation_id ? String(row.parent_conversation_id) : null,
+        nestingDepth: Number.isSafeInteger(row.nesting_depth) ? row.nesting_depth : 0,
+        agentName: row.agent_name ? String(row.agent_name) : null,
       });
     }
   } catch {

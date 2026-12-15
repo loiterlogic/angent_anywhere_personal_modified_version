@@ -3,7 +3,7 @@
 Status: authoritative proposal for capability semantics in the next breaking API cleanup.
 
 Agents Anywhere exposes effective capabilities to Web clients. Raw runtime
-capabilities, runtime state, connector presence, user authorization, takeover,
+capabilities, runtime state, connector presence, user authorization,
 and Server policy are internal inputs. Web should not run its own state machine
 to decide whether an action is possible.
 
@@ -101,7 +101,7 @@ Field semantics:
   usually runtime-owned live state, for example no active turn, compact in
   progress, command already running, or runtime process unavailable.
 - `allowed=false`: the capability exists and may be technically available, but
-  platform policy, user authorization, takeover, or connector ownership does
+  platform policy, user authorization, or connector ownership does
   not allow this user to use it.
 - `unavailableReason` is a stable machine-readable code. UI may map it to
   localized text, but should not rely on free-form messages.
@@ -130,7 +130,6 @@ connector online/offline projection
 runtime reachable/unreachable projection
 user authorization
 session ownership
-takeover
 server feature policy
 ```
 
@@ -242,7 +241,6 @@ turn finishes     -> session.send_message true, session.interrupt false
 compact starts    -> session.send_message false, session.command.execute false
 compact finishes  -> session.send_message true, session.command.execute true
 no active turn    -> session.interrupt false
-takeover changes  -> allowed changes on session actions
 ```
 
 ## Relationship to runtime state

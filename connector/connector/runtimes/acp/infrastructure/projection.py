@@ -222,6 +222,16 @@ class Projection:
                     content["command"] = raw_input["command"]
             if isinstance(content.get("rawOutput"), dict) and isinstance(content["rawOutput"].get("output"), str):
                 content["output"] = content["rawOutput"]["output"]
+            aa_meta = update.get("_meta", {}).get("aa", {})
+            agent_call = aa_meta.get("agentCall") if isinstance(aa_meta, dict) else None
+            if isinstance(agent_call, dict):
+                content["kind"] = "agent_call"
+                for field in ("action", "description", "agentType", "prompt", "parentItemId"):
+                    value = agent_call.get(field)
+                    if isinstance(value, str) and value:
+                        content[field] = value
+                if raw_input:
+                    content["input"] = raw_input
             blocks = content.get("content")
             diffs = [block for block in blocks if isinstance(block, dict) and block.get("type") == "diff"] if isinstance(blocks, list) else []
             if diffs:

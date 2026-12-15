@@ -17,6 +17,9 @@ class SessionBinding:
     attachment: str = "opening"
     foreground: str = "unknown"
     revision: int = 0
+    # The desktop reported this conversation as a sub-agent of another one.
+    # Older rows have no key; readers use .get().
+    parent_session_id: str | None = None
 
     def observe(self, generation: str, **changes) -> SessionBinding:
         if generation != self.connection_generation:

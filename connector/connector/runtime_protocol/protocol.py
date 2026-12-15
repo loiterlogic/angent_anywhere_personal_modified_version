@@ -47,6 +47,10 @@ class AgentRuntime(ABC):
         """Request event-stream calibration on reconnect or an explicit refresh."""
         raise RuntimeUnsupportedError("resynchronize")
 
+    async def refresh_native_inventory(self) -> None:
+        """Poll external native sessions, without resetting a live event stream."""
+        raise RuntimeUnsupportedError("refresh_native_inventory")
+
     @property
     @abstractmethod
     def identity(self) -> RuntimeIdentity:

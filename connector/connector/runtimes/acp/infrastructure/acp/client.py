@@ -200,12 +200,18 @@ class AgentClient:
             ]
         return adapted
 
-    def adapt_session(self, session_id: str, result: dict) -> dict:
-        self.configuration[session_id] = result.get("configOptions", [])
+    def adapt_session(self, session_id: str, result: dict, *, resumed: bool = False) -> dict:
+        raw = result.get("configOptions")
+        if raw is not None:
+            self.configuration[session_id] = raw
         if result.get("modes"):
             self.session_modes[session_id] = result["modes"]
         self.dialect.verify_session(session_id, result)
-        return {**result, "configOptions": self.adapt(session_id, result.get("configOptions", []))}
+        # A resumed Agent may publish nothing (Raccoon does): the persisted
+        # configuration already describes the session, so do not overwrite it.
+        if raw is None and resumed:
+            return result
+        return {**result, "configOptions": self.adapt(session_id, raw or [])}
 
     def attachment_metadata(self, session_id: str) -> dict:
         """Input modalities the current model declares in ``_meta.aa``, if any."""
@@ -305,7 +311,7 @@ class AgentClient:
                 raise AcpError("agent_resume_unsupported", "Agent 未提供会话恢复能力。")
         except RequestError as error:
             raise self.classify(error, "resume") from error
-        return self.adapt_session(session_id, result)
+        return self.adapt_session(session_id, result, resumed=True)
 
     # Input
 
@@ -340,6 +346,7 @@ class AgentClient:
                     for block in (blocks or [])
                 ],
                 aa={"clientMessageId": operation_id},
+                **self.dialect.prompt_metadata(session_id),
             )
         )
         if self.callbacks.failure is not None:

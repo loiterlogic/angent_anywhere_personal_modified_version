@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from connector.runtime_protocol import AgentRuntime
 from connector.runtime_protocol.errors import (
@@ -22,6 +23,7 @@ from connector.runtime_protocol.models import (
     RuntimeTimelineSnapshot,
     SessionMeta,
     SessionNotice,
+    SessionSourceState,
     SessionState,
 )
 from connector.runtime_protocol.workflows import RuntimeWorkflowResult
@@ -117,13 +119,24 @@ class AcpRuntime(AgentRuntime):
             for meta in sessions:
                 if not meta.metadata.get("readOnly"):
                     continue  # bound sessions republish through resynchronize
-                self.app._emit("session.meta.upsert", {
+                params: dict[str, Any] = {
                     "sessionId": meta.session_id,
                     "externalSessionId": meta.external_session_id,
                     "cwd": meta.cwd,
                     "title": meta.title,
-                    "metadata": {"origin": "acp_native_history", "readOnly": True},
-                })
+                    # The row's own metadata carries the sub-agent link; rebuilding
+                    # it here dropped subagent/parentSession, so the Server listed
+                    # the child as a chat of its own.
+                    "metadata": {"origin": "acp_native_history", **meta.metadata},
+                }
+                if meta.source_state is not None:
+                    params["sourceState"] = {
+                        "availability": meta.source_state.availability,
+                        "reason": meta.source_state.reason,
+                        "observedAt": meta.source_state.observed_at,
+                        "observationOrigin": meta.source_state.observation_origin,
+                    }
+                self.app._emit("session.meta.upsert", params)
                 # The session row alone opens an empty conversation: the
                 # existing-session scan that would upload the messages skips
                 # events-mode runtimes, so the history goes out here.
@@ -545,20 +558,54 @@ class AcpRuntime(AgentRuntime):
         client = await self.app.inventory_client()
         if client.capabilities.get("sessionCapabilities", {}).get("list") is not None:
             page = await client.list_sessions(cursor=cursor)
-            bound = {row.external_session_id for row in rows}
+            bound = {row.external_session_id: row.session_id for row in rows}
             for native in page.get("sessions", []):
+                aa_meta = (native.get("_meta") or {}).get("aa") or {}
                 if native["sessionId"] in bound:
+                    # A bound conversation can still turn out to be a sub-agent
+                    # once the desktop reports its parent. Record the link and
+                    # republish the canonical row once; later scans see the
+                    # stored link and stay silent.
+                    session_id = bound[native["sessionId"]]
+                    parent = aa_meta.get("parentSessionId")
+                    if isinstance(parent, str) and parent:
+                        with self.app.store.transaction():
+                            row = self.app.store.require("binding", session_id)
+                            if row.get("parent_session_id") != parent:
+                                self.app.store.put("binding", session_id, {**row, "parent_session_id": parent})
+                                self.app._emit("session.meta.upsert", self.app.meta(session_id))
                     continue
                 key = "acp_native_" + fingerprint([self.config.runtime_id, native["sessionId"]])[:40]
                 with self.app.store.transaction():
                     self.app.store.put("native_inventory", key, native)
+                raw_source = aa_meta.get("sourceState")
+                source_state = None
+                if isinstance(raw_source, dict) and raw_source.get("availability") in {
+                    "available", "archived", "unavailable", "deleted", "missing", "unknown",
+                }:
+                    source_state = SessionSourceState(
+                        availability=raw_source["availability"],
+                        reason=raw_source.get("reason") if isinstance(raw_source.get("reason"), str) else None,
+                        observed_at=raw_source.get("observedAt") if isinstance(raw_source.get("observedAt"), str) else None,
+                    )
+                metadata: dict[str, Any] = {"readOnly": True,
+                    "sync": {"requires_timeline_sync": True, "changed": True}}
+                # A sub-agent conversation is not a chat of its own: the App shows
+                # it inside its parent, so the row must carry the parent link.
+                parent_external = aa_meta.get("parentSessionId")
+                if isinstance(parent_external, str) and parent_external:
+                    metadata["subagent"] = True
+                    metadata["parentSession"] = parent_external
+                elif source_state is not None and source_state.reason == "subagent":
+                    metadata["subagent"] = True
                 rows.append(SessionMeta(session_id=key, external_session_id=native["sessionId"],
                     runtime=self.config.runtime, cwd=native.get("cwd"), title=native.get("title"),
+                    source_state=source_state,
                     # Native history is read-only, but its timeline still has to
                     # be uploaded: without this marker the existing-session scan
                     # publishes the session row and never its messages, so the
                     # conversation opens empty.
-                    metadata={"readOnly": True, "sync": {"requires_timeline_sync": True, "changed": True}}))
+                    metadata=metadata))
         return tuple(rows[:limit])
 
     async def get_session_state(self, session_id, external_session_id=None):
@@ -886,6 +933,10 @@ class AcpRuntime(AgentRuntime):
             },
         )
         return RuntimeOperationResult(result=result)
+
+    async def refresh_native_inventory(self) -> None:
+        if self.profile.native_inventory:
+            await self._publish_native_inventory()
 
     async def resynchronize(self, session_id=None, external_session_id=None):
         if session_id and self.app.store.get("native_inventory", session_id):

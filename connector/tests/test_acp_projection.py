@@ -277,3 +277,33 @@ def test_recovered_projection_continues_instead_of_reappending():
     assert recovered.items[first["id"]]["content"]["text"] == "first"
     assert recovered.items[second["id"]]["content"]["text"] == "second"
     assert third["content"]["text"] == "third"
+
+
+def test_tool_call_with_agent_call_metadata_projects_as_agent_call():
+    projection = Projection("session", "epoch", runtime_type="antigravity-desktop")
+
+    item = projection.apply({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "subagent-1",
+        "title": "Ground Safety Code Locator",
+        "kind": "other",
+        "status": "completed",
+        "rawInput": {"Role": "Ground Safety Code Locator"},
+        "_meta": {
+            "aa": {
+                "agentCall": {
+                    "action": "invoke",
+                    "description": "Ground Safety Code Locator",
+                    "agentType": "research",
+                    "parentItemId": "step-17",
+                }
+            }
+        },
+    })
+
+    assert item is not None
+    assert item["type"] == "tool"
+    assert item["content"]["kind"] == "agent_call"
+    assert item["content"]["action"] == "invoke"
+    assert item["content"]["description"] == "Ground Safety Code Locator"
+    assert item["content"]["parentItemId"] == "step-17"

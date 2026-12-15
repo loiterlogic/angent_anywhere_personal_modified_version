@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
+from connector.runtime_protocol import RuntimeUpstreamError
 from connector.runtimes.codex.domain import sessions as codex_sessions
 from connector.runtimes.codex.sdk.runtime_client import CodexRuntimeClient
 
@@ -13,7 +14,17 @@ async def list_all_codex_threads(
     archived: bool,
     page_size: int,
 ) -> tuple[Mapping[str, Any], ...]:
-    threads: list[Mapping[str, Any]] = []
+    return tuple([thread async for thread in iter_codex_threads(
+        client, archived=archived, page_size=page_size,
+    )])
+
+
+async def iter_codex_threads(
+    client: CodexRuntimeClient,
+    *,
+    archived: bool,
+    page_size: int,
+) -> AsyncIterator[Mapping[str, Any]]:
     cursor: str | None = None
     seen_cursors: set[str] = set()
     while True:
@@ -22,10 +33,13 @@ async def list_all_codex_threads(
             cursor=cursor,
             archived=archived,
         )
-        threads.extend(result.threads)
+        for thread in result.threads:
+            yield thread
         next_cursor = result.next_cursor
-        if next_cursor is None or next_cursor in seen_cursors:
-            return tuple(threads)
+        if next_cursor is None:
+            return
+        if next_cursor in seen_cursors:
+            raise RuntimeUpstreamError("Codex inventory repeated a pagination cursor")
         seen_cursors.add(next_cursor)
         cursor = next_cursor
 

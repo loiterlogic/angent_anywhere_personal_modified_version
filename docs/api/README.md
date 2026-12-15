@@ -8,6 +8,7 @@ All Server HTTP, SSE, and WebSocket API documentation should live under this dir
 
 ## Documents
 
+- [任务卡](tasks.md)：手机端任务元数据、会话链接与重试语义（`/tasks`）。
 - [运行中排队消息](session-message-queue.md)：会话运行中继续发送、Server 排队与派发、打断并发送、队列管理接口。
 - [统一目标模式](goals.md)：Codex、Claude Code 的目标栏、操作回执、原生续跑和数据库恢复。
 
@@ -24,6 +25,8 @@ All Server HTTP, SSE, and WebSocket API documentation should live under this dir
 - [设备应用](device-apps.md)：列出工作设备上可启动的桌面应用并从客户端远程拉起（`/connectors/{connectorId}/apps`）。
 - [Realtime API](./realtime.md): session, dashboard, connector, and terminal realtime channel semantics.
 - [Admin Usage API](./admin-usage.md): event-driven usage statistics for administrators (`/admin/usage/*`), how events are collected and what each metric means.
+- [用量与费用](model-usage.md)：桌面用量采集、历史导入、报表与人民币定价接口。另见[功能规格](../usage-feature-spec.md)。
+- [子智能体会话](subagents.md)：子对话的父链接、列表排除与 `/sessions/{id}/subagents` 接口。
 - [Frontend migration checklist](./frontend-migration-checklist.md): frontend API call-site replacements and behavior changes to apply after backend cleanup.
 
 ## Current API groups

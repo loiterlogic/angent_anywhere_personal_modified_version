@@ -18,6 +18,7 @@ from connector.runtime_protocol import (
     RuntimePermissionCatalog,
     RuntimeSessionSourceStateCache,
     RuntimeSessionStateCache,
+    RuntimeUpstreamError,
     SessionSourceObservation,
     SessionSourceState,
 )
@@ -41,10 +42,10 @@ from connector.runtimes.codex.sessions.history_index import (
     read_history_index,
     read_native_thread_activity,
     read_rollout_terminal_activity,
-    source_signature,
+    read_thread_sync_source,
     valid_read_state,
 )
-from connector.runtimes.codex.sessions.inventory import list_all_codex_threads
+from connector.runtimes.codex.sessions.inventory import iter_codex_threads
 from connector.runtimes.codex.sessions.rollout_settings import (
     rollout_permission_settings,
 )
@@ -157,39 +158,27 @@ class CodexSessionReader:
         force: bool = False,
     ) -> tuple[SessionMeta, ...]:
         if self.client is None:
-            return ()
+            raise RuntimeUpstreamError("Codex inventory client is unavailable")
         await self.ensure_started()
         observed_at = _utc_now()
-        active_threads = await list_all_codex_threads(
-            self.client,
-            archived=False,
-            page_size=page_size,
-        )
-        archived_threads = await list_all_codex_threads(
-            self.client,
-            archived=True,
-            page_size=page_size,
-        )
-        sessions_by_thread_id: dict[str, SessionMeta] = {}
-        for availability, threads in (
-            ("available", active_threads),
-            ("archived", archived_threads),
-        ):
-            for thread_ref_mapping in threads:
-                thread_ref = dict(thread_ref_mapping)
+        # Codex may briefly expose a thread in both lists; archived wins.
+        refs: dict[str, tuple[dict[str, Any], str]] = {}
+        for archived, availability in ((False, "available"), (True, "archived")):
+            async for thread in iter_codex_threads(
+                self.client, archived=archived, page_size=page_size,
+            ):
+                thread_ref = dict(thread)
                 thread_id = codex_sessions.thread_id_from_result(thread_ref)
                 if thread_id is None:
-                    continue
-                sessions_by_thread_id[thread_id] = (
-                    await self._session_meta_from_thread_ref(
-                        thread_id,
-                        thread_ref,
-                        force=force,
-                        availability=availability,
-                        observed_at=observed_at,
-                    )
-                )
-        return tuple(sessions_by_thread_id.values())
+                    raise RuntimeUpstreamError("Codex inventory returned a thread without an ID")
+                refs[thread_id] = (thread_ref, availability)
+        return tuple([
+            await self._session_meta_from_thread_ref(
+                thread_id, thread_ref, force=force, availability=availability,
+                observed_at=observed_at,
+            )
+            for thread_id, (thread_ref, availability) in refs.items()
+        ])
 
     async def _session_meta_from_thread_ref(
         self,
@@ -202,10 +191,15 @@ class CodexSessionReader:
         local_state = codex_sessions.local_thread_state(thread_ref)
         sync_marker = codex_sessions.thread_sync_marker(thread_ref)
         self._observed_threads[thread_id] = thread_ref
-        source = await asyncer.asyncify(source_signature)(thread_ref)
-        native_activity = await asyncer.asyncify(read_native_thread_activity)(
-            thread_ref
-        )
+        hidden = availability != "available" or local_state in {
+            "archived", "deleted", "unresumable",
+        }
+        if hidden:
+            # Hidden threads never sync a timeline. Their source state comes
+            # from the inventory, not from their rollout or history index.
+            source = native_activity = None
+        else:
+            source, native_activity = await asyncer.asyncify(read_thread_sync_source)(thread_ref)
         if source is not None:
             # API timestamps have second precision and miss fast changes within a second.
             sync_marker = hashlib.sha256(
@@ -224,12 +218,6 @@ class CodexSessionReader:
             previous_sync.get("marker") if isinstance(previous_sync, dict) else None
         )
         changed = force or sync_marker is None or previous_marker != sync_marker
-        checkpoint = await self.host.sync_state_read(f"codex/timeline-sync/{thread_id}")
-        hidden = availability != "available" or local_state in {
-            "archived",
-            "deleted",
-            "unresumable",
-        }
         title = codex_sessions.thread_title(thread_ref)
         cwd = codex_sessions.thread_cwd(thread_ref)
         ordering_time = codex_sessions.thread_ordering_time(thread_ref)
@@ -237,8 +225,9 @@ class CodexSessionReader:
             getattr(self.host, "session_namespace", self.host.connector_id),
             thread_id,
         )
-        if _timeline_checkpoint(checkpoint, session_id) is None:
-            changed = True
+        if not changed:
+            checkpoint = await self.host.sync_state_read(f"codex/timeline-sync/{thread_id}")
+            changed = _timeline_checkpoint(checkpoint, session_id) is None
         sync_state = {
             "marker": sync_marker,
             "title": title,

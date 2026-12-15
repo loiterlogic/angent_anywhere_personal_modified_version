@@ -95,7 +95,7 @@ Move server to the new boundary:
 
 Server should stop deriving runtime truth from durable `sessions.status` or
 `active_run`. Server may apply platform policy such as auth, ownership,
-takeover, connector online/offline, and connector reachability.
+connector online/offline, and connector reachability.
 
 Output:
 

@@ -4,6 +4,7 @@ from typing import Any
 
 from openai_codex.generated.v2_all import ThreadReadResponse
 
+from connector.runtime_protocol import RuntimeUpstreamError
 from connector.runtimes.codex.sdk.events import CodexSdkEvent, sdk_event_mapping
 from connector.runtimes.codex.sdk.runtime_client import (
     CodexModelListResult,
@@ -24,14 +25,21 @@ def model_list_result(result: Any) -> CodexModelListResult:
 
 def thread_list_result(result: Any) -> CodexThreadListResult:
     raw = _explicit_sdk_mapping(result)
-    threads = _mapping_items(raw, "threads", "items", "data")
+    rows = next((raw[key] for key in ("threads", "items", "data") if key in raw), None)
     nested_thread = raw.get("thread")
+    if rows is None and isinstance(nested_thread, dict):
+        rows = []
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise RuntimeUpstreamError("Codex thread/list returned a malformed page")
+    threads = tuple(rows)
     if isinstance(nested_thread, dict):
         threads = (*threads, nested_thread)
-    return CodexThreadListResult(
-        threads=threads,
-        next_cursor=_string_value(raw, "nextCursor", "next_cursor"),
-    )
+    cursors = [raw[key] for key in ("nextCursor", "next_cursor") if key in raw]
+    if any(cursor is not None and (not isinstance(cursor, str) or not cursor) for cursor in cursors):
+        raise RuntimeUpstreamError("Codex thread/list returned an invalid cursor")
+    if len(cursors) == 2 and cursors[0] != cursors[1]:
+        raise RuntimeUpstreamError("Codex thread/list returned conflicting cursors")
+    return CodexThreadListResult(threads=threads, next_cursor=cursors[0] if cursors else None)
 
 
 def thread_read_result(result: Any) -> CodexThreadReadResult:

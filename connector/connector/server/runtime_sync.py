@@ -126,16 +126,12 @@ class RuntimeSyncRunner:
             )
 
     async def _refresh_native_inventory(self, runtime: Any, runtime_id: str) -> None:
-        """Let an events-mode runtime re-list native sessions on the sync tick.
-
-        ``resynchronize`` is the runtime's own "publish what changed" hook; for
-        ACP profiles it re-lists the desktop inventory and uploads any history
-        that moved. Runtimes that do not implement it raise
-        ``RuntimeUnsupportedError`` and are simply skipped.
-        """
+        """Poll external inventory only; event stream recovery is explicit."""
+        refresh = getattr(runtime, "refresh_native_inventory", None)
+        if refresh is None:
+            return
         try:
-            logger.info("native inventory refresh runtime={}", runtime_id)
-            await runtime.resynchronize()
+            await refresh()
         except RuntimeUnsupportedError:
             return
         except Exception:  # noqa: BLE001 -- one tick must not stop the loop
@@ -784,7 +780,17 @@ def _inventory_fingerprint(sessions: tuple[SessionMeta, ...]) -> str:
             source_state = {
                 key: value for key, value in source_state.items() if key != "observedAt"
             }
-        entries.append([session.session_id, session.external_session_id, source_state])
+        # The subagent link travels in metadata, so it belongs to what a scan
+        # reports: otherwise a row that only gained a parent never re-announces
+        # itself and the Server keeps listing it as a chat.
+        link = {
+            key: session.metadata.get(key)
+            for key in ("subagent", "parentSession")
+            if session.metadata.get(key) is not None
+        }
+        entries.append(
+            [session.session_id, session.external_session_id, source_state, link]
+        )
     entries.sort(key=lambda entry: entry[0])
     encoded = json.dumps(entries, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode()).hexdigest()

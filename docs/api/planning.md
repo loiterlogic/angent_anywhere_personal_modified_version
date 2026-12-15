@@ -49,7 +49,7 @@ DSH 必须组合原生 Plan 插件；缺少服务的旧 composition 返回明确
 
 ## HTTP API
 
-所有路径均在 `/api/v2` 下，需要当前账号拥有该会话。写操作还需有效接管与原生能力；审阅另校验 `session.plan_review`。`session.planning` 控制模式，`session.plan_document` 声明文档能力。离线历史读取不依赖原生能力。
+所有路径均在 `/api/v2` 下，需要当前账号拥有该会话。写操作还需原生能力；审阅另校验 `session.plan_review`。`session.planning` 控制模式，`session.plan_document` 声明文档能力。离线历史读取不依赖原生能力。
 
 - `GET /sessions/{id}/planning`：向 Runtime 校准；不可达时返回已保存正文，状态为 `stale`，禁用审阅动作。
 - `POST /sessions/{id}/planning`：发送 `PlanningRequest`，接收 `PlanningResponse`。

@@ -843,7 +843,7 @@ class _NativeSdkClient:
         if sort_key is not None:
             params["sortKey"] = sort_key.value
         self.requests.append(("thread/list", params))
-        return {"ok": True}
+        return {"data": [], "nextCursor": None}
 
     async def respond(
         self,

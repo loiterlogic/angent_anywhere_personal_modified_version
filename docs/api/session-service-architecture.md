@@ -201,7 +201,7 @@ and affect current session actions:
 Web GET /sessions/{id}/runtime/capabilities
 Server RPC session capability read
 Runtime returns current session-owned capability facts
-Server applies user authorization, takeover, connector reachability, and policy
+Server applies user authorization, connector reachability, and policy
 Server returns effective session-scoped capabilities
 ```
 

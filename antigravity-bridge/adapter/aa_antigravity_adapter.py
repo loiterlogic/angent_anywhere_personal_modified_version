@@ -224,6 +224,31 @@ def _tool_updates(step: dict) -> list[dict]:
             "status": "completed",
             "rawInput": raw,
         }
+        if name == "invoke_subagent":
+            # Desktop sub-agents are conversations of their own in the official
+            # store, but in the parent they are one agent-call entry. Publish
+            # the role and the same-step grouping key so the client groups the
+            # fan-out instead of rendering raw tool cards or separate chats.
+            role = _first_arg(raw, "Role", "role") or "Sub-agent"
+            update.update({
+                "title": role,
+                "status": "in_progress"
+                if step.get("status") in ("RUNNING", "PENDING", "STREAMING")
+                else "completed",
+                "_meta": {
+                    "aa": {
+                        "agentCall": {
+                            "action": "invoke",
+                            "description": role,
+                            "agentType": _first_arg(raw, "TypeName", "typeName", "Type"),
+                            "prompt": _first_arg(raw, "Prompt", "prompt"),
+                            "parentItemId": f"step-{step_index}",
+                        }
+                    }
+                },
+            })
+            updates.append(update)
+            continue
         # Clients render the target from `toolName` + `input`; the desktop names
         # its arguments in CamelCase (`CommandLine`, `Path`), so map them here
         # instead of leaving every call as a bare tool name.
@@ -439,16 +464,34 @@ def main() -> None:
                 cid = conv.get("conversationId")
                 if not cid:
                     continue
+                parent = conv.get("parentConversationId")
+                agent_name = conv.get("agentName")
+                is_subagent = bool(parent) or int(conv.get("nestingDepth") or 0) > 0
                 workspace = conv.get("workspace")
+                title = str(conv.get("title") or "")[:80] or None
+                if is_subagent and not title:
+                    title = f"子代理 · {agent_name}" if agent_name else "子代理"
+                meta: dict = {"aa": {"cooperative": True}}
+                if is_subagent:
+                    # A sub-agent conversation remains a native row, but it is
+                    # not a top-level chat: reporting it archived lets the
+                    # server move rows imported by older bridges out of the
+                    # active conversation list.
+                    meta["aa"]["sourceState"] = {
+                        "availability": "archived",
+                        "reason": "subagent",
+                    }
+                    if isinstance(parent, str) and parent:
+                        meta["aa"]["parentSessionId"] = parent
                 items.append({
                     "sessionId": str(cid),
                     "cwd": str(workspace) if isinstance(workspace, str) and workspace.strip() else None,
-                    "title": str(conv.get("title") or "")[:80] or None,
+                    "title": title,
                     "updatedAt": None,
                     # Cooperative means aa/observe can report the real status;
                     # without it the Connector pins every native session to
                     # "blocked" and clients never show it as working.
-                    "_meta": {"aa": {"cooperative": True}},
+                    "_meta": meta,
                 })
             send({"jsonrpc": "2.0", "id": req_id,
                   "result": {"sessions": items}})

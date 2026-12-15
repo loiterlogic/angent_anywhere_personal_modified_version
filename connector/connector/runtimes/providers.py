@@ -12,6 +12,7 @@ from connector.runtimes.acp.profiles.mimo.definition import MIMO
 from connector.runtimes.acp.profiles.minimax.definition import MINIMAX
 from connector.runtimes.acp.profiles.opencode.definition import OPENCODE
 from connector.runtimes.acp.profiles.pi.provider import pi_acp_provider
+from connector.runtimes.acp.profiles.raccoon.definition import RACCOON
 from connector.runtimes.acp.provider import AcpAgentProvider
 from connector.runtimes.claude.provider import ClaudeProvider
 from connector.runtimes.codex.provider import CodexProvider
@@ -32,4 +33,5 @@ def default_runtime_providers() -> tuple[RuntimeProvider, ...]:
         AcpAgentProvider(MINIMAX),
         AcpAgentProvider(CODEBUDDY),
         AcpAgentProvider(MIMO),
+        AcpAgentProvider(RACCOON),
     )
