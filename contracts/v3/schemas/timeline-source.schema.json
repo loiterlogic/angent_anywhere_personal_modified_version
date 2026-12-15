@@ -1,0 +1,56 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "clientMessageId": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "derivedKey": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "event": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "itemId": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "itemType": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "runtime": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sessionId": {
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "TimelineSource",
+  "type": "object"
+}

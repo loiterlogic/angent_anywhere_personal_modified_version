@@ -1,0 +1,813 @@
+//! PostgreSQL-backed integration tests for the Phase 2 data plane.
+//!
+//! Run with a disposable database:
+//! `AA_TEST_DATABASE_URL=postgres://... cargo test -p aa-server --test postgres_data_plane -- --test-threads=1`
+//! The schema must already be at Alembic v2_64 and `aa-server migrate` applied
+//! (the helper script `scripts/run-aa-server-tests.sh` does both).
+
+use aa_server::config::ServerConfig;
+use aa_server::models::Notification;
+use aa_server::state::AppState;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use sqlx::{PgPool, Row};
+use tower::ServiceExt;
+
+const SECRET: &str = "test-secret";
+
+struct Fixture {
+    pool: PgPool,
+    state: AppState,
+    user_id: String,
+    email: String,
+    connector_id: String,
+    connector_token: String,
+    session_id: String,
+}
+
+impl Fixture {
+    async fn new(pool: PgPool) -> Self {
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let user_id = format!("aa_rust_u_{}", &suffix[..12]);
+        let email = format!("{user_id}@test.local");
+        let connector_id = format!("conn_rust_{}", &suffix[..12]);
+        let connector_token = format!("token-{suffix}");
+        let session_id = format!("sess_rust_{}", &suffix[..12]);
+        let now = aa_server::time::utc_now();
+        let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
+        let password_hash = auth.hash_password("hunter2", "salt-1");
+        let token_hash = aa_server::repo::auth::sha256_hex(connector_token.as_bytes());
+
+        sqlx::query(
+            "INSERT INTO users (id, password_hash, role, disabled, email, email_verified_at, \
+             display_name, created_at, updated_at) \
+             VALUES ($1, $2, 'member', 0, $3, $4, 'Rust Test', $4, $4)",
+        )
+        .bind(&user_id)
+        .bind(&password_hash)
+        .bind(&email)
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .expect("insert user");
+
+        sqlx::query(
+            "INSERT INTO connectors (id, user_id, name, connector_kind, device_os, status, \
+             last_seen_at, token_hash, token_prefix, revoked, created_at, updated_at) \
+             VALUES ($1, $2, 'Rust Test Connector', 'cli', 'linux', 'online', $3, $4, $5, 0, $3, $3)",
+        )
+        .bind(&connector_id)
+        .bind(&user_id)
+        .bind(&now)
+        .bind(&token_hash)
+        .bind(&connector_token[..connector_token.len().min(8)])
+        .execute(&pool)
+        .await
+        .expect("insert connector");
+
+        sqlx::query(
+            "INSERT INTO sessions (id, connector_id, runtime, runtime_id, external_session_id, \
+             status, seq, updated_seq, created_at, updated_at) \
+             VALUES ($1, $2, 'codex', 'codex', $3, 'idle', 0, 0, $4, $4)",
+        )
+        .bind(&session_id)
+        .bind(&connector_id)
+        .bind(format!("ext_{suffix}"))
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .expect("insert session");
+
+        let mut env = std::collections::HashMap::new();
+        env.insert("AGENT_SERVER_SECRET".to_string(), SECRET.to_string());
+        env.insert(
+            "AGENT_SERVER_PASSWORD_ITERATIONS".to_string(),
+            "1000".to_string(),
+        );
+        let config =
+            ServerConfig::from_parts("postgresql://unused".to_string(), &env).expect("config");
+        let state = AppState::new(pool.clone(), config);
+        Self {
+            pool,
+            state,
+            user_id,
+            email,
+            connector_id,
+            connector_token,
+            session_id,
+        }
+    }
+
+    async fn cleanup(self) {
+        let _ = sqlx::query(
+            "DELETE FROM timeline_items WHERE session_id IN \
+             (SELECT id FROM sessions WHERE connector_id = $1)",
+        )
+        .bind(&self.connector_id)
+        .execute(&self.pool)
+        .await;
+        let _ = sqlx::query("DELETE FROM sessions WHERE connector_id = $1")
+            .bind(&self.connector_id)
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM aa_request_idempotency WHERE scope = $1")
+            .bind(&self.connector_id)
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM connectors WHERE id = $1")
+            .bind(&self.connector_id)
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(&self.user_id)
+            .execute(&self.pool)
+            .await;
+    }
+
+    fn session_seq(&self) -> impl std::future::Future<Output = i64> + '_ {
+        let pool = self.pool.clone();
+        let session_id = self.session_id.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT seq FROM sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_one(&pool)
+                .await
+                .expect("session seq")
+        }
+    }
+}
+
+fn db_url() -> Option<String> {
+    std::env::var("AA_TEST_DATABASE_URL").ok()
+}
+
+async fn pool() -> Option<PgPool> {
+    let url = db_url()?;
+    let pool = aa_server::db::connect(&url, 5).await.expect("connect");
+    Some(pool)
+}
+
+fn timeline_item(
+    session_id: &str,
+    id: &str,
+    order: i32,
+    role: &str,
+    text: &str,
+    hash: &str,
+) -> Value {
+    json!({
+        "id": id,
+        "sessionId": session_id,
+        "type": "message",
+        "status": "done",
+        "role": role,
+        "content": {"text": text},
+        "source": {"runtime": "codex"},
+        "orderSeq": order,
+        "revision": 1,
+        "contentHash": hash,
+        "createdAt": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-01T00:00:00Z"
+    })
+}
+
+fn timeline_sync(session_id: &str, items: Vec<Value>, complete: bool) -> Notification {
+    serde_json::from_value(json!({
+        "method": "timeline.sync",
+        "params": {
+            "sessionId": session_id,
+            "complete": complete,
+            "sourceObservedAt": "2026-01-01T00:00:00Z",
+            "items": items
+        }
+    }))
+    .expect("notification")
+}
+
+async fn send_json(
+    router: &axum::Router,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+    extra_headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = if let Some(body) = body {
+        builder
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let response = router.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+#[tokio::test]
+async fn schema_status_and_migrations() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    aa_server::migrations::run_migrations(&pool)
+        .await
+        .expect("migrations");
+    let applied_again = aa_server::migrations::run_migrations(&pool)
+        .await
+        .expect("idempotent migrations");
+    assert!(applied_again.is_empty());
+    let status = aa_server::migrations::read_schema_status(&pool)
+        .await
+        .expect("schema status");
+    assert!(status.current, "schema should be current: {status:?}");
+    assert_eq!(status.alembic_revision.as_deref(), Some("v2_64"));
+    assert_eq!(status.schema_version, "2.64");
+}
+
+#[tokio::test]
+async fn timeline_ingest_projects_title_and_is_idempotent() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let mut receiver = fixture.state.hub.subscribe();
+    let notifications = vec![timeline_sync(
+        &fixture.session_id,
+        vec![
+            timeline_item(
+                &fixture.session_id,
+                "item-user",
+                1,
+                "user",
+                "  Hello   world  ",
+                "sha256:u1",
+            ),
+            timeline_item(
+                &fixture.session_id,
+                "item-assistant",
+                2,
+                "assistant",
+                "hi",
+                "sha256:a1",
+            ),
+        ],
+        false,
+    )];
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &notifications,
+    )
+    .await
+    .expect("ingest");
+    assert_eq!(response.accepted, 1);
+    assert!(response.rejected.is_empty());
+
+    let row = sqlx::query(
+        "SELECT seq, updated_seq, title, latest_item_id, latest_item_order_seq, \
+         latest_item_updated_seq, timeline_reset_seq FROM sessions WHERE id = $1",
+    )
+    .bind(&fixture.session_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<i64, _>("seq"), 2);
+    assert_eq!(row.get::<i64, _>("updated_seq"), 2);
+    assert_eq!(
+        row.get::<Option<String>, _>("title").as_deref(),
+        Some("Hello world")
+    );
+    assert_eq!(
+        row.get::<Option<String>, _>("latest_item_id").as_deref(),
+        Some("item-assistant")
+    );
+    assert_eq!(row.get::<Option<i32>, _>("latest_item_order_seq"), Some(2));
+    assert_eq!(
+        row.get::<Option<i64>, _>("latest_item_updated_seq"),
+        Some(2)
+    );
+    assert_eq!(row.get::<i64, _>("timeline_reset_seq"), 0);
+
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM timeline_items WHERE session_id = $1")
+            .bind(&fixture.session_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 2);
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload_json FROM timeline_items WHERE session_id = $1 AND id = 'item-user'",
+    )
+    .bind(&fixture.session_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(parsed["sessionId"], json!(fixture.session_id));
+    assert_eq!(parsed["updatedSeq"], json!(1));
+    assert!(parsed.get("completedAt").is_none());
+    assert!(payload.starts_with("{\"content\":"));
+
+    let event = receiver.try_recv().expect("hub event after commit");
+    match event {
+        aa_server::hub::HubEvent::SessionCommitted { seq, item_ids, .. } => {
+            assert_eq!(seq, 2);
+            assert_eq!(item_ids.len(), 2);
+        }
+    }
+
+    // Same content hash: accepted but no revision change and no second event.
+    let repeat = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &notifications,
+    )
+    .await
+    .expect("repeat");
+    assert_eq!(repeat.accepted, 1);
+    assert_eq!(fixture.session_seq().await, 2);
+    assert!(receiver.try_recv().is_err());
+
+    // A later user message must not replace the projected title.
+    let later = vec![timeline_sync(
+        &fixture.session_id,
+        vec![timeline_item(
+            &fixture.session_id,
+            "item-user-2",
+            0,
+            "user",
+            "Other title",
+            "sha256:u2",
+        )],
+        false,
+    )];
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &later,
+    )
+    .await
+    .expect("later");
+    assert_eq!(response.accepted, 1);
+    assert_eq!(fixture.session_seq().await, 3);
+    let title: Option<String> = sqlx::query_scalar("SELECT title FROM sessions WHERE id = $1")
+        .bind(&fixture.session_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    let order_seq: i32 = sqlx::query_scalar(
+        "SELECT order_seq FROM timeline_items WHERE session_id = $1 AND id = 'item-user-2'",
+    )
+    .bind(&fixture.session_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(title.as_deref(), Some("Hello world"));
+    // A new item below the current max receives max+1 rather than colliding.
+    assert_eq!(order_seq, 3);
+
+    // A complete snapshot replaces the timeline and advances the reset sequence.
+    let snapshot = vec![timeline_sync(
+        &fixture.session_id,
+        vec![timeline_item(
+            &fixture.session_id,
+            "item-assistant",
+            2,
+            "assistant",
+            "hi",
+            "sha256:a1",
+        )],
+        true,
+    )];
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &snapshot,
+    )
+    .await
+    .expect("snapshot");
+    assert_eq!(response.accepted, 1);
+    assert_eq!(fixture.session_seq().await, 4);
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM timeline_items WHERE session_id = $1 ORDER BY id")
+            .bind(&fixture.session_id)
+            .fetch_all(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(ids, vec!["item-assistant".to_string()]);
+    let reset: i64 = sqlx::query_scalar("SELECT timeline_reset_seq FROM sessions WHERE id = $1")
+        .bind(&fixture.session_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(reset, 4);
+
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn concurrent_ingests_serialize_revisions() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let mut tasks = Vec::new();
+    for index in 0..16 {
+        let state = fixture.state.clone();
+        let connector_id = fixture.connector_id.clone();
+        let user_id = fixture.user_id.clone();
+        let session_id = fixture.session_id.clone();
+        tasks.push(tokio::spawn(async move {
+            let notifications = vec![timeline_sync(
+                &session_id,
+                vec![timeline_item(
+                    &session_id,
+                    &format!("concurrent-{index}"),
+                    index,
+                    "assistant",
+                    &format!("message {index}"),
+                    &format!("sha256:concurrent-{index}"),
+                )],
+                false,
+            )];
+            aa_server::repo::ingest::ingest_notifications(
+                &state.pool,
+                &state.hub,
+                &connector_id,
+                &user_id,
+                &notifications,
+            )
+            .await
+        }));
+    }
+    for task in tasks {
+        let response = task.await.unwrap().expect("ingest");
+        assert_eq!(response.accepted, 1);
+        assert!(
+            response.rejected.is_empty(),
+            "rejected: {:?}",
+            response.rejected
+        );
+    }
+    assert_eq!(fixture.session_seq().await, 16);
+    let updated: Vec<i64> = sqlx::query_scalar(
+        "SELECT updated_seq FROM timeline_items WHERE session_id = $1 ORDER BY updated_seq",
+    )
+    .bind(&fixture.session_id)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(updated, (1..=16).collect::<Vec<i64>>());
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn http_routes_round_trip_and_idempotency() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+
+    let (status, ready) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/health/ready",
+        None,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ready["checks"]["database"]["schemaVersion"], json!("2.64"));
+    assert_eq!(ready["checks"]["redis"]["status"], json!("not_configured"));
+
+    let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
+    let stored = auth.hash_password("hunter2", "salt-1");
+    let verifier = stored.rsplit('$').next().unwrap();
+    let (status, login) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({"email": fixture.email, "passwordVerifier": verifier})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login body: {login}");
+    let user_token = login["accessToken"].as_str().expect("token").to_string();
+    assert_eq!(login["userId"], json!(fixture.user_id));
+
+    let (status, sessions) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/sessions",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|session| session["id"] == json!(fixture.session_id)));
+
+    let (status, connector_auth) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connector/auth",
+        None,
+        None,
+        &[(
+            "authorization",
+            &format!(
+                "Connector {}:{}",
+                fixture.connector_id, fixture.connector_token
+            ),
+        )],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "connector auth: {connector_auth}");
+    let connector_access = connector_auth["accessToken"].as_str().unwrap().to_string();
+
+    let ingest_body = json!({
+        "notifications": [{
+            "method": "timeline.sync",
+            "params": {
+                "sessionId": fixture.session_id,
+                "items": [timeline_item(
+                    &fixture.session_id, "http-item", 1, "user", "Via HTTP", "sha256:http1"
+                )]
+            }
+        }]
+    });
+    let (status, first) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connector/ingest",
+        Some(&connector_access),
+        Some(ingest_body.clone()),
+        &[("idempotency-key", "request-1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ingest: {first}");
+    assert_eq!(first["accepted"], json!(1));
+    assert_eq!(fixture.session_seq().await, 1);
+
+    let (status, replay) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connector/ingest",
+        Some(&connector_access),
+        Some(ingest_body),
+        &[("idempotency-key", "request-1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["accepted"], json!(1));
+    assert_eq!(fixture.session_seq().await, 1);
+
+    let (status, conflict) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connector/ingest",
+        Some(&connector_access),
+        Some(json!({"notifications": [{"method": "connector.heartbeat", "params": {}}]})),
+        &[("idempotency-key", "request-1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        conflict["detail"]["code"],
+        json!("idempotency_key_conflict")
+    );
+
+    let (status, events) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{}/events?after=seq:0", fixture.session_id),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(events["snapshotRequired"], json!(false));
+    assert_eq!(events["nextCursor"], json!("seq:1"));
+    assert!(events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["type"] == json!("timeline.item_created")));
+
+    let (status, timeline) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{}/timeline", fixture.session_id),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(timeline["nextSeq"], json!(1));
+    assert_eq!(timeline["items"][0]["id"], json!("http-item"));
+
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn websocket_dashboard_and_session_streams() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    // Mint a dashboard ticket through the public endpoint.
+    let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
+    let stored = auth.hash_password("hunter2", "salt-1");
+    let verifier = stored.rsplit('$').next().unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let (_, login) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({"email": fixture.email, "passwordVerifier": verifier})),
+        &[],
+    )
+    .await;
+    let user_token = login["accessToken"].as_str().unwrap().to_string();
+    let (status, ticket) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/ws-ticket",
+        Some(&user_token),
+        Some(json!({"clientId": "rust-test", "scope": {"dashboard": true}})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ticket: {ticket}");
+    let dashboard_ticket = ticket["ticket"].as_str().unwrap();
+
+    let (mut dashboard, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v2/dashboard/ws?ticket={dashboard_ticket}&mode=delta-v1"
+    ))
+    .await
+    .expect("dashboard ws connect");
+    let snapshot = next_json(&mut dashboard).await;
+    assert_eq!(snapshot["type"], json!("dashboard.snapshot"));
+    assert_eq!(snapshot["dashboardProtocol"], json!("delta-v1"));
+    assert_eq!(snapshot["revision"], json!(1));
+    assert!(snapshot["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|session| session["id"] == json!(fixture.session_id)));
+
+    let notifications = vec![timeline_sync(
+        &fixture.session_id,
+        vec![timeline_item(
+            &fixture.session_id,
+            "ws-item",
+            1,
+            "user",
+            "streamed",
+            "sha256:ws1",
+        )],
+        false,
+    )];
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &notifications,
+    )
+    .await
+    .unwrap();
+    let delta = next_json(&mut dashboard).await;
+    assert_eq!(delta["type"], json!("dashboard.delta"));
+    assert_eq!(delta["revision"], json!(2));
+    assert!(delta["sessionsUpsert"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|session| session["id"] == json!(fixture.session_id)));
+    drop(dashboard);
+
+    // Session-scoped stream.
+    let (status, session_ticket) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/ws-ticket",
+        Some(&user_token),
+        Some(json!({
+            "clientId": "rust-test",
+            "scope": {"sessionId": fixture.session_id}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "session ticket: {session_ticket}");
+    let session_ticket = session_ticket["ticket"].as_str().unwrap();
+    let (mut session_socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v2/sessions/{}/ws?ticket={session_ticket}",
+        fixture.session_id
+    ))
+    .await
+    .expect("session ws connect");
+    let subscribed = next_json(&mut session_socket).await;
+    assert_eq!(subscribed["type"], json!("session.subscribed"));
+    assert_eq!(subscribed["sequence"], json!(1));
+
+    let next_notification = vec![timeline_sync(
+        &fixture.session_id,
+        vec![timeline_item(
+            &fixture.session_id,
+            "ws-item-2",
+            2,
+            "assistant",
+            "second",
+            "sha256:ws2",
+        )],
+        false,
+    )];
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &next_notification,
+    )
+    .await
+    .unwrap();
+    let event = next_json(&mut session_socket).await;
+    assert_eq!(event["type"], json!("timeline.item_created"));
+    assert_eq!(event["sequence"], json!(2));
+    assert_eq!(event["payload"]["item"]["id"], json!("ws-item-2"));
+    drop(session_socket);
+
+    server.abort();
+    fixture.cleanup().await;
+}
+
+async fn next_json(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Value {
+    use futures_util::StreamExt;
+    loop {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .expect("websocket message timeout")
+            .expect("websocket closed")
+            .expect("websocket error");
+        match message {
+            tokio_tungstenite::tungstenite::Message::Text(text) => {
+                return serde_json::from_str(text.as_str()).expect("json frame");
+            }
+            tokio_tungstenite::tungstenite::Message::Ping(_) => continue,
+            other => panic!("unexpected websocket frame: {other:?}"),
+        }
+    }
+}

@@ -1,0 +1,4 @@
+{"type":"session","id":"sess-rac-1","cwd":"C:\\work\\demo"}
+{"type":"request/header","data":{"header":{"config":{"model":"raccoon-1"}}}}
+{"type":"assistant/message","seq":9,"time":"2026-01-01T00:00:05+00:00","data":{"turn":1,"message":{"content":"done","usage":{"prompt_tokens":20,"completion_tokens":7,"cached_tokens":3},"tool_calls":[{"function":{"name":"execute_command"}},{"function":{"name":"edit_file"}}]}}}
+{"type":"assistant/message","seq":10,"time":"2026-01-02T00:00:00Z","data":{"message":{"content":"","usage":{"prompt_tokens":1,"completion_tokens":1}}}}

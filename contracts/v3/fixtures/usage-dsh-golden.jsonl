@@ -1,0 +1,6 @@
+{"type":"session","id":"sess-dsh-1","cwd":"/work/demo"}
+{"type":"request/header","data":{"header":{"config":{"model":"gpt-5","provider":"openai"}}}}
+{"type":"assistant/message","seq":3,"time":"2026-01-01T00:00:02.123+00:00","data":{"turn":2,"usage":{"inputTokens":10,"outputTokens":5,"cacheReadTokens":2,"cacheWriteTokens":0,"reasoningTokens":1},"message":{"content":[{"type":"text","text":"hello"},{"type":"tool-call","name":"read_file"},{"type":"tool-call","name":"bash"}]}}}
+{"type":"assistant/message","seq":4,"time":"2026-01-01T00:00:03Z","data":{"turn":2,"usage":{}}}
+{"type":"model/selection","data":{"model":"gpt-5-mini","provider":"relay"}}
+{"type":"assistant/message","seq":5,"time":"1767225600000","data":{"turn":"manual","usage":{"inputTokens":4,"outputTokens":2},"message":{"content":"plain"}}}

@@ -1,0 +1,41 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "cursor": {
+      "type": "string"
+    },
+    "emittedAt": {
+      "type": "string"
+    },
+    "eventId": {
+      "type": "string"
+    },
+    "payload": {
+      "default": null
+    },
+    "protocolVersion": {
+      "type": "string"
+    },
+    "sequence": {
+      "format": "int64",
+      "type": "integer"
+    },
+    "sessionId": {
+      "type": "string"
+    },
+    "type": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "cursor",
+    "emittedAt",
+    "eventId",
+    "protocolVersion",
+    "sequence",
+    "sessionId",
+    "type"
+  ],
+  "title": "EventEnvelope",
+  "type": "object"
+}

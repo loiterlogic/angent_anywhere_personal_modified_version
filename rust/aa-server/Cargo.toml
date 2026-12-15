@@ -1,0 +1,30 @@
+[package]
+name = "aa-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aa-contract = { path = "../aa-contract" }
+aa-core = { path = "../aa-core" }
+axum.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+base64.workspace = true
+pbkdf2.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite.workspace = true
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

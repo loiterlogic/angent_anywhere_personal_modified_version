@@ -1,0 +1,67 @@
+{
+  "canonicalJson": [
+    {
+      "name": "nested-keys-and-unicode",
+      "input": {
+        "z": [3, 2, 1],
+        "a": {"β": "中文", "a": true},
+        "type": "message"
+      },
+      "expected": "{\"a\":{\"a\":true,\"β\":\"中文\"},\"type\":\"message\",\"z\":[3,2,1]}"
+    }
+  ],
+  "timelineContentHash": [
+    {
+      "name": "well-formed-unicode",
+      "type": "message",
+      "status": "done",
+      "role": "assistant",
+      "content": {"text": "a👇b 中文"},
+      "expected": "sha256:3eb87e69d00155d99a798cfabc947b72cfe5ce6af12bfeff753c708d69e3adca"
+    }
+  ],
+  "titleProjection": [
+    {
+      "name": "earliest-user-message-wins",
+      "items": [
+        {
+          "id": "assistant-first",
+          "sessionId": "session-1",
+          "type": "message",
+          "status": "done",
+          "role": "assistant",
+          "content": {"text": "ignored"},
+          "source": {},
+          "orderSeq": 0,
+          "revision": 1,
+          "contentHash": "sha256:test"
+        },
+        {
+          "id": "second-user",
+          "sessionId": "session-1",
+          "type": "message",
+          "status": "done",
+          "role": "user",
+          "content": {"text": "later"},
+          "source": {},
+          "orderSeq": 2,
+          "revision": 1,
+          "contentHash": "sha256:test"
+        },
+        {
+          "id": "first-user",
+          "sessionId": "session-1",
+          "type": "message",
+          "status": "done",
+          "role": "user",
+          "content": {"text": "  Fix   the build now  "},
+          "source": {},
+          "orderSeq": 1,
+          "revision": 1,
+          "contentHash": "sha256:test"
+        }
+      ],
+      "expected": "Fix the build now"
+    }
+  ]
+}

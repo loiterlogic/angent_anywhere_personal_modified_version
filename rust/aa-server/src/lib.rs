@@ -1,0 +1,75 @@
+//! `aa-server`: Rust data-plane slice of the Agents Anywhere server.
+//!
+//! Phase 2 scope implemented here: compatible auth token formats, connector
+//! HTTP ingest with per-session group commit, session/timeline reads, durable
+//! event recovery, and the dashboard/session WebSockets. Control-plane APIs
+//! remain on the Python server until Phase 3.
+
+pub mod auth;
+pub mod config;
+pub mod db;
+pub mod error;
+pub mod hub;
+pub mod metrics;
+pub mod migrations;
+pub mod models;
+pub mod repo;
+pub mod routes;
+pub mod state;
+pub mod tickets;
+pub mod time;
+
+use axum::routing::{get, post};
+use axum::Router;
+use state::AppState;
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/v2/health", get(routes::health::health))
+        .route("/api/v2/health/live", get(routes::health::health))
+        .route("/api/v2/health/ready", get(routes::health::ready))
+        .route("/api/v2/metrics", get(routes::health::metrics))
+        .route("/api/v2/auth/config", get(routes::auth::config))
+        .route(
+            "/api/v2/auth/password-salt",
+            post(routes::auth::password_salt),
+        )
+        .route("/api/v2/auth/login", post(routes::auth::login))
+        .route("/api/v2/auth/me", get(routes::auth::me))
+        .route(
+            "/api/v2/ws-ticket",
+            post(routes::realtime::create_ws_ticket),
+        )
+        .route("/api/v2/sessions", get(routes::sessions::list))
+        .route(
+            "/api/v2/sessions/list",
+            get(routes::sessions::list_inventory),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/meta",
+            get(routes::sessions::meta),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/timeline",
+            get(routes::sessions::timeline),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/events",
+            get(routes::sessions::events),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/snapshot",
+            get(routes::sessions::snapshot),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/ws",
+            get(routes::sessions::session_ws),
+        )
+        .route("/api/v2/dashboard/ws", get(routes::realtime::dashboard_ws))
+        .route(
+            "/api/v2/connector/auth",
+            post(routes::connector::exchange_token),
+        )
+        .route("/api/v2/connector/ingest", post(routes::connector::ingest))
+        .with_state(state)
+}

@@ -1,0 +1,345 @@
+//! Streaming usage log scanner backed by the SQLite state store.
+//!
+//! Mirrors `connector/usage/state.py`: file fingerprints skip unchanged logs,
+//! records are staged in the same transaction as the scan cursor, and cursors
+//! only advance to `acknowledged` once every pending record was uploaded.
+
+use super::parsers::{ParserKind, ParserState};
+use super::record::UsageRecord;
+use crate::error::ConnectorError;
+use crate::state::StateStore;
+use rusqlite::{params, OptionalExtension};
+use serde_json::Value;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const BATCH_SIZE: i64 = 250;
+const MAX_ROW_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanOutcome {
+    pub source: String,
+    pub skipped: bool,
+    pub records_seen: usize,
+    pub records_inserted: usize,
+}
+
+pub fn parse_kind(tool: &str) -> Result<ParserKind, ConnectorError> {
+    match tool {
+        "dsh" => Ok(ParserKind::Dsh),
+        "raccoon" => Ok(ParserKind::Raccoon),
+        other => Err(ConnectorError::Invalid(format!(
+            "unsupported usage parser: {other}"
+        ))),
+    }
+}
+
+pub fn source_key(tool: &str, path: &Path) -> String {
+    format!("{}:{}", tool, path.display())
+}
+
+/// File fingerprint matching `Log.fingerprint()` on Unix; a stable fallback on
+/// other platforms.
+pub fn fingerprint(path: &Path) -> Result<String, ConnectorError> {
+    let metadata = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(format!(
+            "{}:{}:{}:{}:{}:",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+            metadata.ctime_nsec() + metadata.ctime() * 1_000_000_000
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = metadata
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        Ok(format!("0:0:{}:{}:", metadata.len(), modified))
+    }
+}
+
+pub fn scan_file(
+    state: &StateStore,
+    tool: &str,
+    path: &Path,
+    stop: Option<&AtomicBool>,
+) -> Result<ScanOutcome, ConnectorError> {
+    if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Ok(ScanOutcome {
+            source: source_key(tool, path),
+            skipped: true,
+            ..Default::default()
+        });
+    }
+    let parser_kind = parse_kind(tool)?;
+    let source = source_key(tool, path);
+    let initial_fingerprint = fingerprint(path)?;
+    let previous: Option<String> = {
+        let connection = state.lock();
+        connection
+            .query_row(
+                "SELECT scanned FROM usage_files WHERE source = ?1",
+                params![source],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten()
+    };
+    if previous.as_deref() == Some(initial_fingerprint.as_str()) {
+        return Ok(ScanOutcome {
+            source,
+            skipped: true,
+            ..Default::default()
+        });
+    }
+
+    let outcome = state.transaction(|tx| {
+        let file = File::open(path)?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut parser = ParserState::new(parser_kind);
+        let mut seen = 0usize;
+        let mut inserted = 0usize;
+        loop {
+            line.clear();
+            let read = reader.read_until(b'\n', &mut line)?;
+            if read == 0 {
+                break;
+            }
+            if line.len() > MAX_ROW_BYTES {
+                // Skip an oversized row without buffering it in memory.
+                while !line.ends_with(b"\n") {
+                    line.clear();
+                    if reader.read_until(b'\n', &mut line)? == 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let trimmed = trim_line(&line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_slice::<Value>(trimmed) else {
+                continue;
+            };
+            if !value.is_object() {
+                continue;
+            }
+            let Some(record) = parser.process(&value) else {
+                continue;
+            };
+            seen += 1;
+            let payload = serde_json::to_string(&record)?;
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO usage_records (tool, id, payload) VALUES (?1, ?2, ?3)",
+                params![record.tool, record.id, payload],
+            )?;
+            inserted += changed;
+        }
+        // Like the Python scanner: if the file changed during the read, keep
+        // the observed rows but leave the scan cursor unset for a later pass.
+        let unchanged = fingerprint(path)
+            .map(|current| current == initial_fingerprint)
+            .unwrap_or(false);
+        let scanned = if unchanged {
+            Some(initial_fingerprint.as_str())
+        } else {
+            None
+        };
+        tx.execute(
+            "INSERT INTO usage_files (source, scanned) VALUES (?1, ?2) \
+             ON CONFLICT (source) DO UPDATE SET scanned = excluded.scanned",
+            params![source, scanned],
+        )?;
+        Ok(ScanOutcome {
+            source: source.clone(),
+            skipped: false,
+            records_seen: seen,
+            records_inserted: inserted,
+        })
+    })?;
+    acknowledge_files(state)?;
+    Ok(outcome)
+}
+
+fn trim_line(line: &[u8]) -> &[u8] {
+    let mut end = line.len();
+    while end > 0 && matches!(line[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    &line[..end]
+}
+
+pub fn pending_count(state: &StateStore) -> Result<i64, ConnectorError> {
+    let connection = state.lock();
+    Ok(connection.query_row(
+        "SELECT count(*) FROM usage_records WHERE payload IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+pub fn pending_batch(state: &StateStore) -> Result<Vec<UsageRecord>, ConnectorError> {
+    let connection = state.lock();
+    let mut statement = connection.prepare(
+        "SELECT payload FROM usage_records WHERE payload IS NOT NULL \
+         ORDER BY tool, id LIMIT ?1",
+    )?;
+    let rows = statement.query_map(params![BATCH_SIZE], |row| row.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let text = row?;
+        out.push(serde_json::from_str::<UsageRecord>(&text)?);
+    }
+    Ok(out)
+}
+
+pub fn acknowledge(state: &StateStore, records: &[UsageRecord]) -> Result<usize, ConnectorError> {
+    state.transaction(|tx| {
+        let mut updated = 0usize;
+        for record in records {
+            updated += tx.execute(
+                "UPDATE usage_records SET payload = NULL WHERE tool = ?1 AND id = ?2",
+                params![record.tool, record.id],
+            )?;
+        }
+        acknowledge_files_tx(tx)?;
+        Ok(updated)
+    })
+}
+
+pub fn acknowledge_files(state: &StateStore) -> Result<(), ConnectorError> {
+    state.transaction(acknowledge_files_tx)
+}
+
+fn acknowledge_files_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), ConnectorError> {
+    let pending: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM usage_records WHERE payload IS NOT NULL LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if pending.is_none() {
+        tx.execute(
+            "UPDATE usage_files SET acknowledged = scanned \
+             WHERE scanned IS NOT acknowledged \
+             AND NOT EXISTS (SELECT 1 FROM usage_records WHERE payload IS NOT NULL)",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Count duplicate-free record IDs in a file without touching the state store.
+/// Used by the 65,500-line benchmark and golden-vector tests.
+pub fn parse_file_records(tool: &str, path: &Path) -> Result<Vec<UsageRecord>, ConnectorError> {
+    let parser_kind = parse_kind(tool)?;
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut parser = ParserState::new(parser_kind);
+    let mut out = Vec::new();
+    for line in reader.lines() {
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(record) = parser.process(&value) {
+            out.push(record);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    fn write_log(path: &Path, rows: &[Value]) {
+        let mut file = File::create(path).unwrap();
+        for row in rows {
+            writeln!(file, "{}", serde_json::to_string(row).unwrap()).unwrap();
+        }
+    }
+
+    fn dsh_rows(count: usize) -> Vec<Value> {
+        let mut rows = vec![json!({"type": "session", "id": "sess-1", "cwd": "/work"})];
+        for seq in 0..count {
+            rows.push(json!({
+                "type": "assistant/message",
+                "seq": seq,
+                "time": "2026-01-01T00:00:01Z",
+                "data": {
+                    "turn": seq,
+                    "usage": {"inputTokens": 10, "outputTokens": 5},
+                    "message": {"content": [{"type": "text", "text": "ok"}]}
+                }
+            }));
+        }
+        rows
+    }
+
+    #[test]
+    fn scan_stages_records_and_skips_unchanged_files() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        write_log(&path, &dsh_rows(3));
+        let store = StateStore::open_in_memory().unwrap();
+        let first = scan_file(&store, "dsh", &path, None).unwrap();
+        assert!(!first.skipped);
+        assert_eq!(first.records_seen, 3);
+        assert_eq!(first.records_inserted, 3);
+        assert_eq!(pending_count(&store).unwrap(), 3);
+
+        let second = scan_file(&store, "dsh", &path, None).unwrap();
+        assert!(second.skipped);
+
+        let batch = pending_batch(&store).unwrap();
+        assert_eq!(batch.len(), 3);
+        acknowledge(&store, &batch).unwrap();
+        assert_eq!(pending_count(&store).unwrap(), 0);
+        // Cursor promoted only now that the backlog is acknowledged.
+        let connection = store.lock();
+        let (scanned, acknowledged): (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT scanned, acknowledged FROM usage_files WHERE source = ?1",
+                params![source_key("dsh", &path)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(scanned, acknowledged);
+    }
+
+    #[test]
+    fn corrupt_and_partial_lines_are_skipped() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mixed.jsonl");
+        let mut file = File::create(&path).unwrap();
+        writeln!(
+            file,
+            "{{\"type\":\"session\",\"id\":\"s\",\"cwd\":\"/work\"}}"
+        )
+        .unwrap();
+        writeln!(file, "not-json").unwrap();
+        writeln!(file, "[1,2,3]").unwrap();
+        writeln!(file, "{}", serde_json::to_string(&dsh_rows(1)[1]).unwrap()).unwrap();
+        file.write_all(b"{\"type\":\"assistant/message\",\"seq\":9")
+            .unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let outcome = scan_file(&store, "dsh", &path, None).unwrap();
+        assert_eq!(outcome.records_seen, 1);
+    }
+}
