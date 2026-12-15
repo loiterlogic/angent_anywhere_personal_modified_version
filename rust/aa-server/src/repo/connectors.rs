@@ -121,7 +121,19 @@ pub async fn create_connector(
         }
         // A registration response may have been lost; explicit retry with the
         // same installation key reissues credentials for the same connector.
-        return rotate_connector_token(pool, user_id, &connector_id).await;
+        // A deleted installation keeps its revoked row; users must pick a new
+        // installationId instead of resurrecting the old connector.
+        let revoked: Option<i32> =
+            sqlx::query_scalar("SELECT revoked FROM connectors WHERE id = $1")
+                .bind(&connector_id)
+                .fetch_optional(pool)
+                .await?;
+        return match revoked {
+            Some(0) => rotate_connector_token(pool, user_id, &connector_id).await,
+            _ => Err(ApiError::conflict(
+                "installation was deleted; use a new installationId",
+            )),
+        };
     }
 
     let connector = get_connector(pool, user_id, &connector_id).await?;

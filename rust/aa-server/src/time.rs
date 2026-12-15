@@ -1,6 +1,6 @@
 //! Small time helpers shared by the response layer.
 
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 
 /// ISO-8601 UTC with a trailing `Z`, matching `agent_server.core.utc.utc_now`.
 pub fn utc_now() -> String {
@@ -14,4 +14,13 @@ pub fn utc_now() -> String {
 
 pub fn epoch_seconds() -> i64 {
     Utc::now().timestamp()
+}
+
+/// Format a specific instant the same way as [`utc_now`].
+pub fn format_utc(value: DateTime<Utc>) -> String {
+    if value.timestamp_subsec_micros() == 0 {
+        value.to_rfc3339_opts(SecondsFormat::Secs, true)
+    } else {
+        value.to_rfc3339_opts(SecondsFormat::Micros, true)
+    }
 }

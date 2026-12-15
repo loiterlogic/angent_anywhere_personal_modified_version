@@ -147,3 +147,25 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：删除时未清理文件存储（留给 Python 侧 `files.delete_session`）；撤销后未像 Python
   那样等待旧连接 drain 通知；`connector_kind` 仅做 cli/desktop 校验；其余控制面（OAuth、配对、
   队列、目标、规划、任务、分享、公告、用量、管理 API）仍未迁移。
+
+## Phase 3 切片：认证控制面（2026-12-15）
+
+- 新增 `rust/aa-server/src/setup_token.rs`：首次启动引导令牌（15 分钟 TTL，过期自动重生成并
+  输出到 stderr、一次性消费、常量时间校验）；`/auth/config` 在 `needsBootstrap=true` 时返回
+  `setupTokenExpiresAt`。
+- 新增 `rust/aa-server/src/repo/accounts.rs`：邮箱规范化后的用户创建（首个用户走
+  `pg_advisory_xact_lock` 串行并自动关闭 `registration_open`）、显示名/头像/密码/邮箱绑定、
+  PBKDF2 verifier 与随机 salt 两种口令路径、带 `kind`/`exp` 的签名 token 与 Android 移动扫码登录
+  令牌（`qr`→`request`→`confirm`→`exchange`→`refresh`；token 表只存 SHA-256）。
+- `routes/auth.rs` 新增并注册：`POST /auth/register`（bootstrap 需 setupToken；已存在用户时受
+  `registration_open` 门控，重复邮箱 409）、`PUT /auth/me/profile`、`PUT|DELETE /auth/me/avatar`、
+  `PUT /auth/me/email`、`POST /auth/change-password`、`POST /auth/mobile-login/{qr,request,status,
+  confirm,exchange,refresh}`。
+- 验证：`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test -p aa-server -- --test-threads=1` 单元 25 passed、PostgreSQL 集成 **12 passed**
+  （新增 profile/avatar/密码/邮箱绑定/移动登录全流程、注册门控与 verifier 哈希、setup token
+  单元测试 3 项）。一次性 `aa_rust_test` 库，未连接生产。
+
+- 仍未完成：`/auth/email-code`（依赖 Resend 出站邮件）与 `/auth/me/email` 的验证码校验未迁移，
+  当前绑定邮箱不要求验证码；`/auth/oauth/*` 与 `/oauth/*` 未迁移；Rust 侧 `role`/`disabled`
+  的 admin 接口未迁移；删除用户/禁用后的在线 token 失效仍靠每次请求查库。

@@ -5,6 +5,7 @@ use crate::config::ServerConfig;
 use crate::hub::{Hub, HubEvent};
 use crate::metrics::ServerMetrics;
 use crate::repo::connector_rpc::ConnectorRegistry;
+use crate::setup_token::SetupToken;
 use crate::tickets::TicketManager;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ pub struct AppState {
     pub tickets: Arc<TicketManager>,
     pub metrics: Arc<ServerMetrics>,
     pub connectors: Arc<ConnectorRegistry>,
+    pub setup_token: Arc<SetupToken>,
     pub version: &'static str,
 }
 
@@ -36,6 +38,7 @@ impl AppState {
             tickets: Arc::new(TicketManager::new(std::time::Duration::from_secs(60))),
             metrics: Arc::new(ServerMetrics::default()),
             connectors,
+            setup_token: Arc::new(SetupToken::from_env()),
             version: env!("CARGO_PKG_VERSION"),
         }
     }

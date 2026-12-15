@@ -1188,3 +1188,292 @@ async fn connectors_crud_revoke_and_device_settings_round_trip() {
 
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn auth_profile_avatar_password_and_mobile_login_round_trip() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    let (status, profile) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/auth/me/profile",
+        Some(&user_token),
+        Some(json!({"displayName": "Renamed"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "profile: {profile}");
+    assert_eq!(profile["displayName"], json!("Renamed"));
+
+    let (status, avatar) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/auth/me/avatar",
+        Some(&user_token),
+        Some(json!({"avatar": "data:image/png;base64,aGVsbG8="})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "avatar: {avatar}");
+    assert!(avatar["avatar"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png"));
+    let (status, cleared) = send_json(
+        &router,
+        Method::DELETE,
+        "/api/v2/auth/me/avatar",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clear avatar: {cleared}");
+    assert!(cleared["avatar"].is_null());
+
+    let (status, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/change-password",
+        Some(&user_token),
+        Some(json!({"newPassword": "new-secret"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, login) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({"email": fixture.email, "password": "new-secret"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login after change: {login}");
+
+    let (status, bound) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/auth/me/email",
+        Some(&user_token),
+        Some(json!({"email": format!("bound_{}@test.local", &fixture.user_id[8..])})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bind email: {bound}");
+    assert_eq!(bound["emailVerified"], json!(true));
+
+    // Mobile QR login: request -> phone scan -> web confirm -> exchange -> refresh.
+    let (status, qr) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/mobile-login/qr",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "qr: {qr}");
+    let login_token = qr["loginToken"].as_str().unwrap().to_string();
+    let (status, premature) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/mobile-login/exchange",
+        None,
+        Some(json!({"userId": fixture.user_id, "loginToken": login_token})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "premature exchange: {premature}"
+    );
+
+    let (status, requested) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/mobile-login/request",
+        None,
+        Some(json!({"userId": fixture.user_id, "loginToken": login_token, "deviceName": "iPhone"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "request: {requested}");
+    assert_eq!(requested["status"], json!("pending_web_confirm"));
+    assert_eq!(requested["deviceName"], json!("iPhone"));
+
+    let (status, confirmed) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/mobile-login/confirm",
+        Some(&user_token),
+        Some(json!({"loginToken": login_token, "approved": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "confirm: {confirmed}");
+    assert_eq!(confirmed["status"], json!("approved"));
+
+    let (status, exchanged) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/mobile-login/exchange",
+        None,
+        Some(json!({"userId": fixture.user_id, "loginToken": login_token})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "exchange: {exchanged}");
+    assert_eq!(exchanged["auth"]["userId"], json!(fixture.user_id));
+    let refresh_token = exchanged["refreshToken"].as_str().unwrap().to_string();
+    let (status, auth) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/mobile-login/refresh",
+        None,
+        Some(json!({"refreshToken": refresh_token})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "refresh: {auth}");
+    assert_eq!(auth["userId"], json!(fixture.user_id));
+
+    let _ = sqlx::query("DELETE FROM mobile_login_tokens WHERE user_id = $1")
+        .bind(&fixture.user_id)
+        .execute(&fixture.pool)
+        .await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn auth_register_respects_registration_gate_and_hashes_verifier() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let email = format!("register_{}@test.local", &suffix[..10]);
+    let now = aa_server::time::utc_now();
+
+    sqlx::query(
+        "INSERT INTO instance_settings (key, value, updated_at) \
+         VALUES ('registration_open', 'false', $1) \
+         ON CONFLICT (key) DO UPDATE SET value = 'false', updated_at = EXCLUDED.updated_at",
+    )
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/register",
+        None,
+        Some(json!({"email": email, "displayName": "Closed", "password": "secret"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "closed registration: {body}");
+
+    sqlx::query(
+        "UPDATE instance_settings SET value = 'true', updated_at = $1 \
+         WHERE key = 'registration_open'",
+    )
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
+    let salt = "register-salt";
+    let verifier = auth
+        .hash_password("verifier-secret", salt)
+        .rsplit('$')
+        .next()
+        .unwrap()
+        .to_string();
+    let (status, created) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/register",
+        None,
+        Some(json!({
+            "email": email,
+            "displayName": "New Member",
+            "passwordSalt": salt,
+            "passwordVerifier": verifier,
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "register member: {created}");
+    assert_eq!(created["role"], json!("member"));
+    let new_id = created["userId"].as_str().unwrap().to_string();
+
+    let (status, duplicate) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/register",
+        None,
+        Some(json!({"email": email, "displayName": "Dup", "password": "secret"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "duplicate email: {duplicate}");
+
+    let (status, login) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({"email": email, "password": "verifier-secret"})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "login with verifier password: {login}"
+    );
+
+    sqlx::query(
+        "UPDATE instance_settings SET value = 'false', updated_at = $1 \
+         WHERE key = 'registration_open'",
+    )
+    .bind(aa_server::time::utc_now())
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(&new_id)
+        .execute(&fixture.pool)
+        .await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn setup_token_snapshot_is_stable_and_consumable() {
+    let token = aa_server::setup_token::SetupToken::new(600);
+    let (first, _) = token.snapshot();
+    let (second, _) = token.snapshot();
+    assert_eq!(first, second);
+    assert!(token.verify(Some(&first)));
+    assert!(!token.verify(Some("wrong")));
+    token.consume();
+    let (third, _) = token.snapshot();
+    assert_ne!(first, third);
+}

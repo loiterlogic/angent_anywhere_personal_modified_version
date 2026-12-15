@@ -15,11 +15,12 @@ pub mod migrations;
 pub mod models;
 pub mod repo;
 pub mod routes;
+pub mod setup_token;
 pub mod state;
 pub mod tickets;
 pub mod time;
 
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::Router;
 use state::AppState;
 
@@ -36,6 +37,41 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v2/auth/login", post(routes::auth::login))
         .route("/api/v2/auth/me", get(routes::auth::me))
+        .route("/api/v2/auth/register", post(routes::auth::register))
+        .route("/api/v2/auth/me/profile", put(routes::auth::update_profile))
+        .route(
+            "/api/v2/auth/me/avatar",
+            put(routes::auth::update_avatar).delete(routes::auth::clear_avatar),
+        )
+        .route("/api/v2/auth/me/email", put(routes::auth::bind_email))
+        .route(
+            "/api/v2/auth/change-password",
+            post(routes::auth::change_password),
+        )
+        .route(
+            "/api/v2/auth/mobile-login/qr",
+            post(routes::auth::mobile_login_qr),
+        )
+        .route(
+            "/api/v2/auth/mobile-login/request",
+            post(routes::auth::mobile_login_request),
+        )
+        .route(
+            "/api/v2/auth/mobile-login/status",
+            post(routes::auth::mobile_login_status),
+        )
+        .route(
+            "/api/v2/auth/mobile-login/confirm",
+            post(routes::auth::mobile_login_confirm),
+        )
+        .route(
+            "/api/v2/auth/mobile-login/exchange",
+            post(routes::auth::mobile_login_exchange),
+        )
+        .route(
+            "/api/v2/auth/mobile-login/refresh",
+            post(routes::auth::mobile_login_refresh),
+        )
         .route(
             "/api/v2/ws-ticket",
             post(routes::realtime::create_ws_ticket),

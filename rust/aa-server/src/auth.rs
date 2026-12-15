@@ -48,7 +48,7 @@ impl AuthConfig {
             URL_SAFE_NO_PAD.encode(header),
             URL_SAFE_NO_PAD.encode(payload)
         );
-        let signature = self.sign(signing_input.as_bytes());
+        let signature = self.sign_bytes(signing_input.as_bytes());
         format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature))
     }
 
@@ -62,7 +62,7 @@ impl AuthConfig {
             return None;
         }
         let signing_input = format!("{header}.{payload}");
-        let expected = self.sign(signing_input.as_bytes());
+        let expected = self.sign_bytes(signing_input.as_bytes());
         let received = URL_SAFE_NO_PAD.decode(signature).ok()?;
         if !constant_time_eq(&expected, &received) {
             return None;
@@ -100,7 +100,7 @@ impl AuthConfig {
     ) -> String {
         let expires_at = chrono::Utc::now().timestamp() + ttl;
         let payload = format!("{connector_id}:{expires_at}:{credential_hash}");
-        let signature = self.sign(payload.as_bytes());
+        let signature = self.sign_bytes(payload.as_bytes());
         format!(
             "{connector_id}.{expires_at}.{}",
             URL_SAFE_NO_PAD.encode(signature)
@@ -125,7 +125,7 @@ impl AuthConfig {
             return None;
         }
         let payload = format!("{connector_id}:{expires_at}:{credential_hash}");
-        let expected = self.sign(payload.as_bytes());
+        let expected = self.sign_bytes(payload.as_bytes());
         let received = URL_SAFE_NO_PAD.decode(received_signature).ok()?;
         if !constant_time_eq(&expected, &received) {
             return None;
@@ -190,7 +190,7 @@ impl AuthConfig {
         output
     }
 
-    fn sign(&self, data: &[u8]) -> Vec<u8> {
+    pub fn sign_bytes(&self, data: &[u8]) -> Vec<u8> {
         let mut mac =
             HmacSha256::new_from_slice(&self.secret).expect("HMAC accepts any key length");
         mac.update(data);
@@ -209,7 +209,7 @@ fn split_stored_password(stored: &str) -> Option<(&str, &str, &str)> {
     Some((algorithm, salt, expected))
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
