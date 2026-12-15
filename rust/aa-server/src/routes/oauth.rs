@@ -1,8 +1,8 @@
 //! OAuth-facing metadata and the removed connector capability read.
 //!
-//! Only `GET /.well-known/oauth-authorization-server` is migrated here; the
-//! authorize/token/userinfo flows still live in the Python control plane until
-//! the first-party client registry is migrated.
+//! This module keeps only `GET /.well-known/oauth-authorization-server`; the
+//! first-party authorize/token flow lives in `routes/oauth_flows.rs`.
+//! `/oauth/userinfo` and the optional `tokens-anywhere` client are not migrated.
 
 use crate::routes::shares::public_origin_for;
 use crate::state::AppState;

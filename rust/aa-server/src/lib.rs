@@ -310,6 +310,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v2/.well-known/oauth-authorization-server",
             get(routes::oauth::authorization_server_metadata),
         )
+        .route(
+            "/api/v2/oauth/authorize",
+            get(routes::oauth_flows::authorize_get).post(routes::oauth_flows::authorize_post),
+        )
+        .route("/api/v2/oauth/token", post(routes::oauth_flows::token))
         .route("/api/v2/pairing/start", post(routes::pairing::start))
         .route("/api/v2/pairing/claim", post(routes::pairing::claim))
         .route("/api/v2/pairing/poll", post(routes::pairing::poll))

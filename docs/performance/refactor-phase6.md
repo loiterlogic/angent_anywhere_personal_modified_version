@@ -828,3 +828,39 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
   `reserve_goal_operation`/`mark_goal_dispatched`/`save_goal_operation` 回执与 connector
   回包 `goal` 字段处理；`usage_events` 记录（session_created/message_sent）；创建后的
   protocol 更新广播。
+
+## Phase 3 切片：第一方 OAuth 授权码流程（2026-12-15）
+
+- 新增 `repo/oauth.rs`（第一方客户端注册表与授权码仓储）与 `routes/oauth_flows.rs`，注册
+  `GET|POST /api/v2/oauth/authorize`、`POST /api/v2/oauth/token`；未改动已有
+  `routes/oauth.rs` 的元数据路由语义。
+  - 仅保留两个公开第一方客户端：`agents-anywhere-mobile`（精确匹配
+    `agents-anywhere://oauth/callback`）与 `agents-anywhere-dsh-plugin`（仅允许
+    `http://127.0.0.1:<port>/oauth/callback`，port 1024–65535）；`agents-anywhere-desktop`
+    已删除，`tokens-anywhere` 可选机密客户端本轮不迁移，两者均返回 404。
+  - `GET /oauth/authorize`：必填 query（`response_type=code`、`client_id`、`redirect_uri`、
+    `code_challenge` `[A-Za-z0-9_-]{43}`、`code_challenge_method=S256`、`scope`、`state`），
+    Bearer 用户令牌必需（缺失/无效 401，禁用 403）；dsh-plugin 要求 `state` 1–512 字符；
+    成功返回 302 到 `redirect_uri?code=...&state=...`，响应头 `Cache-Control: no-store`、
+    `Pragma: no-cache`、`Referrer-Policy: no-referrer`。
+  - `POST /oauth/authorize`：Bearer 必需，JSON 白名单字段（未知字段/类型错误 422）；
+    `approved=false` → `{redirectUrl:"<uri>?error=access_denied&state=..."}`；
+    `approved=true` → 生成授权码并返回 `{redirectUrl, serverTime}`；`redirectUrl` 使用
+    `urlencode`（`quote_plus`）语义，JSON 响应头同上。
+  - `POST /oauth/token`：`application/x-www-form-urlencoded`，`grant_type` 非
+    `authorization_code` 422；未知客户端 404；`redirect_uri` 必须符合客户端规则（否则 400
+    "redirect uri is not allowed"）；`code_verifier` 必须 `[A-Za-z0-9._~-]{43,128}`（否则 400）；
+    授权码 SHA-256 哈希存 `oauth_authorization_codes`，5 分钟过期、一次性消费、同 client 精确
+    redirect 匹配与 PKCE S256 校验，失败/过期/重放统一 400 "invalid or expired authorization
+    code"（公开客户端重放不删除已消费行）；用户禁用 403 "account disabled"；成功返回
+    `{access_token, token_type:"Bearer", expires_in:604800, scope, refresh_token:null}`，响应头
+    no-store。`oauth_clients` 在首次生成授权码时按 `(id, name, redirect_uris_json)` 插入
+    （`ON CONFLICT DO NOTHING`）。
+- 未迁移：`/api/v2/oauth/userinfo`（资料 token 与 `tokens-anywhere` 签发路径未实现）；可选机密
+  客户端 `tokens-anywhere`（`AGENT_SERVER_TOKENS_ANYWHERE_CLIENT_SECRET` /
+  `AGENT_SERVER_TOKENS_ANYWHERE_REDIRECT_URI` / `AGENT_SERVER_SECRET` 配置与 503 行为）。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 33 passed、
+  PostgreSQL 集成 44 passed（新增 2 项 OAuth 集成：dsh-plugin GET 授权→错误 verifier 400→
+  redirect 不匹配 400→成功交换→`/auth/me`→重放 400；mobile POST 授权/拒绝、未知字段 422、
+  过期码 400、非法 challenge 422、未认证 401、tokens-anywhere/desktop 404、端口边界 422、清理
+  oauth 行）。

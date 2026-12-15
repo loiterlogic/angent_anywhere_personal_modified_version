@@ -8,6 +8,7 @@ pub mod events;
 pub mod goals;
 pub mod idempotency;
 pub mod ingest;
+pub mod oauth;
 pub mod planning;
 pub mod projects;
 pub mod queue;

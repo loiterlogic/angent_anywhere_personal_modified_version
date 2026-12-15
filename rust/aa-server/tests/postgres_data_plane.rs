@@ -7632,3 +7632,507 @@ async fn session_create_and_start_forwards_and_tracks_active_run() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+// ---------------------------------------------------------------------------
+// First-party OAuth authorization-code flow (PKCE S256)
+// ---------------------------------------------------------------------------
+
+const OAUTH_PKCE_CHALLENGE: &str = "7w_YNF9DSfIdPf_pRjSq646_kPr-2-o9NAl16JGghdM";
+
+fn oauth_redirect_param(redirect_url: &str, name: &str) -> Option<String> {
+    let query = redirect_url.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| value.to_string())
+    })
+}
+
+async fn send_get_raw(
+    router: &axum::Router,
+    path: &str,
+    token: Option<&str>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder().method(Method::GET).uri(path);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let response = router
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+async fn send_json_with_headers(
+    router: &axum::Router,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Value,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let request = builder
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+async fn send_form(
+    router: &axum::Router,
+    path: &str,
+    form: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let body = form
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+fn assert_private_headers(headers: &axum::http::HeaderMap) {
+    assert_eq!(
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        headers.get("pragma").and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    assert_eq!(
+        headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+}
+
+async fn cleanup_oauth_rows(pool: &PgPool, user_id: &str) {
+    let _ = sqlx::query("DELETE FROM oauth_authorization_codes WHERE user_id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query(
+        "DELETE FROM oauth_clients WHERE id IN \
+         ('agents-anywhere-mobile', 'agents-anywhere-dsh-plugin')",
+    )
+    .execute(pool)
+    .await;
+}
+
+#[tokio::test]
+async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let verifier = "v".repeat(43);
+    let redirect_uri = "http://127.0.0.1:42189/oauth/callback";
+
+    // GET /oauth/authorize requires a bearer user token.
+    let path = format!(
+        "/api/v2/oauth/authorize?response_type=code&client_id=agents-anywhere-dsh-plugin\
+         &redirect_uri={redirect_uri}&code_challenge={OAUTH_PKCE_CHALLENGE}\
+         &code_challenge_method=S256&scope=profile&state=plugin-state"
+    );
+    let (status, headers, body) = send_get_raw(&router, &path, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "unauth: {body}");
+    assert_private_headers(&headers);
+
+    // Invalid challenges and out-of-range plugin ports are 422.
+    let bad_challenge = format!(
+        "/api/v2/oauth/authorize?response_type=code&client_id=agents-anywhere-dsh-plugin\
+         &redirect_uri={redirect_uri}&code_challenge={}&code_challenge_method=S256&state=s",
+        "a".repeat(42)
+    );
+    let (status, _, body) = send_get_raw(&router, &bad_challenge, Some(&token)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "challenge: {body}"
+    );
+    for bad_port in [80, 1023, 65536] {
+        let bad = format!(
+            "/api/v2/oauth/authorize?response_type=code&client_id=agents-anywhere-dsh-plugin\
+             &redirect_uri=http://127.0.0.1:{bad_port}/oauth/callback\
+             &code_challenge={OAUTH_PKCE_CHALLENGE}&code_challenge_method=S256&state=s"
+        );
+        let (status, _, body) = send_get_raw(&router, &bad, Some(&token)).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "port {bad_port}: {body}"
+        );
+    }
+    let missing_state = format!(
+        "/api/v2/oauth/authorize?response_type=code&client_id=agents-anywhere-dsh-plugin\
+         &redirect_uri={redirect_uri}&code_challenge={OAUTH_PKCE_CHALLENGE}\
+         &code_challenge_method=S256"
+    );
+    let (status, _, body) = send_get_raw(&router, &missing_state, Some(&token)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "state: {body}");
+
+    // Successful GET authorization returns 302 with private headers.
+    let (status, headers, body) = send_get_raw(&router, &path, Some(&token)).await;
+    assert_eq!(status, StatusCode::FOUND, "authorize: {body}");
+    assert_private_headers(&headers);
+    let location = headers
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .expect("location")
+        .to_string();
+    assert!(
+        location.starts_with("http://127.0.0.1:42189/oauth/callback?"),
+        "{location}"
+    );
+    assert_eq!(
+        oauth_redirect_param(&location, "state").as_deref(),
+        Some("plugin-state")
+    );
+    let code = oauth_redirect_param(&location, "code").expect("code");
+
+    // Wrong code_verifier is 400 and does not consume the code.
+    let wrong_verifier = "x".repeat(43);
+    let exchange = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("client_id", "agents-anywhere-dsh-plugin"),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", wrong_verifier.as_str()),
+    ];
+    let (status, headers, body) = send_form(&router, "/api/v2/oauth/token", &exchange).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong verifier: {body}");
+    assert_eq!(
+        body["detail"],
+        json!("invalid or expired authorization code")
+    );
+    assert_private_headers(&headers);
+
+    // Wrong redirect URI for the client is 400 with the Python detail.
+    let wrong_redirect = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("client_id", "agents-anywhere-dsh-plugin"),
+        ("redirect_uri", "http://127.0.0.1:80/oauth/callback"),
+        ("code_verifier", verifier.as_str()),
+    ];
+    let (status, _, body) = send_form(&router, "/api/v2/oauth/token", &wrong_redirect).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "redirect: {body}");
+    assert_eq!(body["detail"], json!("redirect uri is not allowed"));
+
+    // A redirect for another client's callback is also not allowed.
+    let other_client_redirect = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("client_id", "agents-anywhere-dsh-plugin"),
+        ("redirect_uri", "agents-anywhere://oauth/callback"),
+        ("code_verifier", verifier.as_str()),
+    ];
+    let (status, _, body) = send_form(&router, "/api/v2/oauth/token", &other_client_redirect).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "other redirect: {body}");
+
+    // Wrong grant_type is 422, unknown client is 404.
+    let bad_grant = [
+        ("grant_type", "refresh_token"),
+        ("code", code.as_str()),
+        ("client_id", "agents-anywhere-dsh-plugin"),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", verifier.as_str()),
+    ];
+    let (status, _, body) = send_form(&router, "/api/v2/oauth/token", &bad_grant).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "grant: {body}");
+    for unknown in ["tokens-anywhere", "agents-anywhere-desktop", "nope"] {
+        let form = [
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", unknown),
+            ("redirect_uri", redirect_uri),
+            ("code_verifier", verifier.as_str()),
+        ];
+        let (status, _, body) = send_form(&router, "/api/v2/oauth/token", &form).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "client {unknown}: {body}");
+    }
+
+    // Successful exchange returns the user access token response.
+    let good = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("client_id", "agents-anywhere-dsh-plugin"),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", verifier.as_str()),
+    ];
+    let (status, headers, body) = send_form(&router, "/api/v2/oauth/token", &good).await;
+    assert_eq!(status, StatusCode::OK, "exchange: {body}");
+    assert_private_headers(&headers);
+    assert_eq!(body["token_type"], json!("Bearer"));
+    assert_eq!(body["expires_in"], json!(60 * 60 * 24 * 7));
+    assert_eq!(body["scope"], json!("profile"));
+    assert_eq!(body["refresh_token"], Value::Null);
+    let access_token = body["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_string();
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/auth/me",
+        Some(&access_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "me: {body}");
+    assert_eq!(body["userId"], json!(fixture.user_id));
+
+    // A consumed code can never be exchanged again.
+    let (status, _, body) = send_form(&router, "/api/v2/oauth/token", &good).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "replay: {body}");
+    assert_eq!(
+        body["detail"],
+        json!("invalid or expired authorization code")
+    );
+
+    cleanup_oauth_rows(&fixture.pool, &fixture.user_id).await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn first_party_oauth_mobile_post_authorize_and_expiry() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let verifier = "v".repeat(43);
+    let base = json!({
+        "response_type": "code",
+        "client_id": "agents-anywhere-mobile",
+        "redirect_uri": "agents-anywhere://oauth/callback",
+        "code_challenge": OAUTH_PKCE_CHALLENGE,
+        "code_challenge_method": "S256",
+        "scope": "profile email",
+        "state": "mobile state",
+    });
+
+    // POST requires a bearer token; unknown fields are rejected with 422.
+    let (status, _, body) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "/api/v2/oauth/authorize",
+        None,
+        base.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "unauth: {body}");
+    let mut extra = base.clone();
+    extra["unexpected"] = json!(true);
+    let (status, _, body) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "/api/v2/oauth/authorize",
+        Some(&token),
+        extra,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "extra: {body}");
+    let mut missing_state = base.clone();
+    missing_state["client_id"] = json!("agents-anywhere-dsh-plugin");
+    missing_state["redirect_uri"] = json!("http://127.0.0.1:42189/oauth/callback");
+    missing_state.as_object_mut().unwrap().remove("state");
+    let (status, _, body) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "/api/v2/oauth/authorize",
+        Some(&token),
+        missing_state,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "plugin state: {body}"
+    );
+
+    // Denied authorization redirects with access_denied and urlencoded state.
+    let mut denied = base.clone();
+    denied["approved"] = json!(false);
+    let (status, headers, body) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "/api/v2/oauth/authorize",
+        Some(&token),
+        denied,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "denied: {body}");
+    assert_private_headers(&headers);
+    assert_eq!(
+        body["redirectUrl"],
+        json!("agents-anywhere://oauth/callback?error=access_denied&state=mobile+state")
+    );
+    assert!(body["serverTime"].is_string());
+
+    // Approved authorization returns a redirect URL and mints a code.
+    let (status, headers, body) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "/api/v2/oauth/authorize",
+        Some(&token),
+        base.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "approved: {body}");
+    assert_private_headers(&headers);
+    let redirect_url = body["redirectUrl"].as_str().expect("redirectUrl");
+    assert!(
+        redirect_url.starts_with("agents-anywhere://oauth/callback?"),
+        "{redirect_url}"
+    );
+    assert_eq!(
+        oauth_redirect_param(redirect_url, "state").as_deref(),
+        Some("mobile+state")
+    );
+    let code = oauth_redirect_param(redirect_url, "code").expect("code");
+
+    // Short code_verifier format is 400; an unknown code is 400.
+    let short_verifier = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("client_id", "agents-anywhere-mobile"),
+        ("redirect_uri", "agents-anywhere://oauth/callback"),
+        ("code_verifier", "short"),
+    ];
+    let (status, _, body) = send_form(&router, "/api/v2/oauth/token", &short_verifier).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "short verifier: {body}");
+    let unknown_code = [
+        ("grant_type", "authorization_code"),
+        ("code", "not-a-real-code"),
+        ("client_id", "agents-anywhere-mobile"),
+        ("redirect_uri", "agents-anywhere://oauth/callback"),
+        ("code_verifier", verifier.as_str()),
+    ];
+    let (status, _, body) = send_form(&router, "/api/v2/oauth/token", &unknown_code).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unknown code: {body}");
+    assert_eq!(
+        body["detail"],
+        json!("invalid or expired authorization code")
+    );
+
+    // Expired codes are 400 "invalid or expired authorization code".
+    let code_hash = aa_server::repo::oauth::oauth_code_hash(&code);
+    sqlx::query("UPDATE oauth_authorization_codes SET expires_at = '2000-01-01T00:00:00Z' WHERE code_hash = $1")
+        .bind(&code_hash)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let exchange = [
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("client_id", "agents-anywhere-mobile"),
+        ("redirect_uri", "agents-anywhere://oauth/callback"),
+        ("code_verifier", verifier.as_str()),
+    ];
+    let (status, _, body) = send_form(&router, "/api/v2/oauth/token", &exchange).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "expired: {body}");
+    assert_eq!(
+        body["detail"],
+        json!("invalid or expired authorization code")
+    );
+
+    // Fresh code exchanges with the exact form and no client_secret field.
+    let (_, _, body) = send_json_with_headers(
+        &router,
+        Method::POST,
+        "/api/v2/oauth/authorize",
+        Some(&token),
+        base,
+    )
+    .await;
+    let code = oauth_redirect_param(body["redirectUrl"].as_str().unwrap(), "code").unwrap();
+    let mut exchange = exchange.to_vec();
+    exchange[1] = ("code", code.as_str());
+    let (status, headers, body) = send_form(&router, "/api/v2/oauth/token", &exchange).await;
+    assert_eq!(status, StatusCode::OK, "exchange: {body}");
+    assert_private_headers(&headers);
+    assert_eq!(body["scope"], json!("profile email"));
+    assert_eq!(body["token_type"], json!("Bearer"));
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/auth/me",
+        Some(body["access_token"].as_str().unwrap()),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "me: {body}");
+    assert_eq!(body["userId"], json!(fixture.user_id));
+
+    // GET authorize for unknown/removed clients is 404, invalid redirect 422.
+    let unknown_client = format!(
+        "/api/v2/oauth/authorize?response_type=code&client_id=tokens-anywhere\
+         &redirect_uri=agents-anywhere://oauth/callback&code_challenge={OAUTH_PKCE_CHALLENGE}\
+         &code_challenge_method=S256&state=s"
+    );
+    let (status, _, body) = send_get_raw(&router, &unknown_client, Some(&token)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "tokens-anywhere: {body}");
+    let unknown_redirect = format!(
+        "/api/v2/oauth/authorize?response_type=code&client_id=agents-anywhere-mobile\
+         &redirect_uri=http://127.0.0.1:7777/callback&code_challenge={OAUTH_PKCE_CHALLENGE}\
+         &code_challenge_method=S256&state=s"
+    );
+    let (status, _, body) = send_get_raw(&router, &unknown_redirect, Some(&token)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "redirect: {body}");
+
+    cleanup_oauth_rows(&fixture.pool, &fixture.user_id).await;
+    fixture.cleanup().await;
+}
