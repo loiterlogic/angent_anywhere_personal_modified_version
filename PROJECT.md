@@ -182,6 +182,8 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   `/runtime-workflows` 的 preparations/creations、`create-and-start` 的内联附件与
   runtimeOptions、Runtime 目录持久化与队列的 Redis 跨进程租约/即时唤醒；本轮仍不能删
   Python Server 或 Redis。
+  交接用的当前进度、剩余待办、验证命令与已知坑汇总在
+  [docs/performance/refactor-handoff.md](docs/performance/refactor-handoff.md)。
 - **Phase 4 `aa-connector` 本地核心切片**（`rust/aa-connector`）：SQLite WAL `state.db` 与事务
   检查点；旧四文件（settings/account/bindings/connector.json 及 connector-state/kv）先备份后
   单事务导入、坏 JSON 不改库；持久发件箱支持幂等键、字节预算背压、租约过期回收与
