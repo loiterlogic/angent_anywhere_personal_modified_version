@@ -38,17 +38,19 @@ SSH：`ssh -i ~/.ssh/google_compute_engine chen@34.180.83.53`。
 | `connector/` | 工作设备侧进程 |
 | `android/` | Android 客户端，日常主入口 |
 | `contracts/` | 跨端契约 |
+| `dsh-plugin/` | DSH 插件源码（登录 + Connector 管理 + 用量），装进 profile 后使用 |
 | `docker/` | 部署用 compose 和 Dockerfile |
 | `logo/` | 图标资产 |
 
 已删除：`web-next/`（Web 控制台）、`desktop-workbench/`（Electron 桌面端）、`devtools/`、
 `desktop-local-up.sh`、`dev-control.sh`，以及更早的 `ios/`、`web-v3/`、`desktop-v3/`、
-`connector-v3/`、`desktop-next/`、`dsh-bridge/`、`dsh-bridge-next/`、
+`connector-v3/`、`desktop-next/`、`dsh-bridge/`、
 `vendor/`、`_deprecated/`、`_reference/`、`.github/`、`docs/releases/` 等。
 
 **不要**试图恢复它们，也不要按上游文档去找这些目录。
 
-> 注意：`dsh-bridge-next/` 从本仓库删了，但 **DSH 插件仍然必须装**，见下一节。
+> `dsh-bridge-next/` 上游源码已删，改由本仓库的 `dsh-plugin/` 承接（2.3.0 起同时管用量）。
+> **DSH 插件仍然必须装**，见下一节。
 
 ## 三个必须知道的机制
 
@@ -113,6 +115,290 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 
 ## 已做的改造
 
+### 3.0 重构进行中：Phase 0 与 Phase 1 基座（2026-12-15）
+
+- **Phase 0 基线**：在一次性 PostgreSQL 测试库跑通 `bench_dashboard_mixed.py`（500 会话 / 10,000 用量 / 8 并发报表 / 30 轮），原始结果见 `docs/performance/refactor-baseline-server.json`，说明见 `docs/performance/refactor-baseline.md`。这是本机测试值，未部署生产，也不代表公网延迟。
+- **Server 标题修复（BUG-03 止血）**：新增 `agent_server/core/session_titles.py`，统一空白标题判定；无首条用户消息的会话写入内部 `TITLE_SOURCE_EMPTY` 标记，后续列表读取不再反复查询时间线；`TimelineRepositoryMixin` 在时间线写入事务里直接投影首条用户消息标题，读取路径不再隐式写库。`tests/test_session_inventory.py` 增加对应回归测试。
+- **Android 单连接（BUG-06 止血）**：新增进程级 `DashboardConnectionBroker`，`DashboardRealtimeController` 保留原 API 作为句柄；Activity 与 `SessionMonitorService` 共用一条 Dashboard WebSocket，后加入的订阅者按顺序重放最后一次完整快照。新增 `DashboardConnectionBrokerTest`。
+- **Server 能力发布（BUG-04 第一步）**：新增 `get_session_capability_projection`，在保留 session revision fence 的前提下，把能力发布中的会话、seq、能力戳 3 次点查合并为 1 条 SQL；`publish_connector_session_capabilities` 在真实 Store 上使用新投影，测试假仓储继续走兼容回退。40 会话回归测试共 123 条 SQL（含 fence 每次 2 次 seq 校验），上限断言 130；后续 Rust 数据面再消除逐会话 fence。
+- **Phase 1 契约与纯核心**：新增 `rust/` Cargo workspace：`aa-contract`（线类型、规范化 JSON、SHA-256/域分离哈希、schemars JSON Schema）、`aa-core`（时间线排序/去重/修订号、首条用户消息标题投影、旧版内容哈希）；`aa-contract-gen` 生成 `contracts/v3/` 下 JSON Schema、TypeScript、Kotlin 类型与 manifest；黄金向量在 `contracts/v3/fixtures/timeline-golden.json` 与 Rust 集成测试中校验。`scripts/check-contract-drift.sh` 检查生成物漂移。
+- **验证**：Server 定向测试 `test_session_inventory.py` 等 12 项通过；Android `DashboardConnectionBrokerTest`/`DashboardFrameReducerTest` 4 项通过且 Debug 编译通过；Rust `cargo test --workspace` 10 项通过；生成的 TS 通过 `tsc --noEmit`。Rust 工具链为本地安装（未改仓库运行时配置），未做生产部署。
+
+### 3.0 重构进展：Phase 2 数据面 / Phase 3 迁移器与认证 / Phase 4 Connector 本地核心（2026-12-15，续）
+
+- **Phase 2 `aa-server` 数据面切片**（`rust/aa-server`）：新增 Axum + sqlx 服务，兼容 Python 的
+  用户 JWT、Connector 访问令牌与 `pbkdf2_sha256` 口令/verifier；实现 `/health/live|ready`、
+  `/metrics`、`/connector/auth`、`/connector/ingest`、`/sessions`、`/sessions/{id}/timeline|events|snapshot`、
+  `/dashboard/ws`（`delta-v1` snapshot + 增量 revision）与 `/sessions/{id}/ws`。时间线写入按会话
+  合并到单事务（advisory lock + `sessions` 行锁），连续分配修订号、写时投影标题和 `latest_item_*`
+  摘要，提交后才通过进程内广播唤醒订阅者；`Idempotency-Key` 经 advisory lock +
+  `aa_request_idempotency` 重放同键同体响应，同键异体返回 409。新增 expand 迁移
+  `rust/aa-server/migrations/0001_v3_expand.sql` 与 `aa-server migrate`（要求 Alembic 基线 `v2_64`；
+  启动与 readiness 只校验版本，不在请求路径跑 DDL）。
+- **Phase 3 缺口（未完成）**：仅完成认证/健康/指标/会话数据面路径与内嵌迁移器入口；完整
+  OAuth/设备配对/队列/目标/规划/任务/分享/公告/用量报表/管理 API 与 Python+Redis 退场仍在
+  Python 控制面，本轮不能删 Python Server 或 Redis。
+- **Phase 4 `aa-connector` 本地核心切片**（`rust/aa-connector`）：SQLite WAL `state.db` 与事务
+  检查点；旧四文件（settings/account/bindings/connector.json 及 connector-state/kv）先备份后
+  单事务导入、坏 JSON 不改库；持久发件箱支持幂等键、字节预算背压、租约过期回收与
+  ack+checkpoint 同事务；DSH/小浣熊 JSONL 用量流式扫描（文件指纹跳过、ack 后推进
+  acknowledged），黄金记录与 Python 实现逐字段一致，65,500 行扫描 seen/inserted 均 65,500
+  （2.384 s，最大 RSS 47,372 KiB，本机 debug 测试）；runtime 适配器 supervisor 支持行分隔 JSON
+  协议、独立进程、崩溃隔离与指数退避重启；`aa-connector` / `anywhere-cli` CLI 提供
+  `status`、`migrate-state`、`scan-usage`、`supervise`、`config`。
+- **Phase 4 缺口（未完成）**：认证 WebSocket 传输/心跳/重连/RPC 分发、本机文件/终端/指标/电源
+  操作、Codex/Claude/Antigravity 解析器与 zstd/tar、`anywhere-cli start/pair/configure/rpc/prepare-pi`
+  兼容命令。
+- **验证**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test --workspace -j 1`（一次性 PostgreSQL 17，`aa_rust_test`）共 **61 passed, 1 ignored**
+  （含 5 项 PostgreSQL 集成测试：迁移幂等、事务标题投影、16 并发修订号连续、HTTP 幂等与 409、
+  Dashboard delta + Session WebSocket 实时推送）；`scripts/check-contract-drift.sh` 通过。
+  记录见 `rust/README.md` 与 `docs/performance/refactor-phase2-4.md`。未部署生产服务。
+
+### 3.0 重构进展：Phase 5 离线发件箱 / Phase 6 插件事务与二进制管理（2026-12-15，续）
+
+- **Phase 5 Android 持久离线发件箱（切片）**：新增 `feature/outbox`（SQLite `aa_outbox.db`）：
+  按账户作用域隔离，`(scope, kind, idempotency_key)` 去重，租约领取、指数退避重试、
+  永久失败标记、按会话撤销删除与有界 tombstone；页面直接发送/steer 瞬时失败入队并显示
+  pending、清空草稿，打开会话时从发件箱回填进程死亡前待发消息；App 启动/网络恢复按账户
+  flush；通知批准/回复 Receiver 复用同一发件箱与 `OutboxDispatcher`，批准使用
+  `noticeId:actionId` 稳定键，与页面 `respondNotice` 清理共享幂等记录；403/404 撤销会话时
+  清除待发动作并拒绝迟到入队；退出登录清理该账户待发队列。验证：新增 13 项单测，
+  Android `testDebugUnitTest` **292 passed**、`assembleDebug` 通过。
+- **Phase 5 缺口（未完成）**：尚未实现进程级 `RealtimeSession` + 多路复用协议 v3
+  （Dashboard WS 已由 `DashboardConnectionBroker` 共享，但会话 WS 仍独立）；未引入 Room/
+  统一 `CacheManager`（使用内置 SQLiteOpenHelper，缓存 tombstone 未全面持久化）；离线发件箱
+  暂不覆盖 queue/interrupt 与未上传附件；未做 Compose 拆分、Macrobenchmark/Baseline Profile、
+  真机前后台/杀进程/飞行模式/低电量与 v2/v3 兼容矩阵验收。
+- **Phase 6 插件切片**：新增 `connector/binary.ts`：清单校验（平台、相对路径安全、SHA-256、
+  大小、版本/契约）、按版本目录暂存复制 + fsync/chmod + 二次校验 + rename 原子安装、
+  `current.json`/`previous.json` 指针与校验后回滚、同 major+minor≤1+同契约兼容检查；新增
+  `storage/transaction.ts`：多文件状态事务写前备份 + intent journal，中途失败立即回滚，
+  manager 启动时恢复中断事务；退出登录/切换服务器在同一事务删除 `account.json` 并写新
+  `settings.json`；新增脱敏 gzip 诊断包导出（递归脱敏 token/密码/邮箱/Bearer/URL 凭据、
+  状态文件只记存在与大小、日志截断），增加 Host RPC `exportDiagnostics` 与设置页
+  “导出诊断包”按钮。`aa-connector version` 新增契约版本探针。验证：插件三套 typecheck、
+  `tsdown` 构建、`check-build`、`test-locale`、依赖去重检查通过；插件单测 **23 passed**
+  （新增 10 项二进制/事务/诊断测试）；Rust fmt/clippy/test（61 passed, 1 ignored）与契约漂移
+  检查通过。
+- **Phase 6 缺口（未完成）**：Rust `aa-connector` 仍缺认证 WebSocket/RPC/本机操作与
+  Codex/Claude/Antigravity 解析器，插件仍用 `uv` + Python 物化启动，未切换到已安装 Rust
+  二进制；未提供跨平台预编译二进制与打包流水线；未接入 WASM 核心；未做同步队列 v3/统一
+  `state.db` 切换及真实 DSH GUI 登录—启动—同步—诊断、升级/磁盘满/断网端到端验收。
+- 验证记录见 `docs/performance/refactor-phase2-4.md` 的「Phase 5–6 本轮验证记录」一节。未部署生产服务。
+
+### 3.0 重构进展：Phase 6 Rust Connector 传输/控制切换与二进制下载回滚（2026-12-15，续）
+
+- **Rust `aa-connector` 传输与控制面**：新增 `transport.rs`（`POST /api/v2/connector/auth` →
+  Bearer WebSocket `/api/v2/connector/ws`，心跳、JSON-RPC 请求/响应、设备设置应用、认证关闭码
+  与重连）和 `control.rs`（stdio `connector.ready` v2 / `stdio-json-v1`，`getState/getPaths/
+  getConfig/saveConfig/acquireOwnership/start/stop/restart/readLogs/events/shutdown`，状态事件、
+  runtime 租约与持久日志）；CLI 新增 `start` / `rpc`，crate 版本 2.6.0、控制契约 1。
+- **DSH 插件切换**：`SourceConnector` 默认改由 `aa-connector rpc` 启动并通过 stdio JSON 控制，
+  移除 uv 解析、Python 项目物化和 MeshCall 控制通道；二进制准备支持随包/已安装/远端清单下载，
+  安装前校验大小与 SHA-256，版本目录原子发布并保留 `previous.json` 回滚；新增 Host RPC
+  `rollbackConnectorBinary` 与设置页回滚入口/二进制版本展示；构建脚本打包 Rust 二进制并校验
+  SHA-256，不再复制 Python 源码。
+- **验证**：Rust `fmt`/`clippy -D warnings`/`cargo test --workspace`（**63 passed, 1 ignored**，
+  新增 2 项 mock Server 全链路集成测试）；插件三套 typecheck、`tsdown`、`check-build`、
+  `check-client`、`test-locale`、依赖去重检查与 **31 项单测**通过（新增下载/回滚、stdio 控制、
+  真实打包二进制驱动测试）。
+- **Phase 6 剩余缺口**：Rust 尚未迁移 DSH/Codex/Claude/Antigravity 运行时适配器及 session/local
+  RPC，当前 `runtime.discover` 返回空列表，Connector 可上线但 DSH 会话同步暂不可用；配对/代理、
+  跨平台预编译/CDN 清单、真实 DSH GUI 端到端与故障演练未完成。记录见
+  `docs/performance/refactor-phase6.md`。未部署生产服务。
+
+### 子智能体入口与运行时图标（2.7.1，仅 Android）
+
+- **子智能体入口从顶栏挪到主对话上方**：顶栏不再有「子智能体」图标按钮；进入一个对话后，
+  标题栏与消息流之间多一行 `SessionSubagentEntry`（图标 + `N 个子智能体` + 箭头），
+  只有该对话确实拥有子智能体时才出现。数量在进入对话时读一次
+  `GET /sessions/{id}/subagents`（原来点开抽屉才读），因此没有子智能体就不占位；
+  消息流顶部留白与 Toast 位置随之加一行高度。
+- **首页不再出现子代理行**：这是上一轮 Connector 父链接上报的配套验证——`sessions.kind`
+  已经由 Server 过滤，但运行中的 Connector 还是旧快照（`connector-source/c206951da880daf5`，
+  `list_sessions` 对已绑定行直接 `continue`），Antigravity 的子对话因此仍以
+  `kind=chat`、标题 `子代理 · research` 出现在首页。仓库里的 `connector/` 源码早已修好，
+  这轮把 `dsh-plugin/lib/bundled-connector` 按 `connector/` 重新打包（`node scripts/bundle-connector.ts`）。
+- **Antigravity 与小浣熊有了自己的图标**：新增 `ic_session_agent_antigravity.xml`
+  （A 形折线 + 弱化基线，与 `src/components/AgentGlyph.tsx` 一致）和
+  `ic_session_agent_raccoon.xml`（带耳、眼罩双目的浣熊头，纯线条几何）。`SessionAgentIcon`
+  新增 `antigravity`/`antigravitydesktop`/`agy` 与 `raccoon`/`sensetime` 映射，
+  两者不再落到通用 `Lucide.Bot`。
+- 版本：Android `2.7.1`（versionCode 20）；Server / Connector / DSH 插件版本不变（无接口与协议改动）。
+- 验证：Android `assembleDebug`、`testDebugUnitTest`、`compileDebugAndroidTestKotlin` 通过；
+  两个矢量图渲染核对过 16dp 下的可辨识度；Connector 相关定向测试 80 项、DSH 插件 13 项单测与
+  host/scripts typecheck 通过。APK 在 `dist/agents-anywhere-2.7.1-subagent-entry-icons-debug.apk`，未装真机。
+- **还需要重新加载 Connector**：插件「重新加载 Connector」或重启 DSH 之后，新快照才会被物化；
+  届时 Connector 会在下一次清单扫描里发现父链接并把那 4 行改成 `kind=subagent`，
+  首页就不再显示 `子代理 · research`。**存量行不会自动回正**：需要父对话在
+  `conversation_summaries` 里仍带 `parent_conversation_id`，扫描到才会补链接。
+
+### 接管字段删除、子智能体续聊与用量报表（2.7.0，2026-12-12）
+
+- **`takeover` 整体删除**（`v2_64` 丢掉 `sessions.takeover`）：会话一律可控，没有"先接管"这一步。Server、契约、文档与 Android 同步删除，`POST/DELETE /sessions/{id}/takeover` 不再存在。旧 APK 读不到该字段会判为未接管并去调已删除的接口，**先装新 APK 再升 Server**。
+- **子智能体不再写 `archived`**：`kind` 是唯一判据。来源状态为 `archived` 不会归档子智能体，批量归档与整设备归档跳过它们，对单个子智能体 id 的归档返回 404；`v2_64` 把存量行回正。
+- **可续聊的子智能体**：DSH 目录里 `mode = continuable` 的子智能体可以继续对话。插件走 DSH 自己的控制面 `ctx.subagents.prompt`，并让同步流转发子智能体的实时增量；Server 不加接口，App 走普通发送路径。Connector 侧补上了 ACP 原生行与已绑定行的父链接上报（上一轮 `_publish_native_inventory` 发的是手写 metadata，链接被丢掉）。
+- **用量**：删除思考强度维度（列、榜单、筛选、导出、采集器、插件与 App）；`dayHours` 之外新增 `dayOnly`（按天粒度、没有小时的历史），30 天视图多一行"全天"；"今天"改为 24 小时柱状条；30 天热力图滚动时副标题显示可见日期范围。报表缓存键改按解析后的时区归一，Server 后台预热默认报表（`AGENT_SERVER_USAGE_REPORT_WARM_SECONDS`，默认 240，0 关闭），并启用 GZip。
+- **DSH 插件**：清单阶段对每个已发布父会话扫一次子智能体目录；新增「重新加载 Connector」按钮（停 → 丢弃已物化快照 → 按新 digest 重新物化 → 启动），不用重启 DSH。
+- **Server 杂项**：迁移分类改为比对 SQLAlchemy 元数据，新增迁移不必再改分类器；删掉已删除 Web 控制台留下的静态兜底路由（未知路径一律 404）；`test_v2_42` 不再跨越不可逆的 v2_52/v2_58 降级；删除引用已删契约的 `connector/tests/test_dsh_contracts.py`。
+- 版本：Server `2.7.0`、schema `2.64`（`v2_64`）、Connector `2.6.0`、DSH 插件 `2.5.0`、Android `2.7.0`（versionCode 19）。
+- 验证：Server 全量 `pytest` 通过（改动前有 12 项失败）；Connector 1679 通过 / 2 跳过（含新增的父链接测试 2 项）；DSH 插件三套 typecheck、13 项单测、`tsdown` 构建与 `check-build` 通过；Android `assembleDebug`、`testDebugUnitTest`、`compileDebugAndroidTestKotlin` 通过。APK 在 `dist/agents-anywhere-2.7.0-usage-subagents-debug.apk`，未装真机。
+- 部署状态（2026-12-12 15:05）：生产库已备份到 VM `~/aa-before-2.7.0-20261212-070100.dump`（50 MB），`v2_64` 已执行；Server 已按 `--prod` 重建并重启，`/api/v2/health` 返回 `2.7.0`，`ready` 为 200、schema `2.64`。带鉴权的 90 天报表返回 `dayOnly`（46 天），榜单与筛选项已无 `efforts`，会话不再带 `takeover`。APK 已安装到手机。**还需要重启一次 DSH**：插件 Host 侧改动（子智能体续聊、重新加载按钮）只有重启才生效；`dsh-plugin/lib/bundled-connector` 仍是旧的 Connector 源码。
+- 遗留：仓库里有四个一次性补丁脚本没删（运行时的保护机制拦住了删除）：`server/_tmp_patch_agent_server.py`、`android/.takeover_patch.py`、`dsh-plugin/scripts/_apply-p1-p5.mjs`、`dsh-plugin/scripts/_apply_copy.mjs`，可以直接删。
+
+### 热力图周期、思考强度与子智能体切换（2.6.0，2026-12-12）
+
+- **热力图按周期换视图**（DSH 插件与 Android 同一套规则）：今天不显示热力图；7 天保持「工作日 × 小时」；30 天改为「每列一天 × 7 个时段」（0–6、6–9、9–12、12–15、15–18、18–21、21–24）；新增 90 天，一格一天、每列一周（周一开头）；全部/自定义也走日历视图。所有视图都能左右拖动，行标签固定，格子最小 14dp/px。
+- **90 天周期**：`/usage/report` 与 `/usage/export` 的 `period` 新增 `90d`（今天及之前 89 天）；报表新增 `dayHours`（日期 × 小时），供 30 天时段热力图使用。
+- **用量区分思考强度**：用量记录新增可选 `effort`（1–64 字符，原生值小写）；报表新增 `efforts` 榜与筛选维度；Connector 从 DSH `request/header` 的 `reasoningEffort` 和 Codex `turn_context` 的 `effort` 逐事件读取，读不到就留空（小浣熊、Antigravity 当前日志没有逐事件强度，保持为空，不猜）。价目与费用计算不变；思考强度不影响价格。
+- **子智能体不再进对话列表**：Server 的 `sessions` 新增 `kind`（`chat|subagent`）与 `parent_external_session_id`，迁移 `v2_63` 回填存量 `source_state_reason='subagent'` 的行；所有会话列表、项目会话、Dashboard 与历史快照一律排除子智能体。`SessionView` 新增 `kind`、`parentSessionId`；新接口 `GET /api/v2/sessions/{id}/subagents`。
+- **对话内切换子智能体**：App 会话详情顶栏新增「子智能体」按钮（数量），点开底部抽屉列出子对话并可直接切换；子智能体会话只读，顶部提供「父对话」返回。Antigravity 的原生清单把 `_meta.aa.parentSessionId` 转成 metadata 上报；DSH 插件同步流把父会话的子智能体作为只读会话发布。
+- 版本：Server `2.6.0`、schema `2.63`（`v2_62` 加 `effort` 列，`v2_63` 加会话两列）、Connector `2.5.0`、DSH 插件 `2.4.0`、Android `2.6.0`（versionCode 18）。
+- 部署状态（2026-12-12 08:20）：生产库已备份到 VM `~/aa-before-2.6.0-20261212-000537.dump`（46 MB），`v2_62`/`v2_63` 已执行；Server 已按 `--prod` 重建并重启，`/api/v2/health` 返回 `2.6.0`，`ready` 为 200、schema `2.63`。`/usage/report?period=90d` 已返回 `dayHours`，`efforts` 榜已出现真实数据（`high`）。APK 在 `dist/agents-anywhere-2.6.0-heatmap-subagents-debug.apk`，未安装到真机（adb 设备未授权）。
+- **还需要重启一次 DSH**：插件 Host 侧（DSH 子智能体发布、清单指纹带上父链接）只有在 DSH 启动时才会重新物化 Connector 快照。已在 08:06 随 DSH 重启生效的是思考强度采集；在那之后改的"清单指纹包含父链接"必须再重启一次才会重发存量 Antigravity 子代理行，届时它们才会变成 `kind=subagent` 并挂上父对话。热力图与 App 侧不受影响。
+- 验证：Server 相关测试（用量报表 3 项、子智能体清单 1 项、迁移 127 项、会话/架构 223 项）通过；`test_backend_mvp.py` 的 5 项失败已确认与本次改动无关（回退 `connector_notifications.py` 后同样失败，是 `/agents/*/modes` 等旧接口断言）；Connector 用量测试 23 项通过；DSH 插件 typecheck、build、`check-build`（含客户端真实渲染）通过；Android `assembleDebug`、`testDebugUnitTest` 通过。已知：`tests/test_database_migrations.py::test_v2_42_replaces_dashboard_tables_with_usage_events` 仍因仓库已删除的 `runtime_channel_sync` 降级链失败，与本轮改动无关；`test_backend_mvp.py` 有 5 项旧接口断言失败（`/agents/*/modes` 仍返回 200），同样是既有状态。
+
+### 子代理展示、小浣熊思考强度与用量实时性（2026-12-11）
+
+- **Antigravity 子代理不再当独立对话**：桌面 `conversation_summaries` 里 `nesting_depth > 0`
+  的子对话会在同步时标记为归档，不再出现在活跃对话列表；父对话时间线的 `invoke_subagent`
+  改为 Agent 调用条目，按同一步分组显示角色与状态。子代理消耗的 token 仍照常计入用量。
+- **小浣熊思考强度可选**：新建会话的模型目录读取 `raccoonThinkingModels.<model>.display_levels`
+  （`can_disable` 时补「关闭」），每个模型只显示自己支持的档位；选择随每次
+  `session/prompt` 的 `_meta.raccoon_thinking_level` 下发，会话内仍不能换模型。
+- **用量近实时**：Connector 的用量扫描间隔由 1 小时改为 60 秒；Android「用量」页每 60 秒
+  自动刷新，DSH 插件的今日用量本来就是 60 秒轮询。Antigravity 正在写入的 transcript
+  会在下一轮扫描进入报表。
+
+验证：Connector 相关定向测试 74 项通过；Android `assembleDebug`、`testDebugUnitTest`
+通过，APK 在 `dist/agents-anywhere-2.5.1-subagent-usage-debug.apk`。尚未重启 DSH / Antigravity，
+也未安装 APK，因此线上行为要等重启和安装后才生效。
+
+### 移动工作台：任务卡、Now、收件箱与语音（2.5.0）
+
+手机从「会话列表」升级成离机工作队列，新增四块能力：
+
+- **现在（Now）**：首页顶部汇总在跑 / 等你 / 失败三类会话，直接打开最需要处理的一条；「收件箱」集中看待审批、失败和运行中的会话。不新增底部 tab，仍从首页进入。
+- **可操作通知**：等待审批的通知带「批准」按钮（锁屏状态直接拒绝，必须解锁），所有等待输入的通知支持 RemoteInput 快捷回复；回复走现有 `/sessions/{id}/runtime/messages`，批准走现有 `RuntimeNotice` 响应接口，不新增权限旁路。
+- **任务卡（Tasks）**：Server 新增 `tasks` / `task_sessions`（`v2_61`，schema `2.61`），任务只是元数据和会话链接，不改变 Connector/Runtime 协议；手机端可创建任务、从任务启动新会话、重试、标记完成。任务正文 20k 字符上限，删除任务不删除会话。
+- **语音与播报**：会话输入框加按住说话（系统 `SpeechRecognizer`，先转写再发送），会话顶栏加「朗读最新回复」（系统 TTS）；不引入云 STT/TTS，不上传音频。
+- **每日晨报**：本机 8:00 的本地通知，读取当前账号的活跃会话并汇总「在跑 / 等你 / 失败」；无账号或关闭通知时不发。
+
+版本：Server / Android `2.5.0`（Android versionCode 16），Connector 不变。新增 `docs/api/tasks.md`；PROJECT.md 此节之前的性能优化仍按 2.4.2 记录。
+
+验证：Server 任务 API 定向 22 项通过，`v2_61` 在一次性 PostgreSQL 上执行并跑通任务 CRUD；Android `testDebugUnitTest`、`assembleDebug`、`compileDebugAndroidTestKotlin` 通过。真机未安装（adb 设备未授权），晨报/通知快捷操作/语音只做了编译和单测层面的验证。
+
+部署状态（2026-12-11 12:00）：生产库已备份到 `~/aa-before-2.5.0-20261211-035833.dump`（40 MB），已执行 `v2_61` 迁移并重启应用容器；`/api/v2/health` 返回 `2.5.0`，`ready` 为 200、schema `2.61`，`tasks` / `task_sessions` 已建，`/api/v2/tasks` 未带 token 返回 401。Android `2.5.0` Debug APK 已构建（`dist/agents-anywhere-2.5.0-workbench-debug.apk`），待安装。
+
+### 监听通知不再固定（2.5.1，仅 Android）
+
+- 后台监听仍由前台服务 `SessionMonitorService` 保持 WebSocket（Android 不允许无通知的前台服务，也不允许应用创建被屏蔽的通知渠道）。监听状态改用独立的 `session_monitor_v2` 渠道：最低优先级、静音、无时间戳、可划掉，不再固定常驻。
+- 设置 →「会话通知」下方新增「隐藏常驻通知」，点击跳到该渠道的系统设置页；关闭「会话监听」后通知栏不再出现这条通知，服务照常运行，真正的会话消息通知走 `session_updates` 渠道，不受影响。
+- 旧版 `session_monitor` 渠道会被删除，避免沿用旧的可见级别。
+- 版本：Android `2.5.1`（versionCode 17）；Server / Connector 不变。
+- 验证：`assembleDebug`、`testDebugUnitTest`、`compileDebugAndroidTestKotlin` 通过；真机未安装（adb 设备未授权）。
+
+
+### Android、Connector 和 Server 性能优化（2.4.2）
+
+- **Android**：按普通应用堆和低内存标志分档；高档最多缓存 28 个只读会话快照（32 MiB 预算）和 1,024 份已完成 Markdown 解析结果（12 MiB 预算）。内存压力下缩容或清理，流式内容仍即时解析，缓存不保留旧权限。320 条已完成消息重挂 4 次的测试中，解析次数从 1,280 降到 320；未测真机耗时。
+- **Connector**：用量扫描复用写队列连接，大日志去重按需外溢到临时 SQLite，按文件提交记录和游标。归档库存跳过 rollout 和历史 SQLite 探测；事件运行时的周期刷新与断线恢复分开。[合成基准](connector/scripts/CONNECTOR_SCAN_BENCHMARKS.md)中 65,500 条用量输出完全一致，进程峰值 RSS 约 195 → 42 MiB，冷扫 5.63 → 6.56 秒；1,000 条库存的文件签名读取 3,000 → 1,000 次。
+- **Server**：新版 App 协商 [Dashboard 增量](docs/api/realtime.md#dashboard-wire-modes)，已持久化的时间线更新按会话 ID 查询并推送。首连、撤权及无法确认范围的变更仍走权威快照；旧端不变。同条件用量报表并发合并，每个 Store 最多同时做两个报表聚合，写入后失效。
+- **本地混合压测**：PostgreSQL 17 容器限 2 CPU / 1 GiB，500 个会话、1 万条用量、每轮 8 个同条件报表请求，与历史读、时间线写、Dashboard 投影并发，共 30 轮。恢复后正反顺序各跑一遍：SQL 2,100 → 540 条，Dashboard 载荷约 11.84 MB → 27.5 kB，Dashboard P95 122–145 → 4.7–5.3 ms，写入 P95 140–170 → 21–24 ms，报表 P95 203–205 → 43–54 ms。历史读取 P95 未稳定改善。这是[本地合成基准](server/scripts/bench_dashboard_mixed.py)，不含公网和生产负载；仅可用一次性测试库运行。
+- **验证与发布**：恢复后 Android 单测 278、Connector 定向 119、Server 定向 57 项通过，Debug 和仪器测试 APK 均构建成功。三端版本 `2.4.2`（Android versionCode 15），本轮无数据库迁移。未部署、未安装；真机及东京 VM 未做性能测量。建议先更新 Server，再更新 Android；工作机另更新 Connector。
+- **部署状态（2026-12-11）**：Server 已同步并只重启应用容器，公网 `/health/live` 返回 `2.4.2`、`ready` 为 200（schema `2.61`）；本机 DSH 的 Connector 已切到 `2.4.2`（materialized `affbd5522bf08df1`），Redis presence `ready:true`。Android `2.4.2` APK 已构建，待安装。Server 回滚源码在 VM `~/aa-server-rollback-2.4.2`（仅应用源码，不含数据库）。
+
+### Android 首屏与后台同步（2.4.1）
+
+- 对话优先读取[只读历史快照](docs/api/session-history-snapshot.md)，无需等待工作机的通知、能力或计划。后续按现有游标补差；发送和审批仍需当前权限与运行状态。旧客户端默认快照不变，旧服务器仍可配合新版客户端，但不会获得新的服务端首屏提速。
+- 首页并行读本地快照、活跃列表和实时连接，不等待归档。首页与近期对话仅持久化有界的只读展示数据，按服务器和账号隔离，使用 Android Keystore 加密、不随系统备份；登出或切换账号清理，发现会话撤权时不再显示该会话缓存。
+- 用量缓存按筛选和时区隔离；设备 Agent、指标、设置和电源按区加载，电源变更提交前重新核对实时状态。
+- Server 与 Android 版本同为 `2.4.1`（Android versionCode 14）；无数据库迁移，Connector 不需要升级。先更新 Server，再安装新版 App，可获得全部改进。
+
+### 商汤小浣熊接入（2026-12-10）
+
+小浣熊桌面版自带一个独立的标准 ACP 运行时
+（`/opt/商汤小浣熊/resources/box-agent-runtime/bin/box-agent-acp`，`manifest.json` 里
+`mode: standalone`），Electron 主进程也只是 spawn 它。AA 直接当 ACP 客户端驱动它，
+**不需要桌面常驻、不需要桥接插件、不接触任何 token**：运行时自己读
+`BOX_AGENT_HOME/config` 里的登录态、自己请求自己的服务，AA 只收发 ACP JSON。
+
+- **新 runtime `raccoon`**（显示名「商汤小浣熊」），源码在
+  `connector/connector/runtimes/acp/profiles/raccoon/`。和其他 ACP profile 一样只是
+  一个 definition，不用改 runtime 模块。
+- **只需要一个环境变量**：`BOX_AGENT_HOME`，默认
+  `~/.config/office-raccoon/agent`。运行时从它推导 `config/config.yaml`。
+- **不能传任何命令行参数**：二进制对 `--version` / `--check` 一律返回
+  `Unsupported ACP runtime argument` 且 exit 1，所以 profile 故意不声明
+  `check` / `version`，可用性由 ACP 握手本身证明。
+- **能力**：`session/new`、`session/prompt`、`resume`、`loadSession`、图片输入可用；
+  不能中途中断，没有审批转发，模型只能在 `session/new` 时决定（App 在新建会话时选择，
+  见下一节）。
+- **用量**：Connector 扫 `agent/sessions/*/session.jsonl`，取 `assistant/message` 里的
+  `usage.prompt_tokens` / `completion_tokens`，模型名取自同轮的 `request/header`。
+  小浣熊**不报缓存拆分**，`cacheReadTokens` 留空而不是猜。手机「用量」页和 DSH 插件
+  都能看到 `raccoon` 这个工具。
+
+### 小浣熊模型选择（2026-12-11）
+
+小浣熊只在 `session/new` 接受模型：`_meta.llm_binding` 里带 `profileId` /
+`profileRevision` / `model`，运行时据此用桌面端冻结的档案找登录态和端点。它不发
+`configOptions`，也不实现 `session/set_config_option`，所以之前 App 新建会话时既没有
+「模型」一行，也拿不到模型列表。
+
+- **模型目录来自本机档案**：`$BOX_AGENT_HOME/config/model-profiles.json` 里最新冻结的
+  profile 的 `raccoonThinkingModels` + `defaultModel`。只读模型名和 profile 身份，
+  **不读 token、不请求模型 API**。
+- **能力**：`raccoon` 声明 runtime 能力 `catalog.model`；新建会话的模型行由工作区准备
+  返回的 catalog 填充，模型名就是运行时自己的 id（如 `sn-qwen4-max`）。
+- **创建时生效**：若所选模型与准备阶段打开的会话默认模型不同，Connector 在同一个 ACP
+  进程里先关掉准备会话、再带 `_meta.llm_binding` 重新 `session/new`，然后才提交首条
+  消息；绑定行里的 `agentSessionId` 同步换成新会话。
+- **会话内不能换模型**：配置更新会返回 `model_locked`，提示新建会话；不会只改显示、
+  实际仍用旧模型。
+- **生效前提**：桌面端至少登录并同步过一次模型档案（`model-profiles.json` 存在，且
+  不是空的）；文件缺失时仍可新建会话，只是没有模型可选。改动在 Connector 里，需重启
+  DSH 让插件重新打包 Connector 快照（同上一节）。
+
+**已知限制**：`config/auth.json` 里只有 `access_token`，没有 refresh_token，
+JWT 到期（本机为 2026-12-31）后必须重开桌面端重新登录，AA 这边无法续期。
+
+**部署状态（2026-12-10）**：Server 已同步到 VM 并重启（`schemaVersion 2.60`），
+`/api/v2/connector/usage` 实测接受 `raccoon` 记录（`inserted:1`）。
+
+**必须重启 DSH 才生效**：插件只在启动时把 `dsh-plugin/lib/bundled-connector` 复制成
+新快照（`connector-source/<payload hash>`）。旧快照 `334d4cd2…` 里的采集器没有
+`raccoon`，所以在重启前，小浣熊用量不会出现。重启后新快照会被生成，积压的队列
+（本机约 6.5 万条）由 Connector 分批上传。
+
+**已生效（2026-12-10 18:35）**：Connector 重启后快照切到 `00ccce43fef6b745`，其中已含
+`runtimes/acp/profiles/raccoon/`；Server 的 `connector_runtime_types` 也已写入
+`raccoon`（`available=1`，`maturity=experimental`，`nativeHistory=false`）。
+`box-agent-acp` 实测 ACP 握手可用（`loadSession` / `resume` / 图片输入），
+`session/new` 能返回 sessionId。
+
+**手机上仍看不到，是 App 太旧**：`raccoon` 的显示名与「用量」页文案是在
+`RuntimeIdentity.kt`、`usage_strings.xml` 之后才加的，仓库里已构建的
+`agents-anywhere-2.4.0-ui-optimized-debug.apk`（16:02 打包）早于这些改动，dex 里没有
+`raccoon` 字符串。装 `android/app/build/outputs/apk/debug/app-debug.apk` 后，
+设备页「Agents 管理 → 添加」里才会出现「商汤小浣熊」。装完还需要**在该设备上添加一次
+raccoon 实例**（`device_runtimes` 目前只有 codex / dsh / antigravity-desktop 三条），
+添加后它才会出现在新建会话的运行时候选里。
+
+**一个连带影响**：`UsageTool` 是闭集，Server 不认识 `raccoon` 时会返回 422，而
+Connector 把整批当失败重试 —— **一条小浣熊记录会让同批的 codex/antigravity 记录一起
+传不上去**。所以加新工具必须先把 Server 部署到位，再让 Connector 用新采集器。
+
+**定价**：小浣熊用 `sn-` 前缀给模型起名（`sn-minimax-m4`、`sn-qwen4-max`、
+`sn-deepseek-v4-1-flash-1017`），`usage_pricing.py` 里补齐了这三行，与同名上游模型
+同价。新模型没定价时费用为 0，不会算错。
+
+**合规边界**：只驱动官方未修改的二进制，不提取/转发 token，不直连模型 API，不做
+账号池。与 `antigravity-desktop` 同一类做法。注意这和社区的反代方案
+（`dsh-our-free-model` 那样伪造 UA 直连 `/api/web/llm/v2`）性质不同——那个已被实证
+触发 `[200109] 非官方客户端访问` 风控。
+
 ### Antigravity 桌面桥接手机端增强（2026-12-09）
 
 手机端可以直接操作本机正在运行的 Antigravity 桌面版（`antigravity-desktop` runtime），
@@ -135,6 +421,28 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 [antigravity-bridge/README.md](antigravity-bridge/README.md)。Connector 的
 `antigravity`（官方 `agy acp`）和 `antigravity-desktop` 两个 profile 都声明了
 `catalog.model`，新的准备流程会把 ACP `session/new` 返回的模型目录传给手机。
+
+### 用量与费用（2026-12-10，v2.4.0）
+
+三份桌面工具的 Token 与费用统计合并成一份，存在本仓库后台；手机、DSH、Web 读同一个接口。
+规格见 [docs/usage-feature-spec.md](docs/usage-feature-spec.md)，接口见
+[docs/api/model-usage.md](docs/api/model-usage.md)。
+
+- **采集**：Connector 每小时扫 `~/.codex`、`~/.gemini/antigravity*`、`~/.dsh/sessions`
+  的会话日志，按会话游标续扫，只上传模型 / 项目路径 / 会话标识 / 时间 / Token 计数，
+  不含提示词、命令和文件内容。同一份数据重复推送结果不变。
+- **数据**：`model_usage_records` 按账号 + 工具 + 来源 + 事件 ID 幂等，`source_day` 用
+  `Asia/Shanghai` 判定重叠；原生日志优先于 DSH 账本，账本优先于 Splitrail，合成数据
+  只计入总量、不进会话排行。
+- **定价**：每个模型默认 0，按人民币每百万 Token 手工定价，可带峰谷时段。改价只影响之后
+  产生的事实，第一次定价会为该模型此前未计价的用量补算一次；每笔账都记了当时的
+  `price_id`，可回答"这条记录当时按什么价格算的"。
+- **DSH 插件**：`dsh-plugin/` 是 `@agents-anywhere/dsh-bridge-next` 2.3.0 的分支（与登录、
+  Connector 管理同一个插件，不另装一个）。用量入口在设置 →「用量与费用」，另有输入框费用条、
+  每轮费用、侧栏今日费用和峰谷切换提醒。
+- **手机**：新增「用量」页（概览 / 用量 / 定价 / 显示），会话里加输入框费用条、每轮费用，
+  峰谷切换前弹窗 + 系统通知。
+- **版本**：Server `2.4.0`、schema `v2_60`、Connector `2.4.0`、Android `2.4.0`（versionCode 13）。
 
 ### 设备电源控制（2026-12-09，v2.3.0）
 
@@ -222,8 +530,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   点一下进设备页。
 - **会话通知**：正常结束、出错、开始等待用户回答时发系统通知，点击打开对应会话。
   规则在 `SessionNotificationPlanner`（纯函数、有单测）。
-- **后台投递**：前台服务 `SessionMonitorService` 持有一条 dashboard WebSocket；
-  关闭通知或退出登录时自行停止。代价是通知开启期间有一条常驻通知。
+- **后台投递**：前台服务 `SessionMonitorService` 持有一条 dashboard WebSocket；关闭通知或退出登录时自行停止。Android 要求前台服务保留一条通知，因此监听状态走独立的「会话监听」渠道（静音、最低优先级、可划掉）；设置 →「隐藏常驻通知」可跳到系统设置关闭该渠道，真正等待输入/完成/失败的通知使用另一个渠道，不受影响。
 - **设备健康数据**：Connector `system.metrics` RPC + Server
   `GET /api/v2/connectors/{id}/metrics`（契约见 [docs/api/device-metrics.md](docs/api/device-metrics.md)）。
   读 sysfs，不 fork 子进程，样本缓存 2 秒；手机端只在设备页可见时轮询。
@@ -238,6 +545,62 @@ DSH 插件面板第一个按钮「登录 Agents Anywhere Cloud」**写死**指�
 
 插件登录成功后显示的「Web onboarding / 继续设置」链接指向已删除的页面，点了会看到
 登录页的提示文字；设备配对直接在插件面板里完成即可。
+
+## 官方定价与每日汇率（2026-12-10）
+
+28 个用过模型全部按官方刊例价定价，历史记录一次性回填。总额 **¥29,348.24**
+（167.6 万次调用、298 亿 token）。榜单前三：gpt-6.2-sol ¥12,305、deepseek-v4.1-flash
+¥10,513、gemini-4-neon-high ¥5,033。
+
+价目表在 `server/agent_server/core/usage_pricing.py`，是**静态快照**（`CHECKED_ON`
+记录核对日期），不联网。规则：
+
+- OpenAI、Google、Anthropic、MiniMax、Moonshot、阿里按**美元**刊例价，乘当日汇率折人民币。
+- DeepSeek、腾讯混元官方就以人民币计价，直接录入，不再换算。DeepSeek 另有高峰时段
+  （北京时间工作日 9–12、14–18 点）双倍价，用 `peak` 窗口表达。
+- 免费档（`*-free`）刊例价确实是 0。
+- 没有单独 cache write 报价的厂商按输入价计（Gemini、MiniMax、Moonshot、Qwen），
+  这是厂商自己的计费方式，不是估算。
+
+### 汇率怎么来
+
+`server/agent_server/services/usage_rates.py` 里的 `UsageRateLoop`，随 Server 启动：
+
+1. 每个自然日（Asia/Shanghai）最多取一次 `open.er-api.com`，存进
+   `model_usage_rates`（schema `v2_60`）。取不到就沿用昨天的汇率，6 小时后重试。
+2. 汇率变动时，给每个美元模型**新建一个价格版本**，生效时间从现在开始。历史记录保持
+   原价，新记录用新汇率 —— 和手动改价的历史语义一致，每笔账都可追溯。
+3. 只认自己写过的版本：拿存储的价格反推隐含汇率，四个字段都对得上才覆盖；对不上说明
+   是手填的，跳过不动。
+4. 人民币模型（DeepSeek、混元）完全不受汇率影响。
+
+**性能**：一轮刷新最多是「一次 HTTP + 每个美元模型一条 INSERT」，不碰 6.4 万行历史
+记录，所以不会像重算那样拖慢查询。报表读取路径没有增加任何东西。
+
+`python -m scripts.price_official --user <id>` 手动按当天汇率给全部模型定价
+（首次运行会回填未定价的历史），`--dry-run` 只打印不写。
+
+## 用量查询性能（2026-12-10）
+
+`/usage/report?period=all` 最初要 4.7 秒，三个独立原因都修掉了：
+
+1. **相关子查询**：`_effective_facts` 的 `EXISTS` 按行重算，改成按
+   `(tool, session_key, source_day)` 一次分组 + 哈希半连接，语义不变。
+2. **JIT 编译**：生产库 `jit_above_cost=100000`，报表聚合每次都要花约 0.6 秒编译
+   LLVM 代码；报表事务里 `SET LOCAL jit = off`，单次查询从 700 ms 降到 75 ms。
+3. **重复计算**：同一个筛选条件每次打开面板都重算。加了进程内报表缓存（TTL 300 秒），
+   所有写入路径（采集、定价、显示、渠道、分组）都会立即失效；单 worker 部署，
+   多 worker 时各自持有一份，最长陈旧 5 分钟。
+
+修完 `all` 稳定在 1.2–1.5 秒。**剩下的主要是跨境网络**：本机到 GCP VM 的
+`/api/v2/health` 空接口就要 0.6–2.0 秒，这已经接近报表的下限，不再是服务端问题。
+
+两端都加了本地缓存，让界面先出旧数据再后台刷新：
+
+- **Android**：`UsageCache`（内存 + `cacheDir`，按账号隔离）。用量页首帧直接用缓存渲染，
+  `loading` 只在无缓存时为真；保存定价/显示后调 `invalidateCache()`。
+- **DSH 插件**：`state.ts` 里的 `reportCache`（按筛选条件做 key），重新打开设置面板时
+  立即显示上次结果；任何 `run()` 写入都会清空。
 
 ## 后台性能
 
@@ -302,7 +665,21 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew assembleDebug
 override 要把它改成 `/app/server/agent_server/web`，否则会继续服务旧的 Web 构建。
 VM 上的 `docker-compose.vm-dev.yml` 已包含该环境变量（备份在同目录 `.bak`）。
 
-**插件自带的 Connector 比仓库旧，缺 `system.metrics`**：手机点开设备指标时 Server 返回
+**插件自带的 Connector 现在由仓库 `connector/` 打包**：`dsh-plugin/scripts/bundle-connector.ts`
+每次构建都会把仓库源码复制进 `lib/bundled-connector`。
+
+⚠️ **`desktop-next.cordis.patch.json` 里的 `connectorSourceDir` 会被 DSH 在启动时按默认值
+重写回安装目录**（`/opt/DSH NEXT/.../dsh-bridge-next/lib/bundled-connector`，那是 2.2.0）。
+只删掉这个字段不够，下次启动又会写回来。要指向仓库版本，必须显式写成
+`/mnt/shared/20_Study/project/agentanywhere/dsh-plugin/lib/bundled-connector`。
+
+**换源码后 venv 不会自动重建**：`UV_PROJECT_ENVIRONMENT` 固定为
+`~/.agents-anywhere/dsh-bridge-next/connector-venv`，不按内容寻址。2.2.0 时期建的 venv
+没有 `zstandard`（DSH 会话日志是 zstd 压缩，没它 DSH 采集器直接不可用）。`uv run` 会在
+启动时按新 `pyproject.toml` 同步依赖，所以换源码后重启 DSH 即可，不必手工重建；
+实在异常时用插件面板的「重装依赖环境」。
+
+**（历史）插件自带的 Connector 比仓库旧，缺 `system.metrics`**：手机点开设备指标时 Server 返回
 502 `unsupported connector method: system.metrics`，UI 显示「返回的指标无法解析」。
 插件会把 `lib/bundled-connector` 复制到
 `~/.agents-anywhere/dsh-bridge-next/connector-source/<digest>/` 再运行，且按 digest 复用、
@@ -327,13 +704,43 @@ Connector。
 
 已验证：
 
-- Server 健康检查 200，`schemaVersion` 已到 `2.58`
+- Server 健康检查 200，`schemaVersion` 已到 `2.59`（用量与费用）
 - 管理员登录、API 鉴权、项目/会话查询
 - Android APK 构建成功（`assembleDebug` + `testDebugUnitTest` 通过）
 - 桌面端已不再构建，相关目录和部署脚本已移除
-- `v2_57`（会话接管回填）和 `v2_58`（删 13 张网关表 + 2 列）已在真实库执行：
-  `alembic_version = v2_58`，`sessions` 中 `takeover=0` 的行数归零，相关表/列查询为空
+- `v2_57`（会话接管回填）、`v2_58`（删 13 张网关表 + 2 列）、`v2_59`（用量表）和
+  `v2_60`（汇率表）已在真实库执行：`alembic_version = v2_60`，`sessions` 中
+  `takeover=0` 的行数归零，网关表/列查询为空
 - `GET /` 与 `/login` 返回新的插件登录页（200，17 KB 单文件）
+- **生产环境已升级到 2.4.0 / `v2_59`**（2026-12-10 11:39）：先 `pg_dump -Fc` 备份到
+  `~/aa-before-usage-20261210-031604.dump`（14 MB），再同步代码并执行迁移；容器启动时
+  的 schema 校验拦住过一次（`v2_58` vs `v2_59`），迁移后健康检查 200，
+  `alembic_version = v2_59`，5 张 `model_usage_*` 表已建，公网
+  `https://34-180-83-53.sslip.io/api/v2/health` 返回 2.4.0，`/api/v2/usage/*` 未带
+  token 返回 401（已注册）
+- 用量接口在本机测试库跑通：`/usage/settings`、`/usage/report`、`/usage/session`、
+  `/usage/export`（CSV/JSON）、`/usage/import/*` 与 `PUT /usage/price|display` 全部按契约返回；
+  DSH 插件的 `UsageApi` 直连该实例验证过设置、报表、会话、导出和改价
+- DSH 插件用量界面用 `react-dom/server` 静态渲染逐个面板断言过（卡片金额、缓存命中率、周期、
+  已删除渠道行、三个排行、热图、最大会话、日账单、显示预览共 13 项），确认渲染内容而不只是编译通过
+- **三份真实快照在本机测试库导入成功**（`/home/chen/usage-migration-baseline/2026-12-09/`）：
+  DSH 账本 656 条 / 49,332 次调用 / 67.3 亿 token，Splitrail 14,075 行 / 76.9 亿 token，
+  合成基线 180 条 / 200 亿 token；合计 114 天、28,968,095,248 token、25 个模型、
+  31 个项目、14 个渠道。重复导入同一文件 `inserted=0`；首次给 `deepseek-v4.1-flash` 定价后
+  历史用量补算为 ¥34,838.32，再次改价总额不变（不追溯），导出 CSV 每行带原 `priceId`；
+  峰价时段设置后 `peak` 返回当前 `peak` 与下次 `base` 切换时间；删除渠道后历史仍可按它筛选
+- 用量相关测试：Server `test_model_usage_import.py`（22）+ `test_model_usage_report_db.py`（1）+
+  `test_model_usage_connector_e2e.py`（4，用真实 Connector 采集器输出走 `/connector/usage` 入库再查报表）、
+  Connector `test_connector_usage.py`（21）全通过；Android `assembleDebug` + `testDebugUnitTest` 通过
+
+没验证：
+
+- DSH 插件重启后的实际界面：bundle 已装进 profile 并重建，但 DSH 报 `restart-required`，
+  未重启；界面内容用服务端渲染断言过，真实窗口里的间距、主题变量未核对
+- 手机端会话内费用条与峰谷提醒的真机效果（只做了编译与单元测试）；
+  提醒按 `reminders.position` 落在配置的角落，未在真机核对遮挡
+- Connector 真实每小时扫描与上传：本机 materialized 副本仍是 2.2.0（无 usage 模块），
+  要等 DSH 重启后插件按内容 digest 重新物化 2.4.0 副本才会开始采集
 - 用管理员账号跑通登录页依赖的 API 序列：`/auth/config` → `password-salt` →
   PBKDF2 verifier 登录 → `POST /oauth/authorize`（批准返回 code，取消返回
   `error=access_denied`，state 原样带回）

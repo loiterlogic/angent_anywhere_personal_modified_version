@@ -45,3 +45,10 @@ package-lock.json
 
 # 交付用 APK（构建产物，不入库）
 *.apk
+
+# Rust workspace build/output state
+rust/target/
+rust/Cargo.lock
+
+# 临时任务产物
+.box-agent-scratch/

@@ -1,0 +1,58 @@
+{
+  "sessions": 500,
+  "usage_rows": 10000,
+  "report_readers_per_round": 8,
+  "rounds": 30,
+  "results": {
+    "full_unmerged": {
+      "elapsed_s": 3.545,
+      "sql_statements": 2100,
+      "dashboard_payload_bytes": 12154521,
+      "dashboard": {
+        "p50_ms": 86.096,
+        "p95_ms": 154.353,
+        "p99_ms": 155.642
+      },
+      "history": {
+        "p50_ms": 6.284,
+        "p95_ms": 44.909,
+        "p99_ms": 88.606
+      },
+      "write": {
+        "p50_ms": 72.418,
+        "p95_ms": 123.702,
+        "p99_ms": 125.344
+      },
+      "report_burst": {
+        "p50_ms": 101.221,
+        "p95_ms": 161.75,
+        "p99_ms": 164.854
+      }
+    },
+    "precise_merged": {
+      "elapsed_s": 1.413,
+      "sql_statements": 540,
+      "dashboard_payload_bytes": 28170,
+      "dashboard": {
+        "p50_ms": 5.539,
+        "p95_ms": 6.807,
+        "p99_ms": 7.27
+      },
+      "history": {
+        "p50_ms": 4.689,
+        "p95_ms": 5.816,
+        "p99_ms": 6.434
+      },
+      "write": {
+        "p50_ms": 9.65,
+        "p95_ms": 13.145,
+        "p99_ms": 24.439
+      },
+      "report_burst": {
+        "p50_ms": 42.877,
+        "p95_ms": 49.144,
+        "p99_ms": 90.103
+      }
+    }
+  }
+}

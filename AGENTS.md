@@ -106,7 +106,7 @@ CLI 手动启动             → connector/.venv/bin/anywhere-cli start
 
 ## 版本号
 
-当前 Server 与 Android 都是 `2.2.0`。改跨端接口时要同步：
+当前 Server `2.7.0`、Android `2.7.0`。改跨端接口时要同步：
 `server/pyproject.toml`、`android/app/build.gradle.kts`。Connector 的版本跟 `connector/pyproject.toml`。
 
 ## 更新日志

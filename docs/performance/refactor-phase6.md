@@ -1,0 +1,75 @@
+# Phase 6 续：Rust Connector 切换与二进制下载/回滚（2026-12-15）
+
+本轮将 DSH 插件的默认启动路径从 `uv + Python 源码物化 + MeshCall` 切到
+Rust `aa-connector` 二进制 + stdio JSON 控制协议，并补齐后端认证 WebSocket/RPC 与
+二进制下载/校验/回滚链路。**运行时适配器尚未迁移，因此完整 Phase 6 退出标准仍未达成。**
+
+## 本轮完成
+
+### Rust `aa-connector`（`rust/aa-connector`，版本 2.6.0，控制契约 1）
+
+- **后端认证与 WebSocket JSON-RPC**（`src/transport.rs`）：
+  - `POST /api/v2/connector/auth`，请求头 `Authorization: Connector <id>:<token>`，
+    解析 `accessToken`；401/403 映射为凭据失效（expired credential），网络/5xx 进入重连；
+  - `ws(s)://<server>/api/v2/connector/ws`，携带 `Authorization: Bearer <accessToken>` 与
+    `X-Device-OS`；每 `heartbeatSeconds` 发送 `connector.heartbeat` 通知；
+  - 接收 `{type:"request", id, method, params}` 并回 `{type:"response", id, ok, result/error}`；
+    处理 Ping/Pong、Close 帧（4001 + connector 失效/撤销原因视为凭据失效）与指数退避重连；
+  - 当前 RPC 分发实现 `runtime.discover`（返回空 `runtimeTypes` 与 `features`）以及
+    `connector.deviceSettings.apply`（规范化并回传状态事件）；未实现方法明确返回
+    `unsupported_method`。
+- **本地控制协议**（`src/control.rs`）：
+  - CLI 新增 `aa-connector start --config` 与 `aa-connector rpc --config`；
+  - `rpc` 在 stdout 输出 `connector.ready`（`version: 2`、`protocol: "stdio-json-v1"`），
+    之后 stdin/stdout 按行收发 JSON 请求/响应，并推送 `state` 事件；
+  - 支持 `getState/getPaths/getConfig/saveConfig/acquireOwnership/start/stop/restart/readLogs/events/shutdown`；
+  - 状态字段与 Python 的 `ControlService.getState` 对齐，包含 `running/authFailed/lastError/
+    configPath/runtimePath/hasConfig/deviceSettings`；文件锁/runtime 租约防止同目录重复运行；
+  - 持久 JSONL 运行日志（上限 5000 条）并提供分页读取；状态变化通过 `event` 实时推送。
+- **验证**：
+  - `cargo test -p aa-connector --test transport_control`：2 项通过（mock Server 验证认证头、
+    WebSocket 帧、`runtime.discover` 响应、心跳、设备设置 RPC 与状态更新；401 凭据失效上报）；
+  - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  - `cargo test --workspace -j 1`：**63 passed, 1 ignored**（PostgreSQL 相关测试未设置测试库时跳过）。
+
+### DSH 插件（`dsh-plugin`）
+
+- **启动路径切换**：
+  - 新增 `src/host/connector/rust-control.ts`：stdio 行分隔 JSON 客户端，校验
+    `connector.ready` 协议、请求超时、错误码、事件分发与历史回放；
+  - `src/host/connector/process.ts` 重写：`SourceConnector` 不再解析/启动 uv、不再物化
+    Python 项目副本或连接 MeshCall Router；`prepare()` 校验/安装二进制，`start()` 通过
+    `aa-connector rpc --config connector.json` 启动并完成 `getState`/`start`；
+    `stop()` 发送 `shutdown` 并等待退出；`readRuntimeLogs()` 经 `readLogs` 返回日志页；
+  - `src/host/config.ts` 增加 `connectorBinaryRoot`（默认插件 `lib/`）与
+    `connectorBinaryManifestUrl`（或环境变量 `AA_CONNECTOR_BINARY_MANIFEST_URL`）。
+- **二进制下载/校验/回滚**：
+  - `src/host/connector/binary.ts` 扩展远端清单下载（超时、大小上限、HTTP 状态、清单校验）、
+    相对/绝对 URL 解析、SHA-256 与大小校验、原子版本目录发布、`current/previous` 指针、
+    契约/主次版本兼容检查与 `ensureConnectorBinary`（已安装 → 随包 → 下载）；
+  - `scripts/bundle-connector.ts` 改为打包当前平台 Rust 二进制并生成
+    `lib/connector-binary-manifest.json`（不再复制 Python 源码）；`scripts/check-build.ts`
+    校验清单、平台条目与二进制 SHA-256；
+  - Host 增加 `rollbackConnectorBinary` RPC，设置页“维护”区新增“回滚 Connector 二进制”，
+    并显示当前二进制版本/路径；操作时停止 Connector、校验上一版后回滚并刷新快照。
+- **验证**：
+  - 插件单测 **31 passed, 0 failed**（新增下载/校验/回滚 4 项、Rust 控制协议 3 项、
+    SourceConnector 驱动打包二进制 1 项）；
+  - host/client/scripts 三套 `tsc` 通过；`tsdown` 重建 `lib/`；
+  - `check-build`（含 Rust 二进制 SHA-256 校验）、`check-client`、`test-locale`、依赖去重检查通过；
+  - 已用 `cargo build --release -p aa-connector -j 1` 构建当前平台发布二进制（8.0 MB），打包进
+    `lib/connector-bin/<platform>/` 并校验清单 SHA-256。
+
+## 未完成与风险
+
+- Rust `aa-connector` 尚未实现 DSH/Codex/Claude/Antigravity 运行时适配器与
+  `runtime.config*/start/stop/capabilities`、`session.*`、`interaction.respond`、文件/终端/指标/
+  电源/应用 RPC；当前 `runtime.discover` 返回空列表，Connector 可上线但没有可用 Runtime。
+  因此还不能认为插件功能完整替代 Python Connector。
+- Connector 配对（`startPairing/cancelPairing`）未实现；代理配置字段被接受但尚未用于 HTTP/WS。
+- 没有真实跨平台预编译二进制/CDN 发布清单；下载地址需通过配置
+  `connectorBinaryManifestUrl` 或 `AA_CONNECTOR_BINARY_MANIFEST_URL` 提供。
+- 插件仍保留历史 uv 配置字段的校验/存储与 `@dataiku/uv` 依赖以兼容旧配置，但 UI 已不再编辑、
+  启动路径也不再使用；`project.ts` 已退役为空桩，旧 `lib/bundled-connector` 生成目录需由
+  clean 构建清除。
+- 未在真实 DSH GUI 中完成登录—启动—同步—诊断验收，也未做无网络/磁盘满/升级回滚的端到端演练。
