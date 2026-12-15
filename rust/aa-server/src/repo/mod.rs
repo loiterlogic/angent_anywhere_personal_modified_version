@@ -17,4 +17,5 @@ pub mod secret_fields;
 pub mod sessions;
 pub mod shares;
 pub mod tasks;
+pub mod usage_ingest;
 pub mod usage_settings;

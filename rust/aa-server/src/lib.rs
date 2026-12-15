@@ -271,6 +271,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v2/connector/ingest", post(routes::connector::ingest))
         .route(
+            "/api/v2/connector/usage",
+            post(routes::usage::ingest_connector_usage),
+        )
+        .route(
             "/api/v2/connector/ws",
             get(routes::connector_ws::connector_ws),
         )

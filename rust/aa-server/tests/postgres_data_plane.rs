@@ -6078,3 +6078,350 @@ async fn runtime_config_secrets_are_write_only_and_preserved() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn connector_usage_ingest_prices_and_deduplicates() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let device_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let path = "/api/v2/connector/usage";
+
+    // A user token is not a device token.
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        path,
+        Some(&user_token),
+        Some(json!({"records": []})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "user token: {body}");
+
+    // A price version: 1/2/3/4 CNY per million tokens.
+    let (status, price) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/price",
+        Some(&user_token),
+        Some(json!({
+            "model": "model-safe",
+            "rates": {"input": "1", "output": "2", "cacheRead": "3", "cacheWrite": "4"}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "price: {price}");
+
+    let record = json!({
+        "id": "dsh-event-1",
+        "tool": "dsh",
+        "origin": "native",
+        "at": "2026-12-09T12:00:00Z",
+        "precision": "call",
+        "model": "model-safe",
+        "project": "/work/project",
+        "sessionId": "session-native",
+        "turnId": "turn-1",
+        "channel": "provider",
+        "inputTokens": 90,
+        "cacheReadTokens": 10,
+        "outputTokens": 20,
+        "calls": 1,
+    });
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        path,
+        Some(&device_token),
+        Some(json!({"records": [record.clone()]})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ingest: {body}");
+    assert_eq!(body["inserted"], json!(1));
+
+    // Replaying the same batch inserts nothing.
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        path,
+        Some(&device_token),
+        Some(json!({"records": [record.clone()]})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "replay: {body}");
+    assert_eq!(body["inserted"], json!(0));
+
+    let row: (String, String, String, String, String, String) = sqlx::query_as(
+        "SELECT tool, origin, event_id, source_day::text, precision, session_key \
+         FROM model_usage_records WHERE user_id = $1 AND event_id = 'dsh-event-1'",
+    )
+    .bind(&fixture.user_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "dsh");
+    assert_eq!(row.1, "native");
+    assert_eq!(row.3, "2026-12-09");
+    let expected_key = aa_server::repo::auth::sha256_hex(b"session-native");
+    assert_eq!(row.5, expected_key);
+    let cost: String = sqlx::query_scalar(
+        "SELECT cost_cny::text FROM model_usage_records \
+         WHERE user_id = $1 AND event_id = 'dsh-event-1'",
+    )
+    .bind(&fixture.user_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    // (90*1 + 20*2 + 10*3 + 0*4) / 1e6 = 0.00016
+    let numeric: f64 = cost.parse().unwrap();
+    assert!((numeric - 0.00016).abs() < 1e-12, "cost: {cost}");
+
+    // A later price never rewrites the stored fact.
+    let (status, _) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/price",
+        Some(&user_token),
+        Some(json!({
+            "model": "model-safe",
+            "rates": {"input": "10", "output": "20", "cacheRead": "30", "cacheWrite": "40"}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cost_after: String = sqlx::query_scalar(
+        "SELECT cost_cny::text FROM model_usage_records \
+         WHERE user_id = $1 AND event_id = 'dsh-event-1'",
+    )
+    .bind(&fixture.user_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let numeric_after: f64 = cost_after.parse().unwrap();
+    assert!(
+        (numeric_after - 0.00016).abs() < 1e-12,
+        "cost: {cost_after}"
+    );
+
+    // Peak schedules change the rate for events inside the window only.
+    let peak_price = json!({
+        "model": "model-peak",
+        "rates": {"input": "1", "output": "1", "cacheRead": "0", "cacheWrite": "0"},
+        "peak": {
+            "rates": {"input": "2", "output": "2", "cacheRead": "0", "cacheWrite": "0"},
+            "timeZone": "UTC",
+            "windows": [{"weekdays": [2], "startMinute": 600, "endMinute": 720}]
+        }
+    });
+    let (status, _) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/price",
+        Some(&user_token),
+        Some(peak_price),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // 2026-12-09 is a Wednesday; 10:00 UTC falls inside the 10:00-12:00 window.
+    let peak_record = json!({
+        "id": "peak-event",
+        "tool": "dsh",
+        "origin": "native",
+        "at": "2026-12-09T10:00:00Z",
+        "precision": "call",
+        "model": "model-peak",
+        "inputTokens": 1000,
+    });
+    let base_record = json!({
+        "id": "base-event",
+        "tool": "dsh",
+        "origin": "native",
+        "at": "2026-12-09T15:00:00Z",
+        "precision": "call",
+        "model": "model-peak",
+        "inputTokens": 1000,
+    });
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        path,
+        Some(&device_token),
+        Some(json!({"records": [peak_record, base_record]})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "peak ingest: {body}");
+    assert_eq!(body["inserted"], json!(2));
+    for (id, expected_cost, expected_period) in
+        [("peak-event", 0.002, "peak"), ("base-event", 0.001, "base")]
+    {
+        let row: (String, String) = sqlx::query_as(
+            "SELECT cost_cny::text, price_period FROM model_usage_records \
+             WHERE user_id = $1 AND event_id = $2",
+        )
+        .bind(&fixture.user_id)
+        .bind(id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        let numeric: f64 = row.0.parse().unwrap();
+        assert!((numeric - expected_cost).abs() < 1e-12, "{id}: {}", row.0);
+        assert_eq!(row.1, expected_period, "{id}");
+    }
+
+    // Channels and groups discovered from records are recorded once.
+    let channel_record = json!({
+        "id": "channel-event",
+        "tool": "codex",
+        "origin": "native",
+        "at": "2026-12-09T15:00:00Z",
+        "precision": "bucket",
+        "channel": "provider-x",
+        "group": "team-a",
+        "calls": 2,
+    });
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        path,
+        Some(&device_token),
+        Some(json!({"records": [channel_record.clone(), channel_record]})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "channel ingest: {body}");
+    assert_eq!(body["inserted"], json!(1));
+    let (status, settings) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/usage/settings",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "settings: {settings}");
+    assert!(settings["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(
+            |channel| channel["key"] == json!("provider-x") && channel["group"] == json!("team-a")
+        ));
+    assert!(settings["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|group| group["key"] == json!("team-a")));
+
+    // Deleted channels drop later records for that channel.
+    let (status, _) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/channel",
+        Some(&user_token),
+        Some(json!({"key": "provider-x", "group": "team-a", "deleted": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let late_record = json!({
+        "id": "channel-late",
+        "tool": "codex",
+        "origin": "native",
+        "at": "2026-12-16T15:00:00Z",
+        "precision": "bucket",
+        "channel": "provider-x",
+        "calls": 1,
+    });
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        path,
+        Some(&device_token),
+        Some(json!({"records": [late_record]})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "late channel: {body}");
+    assert_eq!(body["inserted"], json!(0));
+
+    // Contract rejections.
+    let base = json!({
+        "id": "bad", "tool": "dsh", "origin": "native",
+        "at": "2026-12-09T12:00:00Z", "precision": "call", "calls": 1
+    });
+    for broken in [
+        json!({"records": []}),
+        json!({"records": vec![base.clone(); 251]}),
+        json!({"records": [{"id": "bad\u{0007}id", "tool": "dsh",
+                            "at": "2026-12-09T12:00:00Z", "precision": "call", "calls": 1}]}),
+        json!({"records": [{"id": "bad", "tool": "unknown",
+                            "at": "2026-12-09T12:00:00Z", "precision": "call", "calls": 1}]}),
+        json!({"records": [{"id": "bad", "tool": "dsh",
+                            "at": "2026-12-09T12:00:00Z", "precision": "call", "calls": 1.5}]}),
+        json!({"records": [{"id": "bad", "tool": "dsh",
+                            "at": "1999-01-01T00:00:00Z", "precision": "call", "calls": 1}]}),
+        json!({"records": [{"id": "bad", "tool": "dsh",
+                            "at": "2026-12-09T12:00:00Z", "precision": "call"}]}),
+        json!({"records": [{"id": "bad", "tool": "dsh", "origin": "ledger",
+                            "at": "2026-12-09T12:00:00Z", "precision": "call", "calls": 1}]}),
+        json!({"records": [{"id": "bad", "tool": "dsh",
+                            "at": "2026-12-09T12:00:00Z", "precision": "call", "calls": 1,
+                            "extra": true}]}),
+    ] {
+        let (status, body) = send_json(
+            &router,
+            Method::POST,
+            path,
+            Some(&device_token),
+            Some(broken),
+            &[],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "broken record: {body}"
+        );
+    }
+
+    sqlx::query("DELETE FROM model_usage_records WHERE user_id = $1")
+        .bind(&fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM model_usage_prices WHERE user_id = $1")
+        .bind(&fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM model_usage_channels WHERE user_id = $1")
+        .bind(&fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM model_usage_groups WHERE user_id = $1")
+        .bind(&fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

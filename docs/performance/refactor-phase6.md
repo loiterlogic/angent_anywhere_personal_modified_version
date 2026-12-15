@@ -674,3 +674,31 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：运行时类型的 `configSchema` 校验（发现阶段目前只做 `valid_descriptor` 结构检查，
   未调用 `validate_config_schema`）；`runtime.stop` 后的 per-session 缓存清理；`/runtime-workflows`
   全族；`session.create-and-start`；见 `docs/performance/phase3-remaining-checklist.md`。
+
+## Phase 3 切片：Connector 用量上报与计费（2026-12-15）
+
+- 新增 `repo/usage_ingest.rs`，注册 `POST /api/v2/connector/usage`
+  （Connector 访问令牌鉴权，复用 `require_connector`；用户令牌 401）：
+  - 报文校验对齐 `UsageIngest`：仅 `records` 字段、1–250 条、未知字段拒绝、每条仅
+    native origin、工具限 codex/antigravity/dsh/raccoon、精度限 call/bucket/day、
+    `at` 必须带时区且年份 2000–2200、文本 key 1–256/4096 且无控制字符、11 个计数为
+    严格非负整数（≤1e15）、至少一个计数存在；`effort` 仍静默忽略以兼容旧 Connector；
+  - 计费：按事件时刻在 `model_usage_prices` 版本中取最近生效版本（早于首个版本时由首个版本
+    承接，与 Python 的 `bisect_right` 语义一致），`day` 精度固定 base 价，其余按
+    peak 窗口（`chrono-tz` 解析 IANA 时区，含跨周窗口）选 peak/base 费率；金额 =
+    各 token 数 × 费率 / 1e6，`rust_decimal` 计算后以字符串绑定 numeric；
+  - 会话键：native 为 `sha256(sessionId)`，splitrail 去掉 `<Tool Name>:` 前缀且 64 位十六进制时
+    直接用该摘要（与 `usage_session_key` 一致）；
+  - 幂等：`(user_id, tool, origin, event_id)` 冲突忽略并只统计新插入行；未知 channel/group
+    自动建档；已删除（`deleted_at <= at`）的 channel/group 记录被丢弃；
+  - 账号被删除/禁用返回 403 `account unavailable`；连接器被撤销返回 401。
+- 依赖：`chrono-tz 0.10`、`rust_decimal 1.43`（新增，用于时区窗口与十进制计费）。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **38 passed**（新增覆盖：用户令牌 401、定价后上报计费与重复批幂等、
+  后续改价不改历史记录、peak 窗口内/外分别计费与 `price_period`、channels/groups 自动建档、
+  删除后迟到记录丢弃、9 类非法报文 422，共 1 项）。
+
+- 仍未完成：`/usage/report`、`/usage/session`、`/usage/export`（汇总/时区/价格/CSV/JSON）、
+  `/usage/import/{format}`、`/admin/usage/report|live`；首次定价后的历史未定价记录回填
+  （Python `_fill_unpriced_usage`）尚未实现，从未定价时上报的记录会保持 `cost=0`；
+  `used_models` 的 settings 空版本行为未变。
