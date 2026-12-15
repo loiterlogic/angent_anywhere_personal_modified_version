@@ -810,6 +810,80 @@ pub async fn interrupt_runtime_session(
     .await
 }
 
+// ---------------------------------------------------------------------------
+// Subagent list, runtime state, runtime capabilities (read-only slices)
+// ---------------------------------------------------------------------------
+
+/// List subagent sessions belonging to a parent, newest first.
+pub async fn list_subagents(
+    pool: &PgPool,
+    user_id: &str,
+    parent_id: &str,
+) -> Result<Vec<SessionView>, ApiError> {
+    let parent = get_session(pool, user_id, parent_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new(session_select_prefix());
+    builder.push(" WHERE c.revoked = 0 AND c.user_id = ");
+    builder.push_bind(user_id.to_string());
+    builder.push(" AND s.kind = 'subagent'");
+    if let Some(external) = parent.external_session_id.clone() {
+        builder.push(" AND s.parent_external_session_id = ");
+        builder.push_bind(external);
+    } else {
+        builder.push(" AND FALSE");
+    }
+    builder.push(" AND s.connector_id = ");
+    builder.push_bind(parent.connector_id.clone());
+    builder.push(" AND s.runtime_id = ");
+    builder.push_bind(parent.runtime_id.clone());
+    builder.push(format!(
+        " ORDER BY {SORT_AT_EXPR} DESC, s.updated_seq DESC, s.id DESC"
+    ));
+    let rows: Vec<SessionRow> = builder
+        .build_query_as::<SessionRow>()
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.iter().map(session_from_row).collect())
+}
+
+/// Session runtime state view. Without an online runtime, reports the stored
+/// session status; the runtime cache fields are null.
+pub async fn runtime_state(
+    pool: &PgPool,
+    user_id: &str,
+    session_id: &str,
+) -> Result<Value, ApiError> {
+    let session = get_session(pool, user_id, session_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    Ok(json!({
+        "sessionId": session.id,
+        "status": session.status,
+        "runtime": session.runtime,
+        "runtimeId": session.runtime_id,
+        "updatedAt": session.last_activity_at.or(session.last_item_at),
+        "state": null,
+    }))
+}
+
+/// Session runtime capabilities. Without a runtime capability snapshot, an
+/// empty capability set with revision 0 is returned.
+pub async fn runtime_capabilities(
+    pool: &PgPool,
+    user_id: &str,
+    session_id: &str,
+) -> Result<Value, ApiError> {
+    let session = get_session(pool, user_id, session_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    Ok(json!({
+        "sessionId": session.id,
+        "capabilitySet": {"revision": 0, "capabilities": []},
+        "serverTime": crate::time::utc_now(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

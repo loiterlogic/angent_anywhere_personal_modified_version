@@ -2883,3 +2883,98 @@ async fn session_shares_create_and_public_read() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn session_subagents_and_runtime_reads() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let now = aa_server::time::utc_now();
+    sqlx::query(
+        "INSERT INTO sessions (id, connector_id, runtime, runtime_id, external_session_id, \
+         parent_external_session_id, kind, status, seq, updated_seq, created_at, updated_at) \
+         VALUES ($1, $2, 'codex', 'codex', $3, $4, 'subagent', 'idle', 0, 0, $5, $5)",
+    )
+    .bind(format!("sess_child_{}", &fixture.session_id[5..]))
+    .bind(&fixture.connector_id)
+    .bind("ext_child")
+    .bind(format!("ext_{}", fixture.session_id))
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    // Parent's external id must match the subagent's parent link.
+    sqlx::query("UPDATE sessions SET external_session_id = $2 WHERE id = $1")
+        .bind(&fixture.session_id)
+        .bind(format!("ext_{}", fixture.session_id))
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+    let (status, listed) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{}/subagents", fixture.session_id),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "subagents: {listed}");
+    assert_eq!(listed["subagents"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["subagents"][0]["kind"], json!("subagent"));
+
+    let (status, state) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{}/runtime/state", fixture.session_id),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "runtime state: {state}");
+    assert_eq!(state["sessionId"], json!(fixture.session_id));
+    assert_eq!(state["runtimeId"], json!("codex"));
+
+    let (status, caps) = send_json(
+        &router,
+        Method::GET,
+        &format!(
+            "/api/v2/sessions/{}/runtime/capabilities",
+            fixture.session_id
+        ),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "runtime capabilities: {caps}");
+    assert_eq!(caps["capabilitySet"]["revision"], json!(0));
+
+    let (status, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/sessions/sess_missing/runtime/state",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let child_id = format!("sess_child_{}", &fixture.session_id[5..]);
+    sqlx::query("DELETE FROM sessions WHERE id = $1")
+        .bind(&child_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

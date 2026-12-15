@@ -130,6 +130,18 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::sessions::snapshot),
         )
         .route(
+            "/api/v2/sessions/{session_id}/subagents",
+            get(routes::sessions::subagents),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/state",
+            get(routes::sessions::runtime_state),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/capabilities",
+            get(routes::sessions::runtime_capabilities),
+        )
+        .route(
             "/api/v2/sessions/{session_id}/ws",
             get(routes::sessions::session_ws),
         )

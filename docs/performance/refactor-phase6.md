@@ -350,3 +350,20 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：`GET /api/v2/public/shares/{share_id}/attachments/{file_id}` 未迁移（依赖附件存储/
   Connector 读取与 Range 支持）；分享未做删除/撤销；`shareUrl` 沿用 `AGENT_SERVER_PUBLIC_ORIGIN`
   或请求 Host 推导。
+
+## Phase 3 切片：子智能体列表与 Runtime 只读状态（2026-12-15）
+
+- `repo/sessions.rs` 新增：
+  - `list_subagents`：按父会话 external_session_id、connector_id、runtime_id 匹配 `kind='subagent'`
+    会话，按最近活动倒序返回；
+  - `runtime_state`：返回 `sessionId/status/runtime/runtimeId/updatedAt/state`（未接实时 runtime，
+    `state` 为 null，状态取库内 session.status）；
+  - `runtime_capabilities`：返回空 capabilitySet（revision 0），未接 runtime 级能力快照。
+- `routes/sessions.rs` 新增 `GET /api/v2/sessions/{id}/subagents`、`GET
+  /api/v2/sessions/{id}/runtime/state`、`GET /api/v2/sessions/{id}/runtime/capabilities`。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **24 passed**（新增子智能体列表与 runtime state/capabilities 读取 1 项）。
+
+- 仍未完成：runtime_state/capabilities 只是占位兼容响应，尚未读取 Connector 实时状态或
+  `session_runtime_state`/capability 快照；subagent 列表没有分页与 archived 过滤；父会话
+  缺 externalSessionId 时返回空列表（与 Python 用 parent 关系推断的逻辑不完全一致）。

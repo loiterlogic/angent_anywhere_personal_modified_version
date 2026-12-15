@@ -145,9 +145,9 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   一个管理员保护、邮箱验证码校验）、公告、设备配对（start/claim/poll）、任务（tasks）、
   会话 Runtime 消息/打断/steer 转发、Runtime 实例（runtimes）CRUD、项目/设备会话分页与
   归档全部、会话分享创建/公开读取（不含附件下载）与 Connector 偏好/协议能力通知入库也已
-  迁移；OAuth、邮件发送接口（Resend）、队列/目标/规划、用量报表、分享附件下载、Runtime
-  config 校验/脱敏与子路由及 Python+Redis 退场仍在 Python 控制面，本轮仍不能删 Python Server
-  或 Redis。
+  迁移；子智能体列表与 runtime 只读状态/能力占位响应、OAuth、邮件发送接口（Resend）、
+  队列/目标/规划、用量报表、分享附件下载、Runtime config 校验/脱敏与子路由及 Python+Redis
+  退场仍在 Python 控制面，本轮仍不能删 Python Server 或 Redis。
 - **Phase 4 `aa-connector` 本地核心切片**（`rust/aa-connector`）：SQLite WAL `state.db` 与事务
   检查点；旧四文件（settings/account/bindings/connector.json 及 connector-state/kv）先备份后
   单事务导入、坏 JSON 不改库；持久发件箱支持幂等键、字节预算背压、租约过期回收与

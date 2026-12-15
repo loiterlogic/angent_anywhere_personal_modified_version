@@ -663,3 +663,47 @@ pub async fn runtime_interrupt(
         crate::repo::sessions::interrupt_runtime_session(&state, &user_id, &session_id).await?;
     Ok(Json(json!({"ok": true, "result": result, "error": null})))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct SubagentsQuery {
+    #[serde(default)]
+    pub archived: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+pub async fn subagents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let subagents =
+        crate::repo::sessions::list_subagents(&state.pool, &user_id, &session_id).await?;
+    Ok(Json(json!({
+        "subagents": subagents,
+        "serverTime": crate::time::utc_now(),
+    })))
+}
+
+pub async fn runtime_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    Ok(Json(
+        crate::repo::sessions::runtime_state(&state.pool, &user_id, &session_id).await?,
+    ))
+}
+
+pub async fn runtime_capabilities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    Ok(Json(
+        crate::repo::sessions::runtime_capabilities(&state.pool, &user_id, &session_id).await?,
+    ))
+}
