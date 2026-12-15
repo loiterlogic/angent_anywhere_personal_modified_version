@@ -1,6 +1,6 @@
 # 统一目标模式
 
-Codex、Claude Code 使用相同的 Goal API、状态和界面规则。自动续跑和完成评估由原生 Runtime 执行；Server 负责持久化、并发准入和状态发布，Connector 负责原生适配、日志投影及恢复。
+Codex 使用该 Goal API、状态和界面规则（2026-12-15 起 Claude Code 运行时已删除，仅保留 Codex/DSH/agy/小浣熊）。自动续跑和完成评估由原生 Runtime 执行；Server 负责持久化、并发准入和状态发布，Connector 负责原生适配、日志投影及恢复。
 
 ## 使用
 
@@ -10,7 +10,7 @@ Codex、Claude Code 使用相同的 Goal API、状态和界面规则。自动续
 - 完成后收起目标栏，完成摘要留在对应 Timeline 历史位置；清理原生目标不会覆盖已经保存的完成结果。
 - 目标状态与执行状态分别显示。`active` 表示目标仍有效，不表示 Agent 此刻必然正在运行。离线快照只供查看。
 
-所有入口根据有效 `session.goal` 能力和当前动作显示。Codex 外部 owner 会话没有目标控制能力时只读；旧 Connector 不声明此能力。DSH 不参与本次统一适配。
+所有入口根据有效 `session.goal` 能力和当前动作显示。Codex 外部 owner 会话没有目标控制能力时只读；旧 Connector 不声明此能力。DSH 不参与本次统一适配；小浣熊/agy 按各自能力声明参与。
 
 ## HTTP 与事件
 

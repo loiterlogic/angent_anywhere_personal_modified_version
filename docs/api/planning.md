@@ -1,6 +1,6 @@
 # 统一原生 Plan
 
-Web、Desktop、Android 和 iOS 使用相同的规划规则，Codex、Claude Code、DSH 负责各自的原生适配，Pi 通过 ACP 接入。模式切换、计划正文、用户审阅和实施进度分别记录。
+Web、Desktop、Android 和 iOS 使用相同的规划规则；2026-12-15 起仅保留 Codex、DSH、agy、小浣熊，其余运行时（Claude Code、Pi 等）已删除。模式切换、计划正文、用户审阅和实施进度分别记录。
 
 ## 使用方式
 

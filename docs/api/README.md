@@ -10,7 +10,7 @@ All Server HTTP, SSE, and WebSocket API documentation should live under this dir
 
 - [任务卡](tasks.md)：手机端任务元数据、会话链接与重试语义（`/tasks`）。
 - [运行中排队消息](session-message-queue.md)：会话运行中继续发送、Server 排队与派发、打断并发送、队列管理接口。
-- [统一目标模式](goals.md)：Codex、Claude Code 的目标栏、操作回执、原生续跑和数据库恢复。
+- [统一目标模式](goals.md)：Codex 的目标栏、操作回执、原生续跑和数据库恢复（Claude Code 运行时已删除）。
 
 - [统一原生 Plan](planning.md)：规划命令、流式卡片、不可变版本、审阅和回执 API；[完整设计](../runtime-protocol/unified-plan-implementation-plan.md)保留原生研究与分层依据。
 - [Upgrading to v2](../upgrading.md): current deployment and client upgrade
