@@ -91,6 +91,8 @@ fun AABottomSheet(
     dismissEnabled: Boolean = true,
     dismissOnGesture: Boolean = true,
     onBack: (() -> Unit)? = null,
+    /** Pinned below the scrolling content: primary action, totals, hints. */
+    bottomBar: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = AABottomSheetDefaults.colors()
@@ -124,7 +126,7 @@ fun AABottomSheet(
                 else -> onDismissRequest()
             }
         }
-        AABottomSheetContent(title, onDismissRequest, dismissEnabled, onBack, content = content)
+        AABottomSheetContent(title, onDismissRequest, dismissEnabled, onBack, bottomBar, content = content)
     }
 }
 
@@ -134,6 +136,7 @@ internal fun AABottomSheetContent(
     onDismissRequest: () -> Unit,
     dismissEnabled: Boolean = true,
     onBack: (() -> Unit)? = null,
+    bottomBar: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = AABottomSheetDefaults.colors()
@@ -156,9 +159,7 @@ internal fun AABottomSheetContent(
                 title,
                 modifier = Modifier.weight(1f).padding(vertical = 8.dp).semantics { heading() },
                 color = colors.content,
-                fontSize = 18.sp,
-                lineHeight = 24.sp,
-                fontWeight = FontWeight.SemiBold,
+                style = AAText.pageTitle,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -173,6 +174,7 @@ internal fun AABottomSheetContent(
             verticalArrangement = Arrangement.spacedBy(4.dp),
             content = content,
         )
+        bottomBar?.invoke()
     }
 }
 
@@ -227,12 +229,12 @@ fun AABottomSheetItem(
     ) {
         if (icon != null) Icon(icon, null, tint = tint, modifier = Modifier.size(20.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(text, color = tint, fontSize = 15.sp, lineHeight = 21.sp,
-                fontWeight = if (selected == true) FontWeight.SemiBold else FontWeight.Medium,
+            Text(text, color = tint,
+                style = AAText.cardTitle.copy(fontWeight = if (selected == true) FontWeight.SemiBold else FontWeight.Medium),
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             (errorMessage ?: supportingText)?.takeIf(String::isNotBlank)?.let { description ->
                 Text(description, color = (if (errorMessage != null) colors.error else colors.secondaryContent).copy(alpha = contentAlpha),
-                    fontSize = 12.sp, lineHeight = 17.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    style = AAText.secondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
         when {

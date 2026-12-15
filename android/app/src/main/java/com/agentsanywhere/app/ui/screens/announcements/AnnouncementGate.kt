@@ -14,8 +14,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -28,9 +26,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.agentsanywhere.app.R
@@ -38,6 +34,9 @@ import com.agentsanywhere.app.api.AnnouncementsApi
 import com.agentsanywhere.app.api.PublicAnnouncement
 import com.agentsanywhere.app.api.normalizeServerOrigin
 import com.agentsanywhere.app.feature.announcements.AnnouncementReadStore
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.screens.sessiondetail.AgentMarkdownText
 import java.text.DateFormat
@@ -102,7 +101,7 @@ private fun AnnouncementDialog(
         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, locale)
             .format(Date(announcement.publishedAtMillis))
     }
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(16.dp)
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -123,13 +122,12 @@ private fun AnnouncementDialog(
                 Text(
                     text = stringResource(R.string.announcement_title),
                     color = colors.ink,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    style = AAText.pageTitle,
                 )
                 Text(
                     text = stringResource(R.string.announcement_published_at, publishedAt),
                     color = colors.muted,
-                    fontSize = 13.sp,
+                    style = AAText.secondary,
                 )
             }
             Box(
@@ -141,15 +139,11 @@ private fun AnnouncementDialog(
                 AgentMarkdownText(text = announcement.markdown, darkMode = colors.isDark)
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                Button(
+                AAButton(
+                    label = stringResource(R.string.announcement_acknowledge),
                     onClick = onDismiss,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = colors.primaryAction,
-                        contentColor = colors.onPrimaryAction,
-                    ),
-                ) {
-                    Text(stringResource(R.string.announcement_acknowledge))
-                }
+                    style = AAButtonStyle.Primary,
+                )
             }
         }
     }

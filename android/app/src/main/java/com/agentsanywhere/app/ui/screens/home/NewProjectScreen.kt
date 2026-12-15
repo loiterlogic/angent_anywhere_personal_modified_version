@@ -1,7 +1,5 @@
 package com.agentsanywhere.app.ui.screens.home
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,27 +11,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
+import com.agentsanywhere.app.ui.designsystem.AASpace
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AATextField
+import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
 import com.agentsanywhere.app.ui.designsystem.BackIconButton
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.ScreenScaffold
@@ -58,9 +52,6 @@ internal fun NewProjectScreen(
     val colors = LocalAAColors.current
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val fieldShape = RoundedCornerShape(18.dp)
-    val fieldBorder = if (colors.isDark) Modifier
-        else Modifier.border(1.dp, LocalAAColors.current.border, fieldShape)
     ScreenScaffold {
         Column(
             Modifier.fillMaxSize().imePadding().pointerInput(focus, keyboard) {
@@ -70,13 +61,12 @@ internal fun NewProjectScreen(
                 })
             },
         ) {
-            Box(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = 18.dp)) {
+            Box(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = AASpace.Page)) {
                 Text(
                     text = stringResource(R.string.new_session_create_project),
                     modifier = Modifier.align(Alignment.Center),
+                    style = AAText.pageTitle,
                     color = colors.ink,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.ExtraBold,
                 )
                 BackIconButton(
                     onClick = onBack,
@@ -85,7 +75,7 @@ internal fun NewProjectScreen(
                 )
             }
             Column(
-                modifier = Modifier.fillMaxWidth().weight(1f).padding(start = 18.dp, top = 12.dp, end = 18.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f).padding(start = AASpace.Page, top = 12.dp, end = AASpace.Page),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
                 NewSessionConfigurationCard(
@@ -94,41 +84,34 @@ internal fun NewProjectScreen(
                     onToggle = { onToggleDevice() },
                     onDismiss = onDismissDevice,
                     onSelect = { _, id -> onSelectDevice(id) },
-                    modifier = fieldBorder,
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(stringResource(R.string.new_session_project_name), color = colors.inkSoft, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    BasicTextField(
+                    Text(
+                        stringResource(R.string.new_session_project_name),
+                        style = AAText.secondary,
+                        color = colors.inkSoft,
+                    )
+                    AATextField(
                         value = name,
                         onValueChange = onNameChange,
+                        modifier = Modifier.fillMaxWidth(),
                         enabled = !creating,
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth().height(54.dp)
-                            .clip(fieldShape).background(colors.raisedSurface)
-                            .then(fieldBorder)
-                            .padding(horizontal = 16.dp),
-                        textStyle = TextStyle(color = colors.ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
-                        cursorBrush = SolidColor(colors.ink),
+                        placeholder = stringResource(R.string.new_session_project_name_placeholder),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(onDone = {
                             focus.clearFocus()
                             keyboard?.hide()
                         }),
-                        decorationBox = { field ->
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) {
-                                if (name.isBlank()) Text(stringResource(R.string.new_session_project_name_placeholder), color = colors.faint, fontSize = 15.sp)
-                                field()
-                            }
-                        },
                     )
                 }
                 directoryContent()
             }
             Column(
-                modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 10.dp),
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(start = AASpace.Page, end = AASpace.Page, top = 10.dp, bottom = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                error?.let { Text(it, color = colors.errorText, fontSize = 13.sp) }
+                error?.let { AuthErrorNotice(message = it) }
                 StartChatButton(
                     label = stringResource(if (creating) R.string.new_session_project_creating else R.string.new_session_create_project),
                     enabled = canCreate,

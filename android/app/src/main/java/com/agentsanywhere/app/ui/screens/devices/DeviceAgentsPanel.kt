@@ -48,16 +48,42 @@ internal fun rememberDeviceAgentsController(
     online: Boolean,
     operations: DeviceAgentOperations,
     discoverOnOpen: Boolean = false,
+    visible: Boolean = true,
+    dashboardRuntimes: List<DeviceRuntime>? = null,
+    refreshKey: Long = 0L,
 ): DeviceAgentsController {
     val controller = remember(connectorId, operations) { DeviceAgentsController(connectorId, operations) }
     val state by controller.state.collectAsState()
-    LaunchedEffect(controller, online) {
-        if (controller.state.value.loaded && !online) return@LaunchedEffect
-        // A Connector that has just come online may still refuse discovery for a moment.
-        controller.refresh(discover = discoverOnOpen && online, retryDelays = listOf(500L, 1_000L, 2_000L))
+    var initialReadFinished by remember(controller) { mutableStateOf(false) }
+    var seenRefreshKey by remember(controller) { mutableStateOf(refreshKey) }
+    var lastDashboard by remember(controller) { mutableStateOf<List<DeviceRuntime>?>(null) }
+    LaunchedEffect(controller, dashboardRuntimes, state.loading, state.discovering, state.busy) {
+        if (dashboardRuntimes != null && lastDashboard != dashboardRuntimes &&
+            controller.acceptDashboardRuntimes(dashboardRuntimes)
+        ) lastDashboard = dashboardRuntimes
     }
-    // Android receives no runtime pushes, so a starting or stopping Agent is followed until it settles.
-    val settling = online && state.configuredRuntimes.any { it.status in settlingStatuses }
+    var loadedOnline by remember(controller) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(controller, visible, online, refreshKey) {
+        if (!visible) return@LaunchedEffect
+        val forced = seenRefreshKey != refreshKey
+        val reconnect = online && loadedOnline == false && (dashboardRuntimes == null || discoverOnOpen)
+        if (initialReadFinished && !forced && !reconnect) {
+            if (!online) loadedOnline = false
+            return@LaunchedEffect
+        }
+        val result = controller.refresh(
+            discover = discoverOnOpen && online,
+            retryDelays = listOf(500L, 1_000L, 2_000L),
+            dashboardRuntimes = dashboardRuntimes.takeUnless { forced || discoverOnOpen },
+        )
+        if (result.exceptionOrNull() !is DeviceAgentBusyException) {
+            initialReadFinished = true
+            loadedOnline = online
+            seenRefreshKey = refreshKey
+        }
+    }
+    // Without a realtime snapshot, follow in-progress Agent states while visible.
+    val settling = visible && online && dashboardRuntimes == null && state.configuredRuntimes.any { it.status in settlingStatuses }
     LaunchedEffect(controller, settling) {
         var wait = 2_000L
         while (settling) {

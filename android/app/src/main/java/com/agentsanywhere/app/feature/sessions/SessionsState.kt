@@ -19,9 +19,11 @@ data class SessionsState(
     val isLoadingMoreActive: Boolean = false,
     val isLoadingMoreArchived: Boolean = false,
     val activeFirstPageIds: Set<String> = emptySet(),
+    val activeFirstPageCursor: String? = null,
     val archivedFirstPageIds: Set<String> = emptySet(),
     val sessionRequestGenerations: Map<String, Long> = emptyMap(),
     val nextRequestGeneration: Long = 1L,
+    val removedSessionIds: Set<String> = emptySet(),
 )
 
 data class SessionRequestStart(
@@ -114,10 +116,14 @@ fun mergeAuthoritativeSessionMetadata(current: AgentSession?, incoming: AgentSes
     )
 }
 
+/** Subagents are read inside their parent conversation; they never enter a session list. */
+internal fun List<AgentSession>.withoutSubagents(): List<AgentSession> = filterNot(AgentSession::isSubagent)
+
 fun SessionsState.withPatchedSession(
     session: AgentSession,
     generation: Long? = null,
 ): SessionsState {
+    if (session.id in removedSessionIds || session.isSubagent) return this
     val current = sessions.firstOrNull { it.id == session.id }
         ?: archivedSessions.firstOrNull { it.id == session.id }
     val currentGeneration = sessionRequestGenerations[session.id] ?: 0L
@@ -184,6 +190,7 @@ fun SessionsState.withMissingSessionsRemoved(
         sessions = sessions.filterNot { it.id in missing },
         archivedSessions = archivedSessions.filterNot { it.id in missing },
         sessionRequestGenerations = sessionRequestGenerations - missing,
+        removedSessionIds = (removedSessionIds + missing).takeLastTombstones(),
     )
 }
 
@@ -218,23 +225,39 @@ fun SessionsState.mergedWithRefresh(
 
 fun SessionsState.replacedByDashboardSnapshot(loaded: SessionsState): SessionsState {
     val currentById = (sessions + archivedSessions).associateBy { it.id }
-    val replacedFirstPageIds = activeFirstPageIds + archivedFirstPageIds
-    val preserved = currentById.values.filterNot { it.id in replacedFirstPageIds }
-    val accepted = (preserved + loaded.sessions + loaded.archivedSessions).map { incoming ->
+    val activeIncoming = loaded.sessions.mapTo(mutableSetOf(), AgentSession::id)
+    val archivedIncoming = loaded.archivedSessions.mapTo(mutableSetOf(), AgentSession::id)
+    val preserved = currentById.values.filter { session ->
+        session.id !in activeIncoming && session.id !in archivedIncoming &&
+            if (session.archived) loaded.archivedHasMore && session.id !in archivedFirstPageIds
+            else loaded.activeHasMore && session.id !in activeFirstPageIds
+    }
+    val accepted = preserved + (loaded.sessions + loaded.archivedSessions).map { incoming ->
         val current = currentById[incoming.id]
-        current?.takeIf { it.updatedSeq > incoming.updatedSeq } ?: incoming.copy(
-            optimisticTopUntil = maxOf(current?.optimisticTopUntil ?: 0L, incoming.optimisticTopUntil),
+        val merged = if (current != null && current.updatedSeq > incoming.updatedSeq) current
+            else mergeAuthoritativeSessionMetadata(current, incoming)
+        merged.copy(
+            connectorOnline = incoming.connectorOnline,
         )
-    }.associateBy { it.id }.values
+    }
+    val acceptedIds = accepted.mapTo(mutableSetOf(), AgentSession::id)
+    val absent = if (!loaded.activeHasMore && !loaded.archivedHasMore) currentById.keys - acceptedIds else emptySet()
+    val keepActiveCursor = loaded.activeHasMore && activeFirstPageCursor == loaded.activeNextCursor && activeFirstPageCursor != activeNextCursor
     return loaded.copy(
-        sessions = accepted
-            .filterNot { it.archived }
-            .sortedWith(sessionListComparator()),
+        sessions = accepted.filterNot { it.archived }.sortedWith(sessionListComparator()),
         archivedSessions = accepted.filter { it.archived }.sortedWith(archivedSessionComparator()),
-        sessionRequestGenerations = sessionRequestGenerations,
+        activeFirstPageCursor = loaded.activeNextCursor,
+        activeNextCursor = if (keepActiveCursor) activeNextCursor else loaded.activeNextCursor,
+        activeHasMore = if (keepActiveCursor) activeHasMore else loaded.activeHasMore,
+        sessionRequestGenerations = sessionRequestGenerations.filterKeys { it in acceptedIds },
         nextRequestGeneration = nextRequestGeneration,
+        removedSessionIds = ((removedSessionIds + absent) - acceptedIds).takeLastTombstones(),
     )
 }
+
+/** Suppress late per-session responses; an authoritative list can explicitly reintroduce an ID. */
+private fun Set<String>.takeLastTombstones(): Set<String> =
+    if (size <= 2_000) this else toList().takeLast(2_000).toSet()
 
 fun SessionsState.withSessionPageLoading(archived: Boolean, loading: Boolean): SessionsState {
     return if (archived) {
@@ -246,7 +269,7 @@ fun SessionsState.withSessionPageLoading(archived: Boolean, loading: Boolean): S
 
 fun SessionsState.withAppendedSessionPage(page: SessionPageAppend): SessionsState {
     val currentById = (sessions + archivedSessions).associateBy { it.id }.toMutableMap()
-    page.sessions.forEach { incoming ->
+    page.sessions.withoutSubagents().forEach { incoming ->
         currentById[incoming.id] = mergeObservedSession(currentById[incoming.id], incoming)
     }
     val all = currentById.values

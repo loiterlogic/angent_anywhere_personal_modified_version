@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Base64
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import com.agentsanywhere.app.R
@@ -19,7 +20,9 @@ import kotlinx.coroutines.withContext
 internal fun String.labelForAppearance(): String = when (this) {
     AAAppearanceMode.Light -> stringResource(R.string.profile_light)
     AAAppearanceMode.Dark -> stringResource(R.string.profile_dark)
-    else -> stringResource(R.string.profile_system)
+    // "Follow system" without the effective mode reads as a shrug; say which one is live.
+    else -> stringResource(R.string.profile_system) + " · " +
+        stringResource(if (isSystemInDarkTheme()) R.string.profile_dark else R.string.profile_light)
 }
 
 @Composable

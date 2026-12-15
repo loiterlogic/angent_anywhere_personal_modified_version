@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.feature.sessiondetail
 
+import com.agentsanywhere.app.feature.sessions.SessionLabels
 import com.agentsanywhere.app.api.ApiException
 import com.agentsanywhere.app.api.RemotePlanningState
 import com.agentsanywhere.app.api.RemoteSessionEventEnvelope
@@ -104,7 +105,7 @@ class SessionCacheRecoveryTest {
             }
         }
         server.start()
-        val controller = SessionDetailController(SessionsApi(), object : AuthSessionReader {
+        val controller = SessionDetailController(testLabels, SessionsApi(), object : AuthSessionReader {
             override fun readServerUrl() = "http://127.0.0.1:${server.port}"
             override fun readAccessToken() = "token"
         })
@@ -119,6 +120,8 @@ class SessionCacheRecoveryTest {
     private fun loaded() = SessionDetailState(initialized = true,
         meta = SessionMeta(session = SessionsApi().parseSession(JSONObject().put("id", "a")
             .put("connectorId", "connector").put("runtime", "codex").put("updatedSeq", 10))
-            .toAgentSession(emptyMap())),
+            .toAgentSession(testLabels, emptyMap())),
         timeline = SessionTimelineState(messages = listOf(message("cached")), hasMore = true))
 }
+
+private val testLabels = SessionLabels { id, _ -> id.toString() }

@@ -1,6 +1,5 @@
 package com.agentsanywhere.app.ui.screens.devices
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -12,21 +11,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.ModalBottomSheetProperties
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -38,15 +28,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -67,9 +52,13 @@ import com.agentsanywhere.app.feature.devices.RuntimeCustomModelRow
 import com.agentsanywhere.app.feature.devices.RuntimeEffortRow
 import com.agentsanywhere.app.feature.devices.RuntimeEnvironmentRow
 import com.agentsanywhere.app.feature.devices.RuntimeGatewayDraft
-import com.agentsanywhere.app.ui.designsystem.AABottomSheetDefaults
+import com.agentsanywhere.app.ui.designsystem.AABottomSheet
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
 import com.agentsanywhere.app.ui.designsystem.AADropdownMenu
 import com.agentsanywhere.app.ui.designsystem.AADropdownMenuItem
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AATextField
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.composables.icons.lucide.ChevronDown
@@ -102,7 +91,6 @@ internal fun DeviceRuntimeConfigureSheet(
     validateName: (String) -> String? = { null },
 ) {
     val colors = LocalAAColors.current
-    val sheetColors = AABottomSheetDefaults.colors()
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     var draft by remember(form) { mutableStateOf(form.draft(config)) }
@@ -115,10 +103,6 @@ internal fun DeviceRuntimeConfigureSheet(
     val nameRequired = stringResource(R.string.device_agents_name_required)
     val changed = draft.hasChanges || (instanceName != null && name != instanceName)
     val dismissible by rememberUpdatedState(!saving && !changed)
-    val sheetState = rememberModalBottomSheetState(
-        skipPartiallyExpanded = true,
-        confirmValueChange = { it != SheetValue.Hidden || dismissible },
-    )
 
     fun requestDismiss() {
         if (saving) return
@@ -152,146 +136,102 @@ internal fun DeviceRuntimeConfigureSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = { if (dismissible) onDismiss() },
-        sheetState = sheetState,
-        sheetMaxWidth = 640.dp,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-        containerColor = sheetColors.container,
-        contentColor = sheetColors.content,
-        tonalElevation = 0.dp,
-        scrimColor = sheetColors.scrim,
-        dragHandle = null,
-        // Material hides the sheet on Back before asking; edits must be confirmed first.
-        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
-    ) {
-        BackHandler {
-            when {
-                saving -> Unit
-                changed -> confirmDiscard = true
-                else -> scope.launch { sheetState.hide() }.invokeOnCompletion {
-                    if (!sheetState.isVisible) onDismiss()
-                }
-            }
-        }
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.92f),
-        ) {
-            Box(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp), contentAlignment = Alignment.Center) {
-                Box(Modifier.size(width = 36.dp, height = 4.dp).clip(CircleShape).background(sheetColors.handle))
-            }
+    AABottomSheet(
+        title = title,
+        // Swipe, scrim and close all go through the unsaved-changes check.
+        onDismissRequest = ::requestDismiss,
+        dismissEnabled = !saving,
+        dismissOnGesture = dismissible,
+        bottomBar = {
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(start = 24.dp, end = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    text = title,
-                    modifier = Modifier.weight(1f).padding(vertical = 8.dp).semantics { heading() },
-                    color = sheetColors.content,
-                    fontSize = 18.sp,
-                    lineHeight = 24.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
+                AAButton(
+                    label = stringResource(R.string.common_cancel),
+                    onClick = ::requestDismiss,
+                    modifier = Modifier.weight(1f),
+                    style = AAButtonStyle.Secondary,
+                    enabled = !saving,
                 )
-                IconButton(onClick = ::requestDismiss, enabled = !saving) {
-                    Icon(
-                        Lucide.X,
-                        stringResource(R.string.common_close),
-                        tint = sheetColors.secondaryContent.copy(alpha = if (saving) 0.38f else 1f),
-                        modifier = Modifier.size(20.dp),
+                AAButton(
+                    label = submitLabel,
+                    onClick = ::submit,
+                    modifier = Modifier.weight(1f),
+                    style = AAButtonStyle.Primary,
+                    enabled = !saving && online,
+                    loading = saving,
+                )
+            }
+        },
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(22.dp),
+        ) {
+            if (instanceName != null) {
+                ConfigFieldFrame(
+                    title = stringResource(R.string.runtime_config_instance_name),
+                    description = null,
+                    required = true,
+                    issue = nameIssue,
+                ) {
+                    RuntimeTextInput(
+                        value = name,
+                        placeholder = stringResource(R.string.runtime_config_instance_name_placeholder),
+                        enabled = !saving,
+                        isError = nameIssue != null,
+                        onValueChange = {
+                            name = it
+                            nameIssue = null
+                        },
                     )
                 }
             }
-            Column(
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .verticalScroll(rememberScrollState())
-                    .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(22.dp),
-            ) {
-                if (instanceName != null) {
-                    ConfigFieldFrame(
-                        title = stringResource(R.string.runtime_config_instance_name),
-                        description = null,
-                        required = true,
-                        issue = nameIssue,
-                    ) {
-                        RuntimeTextInput(
-                            value = name,
-                            placeholder = stringResource(R.string.runtime_config_instance_name_placeholder),
-                            enabled = !saving,
-                            onValueChange = {
-                                name = it
-                                nameIssue = null
-                            },
-                        )
-                    }
-                }
-                form.fields.forEach { field ->
-                    key(field.id) {
-                        RuntimeConfigFieldEditor(
-                            field = field,
-                            input = draft.inputs[field.id],
-                            issue = draft.issues[field.id],
-                            enabled = !saving,
-                            onChange = { draft = draft.update(field.id, it) },
-                        )
-                    }
-                }
-                if (form.fields.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .noRippleClickable(enabled = !saving) { draft = draft.resetToDefaults() }
-                            .padding(vertical = 6.dp, horizontal = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(Lucide.RotateCcw, contentDescription = null, tint = colors.muted, modifier = Modifier.size(15.dp))
-                        Text(
-                            text = stringResource(R.string.runtime_config_reset),
-                            color = colors.muted,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-                if (!online) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Lucide.WifiOff, contentDescription = null, tint = colors.muted, modifier = Modifier.size(15.dp))
-                        Text(
-                            text = stringResource(R.string.runtime_config_offline),
-                            color = colors.muted,
-                            fontSize = 12.5.sp,
-                            lineHeight = 17.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-                error?.let { ConfigErrorText(it) }
+            if (form.fields.isNotEmpty()) {
+                SubLabel(stringResource(R.string.runtime_config_group_fields))
             }
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                SheetTextButton(
-                    label = stringResource(R.string.common_cancel),
-                    enabled = !saving,
-                    primary = false,
-                    modifier = Modifier.weight(1f),
-                    onClick = ::requestDismiss,
-                )
-                SheetTextButton(
-                    label = if (saving) stringResource(R.string.common_saving) else submitLabel,
-                    enabled = !saving && online,
-                    primary = true,
-                    modifier = Modifier.weight(1f),
-                    onClick = ::submit,
-                )
+            form.fields.forEach { field ->
+                key(field.id) {
+                    RuntimeConfigFieldEditor(
+                        field = field,
+                        input = draft.inputs[field.id],
+                        issue = draft.issues[field.id],
+                        enabled = !saving,
+                        onChange = { draft = draft.update(field.id, it) },
+                    )
+                }
             }
+            if (form.fields.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 44.dp)
+                        .clip(CircleShape)
+                        .noRippleClickable(enabled = !saving) { draft = draft.resetToDefaults() }
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Lucide.RotateCcw, contentDescription = null, tint = colors.muted, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = stringResource(R.string.runtime_config_reset),
+                        color = colors.muted,
+                        style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                }
+            }
+            if (!online) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Lucide.WifiOff, contentDescription = null, tint = colors.muted, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = stringResource(R.string.runtime_config_offline),
+                        color = colors.muted,
+                        style = AAText.secondary,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            error?.let { ConfigErrorText(it) }
         }
     }
 
@@ -428,18 +368,16 @@ private fun ConfigFieldFrame(
 
 @Composable
 private fun ConfigLabel(title: String, required: Boolean) {
-    Text(
-        text = if (required) "$title *" else title,
-        color = LocalAAColors.current.ink,
-        fontSize = 14.sp,
-        lineHeight = 19.sp,
-        fontWeight = FontWeight.Bold,
-    )
+    val colors = LocalAAColors.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(text = title, color = colors.ink, style = AAText.cardTitle)
+        if (required) Text(text = " *", color = colors.signalDanger, style = AAText.cardTitle)
+    }
 }
 
 @Composable
 private fun ConfigDescription(text: String) {
-    Text(text = text, color = LocalAAColors.current.muted, fontSize = 12.sp, lineHeight = 16.5.sp)
+    Text(text = text, color = LocalAAColors.current.muted, style = AAText.secondary)
 }
 
 @Composable
@@ -447,9 +385,7 @@ private fun ConfigErrorText(text: String) {
     Text(
         text = text,
         color = LocalAAColors.current.errorText,
-        fontSize = 12.5.sp,
-        fontWeight = FontWeight.SemiBold,
-        lineHeight = 17.sp,
+        style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
     )
 }
 
@@ -488,8 +424,7 @@ private fun ChoiceInput(
                 text = label,
                 modifier = Modifier.weight(1f),
                 color = if (current != null) colors.ink else colors.muted,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
+                style = AAText.cardTitle.copy(fontWeight = FontWeight.Medium),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -561,8 +496,7 @@ private fun EnvironmentEditor(
                             text = stringResource(R.string.runtime_config_remove_inherited),
                             modifier = Modifier.weight(1f),
                             color = colors.muted,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
                         )
                         AgentSwitch(
                             checked = row.removesInherited,
@@ -706,8 +640,7 @@ private fun SubLabel(text: String, modifier: Modifier = Modifier) {
         text = text,
         modifier = modifier,
         color = LocalAAColors.current.inkSoft,
-        fontSize = 12.5.sp,
-        fontWeight = FontWeight.SemiBold,
+        style = AAText.label,
     )
 }
 
@@ -716,7 +649,7 @@ private fun AddRowButton(label: String, enabled: Boolean, onClick: () -> Unit) {
     val colors = LocalAAColors.current
     Row(
         modifier = Modifier
-            .height(36.dp)
+            .heightIn(min = 44.dp)
             .clip(CircleShape)
             .border(1.dp, colors.border, CircleShape)
             .noRippleClickable(enabled = enabled, onClick = onClick)
@@ -724,12 +657,11 @@ private fun AddRowButton(label: String, enabled: Boolean, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Icon(Lucide.Plus, contentDescription = null, tint = colors.ink.copy(alpha = if (enabled) 1f else 0.45f), modifier = Modifier.size(15.dp))
+        Icon(Lucide.Plus, contentDescription = null, tint = colors.ink.copy(alpha = if (enabled) 1f else 0.45f), modifier = Modifier.size(16.dp))
         Text(
             text = label,
             color = colors.ink.copy(alpha = if (enabled) 1f else 0.45f),
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
+            style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
             maxLines = 1,
         )
     }
@@ -740,9 +672,9 @@ private fun RemoveRowButton(description: String, enabled: Boolean, onClick: () -
     val colors = LocalAAColors.current
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(44.dp)
             .clip(CircleShape)
-            .background(colors.errorText.copy(alpha = 0.1f))
+            .background(colors.signalDangerSoft)
             .semantics { contentDescription = description }
             .noRippleClickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -767,66 +699,43 @@ internal fun RuntimeTextInput(
     singleLine: Boolean = true,
     keyboardType: KeyboardType = KeyboardType.Text,
     onValueChange: (String) -> Unit,
+    isError: Boolean = false,
 ) {
     val colors = LocalAAColors.current
     var revealed by remember { mutableStateOf(false) }
-    val family = if (monospace) FontFamily.Monospace else FontFamily.Default
-    BasicTextField(
+    AATextField(
         value = value,
         onValueChange = onValueChange,
+        modifier = modifier,
+        placeholder = placeholder,
         enabled = enabled,
         singleLine = singleLine,
-        minLines = if (singleLine) 1 else 4,
-        textStyle = TextStyle(
-            color = colors.ink.copy(alpha = if (enabled) 1f else 0.45f),
-            fontSize = 13.5.sp,
-            lineHeight = 19.sp,
-            fontWeight = FontWeight.Medium,
-            fontFamily = family,
-        ),
-        cursorBrush = SolidColor(colors.ink),
+        isError = isError,
+        mono = monospace,
         visualTransformation = if (secure && !revealed) PasswordVisualTransformation() else VisualTransformation.None,
         keyboardOptions = KeyboardOptions(
             autoCorrectEnabled = false,
             keyboardType = if (secure) KeyboardType.Password else keyboardType,
             imeAction = if (singleLine) ImeAction.Done else ImeAction.Default,
         ),
-        modifier = modifier
-            .fillMaxWidth()
-            .heightIn(min = 44.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.raisedSurface)
-            .border(1.dp, colors.border, RoundedCornerShape(12.dp)),
-        decorationBox = { inner ->
-            Row(
-                modifier = Modifier.padding(start = 12.dp, end = if (secure) 4.dp else 12.dp, top = 11.dp, bottom = 11.dp),
-                verticalAlignment = if (singleLine) Alignment.CenterVertically else Alignment.Top,
-            ) {
-                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    if (value.isEmpty() && placeholder.isNotEmpty()) {
-                        Text(text = placeholder, color = colors.faint, fontSize = 13.sp, fontFamily = family, maxLines = 1)
-                    }
-                    inner()
-                }
-                if (secure) {
-                    Box(
-                        modifier = Modifier
-                            .padding(start = 4.dp)
-                            .size(width = 36.dp, height = 22.dp)
-                            .noRippleClickable { revealed = !revealed },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (revealed) Lucide.EyeOff else Lucide.Eye,
-                            contentDescription = stringResource(
-                                if (revealed) R.string.runtime_config_hide_key else R.string.runtime_config_show_key,
-                            ),
-                            tint = colors.muted,
-                            modifier = Modifier.size(17.dp),
-                        )
-                    }
+        trailing = if (secure) {
+            {
+                Box(
+                    modifier = Modifier.size(44.dp).noRippleClickable { revealed = !revealed },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (revealed) Lucide.EyeOff else Lucide.Eye,
+                        contentDescription = stringResource(
+                            if (revealed) R.string.runtime_config_hide_key else R.string.runtime_config_show_key,
+                        ),
+                        tint = colors.muted,
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
             }
+        } else {
+            null
         },
     )
 }

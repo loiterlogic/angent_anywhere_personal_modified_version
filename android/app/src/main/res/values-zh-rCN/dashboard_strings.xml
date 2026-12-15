@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dashboard_cached">正在显示上次保存的会话和项目；刷新后可进行更多操作。</string>
+    <string name="dashboard_realtime_unavailable">实时连接暂不可用，列表可能不是最新的。</string>
+    <string name="dashboard_unavailable">首页暂时无法刷新。</string>
+    <string name="dashboard_retry">重试</string>
+    <string name="dashboard_retrying">正在刷新…</string>
+    <string name="dashboard_load_more">加载更多会话</string>
+    <string name="dashboard_no_saved_sessions">没有可显示的会话。</string>
+</resources>

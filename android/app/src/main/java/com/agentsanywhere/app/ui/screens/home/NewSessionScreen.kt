@@ -8,12 +8,15 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,9 +35,15 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
+import com.agentsanywhere.app.ui.designsystem.AABottomSheet
+import com.agentsanywhere.app.ui.designsystem.AASurfaceCard
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AATextField
 import com.agentsanywhere.app.ui.screens.common.runtimeMaturityLabel
 import com.agentsanywhere.app.feature.files.canonicalRemoteDirectoryPath
 import com.agentsanywhere.app.feature.files.displayRemotePath
@@ -62,8 +71,13 @@ import com.agentsanywhere.app.feature.sessions.workspaceProject
 import com.agentsanywhere.app.feature.sessions.workspaceProjectName
 import com.agentsanywhere.app.feature.sessions.workspacePathKey
 import com.agentsanywhere.app.api.ApiException
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.TextButton
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
+import com.agentsanywhere.app.ui.designsystem.AAConfirmDialog
+import com.agentsanywhere.app.ui.designsystem.AASpace
+import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
+import com.composables.icons.lucide.ChevronRight
+import com.composables.icons.lucide.Lucide
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeout
 import com.agentsanywhere.app.navigation.AppDestination
@@ -160,6 +174,8 @@ fun NewSessionScreen(
     var pathLoading by remember { mutableStateOf(false) }
     var pathError by remember { mutableStateOf<String?>(null) }
     var expandedConfiguration by remember { mutableStateOf<NewSessionConfigurationKey?>(null) }
+    var configurationSheetOpen by remember { mutableStateOf(false) }
+    var firstTask by rememberSaveable { mutableStateOf("") }
     val workspaceListState = rememberLazyListState()
     var creatingProject by rememberSaveable { mutableStateOf(projectOnly) }
     val devices = if (creatingProject) onlineDevices else onlineDevices.filter { device ->
@@ -712,6 +728,7 @@ fun NewSessionScreen(
                 attachmentsEnabled = runtimeSelection.canUseAttachments,
                 goalsEnabled = runtimeSelection.capabilities.data?.find("session.goal",runtime.id,runtime.type)?.usable == true,
                 preparedWorkspace = preparedRuntimeWorkspace,
+                initialPrompt = firstTask.trim().takeIf(String::isNotBlank),
             ),
         )
     }
@@ -804,12 +821,13 @@ fun NewSessionScreen(
     }
 
     workspaceConflict?.let { project ->
-        AlertDialog(
-            onDismissRequest = { workspaceConflict = null },
-            title = { Text(stringResource(R.string.project_workspace_conflict_title)) },
-            text = { Text(stringResource(R.string.project_workspace_conflict_message, project.name, projectName)) },
-            confirmButton = { TextButton(onClick = { workspaceConflict = null; createProject(confirmRename = true) }) { Text(stringResource(R.string.project_rename_existing)) } },
-            dismissButton = { TextButton(onClick = { workspaceConflict = null }) { Text(stringResource(R.string.common_cancel)) } },
+        AAConfirmDialog(
+            title = stringResource(R.string.project_workspace_conflict_title),
+            body = stringResource(R.string.project_workspace_conflict_message, project.name, projectName),
+            confirmLabel = stringResource(R.string.project_rename_existing),
+            onDismiss = { workspaceConflict = null },
+            onConfirm = { workspaceConflict = null; createProject(confirmRename = true) },
+            danger = true,
         )
     }
 
@@ -864,7 +882,7 @@ fun NewSessionScreen(
                 darkMode = darkMode,
                 canUseCurrent = directoryReady,
                 collapsible = true,
-                directoryBorderColor = LocalAAColors.current.border.takeUnless { darkMode },
+                directoryBorderColor = colors.border,
                 enabled = selectedDevice != null && !projectCreating,
                 modifier = Modifier.weight(1f),
                 onBack = null,
@@ -926,12 +944,27 @@ fun NewSessionScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .padding(start = 18.dp, top = 12.dp, end = 18.dp),
+                    .padding(start = AASpace.Page, top = 12.dp, end = AASpace.Page),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
+                // Progressive disclosure (DESIGN.md §5.2): the first task first, then the
+                // workspace / Agent, with model and permissions folded into one summary row.
+                if (!projectOnly) {
+                    AATextField(
+                        value = firstTask,
+                        onValueChange = { firstTask = it },
+                        label = stringResource(R.string.new_session_first_task),
+                        placeholder = stringResource(R.string.new_session_first_task_hint),
+                        singleLine = false,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                val inlineFields = configurationFields.filter {
+                    it.key == NewSessionConfigurationKey.Device || it.key == NewSessionConfigurationKey.Agent
+                }
+                val detailFields = configurationFields - inlineFields
                 NewSessionConfigurationCard(
-                    fields = configurationFields,
-                    modifier = if (darkMode) Modifier else Modifier.border(1.dp, LocalAAColors.current.border, RoundedCornerShape(18.dp)),
+                    fields = inlineFields,
                     expanded = expandedConfiguration,
                     onToggle = { key ->
                         expandedConfiguration = if (expandedConfiguration == key) null else key
@@ -958,6 +991,13 @@ fun NewSessionScreen(
                         if (key != NewSessionConfigurationKey.Device) persistSelection(key)
                     },
                 )
+                if (detailFields.isNotEmpty()) {
+                    NewSessionSummaryRow(
+                        title = stringResource(R.string.new_session_model_and_permissions),
+                        summary = detailFields.joinToString(" · ") { it.value },
+                        onClick = { configurationSheetOpen = true },
+                    )
+                }
 
                 if (choosePath) {
                     val parent = remoteParentPath(
@@ -1045,7 +1085,7 @@ fun NewSessionScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .windowInsetsPadding(WindowInsets.navigationBars)
-                        .padding(start = 18.dp, end = 18.dp, bottom = 10.dp),
+                        .padding(start = AASpace.Page, end = AASpace.Page, bottom = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                 val runtimeError = when {
@@ -1077,21 +1117,12 @@ fun NewSessionScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text(
-                            text = it,
-                            color = colors.errorText,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            lineHeight = 17.sp,
-                            modifier = Modifier.weight(1f),
-                        )
+                        AuthErrorNotice(message = it, modifier = Modifier.weight(1f))
                         if (onlineDevices.isNotEmpty()) {
-                            Text(
-                                text = stringResource(R.string.common_retry),
-                                color = colors.primaryAction,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.noRippleClickable {
+                            AAButton(
+                                label = stringResource(R.string.common_retry),
+                                style = AAButtonStyle.Secondary,
+                                onClick = {
                                     scope.launch {
                                         if (preparationError != null) {
                                             preparationRetry++
@@ -1123,4 +1154,70 @@ fun NewSessionScreen(
         }
     }
 
+    if (configurationSheetOpen) {
+        AABottomSheet(
+            title = stringResource(R.string.new_session_model_and_permissions),
+            onDismissRequest = {
+                configurationSheetOpen = false
+                expandedConfiguration = null
+            },
+        ) {
+            NewSessionConfigurationCard(
+                fields = configurationFields.filter {
+                    it.key != NewSessionConfigurationKey.Device && it.key != NewSessionConfigurationKey.Agent
+                },
+                expanded = expandedConfiguration,
+                onToggle = { key -> expandedConfiguration = if (expandedConfiguration == key) null else key },
+                onDismiss = { expandedConfiguration = null },
+                onSelect = { key, id ->
+                    when (key) {
+                        NewSessionConfigurationKey.Model -> runtimeSelection = runtimeSelection.selectModel(id)
+                        NewSessionConfigurationKey.Effort -> runtimeSelection = runtimeSelection.selectReasoning(id)
+                        NewSessionConfigurationKey.Permission -> runtimeSelection = runtimeSelection.selectPermission(id)
+                        else -> Unit
+                    }
+                    persistSelection(key)
+                },
+                modifier = Modifier.padding(vertical = 4.dp),
+            )
+        }
+    }
+}
+
+/** One-line summary that stands in for the low-frequency settings until asked for. */
+@Composable
+private fun NewSessionSummaryRow(title: String, summary: String, onClick: () -> Unit) {
+    val colors = LocalAAColors.current
+    AASurfaceCard(
+        modifier = Modifier.fillMaxWidth(),
+        color = colors.raisedSurface,
+        borderColor = colors.border,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .noRippleClickable(onClick = onClick)
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(text = title, style = AAText.body, color = colors.ink)
+            Text(
+                text = summary,
+                modifier = Modifier.weight(1f),
+                style = AAText.secondary,
+                color = colors.muted,
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+                imageVector = Lucide.ChevronRight,
+                contentDescription = stringResource(R.string.new_session_adjust),
+                tint = colors.muted,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
 }

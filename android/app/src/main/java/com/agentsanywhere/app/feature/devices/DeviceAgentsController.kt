@@ -2,6 +2,11 @@ package com.agentsanywhere.app.feature.devices
 
 import com.agentsanywhere.app.api.ApiException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -44,6 +49,14 @@ class DeviceAgentsController(
     private val mutableState = MutableStateFlow(DeviceAgentsState(inventory = DeviceAgentInventory(connectorId)))
     val state: StateFlow<DeviceAgentsState> = mutableState.asStateFlow()
     private var generation = 0L
+    private val refreshLock = Mutex()
+
+    /** Only a new realtime snapshot can replace the visible instances, never a cached replay. */
+    internal fun acceptDashboardRuntimes(runtimes: List<DeviceRuntime>): Boolean {
+        if (state.value.busy || refreshLock.isLocked) return false
+        mutableState.update { it.copy(inventory = it.inventory.copy(runtimes = runtimes)) }
+        return true
+    }
 
     /**
      * [quiet] follows status changes in the background without showing a refresh.
@@ -53,9 +66,23 @@ class DeviceAgentsController(
         discover: Boolean = false,
         quiet: Boolean = false,
         retryDelays: List<Long> = emptyList(),
+        dashboardRuntimes: List<DeviceRuntime>? = null,
     ): Result<Unit> {
         if (state.value.busy) return Result.failure(DeviceAgentBusyException())
-        if (quiet && (state.value.loading || state.value.discovering)) return Result.success(Unit)
+        if (!refreshLock.tryLock()) return if (quiet) Result.success(Unit) else Result.failure(DeviceAgentBusyException())
+        try {
+            return refreshInventory(discover, quiet, retryDelays, dashboardRuntimes)
+        } finally {
+            refreshLock.unlock()
+        }
+    }
+
+    private suspend fun refreshInventory(
+        discover: Boolean,
+        quiet: Boolean,
+        retryDelays: List<Long>,
+        dashboardRuntimes: List<DeviceRuntime>?,
+    ): Result<Unit> {
         val current = ++generation
         if (!quiet) {
             mutableState.update {
@@ -63,7 +90,7 @@ class DeviceAgentsController(
             }
         }
         var result = try {
-            loadInventory(discover, keepTypes = quiet)
+            loadInventory(discover, keepTypes = quiet, dashboardRuntimes = dashboardRuntimes)
         } catch (error: CancellationException) {
             settleCancelledRefresh(current)
             throw error
@@ -74,11 +101,17 @@ class DeviceAgentsController(
             try {
                 delay(wait)
                 if (current != generation) break
-                result = loadInventory(discover)
+                result = loadInventory(discover, dashboardRuntimes = dashboardRuntimes)
             } catch (cancelled: CancellationException) {
                 settleCancelledRefresh(current)
                 throw cancelled
             }
+        }
+        try {
+            currentCoroutineContext().ensureActive()
+        } catch (error: CancellationException) {
+            settleCancelledRefresh(current)
+            throw error
         }
         if (current != generation) return result.map { }
         mutableState.update { state ->
@@ -171,13 +204,21 @@ class DeviceAgentsController(
      * Discovery asks the Connector first, then reads instances it may have created or
      * changed. [keepTypes] only follows instance status and reuses the types already read.
      */
-    private suspend fun loadInventory(discover: Boolean, keepTypes: Boolean = false): Result<DeviceAgentInventory> = try {
-        val types = if (keepTypes && state.value.loaded) {
-            state.value.inventory.types
-        } else {
-            operations.listDeviceRuntimeTypes(connectorId, discover).getOrThrow()
+    private suspend fun loadInventory(
+        discover: Boolean,
+        keepTypes: Boolean = false,
+        dashboardRuntimes: List<DeviceRuntime>? = null,
+    ): Result<DeviceAgentInventory> = try {
+        val savedTypes = state.value.inventory.types.takeIf { keepTypes && state.value.loaded }
+        val (types, runtimes) = if (discover) {
+            // Discovery can create/update runtime state, so read instances after it finishes.
+            operations.listDeviceRuntimeTypes(connectorId, true).getOrThrow() to
+                operations.listDeviceRuntimes(connectorId).getOrThrow().runtimes
+        } else coroutineScope {
+            val types = async { savedTypes ?: operations.listDeviceRuntimeTypes(connectorId, false).getOrThrow() }
+            val runtimes = dashboardRuntimes ?: operations.listDeviceRuntimes(connectorId).getOrThrow().runtimes
+            types.await() to runtimes
         }
-        val runtimes = operations.listDeviceRuntimes(connectorId).getOrThrow().runtimes
         Result.success(DeviceAgentInventory(connectorId, types, runtimes))
     } catch (error: CancellationException) {
         throw error

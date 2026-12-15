@@ -18,6 +18,19 @@ data class RemoteDashboardSnapshot(
     val runtimes: List<RemoteDeviceRuntime> = emptyList(),
 )
 
+internal const val DASHBOARD_DELTA_PROTOCOL = "delta-v1"
+
+sealed interface RemoteDashboardFrame {
+    data object Keepalive : RemoteDashboardFrame
+    data class Snapshot(val inventory: RemoteDashboardSnapshot, val revision: Long?) : RemoteDashboardFrame
+    data class Delta(
+        val revision: Long,
+        val sessionsUpsert: List<RemoteSession>,
+        val sessionIdsRemoved: Set<String>,
+        val serverTime: String?,
+    ) : RemoteDashboardFrame
+}
+
 data class RemoteSessionPageInfo(
     val hasMore: Boolean,
     val nextCursor: String?,

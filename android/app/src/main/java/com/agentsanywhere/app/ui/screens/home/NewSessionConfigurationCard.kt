@@ -10,27 +10,26 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.api.RemoteRuntimeModelGroup
 import com.agentsanywhere.app.feature.sessiondetail.rowLabel
 import com.agentsanywhere.app.feature.sessiondetail.sectionByModelGroup
 import com.agentsanywhere.app.ui.designsystem.AADropdownMenu
 import com.agentsanywhere.app.ui.designsystem.AADropdownMenuItem
 import com.agentsanywhere.app.ui.designsystem.AADropdownMenuLabel
+import com.agentsanywhere.app.ui.designsystem.AARadius
+import com.agentsanywhere.app.ui.designsystem.AASkeleton
+import com.agentsanywhere.app.ui.designsystem.AASurfaceCard
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.DownGlyph
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
-import com.valentinilk.shimmer.shimmer
 
 internal enum class NewSessionConfigurationKey {
     Device,
@@ -70,28 +69,29 @@ internal fun NewSessionConfigurationCard(
 ) {
     if (fields.isEmpty()) return
     val colors = LocalAAColors.current
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(colors.raisedSurface),
+    AASurfaceCard(
+        modifier = modifier.fillMaxWidth(),
+        color = colors.raisedSurface,
+        borderColor = colors.border,
     ) {
-        fields.forEachIndexed { index, field ->
-            NewSessionConfigurationRow(
-                field = field,
-                expanded = expanded == field.key,
-                onToggle = { onToggle(field.key) },
-                onDismiss = onDismiss,
-                onSelect = { onSelect(field.key, it) },
-            )
-            if (index < fields.lastIndex) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 16.dp, end = 14.dp)
-                        .height(1.dp)
-                        .background(colors.ink.copy(alpha = if (colors.isDark) 0.09f else 0.07f)),
+        Column(modifier = Modifier.fillMaxWidth()) {
+            fields.forEachIndexed { index, field ->
+                NewSessionConfigurationRow(
+                    field = field,
+                    expanded = expanded == field.key,
+                    onToggle = { onToggle(field.key) },
+                    onDismiss = onDismiss,
+                    onSelect = { onSelect(field.key, it) },
                 )
+                if (index < fields.lastIndex) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 14.dp)
+                            .height(1.dp)
+                            .background(colors.border),
+                    )
+                }
             }
         }
     }
@@ -119,9 +119,8 @@ private fun NewSessionConfigurationRow(
         ) {
             Text(
                 text = field.label,
+                style = AAText.secondary,
                 color = colors.inkSoft.copy(alpha = 0.72f),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
                 maxLines = 1,
             )
             if (field.loading) {
@@ -129,22 +128,19 @@ private fun NewSessionConfigurationRow(
                     modifier = Modifier.weight(1f),
                     contentAlignment = Alignment.CenterEnd,
                 ) {
-                    Box(
+                    AASkeleton(
                         modifier = Modifier
                             .width(96.dp)
-                            .height(16.dp)
-                            .shimmer()
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(colors.ink.copy(alpha = if (colors.isDark) 0.12f else 0.08f)),
+                            .height(16.dp),
+                        shape = AARadius.Capsule,
                     )
                 }
                 Spacer(Modifier.width(12.dp))
             } else {
                 Text(
                     text = field.value,
+                    style = AAText.body,
                     color = colors.ink.copy(alpha = if (active) 1f else 0.5f),
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.End,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,

@@ -51,6 +51,9 @@ import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.sessiondetail.AttachmentImageRequest
 import com.agentsanywhere.app.feature.sessiondetail.SessionDetailController
 import com.agentsanywhere.app.feature.sessiondetail.TimelineAttachment
+import com.agentsanywhere.app.ui.designsystem.AARadius
+import com.agentsanywhere.app.ui.designsystem.AASkeleton
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.AAToastHost
 import com.agentsanywhere.app.ui.designsystem.AgentsAnywhereColors
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
@@ -58,7 +61,6 @@ import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.composables.icons.lucide.Download
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.X
-import com.valentinilk.shimmer.shimmer
 import kotlinx.coroutines.launch
 import me.saket.telephoto.zoomable.coil3.ZoomableAsyncImage
 
@@ -130,7 +132,7 @@ internal fun RemoteAttachmentImage(
     attachment: TimelineAttachment,
     modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop,
-    fallbackColor: Color = Color(0xFFA1A1AA),
+    fallbackColor: Color = LocalAAColors.current.muted,
 ) {
     AttachmentImage(
         model = rememberAttachmentImageRequest(sessionId, controller, attachment),
@@ -348,7 +350,7 @@ private fun AttachmentImage(
     name: String,
     modifier: Modifier,
     contentScale: ContentScale,
-    fallbackColor: Color = Color(0xFFA1A1AA),
+    fallbackColor: Color = LocalAAColors.current.muted,
 ) {
     val displayModel = model ?: previewModel
     if (displayModel == null) {
@@ -476,19 +478,19 @@ private fun attachmentPreviewPalette(darkMode: Boolean, colors: AgentsAnywhereCo
     return if (darkMode) {
         AttachmentPreviewPalette(
             background = Color.Black,
-            actionSurface = Color(0xD93F3F46),
-            actionContent = Color(0xFFF4F4F5),
-            thumbnailSurface = Color(0xFF27272A),
-            selectionBorder = Color(0xFFF4F4F5),
-            fallbackText = Color(0xFFA1A1AA),
+            actionSurface = colors.raisedSurface,
+            actionContent = colors.onRaisedSurface,
+            thumbnailSurface = colors.well,
+            selectionBorder = colors.onRaisedSurface,
+            fallbackText = colors.muted,
         )
     } else {
         AttachmentPreviewPalette(
             background = colors.canvas,
-            actionSurface = Color(0xE6E7E5E0),
-            actionContent = Color(0xFF4B4B47),
+            actionSurface = colors.secondaryActionSurface,
+            actionContent = colors.inkSoft,
             thumbnailSurface = colors.subtle,
-            selectionBorder = Color(0xFF4B4B47),
+            selectionBorder = colors.ink,
             fallbackText = colors.muted,
         )
     }
@@ -524,12 +526,7 @@ private fun AttachmentImageRequest.toCoilRequest(context: Context): ImageRequest
 
 @Composable
 private fun ImageLoadingPlaceholder(modifier: Modifier) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
-            .shimmer()
-            .background(Color(0x2227272A)),
-    )
+    AASkeleton(modifier = modifier, shape = AARadius.Control)
 }
 
 @Composable
@@ -539,13 +536,13 @@ private fun ImageFallback(
     modifier: Modifier,
 ) {
     Box(
-        modifier = modifier.background(Color(0x22000000)),
+        modifier = modifier.background(LocalAAColors.current.well),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = name,
             color = fallbackColor,
-            fontSize = 12.sp,
+            style = AAText.secondary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(10.dp),

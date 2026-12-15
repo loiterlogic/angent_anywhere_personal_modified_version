@@ -11,6 +11,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.toArgb
 
 import androidx.core.view.WindowCompat
@@ -237,26 +238,87 @@ object AAAppearanceMode {
     const val Dark = "dark"
 }
 
+/**
+ * Every Material role is mapped onto the AA palette. Leaving any of them at its
+ * baseline default is what lets Material's purple-grey leak into a monochrome
+ * app through `FilterChip`, `Switch`, `AlertDialog` and friends.
+ */
 private val LightAgentsAnywhereColorScheme = lightColorScheme(
     primary = AAColor.Ink,
-    onPrimary = Color.White,
+    onPrimary = AAColor.AccentInk,
+    primaryContainer = AAColor.Subtle,
+    onPrimaryContainer = AAColor.Ink,
+    inversePrimary = AAColor.Ink,
+    secondary = AAColor.InkSoft,
+    onSecondary = AAColor.AccentInk,
+    secondaryContainer = AAColor.AccentSoft.compositeOver(AAColor.Surface),
+    onSecondaryContainer = AAColor.Ink,
+    tertiary = AAColor.InkSoft,
+    onTertiary = AAColor.AccentInk,
+    tertiaryContainer = AAColor.Subtle,
+    onTertiaryContainer = AAColor.Ink,
     background = AAColor.Canvas,
     onBackground = AAColor.Ink,
     surface = AAColor.Surface,
     onSurface = AAColor.Ink,
     surfaceVariant = AAColor.Subtle,
-    outline = AAColor.Border,
+    onSurfaceVariant = AAColor.Muted,
+    surfaceTint = Color.Transparent,
+    inverseSurface = AAColor.Ink,
+    inverseOnSurface = AAColor.Canvas,
+    error = AAColor.SignalDanger,
+    onError = Color.White,
+    errorContainer = AAColor.SignalDangerSoft.compositeOver(AAColor.Surface),
+    onErrorContainer = AAColor.SignalDanger,
+    outline = AAColor.BorderStrong.compositeOver(AAColor.Surface),
+    outlineVariant = AAColor.Border.compositeOver(AAColor.Surface),
+    scrim = Color.Black.copy(alpha = 0.28f),
+    surfaceBright = AAColor.Surface,
+    surfaceDim = AAColor.Canvas,
+    surfaceContainer = AAColor.Surface,
+    surfaceContainerHigh = AAColor.SurfaceElevated,
+    surfaceContainerHighest = AAColor.Subtle,
+    surfaceContainerLow = AAColor.Surface,
+    surfaceContainerLowest = AAColor.Surface,
 )
 
 private val DarkAgentsAnywhereColorScheme = darkColorScheme(
     primary = DarkAgentsAnywhereColors.ink,
-    onPrimary = DarkAgentsAnywhereColors.canvas,
+    onPrimary = DarkAgentsAnywhereColors.onPrimaryAction,
+    primaryContainer = DarkAgentsAnywhereColors.subtle,
+    onPrimaryContainer = DarkAgentsAnywhereColors.ink,
+    inversePrimary = DarkAgentsAnywhereColors.ink,
+    secondary = DarkAgentsAnywhereColors.inkSoft,
+    onSecondary = DarkAgentsAnywhereColors.onPrimaryAction,
+    secondaryContainer = DarkAgentsAnywhereColors.accentSoft.compositeOver(DarkAgentsAnywhereColors.surface),
+    onSecondaryContainer = DarkAgentsAnywhereColors.ink,
+    tertiary = DarkAgentsAnywhereColors.inkSoft,
+    onTertiary = DarkAgentsAnywhereColors.onPrimaryAction,
+    tertiaryContainer = DarkAgentsAnywhereColors.subtle,
+    onTertiaryContainer = DarkAgentsAnywhereColors.ink,
     background = DarkAgentsAnywhereColors.canvas,
     onBackground = DarkAgentsAnywhereColors.ink,
     surface = DarkAgentsAnywhereColors.surface,
     onSurface = DarkAgentsAnywhereColors.ink,
     surfaceVariant = DarkAgentsAnywhereColors.subtle,
-    outline = DarkAgentsAnywhereColors.border,
+    onSurfaceVariant = DarkAgentsAnywhereColors.muted,
+    surfaceTint = Color.Transparent,
+    inverseSurface = DarkAgentsAnywhereColors.ink,
+    inverseOnSurface = DarkAgentsAnywhereColors.canvas,
+    error = DarkAgentsAnywhereColors.signalDanger,
+    onError = DarkAgentsAnywhereColors.canvas,
+    errorContainer = DarkAgentsAnywhereColors.signalDangerSoft.compositeOver(DarkAgentsAnywhereColors.surface),
+    onErrorContainer = DarkAgentsAnywhereColors.signalDanger,
+    outline = DarkAgentsAnywhereColors.borderStrong.compositeOver(DarkAgentsAnywhereColors.surface),
+    outlineVariant = DarkAgentsAnywhereColors.border.compositeOver(DarkAgentsAnywhereColors.surface),
+    scrim = Color.Black.copy(alpha = 0.56f),
+    surfaceBright = DarkAgentsAnywhereColors.surface,
+    surfaceDim = DarkAgentsAnywhereColors.canvas,
+    surfaceContainer = DarkAgentsAnywhereColors.surface,
+    surfaceContainerHigh = DarkAgentsAnywhereColors.dialogSurface,
+    surfaceContainerHighest = DarkAgentsAnywhereColors.subtle,
+    surfaceContainerLow = DarkAgentsAnywhereColors.surface,
+    surfaceContainerLowest = DarkAgentsAnywhereColors.well,
 )
 
 /**

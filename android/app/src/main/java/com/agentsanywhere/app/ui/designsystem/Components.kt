@@ -1,29 +1,19 @@
 package com.agentsanywhere.app.ui.designsystem
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -34,6 +24,7 @@ import com.composables.icons.lucide.ChevronLeft
 import com.composables.icons.lucide.CircleAlert
 import com.composables.icons.lucide.Lucide
 
+/** 44dp back button: raised surface, hairline ring, 20dp chevron. */
 @Composable
 fun BackIconButton(
     onClick: () -> Unit,
@@ -41,35 +32,29 @@ fun BackIconButton(
     enabled: Boolean = true,
 ) {
     val colors = LocalAAColors.current
-    val borderColor = if (colors.isDark) colors.border else LocalAAColors.current.border
-    Box(
-        modifier = modifier
-            .size(40.dp)
-            .clip(CircleShape)
-            .background(colors.raisedSurface)
-            .border(1.dp, borderColor, CircleShape)
-            .noRippleClickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = Lucide.ChevronLeft,
-            contentDescription = stringResource(R.string.common_back),
-            tint = colors.ink,
-            modifier = Modifier.size(22.dp),
-        )
-    }
+    AAIconButton(
+        icon = Lucide.ChevronLeft,
+        contentDescription = stringResource(R.string.common_back),
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        size = AASpace.Touch,
+        iconSize = 20.dp,
+        background = colors.raisedSurface,
+        border = colors.border,
+    )
 }
 
+/** Back affordance with a label, for flows that are not a plain page push. */
 @Composable
 fun BackPill(label: String, onClick: () -> Unit) {
     val colors = LocalAAColors.current
-
     Row(
         modifier = Modifier
-            .height(36.dp)
+            .heightIn(min = AASpace.Touch)
             .clip(CircleShape)
             .background(colors.raisedSurface)
-            .border(1.2.dp, colors.border, CircleShape)
+            .border(1.dp, colors.border, CircleShape)
             .noRippleClickable(onClick = onClick)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -81,21 +66,24 @@ fun BackPill(label: String, onClick: () -> Unit) {
             tint = colors.onRaisedSurface,
             modifier = Modifier.size(16.dp),
         )
-        Text(label, color = colors.onRaisedSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            text = label,
+            style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+            color = colors.onRaisedSurface,
+        )
     }
 }
 
+/** Inline error: danger tint, hairline border, 12dp radius. */
 @Composable
 fun AuthErrorNotice(message: String, modifier: Modifier = Modifier) {
     val colors = LocalAAColors.current
-
     Row(
         modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(AARadius.Control)
             .background(colors.errorSurface)
-            .border(1.2.dp, colors.errorBorder, RoundedCornerShape(14.dp))
-            .padding(horizontal = 14.dp, vertical = 14.dp),
+            .border(1.dp, colors.errorBorder, AARadius.Control)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -108,88 +96,8 @@ fun AuthErrorNotice(message: String, modifier: Modifier = Modifier) {
         Text(
             text = message,
             modifier = Modifier.weight(1f),
+            style = AAText.body.copy(fontWeight = FontWeight.Medium),
             color = colors.errorText,
-            fontSize = 13.5.sp,
-            lineHeight = 17.sp,
-            fontWeight = FontWeight.Medium,
         )
-    }
-}
-
-@Composable
-fun SectionLabel(
-    label: String,
-    expanded: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = LocalAAColors.current
-    val haptic = LocalHapticFeedback.current
-
-    Row(
-        modifier = Modifier
-            .height(24.dp)
-            .noRippleClickable {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                onClick()
-            }
-            .padding(start = 0.dp, end = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Text(
-            text = label,
-            color = colors.faint,
-            fontSize = 15.1.sp,
-            fontWeight = FontWeight.Bold,
-            lineHeight = 18.sp,
-            letterSpacing = 0.sp,
-        )
-        SectionChevronDown(
-            color = colors.faint.copy(alpha = 0.95f),
-            modifier = Modifier.size(width = 8.dp, height = 6.dp),
-            expanded = expanded,
-        )
-    }
-}
-
-@Composable
-private fun SectionChevronDown(
-    color: Color,
-    modifier: Modifier = Modifier,
-    strokeWidthDp: Float = 1.5f,
-    expanded: Boolean = true,
-) {
-    Canvas(modifier = modifier) {
-        if (expanded) {
-            drawLine(
-                color = color,
-                start = Offset(size.width * 0.12f, size.height * 0.22f),
-                end = Offset(size.width * 0.50f, size.height * 0.78f),
-                strokeWidth = strokeWidthDp.dp.toPx(),
-                cap = StrokeCap.Round,
-            )
-            drawLine(
-                color = color,
-                start = Offset(size.width * 0.50f, size.height * 0.78f),
-                end = Offset(size.width * 0.88f, size.height * 0.22f),
-                strokeWidth = strokeWidthDp.dp.toPx(),
-                cap = StrokeCap.Round,
-            )
-        } else {
-            drawLine(
-                color = color,
-                start = Offset(size.width * 0.22f, size.height * 0.12f),
-                end = Offset(size.width * 0.78f, size.height * 0.50f),
-                strokeWidth = strokeWidthDp.dp.toPx(),
-                cap = StrokeCap.Round,
-            )
-            drawLine(
-                color = color,
-                start = Offset(size.width * 0.78f, size.height * 0.50f),
-                end = Offset(size.width * 0.22f, size.height * 0.88f),
-                strokeWidth = strokeWidthDp.dp.toPx(),
-                cap = StrokeCap.Round,
-            )
-        }
     }
 }

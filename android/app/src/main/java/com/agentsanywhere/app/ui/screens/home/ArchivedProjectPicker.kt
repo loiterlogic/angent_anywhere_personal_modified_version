@@ -1,31 +1,27 @@
 package com.agentsanywhere.app.ui.screens.home
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.model.AgentProject
 import com.agentsanywhere.app.ui.designsystem.AAAnchoredDropdownMenu
 import com.agentsanywhere.app.ui.designsystem.AADropdownMenuItem
+import com.agentsanywhere.app.ui.designsystem.AAListRow
+import com.agentsanywhere.app.ui.designsystem.AARadius
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.composables.icons.lucide.*
 
@@ -40,36 +36,30 @@ internal fun ArchivedProjectSelector(
     val colors = LocalAAColors.current
     val filterDescription = stringResource(R.string.archive_filter_label)
     val expandedDescription = stringResource(if (expanded) R.string.archive_filter_expanded else R.string.archive_filter_collapsed)
-    Surface(
+    AAListRow(
+        title = project?.name ?: stringResource(R.string.archived_all_projects),
         onClick = onClick,
-        enabled = enabled,
-        modifier = modifier.fillMaxWidth().semantics {
-            contentDescription = filterDescription
-            stateDescription = expandedDescription
-        },
-        shape = RoundedCornerShape(18.dp),
-        color = colors.raisedSurface,
-        border = if (colors.isDark) null else BorderStroke(1.dp, LocalAAColors.current.border),
-    ) {
-        Row(
-            modifier = Modifier.heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Icon(Lucide.Folder, null, tint = archiveSecondaryInk(), modifier = Modifier.size(21.dp))
-            Text(
-                project?.name ?: stringResource(R.string.archived_all_projects),
-                modifier = Modifier.weight(1f),
-                color = colors.ink,
-                fontSize = 15.sp,
-                lineHeight = 20.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(AARadius.Control)
+            .background(colors.raisedSurface)
+            .border(1.dp, colors.border, AARadius.Control)
+            .semantics {
+                contentDescription = filterDescription
+                stateDescription = expandedDescription
+            },
+        leadingIcon = Lucide.Folder,
+        trailing = {
+            Icon(
+                imageVector = if (expanded) Lucide.ChevronUp else Lucide.ChevronDown,
+                contentDescription = null,
+                tint = archiveSecondaryInk(),
+                modifier = Modifier.size(18.dp),
             )
-            Icon(if (expanded) Lucide.ChevronUp else Lucide.ChevronDown, null, tint = archiveSecondaryInk(), modifier = Modifier.size(18.dp))
-        }
-    }
+        },
+        enabled = enabled,
+        minHeight = 48.dp,
+    )
 }
 
 @Composable

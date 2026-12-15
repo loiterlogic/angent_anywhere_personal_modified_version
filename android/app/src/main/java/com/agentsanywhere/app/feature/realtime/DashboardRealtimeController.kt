@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.feature.realtime
 
+import com.agentsanywhere.app.api.ApiException
 import com.agentsanywhere.app.api.RealtimeTransport
 import com.agentsanywhere.app.api.RemoteDashboardSnapshot
 import com.agentsanywhere.app.feature.auth.AuthSessionReader
@@ -9,16 +10,56 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
+/**
+ * Handle used by callers that need the dashboard stream.
+ *
+ * The actual socket and frame reducer live in [DashboardConnectionBroker], so
+ * two controllers created for the same account (the activity and the
+ * foreground notification service) share one WebSocket instead of opening a
+ * second one. Callers keep the original start/requestImmediateReconnect API.
+ */
 class DashboardRealtimeController(
+    private val transport: RealtimeTransport,
+    private val sessionStore: AuthSessionReader,
+    private val clientId: String,
+    private val retryDelay: (Int) -> Long = ::reconnectDelayMillis,
+    private val firstSnapshotTimeoutMillis: Long = 2_500L,
+) {
+    fun requestImmediateReconnect() {
+        DashboardConnectionBroker.requestImmediateReconnect()
+    }
+
+    fun start(
+        scope: CoroutineScope,
+        onSnapshot: suspend (RemoteDashboardSnapshot) -> Unit,
+        onSnapshotUnavailable: suspend () -> Unit = {},
+        onAccessDenied: suspend (ApiException) -> Unit = {},
+    ): Job = DashboardConnectionBroker.subscribe(
+        owner = this,
+        scope = scope,
+        transport = transport,
+        sessionStore = sessionStore,
+        clientId = clientId,
+        retryDelay = retryDelay,
+        firstSnapshotTimeoutMillis = firstSnapshotTimeoutMillis,
+        onSnapshot = onSnapshot,
+        onSnapshotUnavailable = onSnapshotUnavailable,
+        onAccessDenied = onAccessDenied,
+    )
+}
+
+internal class DashboardStreamRunner(
     private val transport: RealtimeTransport,
     private val sessionStore: AuthSessionReader,
     private val clientId: String,
@@ -36,79 +77,88 @@ class DashboardRealtimeController(
 
     fun start(
         scope: CoroutineScope,
-        onSnapshot: (RemoteDashboardSnapshot) -> Unit,
-        onConnectionChanged: (connected: Boolean, attempt: Int) -> Unit = { _, _ -> },
-        onInitialFailure: () -> Unit = {},
+        onSnapshot: suspend (RemoteDashboardSnapshot) -> Unit,
+        onSnapshotUnavailable: suspend () -> Unit = {},
+        onAccessDenied: suspend (ApiException) -> Unit = {},
     ): Job {
-        val job = scope.launch(Dispatchers.IO) {
-        var attempt = 0
-        var initialFailureReported = false
-        while (isActive) {
+        val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            val self = currentCoroutineContext()[Job]
+            val owner = sessionStore.readAuthSessionId()
             val serverUrl = sessionStore.readServerUrl()
-            val accessToken = sessionStore.readAccessToken()
-            if (serverUrl.isBlank() || accessToken.isBlank()) return@launch
+            fun isCurrent() = isActive && activeJob.get() == self &&
+                sessionStore.readAuthSessionId() == owner && sessionStore.readServerUrl() == serverUrl
+            var attempt = 0
+            while (isCurrent()) {
+                val accessToken = sessionStore.readAccessToken()
+                if (serverUrl.isBlank() || accessToken.isBlank()) return@launch
 
-            val incoming = Channel<String>(Channel.UNLIMITED)
-            var socket: WebSocket? = null
-            var receivedSnapshot = false
-            val opened = AtomicBoolean(false)
-            val openSignal = CompletableDeferred<Boolean>()
-            try {
-                val ticket = transport.createDashboardTicket(serverUrl, accessToken, clientId)
-                socket = transport.openWebSocket(
-                    transport.dashboardWebSocketUrl(serverUrl, ticket.ticket),
-                    channelListener(incoming) {
-                        opened.set(true)
-                        openSignal.complete(true)
-                        onConnectionChanged(true, 0)
-                    }.also { listener -> listener.onTerminated = { openSignal.complete(false) } },
-                )
-                activeSocket.set(socket)
-                if (!openSignal.await()) throw IllegalStateException("Dashboard WebSocket handshake failed.")
-                val firstSnapshot: RemoteDashboardSnapshot? = withTimeoutOrNull(firstSnapshotTimeoutMillis) {
-                    var parsed: RemoteDashboardSnapshot? = null
-                    while (parsed == null) {
-                        val message = incoming.receiveCatching().getOrNull() ?: break
-                        parsed = transport.parseDashboardMessage(message)
-                    }
-                    parsed
-                }
-                if (firstSnapshot != null) {
-                    receivedSnapshot = true
-                    onSnapshot(firstSnapshot)
-                }
-                if (!receivedSnapshot && !initialFailureReported) {
-                    initialFailureReported = true
-                    onInitialFailure()
-                }
-                for (message in incoming) {
-                    transport.parseDashboardMessage(message)?.let { snapshot ->
+                val incoming = Channel<String>(DASHBOARD_INCOMING_CAPACITY)
+                val reducer = DashboardFrameReducer()
+                var socket: WebSocket? = null
+                var receivedSnapshot = false
+                val delivery = Job(self)
+                val openSignal = CompletableDeferred<Boolean>()
+                suspend fun deliver(snapshot: RemoteDashboardSnapshot) {
+                    if (!isCurrent() || activeSocket.get() !== socket || !delivery.isActive) return
+                    try {
+                        withContext(delivery) { onSnapshot(snapshot) }
                         receivedSnapshot = true
-                        onSnapshot(snapshot)
+                    } catch (cancelled: CancellationException) {
+                        if (delivery.isActive || !isCurrent()) throw cancelled
                     }
-                    attempt = 0
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                if (!receivedSnapshot && !initialFailureReported) {
-                    initialFailureReported = true
-                    onInitialFailure()
+                try {
+                    val ticket = transport.createDashboardTicket(serverUrl, accessToken, clientId)
+                    if (!isCurrent()) break
+                    socket = transport.openWebSocket(
+                        transport.dashboardDeltaWebSocketUrl(serverUrl, ticket.ticket),
+                        channelListener(incoming, discardOnEnd = true) {
+                            openSignal.complete(true)
+                        }.also { listener -> listener.onTerminated = {
+                            delivery.cancel()
+                            openSignal.complete(false)
+                        } },
+                    )
+                    activeSocket.set(socket)
+                    if (!openSignal.await()) throw IllegalStateException("Dashboard WebSocket handshake failed.")
+                    fun apply(message: String) = reducer.apply(checkNotNull(transport.parseDashboardFrame(message)))
+                    val firstSnapshot = withTimeoutOrNull(firstSnapshotTimeoutMillis) {
+                        var parsed: RemoteDashboardSnapshot? = null
+                        while (parsed == null) {
+                            val message = incoming.receiveCatching().getOrNull() ?: break
+                            parsed = apply(message)
+                        }
+                        parsed
+                    }
+                    if (!isCurrent()) break
+                    if (firstSnapshot != null) {
+                        deliver(firstSnapshot)
+                    } else {
+                        onSnapshotUnavailable()
+                    }
+                    while (isCurrent() && delivery.isActive && activeSocket.get() === socket) {
+                        val message = incoming.receiveCatching().getOrNull() ?: break
+                        apply(message)?.let { deliver(it) }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (isCurrent() && error is ApiException && error.statusCode in setOf(401, 403)) onAccessDenied(error)
+                } finally {
+                    delivery.cancel()
+                    activeSocket.compareAndSet(socket, null)
+                    socket?.cancel()
+                    incoming.cancel()
+                    if (isCurrent()) onSnapshotUnavailable()
                 }
-            } finally {
-                activeSocket.compareAndSet(socket, null)
-                socket?.cancel()
-                incoming.close()
-                onConnectionChanged(false, attempt)
+                if (!isCurrent()) break
+                attempt = if (receivedSnapshot) 0 else (attempt + 1).coerceAtMost(30)
+                if (withTimeoutOrNull(retryDelay(attempt)) { retryNow.receive() } != null) attempt = 0
             }
-            if (!isActive) break
-            if (opened.get() || receivedSnapshot) attempt = 0 else attempt = (attempt + 1).coerceAtMost(30)
-            val requested = withTimeoutOrNull(retryDelay(attempt)) { retryNow.receive() } != null
-            if (requested) attempt = 0
-        }
         }
         activeJob.getAndSet(job)?.cancel()
         job.invokeOnCompletion { activeJob.compareAndSet(job, null) }
+        job.start()
         return job
     }
 }
@@ -116,6 +166,7 @@ class DashboardRealtimeController(
 internal class ChannelWebSocketListener(
     private val incoming: Channel<String>,
     private val onOpenCallback: () -> Unit = {},
+    private val discardOnEnd: Boolean = false,
 ) : WebSocketListener() {
     var onTerminated: () -> Unit = {}
 
@@ -124,21 +175,26 @@ internal class ChannelWebSocketListener(
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
-        incoming.trySend(text)
+        if (incoming.trySend(text).isFailure && discardOnEnd) {
+            onTerminated()
+            incoming.cancel()
+            webSocket.cancel()
+        }
     }
 
     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
         onTerminated()
-        incoming.close()
+        if (discardOnEnd) incoming.cancel() else incoming.close()
     }
 
     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
         onTerminated()
-        incoming.close(t)
+        if (discardOnEnd) incoming.cancel(CancellationException("Dashboard WebSocket lost", t)) else incoming.close(t)
     }
 }
 
 internal fun channelListener(
     incoming: Channel<String>,
+    discardOnEnd: Boolean = false,
     onOpen: () -> Unit = {},
-): ChannelWebSocketListener = ChannelWebSocketListener(incoming, onOpen)
+): ChannelWebSocketListener = ChannelWebSocketListener(incoming, onOpen, discardOnEnd)

@@ -1,21 +1,24 @@
 package com.agentsanywhere.app.ui.screens.home
 
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Checkbox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
-import com.agentsanywhere.app.R
 import androidx.compose.ui.unit.dp
+import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.sessions.RuntimeWorkflowCoordinator
+import com.agentsanywhere.app.ui.designsystem.AABottomSheet
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
+import com.agentsanywhere.app.ui.designsystem.AAChip
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AATextField
+import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
+import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -44,28 +47,64 @@ fun RuntimeWorkflowDialog(coordinator: RuntimeWorkflowCoordinator, onOpenAccepte
     }
     val stopped = state.optString("phase") in setOf("failed", "rejected", "cancelled", "expired", "outcome_unknown")
     if (!hasQuestions && error == null && runtimeFailure == null && !stopped) return
-    AlertDialog(onDismissRequest = {}, title = { Text(openRequests.firstOrNull()?.getString("title") ?: androidx.compose.ui.res.stringResource(com.agentsanywhere.app.R.string.new_session_create_failed)) },
-        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (error != null || runtimeFailure != null) Text(error ?: runtimeFailure.orEmpty())
+    AABottomSheet(
+        title = openRequests.firstOrNull()?.getString("title") ?: stringResource(R.string.new_session_create_failed),
+        // The workflow decides when it may close; gestures and the close button stay off.
+        onDismissRequest = {},
+        dismissEnabled = false,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (error != null || runtimeFailure != null) {
+                AuthErrorNotice(message = error ?: runtimeFailure.orEmpty())
+            }
             for (i in 0 until (requests?.length() ?: 0)) {
                 val request = requests!!.getJSONObject(i)
                 if (request.optString("status") == "open") key(request.getString("interactionId"), request.getString("ownerGeneration")) {
                     RuntimeWorkflowInput(request, pending) { action, input -> scope.launch { pending = true; try { coordinator.respond(request, action, input) } finally { pending = false } } }
                 }
             }
-        } }, confirmButton = {
-            if (state.optBoolean("messageAccepted")) TextButton(enabled = !pending && !binding, onClick = {
-                scope.launch { pending = true; try { onOpenAccepted() } finally { pending = false } }
-            }) { Text(if (binding) stringResource(R.string.planning_binding) else stringResource(R.string.planning_open_created)) }
-        }, dismissButton = {
-            if (state.optBoolean("canCancel") || state.optBoolean("canCancelInitialization")) TextButton(enabled = !pending, onClick = { scope.launch { coordinator.cancel() } }) { Text(stringResource(R.string.planning_cancel)) }
-            if (state.optString("phase") in setOf("failed", "rejected", "cancelled", "expired", "outcome_unknown")) TextButton(onClick = { coordinator.dismiss() }) { Text(androidx.compose.ui.res.stringResource(com.agentsanywhere.app.R.string.common_close)) }
-            else if (state.optBoolean("messageAccepted")) TextButton(enabled = !binding && !pending, onClick = { coordinator.dismiss() }) { Text(stringResource(R.string.planning_open_later)) }
-        })
+            if (state.optBoolean("messageAccepted")) {
+                AAButton(
+                    label = if (binding) stringResource(R.string.planning_binding) else stringResource(R.string.planning_open_created),
+                    onClick = {
+                        scope.launch { pending = true; try { onOpenAccepted() } finally { pending = false } }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !pending && !binding,
+                )
+            }
+            if (state.optBoolean("canCancel") || state.optBoolean("canCancelInitialization")) {
+                AAButton(
+                    label = stringResource(R.string.planning_cancel),
+                    onClick = { scope.launch { coordinator.cancel() } },
+                    modifier = Modifier.fillMaxWidth(),
+                    style = AAButtonStyle.Secondary,
+                    enabled = !pending,
+                )
+            }
+            if (state.optString("phase") in setOf("failed", "rejected", "cancelled", "expired", "outcome_unknown")) {
+                AAButton(
+                    label = stringResource(R.string.common_close),
+                    onClick = { coordinator.dismiss() },
+                    modifier = Modifier.fillMaxWidth(),
+                    style = AAButtonStyle.Secondary,
+                )
+            } else if (state.optBoolean("messageAccepted")) {
+                AAButton(
+                    label = stringResource(R.string.planning_open_later),
+                    onClick = { coordinator.dismiss() },
+                    modifier = Modifier.fillMaxWidth(),
+                    style = AAButtonStyle.Ghost,
+                    enabled = !binding && !pending,
+                )
+            }
+        }
+    }
 }
 
 @Composable
 internal fun RuntimeWorkflowInput(request: JSONObject, pending: Boolean, respond: (String, JSONObject?) -> Unit) {
+    val colors = LocalAAColors.current
     val kind = request.getString("kind")
     val metadata = request.optJSONObject("metadata") ?: JSONObject()
     var text by remember { mutableStateOf(metadata.optString("initialValue")) }
@@ -73,28 +112,52 @@ internal fun RuntimeWorkflowInput(request: JSONObject, pending: Boolean, respond
     var confirmed by remember { mutableStateOf(false) }
     val formSchema = metadata.optJSONObject("formSchema") ?: JSONObject()
     val formValues = remember(request.optString("interactionId")) { mutableStateMapOf<String, Any>().apply { putAll(com.agentsanywhere.app.feature.sessions.AgentForm.defaults(formSchema)) } }
-    Text(request.getString("title"))
-    if (request.has("message")) Text(request.optString("message"))
+    Text(request.getString("title"), style = AAText.cardTitle, color = colors.ink)
+    if (request.has("message")) Text(request.optString("message"), style = AAText.body, color = colors.inkSoft)
     when (kind) {
         "form" -> StructuredAgentFields(formSchema, formValues, !pending) { key, value -> if (value == null) formValues.remove(key) else formValues[key] = value }
-        "input", "editor" -> OutlinedTextField(value = text, onValueChange = { text = it }, enabled = !pending, singleLine = kind == "input", modifier = Modifier.fillMaxWidth())
-        "confirm" -> Checkbox(checked = confirmed, onCheckedChange = { confirmed = it }, enabled = !pending)
+        "input", "editor" -> AATextField(
+            value = text,
+            onValueChange = { text = it },
+            enabled = !pending,
+            singleLine = kind == "input",
+            modifier = Modifier.fillMaxWidth(),
+        )
+        "confirm" -> AgentCheckRow(
+            label = request.getString("title"),
+            checked = confirmed,
+            enabled = !pending,
+            onCheckedChange = { confirmed = it },
+            modifier = Modifier.padding(top = 4.dp),
+        )
         "select" -> {
             val options = metadata.optJSONArray("options")
             for (i in 0 until (options?.length() ?: 0)) {
                 val option = options!!.getJSONObject(i)
-                TextButton(enabled = !pending, onClick = { selected = option.getString("id") }) { Text((if (selected == option.getString("id")) "✓ " else "") + option.getString("label")) }
+                val optionId = option.getString("id")
+                AAChip(
+                    label = option.getString("label"),
+                    onClick = { selected = optionId },
+                    selected = selected == optionId,
+                    enabled = !pending,
+                )
             }
         }
     }
     val actions = request.getJSONArray("actions")
     for (i in 0 until actions.length()) {
         val action = actions.getJSONObject(i)
-        TextButton(enabled = !pending && !(kind == "form" && action.getString("actionId") == "accept" && !com.agentsanywhere.app.feature.sessions.AgentForm.valid(formSchema, formValues)) && !(kind == "select" && action.getString("actionId") == "submit" && selected.isEmpty()), onClick = {
-            val input = if (kind == "form" && action.getString("actionId") == "accept") JSONObject().put("kind", "form").put("values", JSONObject(formValues.toMap())) else if (action.getString("actionId") == "submit") JSONObject().put("kind", kind).put("status", "submitted").apply {
-                when (kind) { "input", "editor" -> put("text", text); "select" -> put("optionId", selected); "confirm" -> put("value", confirmed) }
-            } else null
-            respond(action.getString("actionId"), input)
-        }) { Text(action.getString("label")) }
+        AAButton(
+            label = action.getString("label"),
+            onClick = {
+                val input = if (kind == "form" && action.getString("actionId") == "accept") JSONObject().put("kind", "form").put("values", JSONObject(formValues.toMap())) else if (action.getString("actionId") == "submit") JSONObject().put("kind", kind).put("status", "submitted").apply {
+                    when (kind) { "input", "editor" -> put("text", text); "select" -> put("optionId", selected); "confirm" -> put("value", confirmed) }
+                } else null
+                respond(action.getString("actionId"), input)
+            },
+            modifier = Modifier.fillMaxWidth(),
+            style = if (i == 0) AAButtonStyle.Primary else AAButtonStyle.Secondary,
+            enabled = !pending && !(kind == "form" && action.getString("actionId") == "accept" && !com.agentsanywhere.app.feature.sessions.AgentForm.valid(formSchema, formValues)) && !(kind == "select" && action.getString("actionId") == "submit" && selected.isEmpty()),
+        )
     }
 }

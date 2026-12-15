@@ -1,8 +1,12 @@
 package com.agentsanywhere.app.ui.screens.home
 
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,7 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -25,25 +29,29 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.devices.DeviceMetricsController
 import com.agentsanywhere.app.feature.devices.DeviceMetricsFormat
 import com.agentsanywhere.app.feature.devices.DeviceMetricsOperations
 import com.agentsanywhere.app.model.AgentDevice
+import com.agentsanywhere.app.ui.designsystem.AAMotion
 import com.agentsanywhere.app.ui.designsystem.AAMetricSeverity
 import com.agentsanywhere.app.ui.designsystem.AAMetricSeverityRules
+import com.agentsanywhere.app.ui.designsystem.AARadius
 import com.agentsanywhere.app.ui.designsystem.AAStatusDot
+import com.agentsanywhere.app.ui.designsystem.AASurfaceCard
 import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.aaSpec
 import com.agentsanywhere.app.ui.designsystem.color
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
+import com.composables.icons.lucide.ChevronRight
+import com.composables.icons.lucide.Lucide
 import kotlinx.coroutines.delay
 
 /**
@@ -51,7 +59,8 @@ import kotlinx.coroutines.delay
  *
  * Shows the online machine's name, live `CPU · 内存 · 温度` readouts with
  * threshold-driven semantic colouring, and an `N/M` switcher when several
- * machines are online. Tapping anywhere opens the device detail page.
+ * machines are online. Tapping anywhere opens the device detail page. When a
+ * reading crosses its threshold a warm notice appears under the strip.
  */
 @Composable
 internal fun HomeMetricsStrip(
@@ -121,89 +130,134 @@ internal fun HomeMetricsStrip(
     val hasAlert = cpuSeverity != AAMetricSeverity.Normal ||
         memSeverity != AAMetricSeverity.Normal ||
         tempSeverity != AAMetricSeverity.Normal
+    val cpuLabel = stringResource(R.string.device_metrics_cpu)
+    val memoryLabel = stringResource(R.string.device_metrics_memory)
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 44.dp)
-            .background(colors.surface.copy(alpha = 0.7f)),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 44.dp)
-                .noRippleClickable {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onOpenDevice(device)
-                }
-                .padding(start = 4.dp, end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            AAStatusDot(color = colors.signalLive)
-            Text(
-                text = device.name,
-                modifier = Modifier.weight(1f, fill = false),
-                style = AAText.secondary,
-                color = colors.ink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        AASurfaceCard(shape = AARadius.Control) {
             Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
-                if (metrics != null) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
+                        .noRippleClickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onOpenDevice(device)
+                        }
+                        .padding(start = 12.dp, end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AAStatusDot(color = colors.signalLive)
                     Text(
-                        text = "CPU ${DeviceMetricsFormat.percent(metrics.cpu?.percent) ?: "—"}",
-                        style = AAText.numeric,
-                        color = cpuSeverity.color(default = colors.muted),
+                        text = device.name,
+                        modifier = Modifier.weight(1f, fill = false),
+                        style = AAText.secondary,
+                        color = colors.ink,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    Text(text = "·", style = AAText.numeric, color = colors.faint)
-                    Text(
-                        text = "内存 ${DeviceMetricsFormat.percent(metrics.memory?.percent) ?: "—"}",
-                        style = AAText.numeric,
-                        color = memSeverity.color(default = colors.muted),
-                        maxLines = 1,
-                    )
-                    Text(text = "·", style = AAText.numeric, color = colors.faint)
-                    Text(
-                        text = DeviceMetricsFormat.celsius(
-                            metrics.temperature?.cpuCelsius ?: metrics.temperature?.celsius,
-                        ) ?: "—",
-                        style = AAText.numeric,
-                        color = tempSeverity.color(default = colors.muted),
-                        maxLines = 1,
-                    )
-                } else {
-                    Text(
-                        text = homeMetricsAge(ageSeconds) ?: stringResource(R.string.device_metrics_loading),
-                        style = AAText.numeric,
-                        color = colors.muted,
-                        maxLines = 1,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        if (metrics != null) {
+                            Text(
+                                text = "$cpuLabel ${DeviceMetricsFormat.percent(metrics.cpu?.percent) ?: "—"}",
+                                style = AAText.numeric,
+                                color = cpuSeverity.color(default = colors.muted),
+                                maxLines = 1,
+                            )
+                            Text(text = "·", style = AAText.numeric, color = colors.faint)
+                            Text(
+                                text = "$memoryLabel ${DeviceMetricsFormat.percent(metrics.memory?.percent) ?: "—"}",
+                                style = AAText.numeric,
+                                color = memSeverity.color(default = colors.muted),
+                                maxLines = 1,
+                            )
+                            Text(text = "·", style = AAText.numeric, color = colors.faint)
+                            Text(
+                                text = DeviceMetricsFormat.celsius(
+                                    metrics.temperature?.cpuCelsius ?: metrics.temperature?.celsius,
+                                ) ?: "—",
+                                style = AAText.numeric,
+                                color = tempSeverity.color(default = colors.muted),
+                                maxLines = 1,
+                            )
+                        } else {
+                            Text(
+                                text = homeMetricsAge(ageSeconds) ?: stringResource(R.string.device_metrics_loading),
+                                style = AAText.numeric,
+                                color = colors.muted,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                if (onlineDevices.size > 1) {
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 44.dp)
+                            .padding(horizontal = 12.dp)
+                            .noRippleClickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                activeIndex = (safeIndex + 1) % onlineDevices.size
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Crossfade(
+                            targetState = safeIndex,
+                            animationSpec = aaSpec(AAMotion.fade()),
+                            label = "home-device-switcher",
+                        ) { index ->
+                            Text(
+                                text = "${index + 1}/${onlineDevices.size}",
+                                style = AAText.numeric,
+                                color = colors.muted,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        if (onlineDevices.size > 1) {
-            Box(
+        AnimatedVisibility(
+            visible = hasAlert,
+            enter = expandVertically(animationSpec = aaSpec(AAMotion.accordion())) +
+                fadeIn(animationSpec = aaSpec(AAMotion.fade())),
+            exit = shrinkVertically(animationSpec = aaSpec(AAMotion.accordion())) +
+                fadeOut(animationSpec = aaSpec(AAMotion.fade())),
+        ) {
+            Row(
                 modifier = Modifier
+                    .fillMaxWidth()
                     .heightIn(min = 44.dp)
-                    .padding(horizontal = 12.dp)
-                    .noRippleClickable {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        activeIndex = (safeIndex + 1) % onlineDevices.size
-                    },
-                contentAlignment = Alignment.Center,
+                    .clip(AARadius.Control)
+                    .background(colors.signalWarmSoft)
+                    .noRippleClickable { onOpenDevice(device) }
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                AAStatusDot(color = colors.signalWarm)
                 Text(
-                    text = "${safeIndex + 1}/${onlineDevices.size}",
-                    style = AAText.numeric,
-                    color = colors.muted,
+                    text = stringResource(R.string.home_metrics_alert),
+                    modifier = Modifier.weight(1f),
+                    style = AAText.secondary,
+                    color = colors.ink,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Icon(
+                    imageVector = Lucide.ChevronRight,
+                    contentDescription = null,
+                    tint = colors.signalWarm,
+                    modifier = Modifier.size(16.dp),
                 )
             }
         }

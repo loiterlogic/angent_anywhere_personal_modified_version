@@ -2,7 +2,6 @@ package com.agentsanywhere.app.ui.screens.home
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,12 +30,16 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.sessions.NewSessionPathEntry
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
+import com.agentsanywhere.app.ui.designsystem.AAIconButton
+import com.agentsanywhere.app.ui.designsystem.AASpace
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
 import com.agentsanywhere.app.ui.designsystem.BackGlyph
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
@@ -72,6 +75,7 @@ internal fun ChoosePathSection(
     val listExpanded = expanded
     val listState = rememberLazyListState()
     val haptic = LocalHapticFeedback.current
+    val colors = LocalAAColors.current
     val openParent = {
         expanded = true
         onParent()
@@ -83,24 +87,21 @@ internal fun ChoosePathSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(32.dp),
+                .height(AASpace.Touch),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = title ?: stringResource(R.string.new_session_choose_path),
-                color = LocalAAColors.current.ink,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.ExtraBold,
-                lineHeight = 21.sp,
+                style = AAText.pageTitle,
+                color = colors.ink,
             )
             if (onBack != null) SmallPill(darkMode = darkMode, onClick = onBack, enabled = enabled) {
-                BackGlyph(color = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF555555))
+                BackGlyph(color = colors.inkSoft)
                 Text(
                     text = stringResource(R.string.common_back),
-                    color = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF555555),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.ExtraBold,
+                    style = AAText.secondary,
+                    color = colors.inkSoft,
                     maxLines = 1,
                 )
             }
@@ -141,13 +142,18 @@ internal fun ChoosePathSection(
                         PathMessage(stringResource(R.string.new_session_loading_directory), darkMode)
                     }
                     error != null -> item {
-                        Column {
-                            PathMessage(error, darkMode)
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            AuthErrorNotice(message = error)
                             onRetry?.let { retry ->
-                                Text(
-                                    text = stringResource(R.string.common_retry),
-                                    color = LocalAAColors.current.inkSoft,
-                                    modifier = Modifier.clickable(enabled = enabled, onClick = retry).padding(vertical = 12.dp),
+                                AAButton(
+                                    label = stringResource(R.string.common_retry),
+                                    onClick = retry,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    style = AAButtonStyle.Secondary,
+                                    enabled = enabled,
                                 )
                             }
                         }
@@ -194,32 +200,31 @@ private fun CurrentDirectoryBar(
     onToggleList: (() -> Unit)?,
     onOpenList: (() -> Unit)?,
 ) {
-    val outlineColor = borderColor ?: if (darkMode) Color(0xFF27272A) else Color(0xFFE8E8E8)
+    val colors = LocalAAColors.current
+    val outlineColor = borderColor ?: colors.border
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(56.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .background(if (darkMode) LocalAAColors.current.raisedSurface else Color(0xFFF7F7F7))
-            .border(1.dp, outlineColor, RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.well)
+            .border(1.dp, outlineColor, RoundedCornerShape(16.dp))
             .then(if (onOpenList != null) Modifier.noRippleClickable(enabled = enabled, onClick = onOpenList) else Modifier)
-            .padding(start = 13.dp, end = 8.dp),
+            .padding(start = 12.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Icon(
             imageVector = Lucide.Folder,
             contentDescription = null,
-            tint = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF555555),
+            tint = colors.inkSoft,
             modifier = Modifier.size(20.dp),
         )
         Text(
             text = currentPath,
             modifier = Modifier.weight(1f),
-            color = LocalAAColors.current.ink,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.ExtraBold,
-            lineHeight = 20.sp,
+            style = AAText.code,
+            color = colors.ink,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.MiddleEllipsis,
@@ -229,43 +234,34 @@ private fun CurrentDirectoryBar(
                 Icon(
                     imageVector = Lucide.ChevronLeft,
                     contentDescription = stringResource(R.string.common_back),
-                    tint = LocalAAColors.current.ink,
-                    modifier = Modifier.size(22.dp),
+                    tint = colors.ink,
+                    modifier = Modifier.size(20.dp),
                 )
             }
         }
         if (onToggleList != null) {
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .noRippleClickable(enabled = enabled, onClick = onToggleList),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (listExpanded) Lucide.ChevronDown else Lucide.ChevronRight,
-                    contentDescription = stringResource(
-                        if (listExpanded) R.string.new_session_collapse_directory else R.string.new_session_expand_directory,
-                    ),
-                    tint = LocalAAColors.current.inkSoft,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
+            AAIconButton(
+                icon = if (listExpanded) Lucide.ChevronDown else Lucide.ChevronRight,
+                contentDescription = stringResource(
+                    if (listExpanded) R.string.new_session_collapse_directory else R.string.new_session_expand_directory,
+                ),
+                onClick = onToggleList,
+                enabled = enabled,
+                size = AASpace.Touch,
+                iconSize = 20.dp,
+                tint = colors.inkSoft,
+            )
         } else if (onUseCurrent != null) CircleMiniButton(
             darkMode = darkMode,
             enabled = canUseCurrent,
             onClick = onUseCurrent,
         ) {
-            val checkColor = when {
-                !canUseCurrent -> if (darkMode) Color(0xFF52525B) else Color(0xFFBDBDBD)
-                darkMode -> Color(0xFFA1A1AA)
-                else -> Color(0xFF555555)
-            }
+            val checkColor = if (!canUseCurrent) colors.faint else colors.inkSoft
             Icon(
                 imageVector = Lucide.Check,
                 contentDescription = stringResource(R.string.common_done),
                 tint = checkColor,
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(20.dp),
             )
         }
     }
@@ -279,6 +275,7 @@ private fun PathRow(
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
+    val colors = LocalAAColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -292,15 +289,13 @@ private fun PathRow(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (darkMode) Color(0xFFA1A1AA) else LocalAAColors.current.muted,
+            tint = colors.muted,
             modifier = Modifier.size(20.dp),
         )
         Text(
             text = name,
-            color = LocalAAColors.current.ink,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = 20.sp,
+            style = AAText.body,
+            color = colors.ink,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -308,7 +303,7 @@ private fun PathRow(
         Icon(
             imageVector = Lucide.ChevronRight,
             contentDescription = null,
-            tint = if (darkMode) Color(0xFF71717A) else Color(0xFFA8A6A0),
+            tint = colors.faint,
             modifier = Modifier.size(20.dp),
         )
     }
@@ -318,9 +313,8 @@ private fun PathRow(
 internal fun PathMessage(message: String, darkMode: Boolean) {
     Text(
         text = message,
-        color = if (darkMode) Color(0xFFA1A1AA) else LocalAAColors.current.muted,
-        fontSize = 14.sp,
-        fontWeight = FontWeight.SemiBold,
+        style = AAText.secondary,
+        color = LocalAAColors.current.muted,
         modifier = Modifier.padding(top = 18.dp, start = 4.dp),
     )
 }

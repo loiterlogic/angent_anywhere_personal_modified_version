@@ -26,12 +26,14 @@ internal val LocalSessionSelectionCopyTokens = staticCompositionLocalOf<MutableM
 @Composable
 internal fun SessionSelectionContainer(
     modifier: Modifier = Modifier,
+    onCopied: () -> Unit = {},
     content: @Composable () -> Unit,
 ) {
     val copyTokens = remember { mutableStateMapOf<String, String>() }
     val platformClipboard = LocalClipboard.current
+    val onCopiedState = androidx.compose.runtime.rememberUpdatedState(onCopied)
     val rewritingClipboard = remember(platformClipboard, copyTokens) {
-        SessionSelectionClipboard(platformClipboard, copyTokens)
+        SessionSelectionClipboard(platformClipboard, copyTokens) { onCopiedState.value() }
     }
     val platformTextToolbar = LocalTextToolbar.current
     val reading = LocalTimelineReading.current
@@ -67,6 +69,7 @@ internal fun RegisterSessionSelectionCopyToken(token: String, replacement: Strin
 private class SessionSelectionClipboard(
     private val delegate: Clipboard,
     private val replacements: Map<String, String>,
+    private val onCopied: () -> Unit = {},
 ) : Clipboard {
     override suspend fun getClipEntry(): ClipEntry? {
         return delegate.getClipEntry()
@@ -75,6 +78,7 @@ private class SessionSelectionClipboard(
     override suspend fun setClipEntry(clipEntry: ClipEntry?) {
         val rewritten = rewriteClipEntry(clipEntry)
         delegate.setClipEntry(rewritten)
+        if (clipEntry != null) onCopied()
     }
 
     override val nativeClipboard

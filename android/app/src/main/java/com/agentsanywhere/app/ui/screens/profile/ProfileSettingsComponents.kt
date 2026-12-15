@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -14,7 +15,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -24,19 +24,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.ui.designsystem.AAAppearanceMode
 import com.agentsanywhere.app.ui.designsystem.AADropdownMenu
 import com.agentsanywhere.app.ui.designsystem.AADropdownMenuItem
+import com.agentsanywhere.app.ui.designsystem.AAListRow
+import com.agentsanywhere.app.ui.designsystem.AASurfaceCard
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.AgentsAnywhereColors
 import com.agentsanywhere.app.ui.designsystem.BackIconButton
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
-import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.composables.icons.lucide.ChevronRight
 import com.composables.icons.lucide.Circle
 import com.composables.icons.lucide.LogOut
@@ -61,28 +61,19 @@ internal fun ProfileHeader(
             Text(
                 text = title ?: stringResource(R.string.profile_settings),
                 color = colors.ink,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-                lineHeight = 22.sp,
+                style = AAText.pageTitle,
                 maxLines = 1,
             )
         }
-        Spacer(modifier = Modifier.width(40.dp))
+        Spacer(modifier = Modifier.width(44.dp))
     }
 }
 
 @Composable
 internal fun ProfileCard(content: @Composable ColumnScope.() -> Unit) {
-    val colors = LocalAAColors.current
-    val shape = RoundedCornerShape(15.dp)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(profileCardBackground(colors))
-            .border(0.8.dp, profileCardBorder(colors), shape),
-        content = content,
-    )
+    AASurfaceCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.fillMaxWidth(), content = content)
+    }
 }
 
 @Composable
@@ -99,65 +90,35 @@ internal fun ProfileRow(
 ) {
     val colors = LocalAAColors.current
     val alpha = if (enabled) 1f else 0.5f
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(if (subtitle == null) 56.dp else 62.dp)
-            .then(if (onClick != null) Modifier.noRippleClickable(enabled = enabled, onClick = onClick) else Modifier)
-            .padding(start = 12.dp, end = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(11.dp),
+    val trailingContent: (@Composable RowScope.() -> Unit)? = if (
+        trailing == null && trailingTag == null && trailingIcon == null && !showChevron
     ) {
-        SettingIcon(icon = icon, alpha = alpha)
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(
-                text = title,
-                color = colors.ink.copy(alpha = alpha),
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                lineHeight = 20.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (subtitle != null) {
+        null
+    } else {
+        {
+            if (trailing != null) {
                 Text(
-                    text = subtitle,
+                    text = trailing,
                     color = colors.muted.copy(alpha = alpha),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    lineHeight = 15.sp,
+                    style = AAText.secondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
-        if (trailing != null) {
-            Text(
-                text = trailing,
-                color = colors.muted.copy(alpha = alpha),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (trailingTag != null) {
-            Text(
-                text = trailingTag,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(colors.errorSurface.copy(alpha = alpha))
-                    .border(1.dp, colors.errorBorder.copy(alpha = alpha), CircleShape)
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                color = colors.errorText.copy(alpha = alpha),
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                lineHeight = 14.sp,
-                maxLines = 1,
-            )
-        }
-        if (trailingIcon != null) {
-            Box {
+            if (trailingTag != null) {
+                Text(
+                    text = trailingTag,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.errorSurface.copy(alpha = alpha))
+                        .border(1.dp, colors.errorBorder.copy(alpha = alpha), CircleShape)
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    color = colors.errorText.copy(alpha = alpha),
+                    style = AAText.caption,
+                    maxLines = 1,
+                )
+            }
+            if (trailingIcon != null) {
                 Icon(
                     trailingIcon,
                     contentDescription = null,
@@ -165,11 +126,53 @@ internal fun ProfileRow(
                     modifier = Modifier.size(20.dp),
                 )
             }
-        }
-        if (showChevron) {
-            Icon(Lucide.ChevronRight, contentDescription = null, tint = colors.faint.copy(alpha = alpha), modifier = Modifier.size(20.dp))
+            if (showChevron) {
+                Icon(Lucide.ChevronRight, contentDescription = null, tint = colors.faint.copy(alpha = alpha), modifier = Modifier.size(20.dp))
+            }
         }
     }
+    if (onClick == null) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(if (subtitle == null) 56.dp else 62.dp)
+                .padding(start = 12.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+        ) {
+            SettingIcon(icon = icon, alpha = alpha)
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                Text(
+                    text = title,
+                    color = colors.ink.copy(alpha = alpha),
+                    style = AAText.body,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitle != null) {
+                    Text(
+                        text = subtitle,
+                        color = colors.muted.copy(alpha = alpha),
+                        style = AAText.caption,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (trailingContent != null) trailingContent()
+        }
+        return
+    }
+    AAListRow(
+        title = title,
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        subtitle = subtitle,
+        leadingIcon = icon,
+        trailing = trailingContent,
+        enabled = enabled,
+        minHeight = if (subtitle == null) 56.dp else 62.dp,
+    )
 }
 
 @Composable
@@ -226,7 +229,7 @@ internal fun SettingIcon(icon: ImageVector, alpha: Float = 1f, tint: Color? = nu
             imageVector = icon,
             contentDescription = null,
             tint = iconTint.copy(alpha = alpha),
-            modifier = Modifier.size(22.dp),
+            modifier = Modifier.size(20.dp),
         )
     }
 }
@@ -245,44 +248,18 @@ internal fun ProfileDivider(start: Dp = 57.dp, end: Dp = 12.dp) {
 
 @Composable
 internal fun SignOutCard(onClick: () -> Unit) {
-    val colors = LocalAAColors.current
-    val shape = RoundedCornerShape(15.dp)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(56.dp)
-            .clip(shape)
-            .background(profileCardBackground(colors))
-            .border(0.8.dp, profileCardBorder(colors), shape)
-            .noRippleClickable(onClick = onClick)
-            .padding(start = 12.dp, end = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(11.dp),
-    ) {
-        SettingIcon(icon = Lucide.LogOut, tint = colors.errorText)
-        Text(
-            text = stringResource(R.string.profile_sign_out),
-            modifier = Modifier.weight(1f),
-            color = colors.errorText,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = 20.sp,
-            maxLines = 1,
+    AASurfaceCard(modifier = Modifier.fillMaxWidth()) {
+        AAListRow(
+            title = stringResource(R.string.profile_sign_out),
+            onClick = onClick,
+            modifier = Modifier.fillMaxWidth(),
+            leadingIcon = Lucide.LogOut,
+            danger = true,
+            minHeight = 56.dp,
         )
     }
 }
 
-private fun isProfileDark(colors: AgentsAnywhereColors): Boolean =
-    colors.isDark
+internal fun profilePageBackground(colors: AgentsAnywhereColors): Color = colors.canvas
 
-internal fun profilePageBackground(colors: AgentsAnywhereColors): Color =
-    if (isProfileDark(colors)) colors.canvas else Color(0xFFF4F3EF)
-
-private fun profileCardBackground(colors: AgentsAnywhereColors): Color =
-    if (isProfileDark(colors)) colors.raisedSurface else Color.White
-
-private fun profileCardBorder(colors: AgentsAnywhereColors): Color =
-    if (isProfileDark(colors)) colors.border else Color(0xFFEAE8E2).copy(alpha = 0.72f)
-
-private fun profileDividerColor(colors: AgentsAnywhereColors): Color =
-    if (isProfileDark(colors)) colors.border else Color(0xFFE7E5DF).copy(alpha = 0.78f)
+private fun profileDividerColor(colors: AgentsAnywhereColors): Color = colors.border

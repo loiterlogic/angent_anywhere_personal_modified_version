@@ -148,6 +148,14 @@ class SessionsApi(
         )
     }
 
+    /** Subagent conversations of one session, oldest first; 404 on a Server that has none. */
+    fun subagents(serverUrl: String, token: String, sessionId: String): List<RemoteSession> =
+        client.getJson(
+            serverUrl = serverUrl,
+            path = "/sessions/${sessionId.urlEncode()}/subagents",
+            authorizationToken = token,
+        ).optJSONArray("subagents").toObjectList { toRemoteSession() }
+
     fun createAndStartSession(
         serverUrl: String,
         authorizationToken: String,
@@ -357,6 +365,31 @@ class SessionsApi(
             path = "/sessions/${sessionId.urlEncode()}/snapshot?limit=$limit",
             authorizationToken = authorizationToken,
         ).toRemoteSessionSnapshot()
+    }
+
+    fun getSessionHistorySnapshot(
+        serverUrl: String,
+        authorizationToken: String,
+        sessionId: String,
+        limit: Int = 100,
+    ): RemoteSessionHistorySnapshot {
+        // Older servers ignore the mode. Use their bounded history and ignore all live facts.
+        val response = client.getJson(
+            serverUrl = serverUrl,
+            path = "/sessions/${sessionId.urlEncode()}/snapshot?mode=history&limit=$limit",
+            authorizationToken = authorizationToken,
+        )
+        val timeline = response.getJSONObject("timeline")
+        return RemoteSessionHistorySnapshot(
+            session = response.getJSONObject("session").toRemoteSession(),
+            timeline = RemoteSessionTimelineSnapshot(
+                items = timeline.getJSONArray("items").toObjectList { toRemoteTimelineItem() },
+                nextSeq = timeline.getInt("nextSeq"),
+                hasMore = timeline.optBoolean("hasMore", false),
+            ),
+            eventCursor = response.getString("eventCursor"),
+            serverTime = response.optNullableString("serverTime"),
+        )
     }
 
     fun getSessionRuntimeState(
@@ -648,20 +681,6 @@ class SessionsApi(
         ).toRemoteRpcResponse()
     }
 
-    fun enableTakeover(
-        serverUrl: String,
-        authorizationToken: String,
-        sessionId: String,
-    ): RemoteSession {
-        return client.postJson(
-            serverUrl = serverUrl,
-            path = "/sessions/${sessionId.urlEncode()}/takeover",
-            body = JSONObject(),
-            authorizationToken = authorizationToken,
-        ).getJSONObject("session").toRemoteSession()
-    }
-
-
     fun respondRuntimeNotice(
         serverUrl: String,
         authorizationToken: String,
@@ -743,7 +762,6 @@ class SessionsApi(
             title = optNullableString("title"),
             cwd = optNullableString("cwd"),
             status = optString("status", "idle"),
-            takeover = optBoolean("takeover", false),
             pinned = optBoolean("pinned", false),
             pinnedAt = optNullableString("pinnedAt"),
             archived = optBoolean("archived", false),
@@ -760,6 +778,8 @@ class SessionsApi(
             runtimeId = runtimeId,
             runtimeType = runtimeType,
             runtimeName = runtimeName,
+            kind = optString("kind", "chat"),
+            parentSessionId = optNullableString("parentSessionId"),
         )
     }
 

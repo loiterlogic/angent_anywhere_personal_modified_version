@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="authprofile_webview_outdated">Update Android System WebView to continue signing in.</string>
+    <string name="authprofile_webview_ssl_error">The server certificate could not be verified.</string>
+    <string name="authprofile_webview_load_failed">Could not load the web login page.</string>
+    <string name="authprofile_webview_link_blocked">This link cannot be opened inside the sign-in page.</string>
+</resources>

@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -97,6 +98,8 @@ import com.agentsanywhere.app.feature.files.TextFile
 import com.agentsanywhere.app.feature.files.windowsDriveRoot
 import com.agentsanywhere.app.model.AgentDevice
 import com.agentsanywhere.app.model.AgentSession
+import com.agentsanywhere.app.ui.designsystem.AARadius
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
@@ -727,19 +730,19 @@ private fun PreviewBreadcrumb(
     darkMode: Boolean,
     onBackToFiles: () -> Unit,
 ) {
-    val chipBackground = if (darkMode) LocalAAColors.current.subtle else LocalAAColors.current.subtle
-    val chipText = if (darkMode) Color(0xFFE4E4E7) else Color(0xFF444540)
-    val pathText = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF686862)
+    val chipBackground = LocalAAColors.current.subtle
+    val chipText = LocalAAColors.current.inkSoft
+    val pathText = LocalAAColors.current.muted
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(30.dp),
+            .heightIn(min = 44.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Row(
             modifier = Modifier
-                .height(28.dp)
+                .heightIn(min = 44.dp)
                 .clip(CircleShape)
                 .background(chipBackground)
                 .noRippleClickable(onClick = onBackToFiles)
@@ -748,15 +751,13 @@ private fun PreviewBreadcrumb(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
             Icon(Lucide.ChevronLeft, contentDescription = null, tint = chipText, modifier = Modifier.size(13.dp))
-            Text(stringResource(R.string.common_files), color = chipText, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text(stringResource(R.string.common_files), color = chipText, style = AAText.caption.copy(fontWeight = FontWeight.Bold))
         }
-        Text("/", color = if (darkMode) Color(0xFF71717A) else Color(0xFFA8A6A0), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        Text("/", color = LocalAAColors.current.faint, style = AAText.caption.copy(fontWeight = FontWeight.Bold))
         Text(
             text = path,
             color = pathText,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            fontFamily = FontFamily.Monospace,
+            style = AAText.code.copy(fontWeight = FontWeight.SemiBold),
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.MiddleEllipsis,
@@ -786,14 +787,14 @@ private fun PreviewCard(
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var copied by remember(file.path) { mutableStateOf(false) }
-    val cardBackground = if (darkMode) LocalAAColors.current.canvas else Color.White
-    val border = if (darkMode) Color(0xFF27272A) else Color(0xFFE7E5E0)
+    val cardBackground = LocalAAColors.current.surface
+    val border = LocalAAColors.current.border
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(AARadius.Card)
             .background(cardBackground)
-            .border(1.2.dp, border, RoundedCornerShape(16.dp)),
+            .border(1.2.dp, border, AARadius.Card),
     ) {
         PreviewCardHeader(
             fileName = file.name,
@@ -868,10 +869,10 @@ private fun PreviewCardHeader(
     onOpenActions: () -> Unit,
     onCopy: () -> Unit,
 ) {
-    val background = if (darkMode) LocalAAColors.current.raisedSurface else Color.White
-    val text = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF111111)
-    val buttonBackground = if (darkMode) Color(0xFF27272A) else Color(0xFFF5F4F0)
-    val buttonBorder = if (darkMode) Color(0xFF3F3F46) else Color(0xFFE5E2DC)
+    val background = LocalAAColors.current.raisedSurface
+    val text = LocalAAColors.current.ink
+    val buttonBackground = LocalAAColors.current.subtle
+    val buttonBorder = LocalAAColors.current.borderStrong
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -884,8 +885,7 @@ private fun PreviewCardHeader(
         Text(
             text = fileName,
             color = text,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.ExtraBold,
+            style = AAText.pageTitle.copy(fontWeight = FontWeight.Bold),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -935,11 +935,11 @@ private fun InlineFileSearchControls(
 ) {
     val focusRequester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    val background = if (darkMode) Color(0xFF111113) else Color(0xFFF8F7F4)
-    val inputBackground = if (darkMode) LocalAAColors.current.subtle else Color.White
-    val border = if (darkMode) Color(0xFF27272A) else Color(0xFFE1DED7)
-    val text = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF111111)
-    val muted = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF686862)
+    val background = LocalAAColors.current.well
+    val inputBackground = LocalAAColors.current.subtle
+    val border = LocalAAColors.current.border
+    val text = LocalAAColors.current.ink
+    val muted = LocalAAColors.current.muted
     LaunchedEffect(query, result.total) {
         focusRequester.requestFocus()
         keyboard?.show()
@@ -956,7 +956,7 @@ private fun InlineFileSearchControls(
         Row(
             modifier = Modifier
                 .weight(1f)
-                .height(34.dp)
+                .heightIn(min = 44.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(inputBackground)
                 .border(1.dp, border, RoundedCornerShape(12.dp))
@@ -969,12 +969,7 @@ private fun InlineFileSearchControls(
                 value = query,
                 onValueChange = onQueryChange,
                 singleLine = true,
-                textStyle = TextStyle(
-                    color = text,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                ),
+                textStyle = AAText.code.copy(color = text, fontWeight = FontWeight.Bold),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { onNext() }),
                 modifier = Modifier
@@ -985,9 +980,7 @@ private fun InlineFileSearchControls(
                         Text(
                             text = stringResource(R.string.files_search),
                             color = muted,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
+                            style = AAText.code.copy(fontWeight = FontWeight.Bold),
                             maxLines = 1,
                         )
                     }
@@ -998,9 +991,7 @@ private fun InlineFileSearchControls(
         Text(
             text = "${result.current}/${result.total}",
             color = muted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.ExtraBold,
-            fontFamily = FontFamily.Monospace,
+            style = AAText.code.copy(fontWeight = FontWeight.Bold),
             maxLines = 1,
         )
         SearchStepButton(icon = Lucide.ChevronUp, darkMode = darkMode, onClick = onPrevious)
@@ -1014,12 +1005,12 @@ private fun SearchStepButton(
     darkMode: Boolean,
     onClick: () -> Unit,
 ) {
-    val background = if (darkMode) LocalAAColors.current.subtle else Color.White
-    val border = if (darkMode) Color(0xFF27272A) else Color(0xFFE1DED7)
-    val content = if (darkMode) Color(0xFFE4E4E7) else Color(0xFF444540)
+    val background = LocalAAColors.current.subtle
+    val border = LocalAAColors.current.border
+    val content = LocalAAColors.current.inkSoft
     Box(
         modifier = Modifier
-            .size(30.dp)
+            .size(44.dp)
             .clip(CircleShape)
             .background(background)
             .border(1.dp, border, CircleShape)
@@ -1040,10 +1031,10 @@ private fun PreviewIconButton(
     contentDescription: String,
     onClick: () -> Unit,
 ) {
-    val content = if (darkMode) Color(0xFFE4E4E7) else Color(0xFF545550)
+    val content = LocalAAColors.current.inkSoft
     Box(
         modifier = Modifier
-            .size(34.dp)
+            .size(44.dp)
             .clip(RoundedCornerShape(12.dp))
             .background(background)
             .border(1.dp, border, RoundedCornerShape(12.dp))
@@ -1061,9 +1052,8 @@ private fun PreviewMessage(
 ) {
     Text(
         text = message,
-        color = if (darkMode) Color(0xFFA1A1AA) else LocalAAColors.current.muted,
-        fontSize = 13.sp,
-        fontWeight = FontWeight.SemiBold,
+        color = LocalAAColors.current.muted,
+        style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
     )
 }
@@ -1078,7 +1068,7 @@ private fun SessionAgentFilesHeader(
             .fillMaxWidth()
             .height(58.dp)
             .zIndex(1f)
-            .background(if (darkMode) LocalAAColors.current.canvas else LocalAAColors.current.canvas)
+            .background(LocalAAColors.current.canvas)
             .padding(horizontal = 18.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -1092,12 +1082,12 @@ private fun BackChip(
     darkMode: Boolean,
     onClick: () -> Unit,
 ) {
-    val background = if (darkMode) LocalAAColors.current.subtle else Color.White
-    val border = if (darkMode) Color(0xFF27272A) else Color(0xFFE7E5E0)
-    val content = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF111111)
+    val background = LocalAAColors.current.subtle
+    val border = LocalAAColors.current.border
+    val content = LocalAAColors.current.ink
     Row(
         modifier = Modifier
-            .height(36.dp)
+            .heightIn(min = 44.dp)
             .clip(CircleShape)
             .background(background)
             .border(1.2.dp, border, CircleShape)
@@ -1107,7 +1097,7 @@ private fun BackChip(
         horizontalArrangement = Arrangement.spacedBy(7.dp),
     ) {
         Icon(Lucide.ChevronLeft, contentDescription = null, tint = content, modifier = Modifier.size(14.dp))
-        Text(stringResource(R.string.common_back), color = content, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text(stringResource(R.string.common_back), color = content, style = AAText.body.copy(fontWeight = FontWeight.SemiBold))
     }
 }
 
@@ -1121,11 +1111,11 @@ private fun PathBar(
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     var copied by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(13.dp)
-    val background = if (darkMode) colors.raisedSurface else LocalAAColors.current.subtle
-    val border = if (darkMode) colors.border else Color(0xFFE0DED8)
-    val textColor = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF242521)
-    val iconBackground = if (darkMode) colors.raisedSurface else LocalAAColors.current.subtle
+    val shape = AARadius.Control
+    val background = LocalAAColors.current.raisedSurface
+    val border = colors.border
+    val textColor = colors.ink
+    val iconBackground = LocalAAColors.current.raisedSurface
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1146,9 +1136,7 @@ private fun PathBar(
             Text(
                 text = path.ifBlank { "." },
                 color = textColor,
-                fontSize = 15.sp,
-                lineHeight = 20.sp,
-                fontWeight = FontWeight.ExtraBold,
+                style = AAText.pageTitle.copy(fontWeight = FontWeight.Bold),
                 maxLines = 1,
                 overflow = TextOverflow.MiddleEllipsis,
                 softWrap = false,
@@ -1207,7 +1195,7 @@ private fun FolderRow(
             Icon(
                 Lucide.ChevronRight,
                 contentDescription = null,
-                tint = if (darkMode) Color(0xFF71717A) else Color(0xFFA8A6A0),
+                tint = LocalAAColors.current.faint,
                 modifier = Modifier.size(20.dp),
             )
         },
@@ -1260,25 +1248,19 @@ private fun FileListRow(
     val pressed by interactionSource.collectIsPressedAsState()
     var flash by remember { mutableStateOf(false) }
     val active = pressed || flash
-    val rowShape = RoundedCornerShape(16.dp)
-    val elevation by animateDpAsState(
-        targetValue = if (active) 14.dp else 0.dp,
-        label = "session-files-row-elevation",
-    )
+    val rowShape = AARadius.Card
     val surfaceAlpha by animateFloatAsState(
         targetValue = if (active) 1f else 0f,
         label = "session-files-row-surface-alpha",
     )
-    val pressedSurface = if (darkMode) LocalAAColors.current.subtle else Color(0xFFEDEBE6)
-    val iconColor = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF2F302D)
-    val textColor = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF242521)
-    val shadowColor = if (darkMode) Color(0x77000000) else Color(0x30000000)
+    val pressedSurface = LocalAAColors.current.subtle
+    val iconColor = LocalAAColors.current.inkSoft
+    val textColor = LocalAAColors.current.ink
     Box(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(60.dp)
-                .shadow(elevation, rowShape, clip = false, ambientColor = shadowColor, spotColor = shadowColor)
                 .clip(rowShape)
                 .background(pressedSurface.copy(alpha = surfaceAlpha))
                 .combinedClickable(
@@ -1315,9 +1297,7 @@ private fun FileListRow(
             Text(
                 text = name,
                 color = textColor,
-                fontSize = 15.sp,
-                lineHeight = 20.sp,
-                fontWeight = FontWeight.SemiBold,
+                style = AAText.pageTitle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -1348,19 +1328,19 @@ private fun FileActionMenu(
     darkMode: Boolean,
     onCopyPath: () -> Unit,
 ) {
-    val surface = if (darkMode) Color(0xFF202023) else Color.White
-    val border = if (darkMode) Color(0xFF38383C) else Color(0xFFEFEDE9)
-    val shadow = if (darkMode) Color(0x80000000) else Color(0x1A000000)
-    val text = if (darkMode) Color(0xFFF4F4F5) else Color(0xFF2F302D)
-    val iconSurface = if (darkMode) Color(0xFF3A3A3D) else Color(0xFFF1F1EF)
+    val surface = LocalAAColors.current.raisedSurface
+    val border = LocalAAColors.current.border
+    val shadow = LocalAAColors.current.appShadow
+    val text = LocalAAColors.current.ink
+    val iconSurface = LocalAAColors.current.subtle
     Row(
         modifier = Modifier
             .width(188.dp)
             .height(54.dp)
-            .shadow(24.dp, RoundedCornerShape(16.dp), ambientColor = shadow, spotColor = shadow)
-            .clip(RoundedCornerShape(16.dp))
+            .shadow(if (darkMode) 0.dp else 8.dp, AARadius.Card, ambientColor = shadow, spotColor = shadow)
+            .clip(AARadius.Card)
             .background(surface)
-            .border(1.dp, border, RoundedCornerShape(16.dp))
+            .border(1.dp, border, AARadius.Card)
             .noRippleClickable(onClick = onCopyPath)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1378,8 +1358,7 @@ private fun FileActionMenu(
         Text(
             text = stringResource(R.string.files_copy_path),
             color = text,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
+            style = AAText.cardTitle,
             maxLines = 1,
         )
     }
@@ -1392,9 +1371,8 @@ private fun FilesMessage(
 ) {
     Text(
         text = message,
-        color = if (darkMode) Color(0xFFA1A1AA) else LocalAAColors.current.muted,
-        fontSize = 13.sp,
-        fontWeight = FontWeight.SemiBold,
+        color = LocalAAColors.current.muted,
+        style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
         modifier = Modifier.padding(horizontal = 8.dp, vertical = 16.dp),
     )
 }

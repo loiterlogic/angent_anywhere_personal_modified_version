@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.sessions.RuntimeMaturityBadge
 import com.agentsanywhere.app.feature.sessions.runtimeMaturityBadge
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 
 /** "Beta" / "Experimental" for a runtime's maturity; null for stable or unknown. */
@@ -44,9 +45,7 @@ fun RuntimeMaturityBadge(maturity: String?, modifier: Modifier = Modifier) {
             .padding(horizontal = 7.dp, vertical = 2.dp)
             .semantics { contentDescription = "$label. $description" },
         color = colors.muted,
-        fontSize = 10.5.sp,
-        lineHeight = 13.sp,
-        fontWeight = FontWeight.SemiBold,
+        style = AAText.caption.copy(fontWeight = FontWeight.SemiBold),
         maxLines = 1,
     )
 }

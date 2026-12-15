@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_open_project_files">Project files</string>
+    <string name="session_queue_item_actions">Queued message</string>
+    <string name="session_queue_clear_confirm_title">Clear the queue?</string>
+    <string name="session_queue_clear_confirm_body">All %1$d queued messages will be removed.</string>
+    <string name="session_queue_delete_confirm_title">Delete this queued message?</string>
+    <string name="session_queue_delete_confirm_body">This message will be removed from the queue.</string>
+    <string name="session_goal_clear_confirm_title">Clear the goal?</string>
+    <string name="session_goal_clear_confirm_body">The current goal and its progress will be cleared.</string>
+    <string name="markdown_code_copy">Copy code</string>
+    <string name="markdown_command_copy">Copy command</string>
+</resources>

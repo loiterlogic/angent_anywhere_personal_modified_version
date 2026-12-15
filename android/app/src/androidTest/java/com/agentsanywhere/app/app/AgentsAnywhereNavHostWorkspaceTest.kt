@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.app
 
+import com.agentsanywhere.app.feature.sessions.SessionLabels
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
@@ -251,7 +252,7 @@ class AgentsAnywhereNavHostWorkspaceTest {
                 override fun readAccessToken() = ""
             }
         }
-        val detail = remember { SessionDetailController(SessionsApi(), noAuth) }
+        val detail = remember { SessionDetailController(testLabels, SessionsApi(), noAuth) }
         val realtime = remember { SessionRealtimeController(RealtimeApi(), noAuth, "workspace-test") }
         val files = remember { FilesController(FilesApi(), auth) }
         val devices = remember { DevicesController(DevicesApi(), auth) }
@@ -263,6 +264,8 @@ class AgentsAnywhereNavHostWorkspaceTest {
                 devices = listOf(AgentDevice("device", "Device", online = true)),
                 hasLoaded = true,
             ),
+            dashboardPreview = null, dashboardActiveLoaded = true, dashboardProjectsLoaded = true,
+            dashboardDevicesLoaded = true, dashboardShowingStale = false, dashboardReadOnly = false,
             isRefreshingSessions = false, selectedSessionId = selected, preparedSessionDraft = prepared,
             selectedDeviceId = null, deviceDetailReturnDestination = AppDestination.Sessions,
             deviceSetupReturnDestination = AppDestination.Sessions, selectedHomeTab = HomeTab.Active,
@@ -285,7 +288,7 @@ class AgentsAnywhereNavHostWorkspaceTest {
             onClaimDevicePairCode = { _, _ -> unavailable() }, devicePairingStates = emptyMap(),
             onWaitForPairingDevice = {}, onClearDevicePairing = {}, onDevicePairingComplete = {},
             onListDeviceRuntimes = { unavailable() }, deviceAgents = devices, deviceSettings = devices,
-            deviceMetrics = devices,
+            deviceMetrics = devices, devicePower = devices,
             onBulkSetSessionsArchived = { _, _ -> unavailable() },
             onArchiveAllDeviceSessions = { _, _, _ -> unavailable() },
             onRenameSession = { _, _ -> unavailable() }, onSetSessionPinned = { _, _ -> unavailable() },
@@ -301,9 +304,11 @@ class AgentsAnywhereNavHostWorkspaceTest {
             onPrepareRuntimeWorkspace = { _, _, _ -> unavailable() },
             onLoadNewSessionModelCatalog = { _, _ -> unavailable() },
             onLoadNewSessionPermissionCatalog = { _, _ -> unavailable() },
-            onSessionChanged = {}, onMobileLoginQrRequested = {},
+            onSessionChanged = {}, onMobileLoginQrRequested = {}, onOpenSessionId = {},
         )
     }
 
     private fun <T> unavailable(): Result<T> = Result.failure(UnsupportedOperationException("Not used by smoke test"))
 }
+
+private val testLabels = SessionLabels { id, _ -> id.toString() }

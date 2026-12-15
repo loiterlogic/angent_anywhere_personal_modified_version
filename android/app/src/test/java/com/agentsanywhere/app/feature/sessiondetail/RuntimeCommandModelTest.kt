@@ -92,19 +92,18 @@ class RuntimeCommandModelTest {
         val selector = command("model", metadata = mapOf("ui" to mapOf("kind" to "selector", "target" to "model")))
         assertEquals(RuntimeCommandUi.Selector("model"), selector.ui)
         val unknown = command("x", metadata = mapOf("ui" to mapOf("kind" to "wizard")))
-        assertEquals(RuntimeCommandBlock.Disabled, unknown.block(SessionRuntimeStatus.Idle, true, true, true))
+        assertEquals(RuntimeCommandBlock.Disabled, unknown.block(SessionRuntimeStatus.Idle, true, true))
     }
 
     @Test
     fun blockOrderPrefersDisabledThenOfflineThenCapability() {
         val disabled = command("compact", enabled = false)
-        assertEquals(RuntimeCommandBlock.Disabled, disabled.block(SessionRuntimeStatus.Running, false, false, false))
+        assertEquals(RuntimeCommandBlock.Disabled, disabled.block(SessionRuntimeStatus.Running, false, false))
         val plain = catalog[0]
-        assertEquals(RuntimeCommandBlock.Offline, plain.block(SessionRuntimeStatus.Running, false, false, false))
-        assertEquals(RuntimeCommandBlock.Unavailable, plain.block(SessionRuntimeStatus.Running, false, false, true))
-        assertEquals(RuntimeCommandBlock.ReadOnly, plain.block(SessionRuntimeStatus.Running, true, false, true))
-        assertEquals(RuntimeCommandBlock.Busy, plain.block(SessionRuntimeStatus.Running, true, true, true))
-        assertNull(plain.block(SessionRuntimeStatus.Idle, true, true, true))
+        assertEquals(RuntimeCommandBlock.Offline, plain.block(SessionRuntimeStatus.Running, false, false))
+        assertEquals(RuntimeCommandBlock.Unavailable, plain.block(SessionRuntimeStatus.Running, false, true))
+        assertEquals(RuntimeCommandBlock.Busy, plain.block(SessionRuntimeStatus.Running, true, true))
+        assertNull(plain.block(SessionRuntimeStatus.Idle, true, true))
     }
 
     @Test

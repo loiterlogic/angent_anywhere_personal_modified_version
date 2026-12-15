@@ -3,7 +3,8 @@ package com.agentsanywhere.app.feature.devices
 import com.agentsanywhere.app.api.ApiException
 import com.agentsanywhere.app.api.RemoteDeviceCpuMetrics
 import com.agentsanywhere.app.api.RemoteDeviceMetrics
-import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -31,6 +32,31 @@ class DeviceMetricsControllerTest {
         assertNotNull(controller.state.metrics)
         assertNull(controller.state.error)
         job.cancel()
+    }
+
+    @Test
+    fun repeatedStartAndManualReadDontDuplicateTheActiveSample() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val complete = CompletableDeferred<Unit>()
+        val fake = FakeDeviceMetricsOperations()
+        val operations = object : DeviceMetricsOperations {
+            override suspend fun getDeviceMetrics(connectorId: String): Result<RemoteDeviceMetrics> {
+                val result = fake.getDeviceMetrics(connectorId)
+                started.complete(Unit)
+                complete.await()
+                return result
+            }
+        }
+        val controller = DeviceMetricsController(operations)
+        controller.start(this, "conn_x")
+        started.await()
+        controller.start(this, "conn_x")
+        controller.refresh("conn_x")
+        yield()
+        assertEquals(1, fake.calls.get())
+        controller.stop()
+        complete.complete(Unit)
+        assertNull(controller.state.metrics)
     }
 
     @Test

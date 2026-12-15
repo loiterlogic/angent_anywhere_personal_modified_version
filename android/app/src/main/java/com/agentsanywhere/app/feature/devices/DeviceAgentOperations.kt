@@ -20,7 +20,11 @@ interface DeviceAgentOperations {
 }
 
 /** Calls [onChanged] after each successful write, e.g. to refresh Agent counts elsewhere. */
-fun DeviceAgentOperations.observingChanges(onChanged: () -> Unit): DeviceAgentOperations {
+fun DeviceAgentOperations.observingChanges(onChanged: () -> Unit): DeviceAgentOperations =
+    observingDeviceChanges { onChanged() }
+
+/** Invalidate only the changed device's preview. */
+fun DeviceAgentOperations.observingDeviceChanges(onChanged: (String) -> Unit): DeviceAgentOperations {
     val delegate = this
     return object : DeviceAgentOperations by delegate {
         override suspend fun createDeviceRuntime(
@@ -29,19 +33,19 @@ fun DeviceAgentOperations.observingChanges(onChanged: () -> Unit): DeviceAgentOp
             name: String,
             config: Map<String, Any?>,
             active: Boolean,
-        ) = delegate.createDeviceRuntime(connectorId, runtimeType, name, config, active).onSuccess { onChanged() }
+        ) = delegate.createDeviceRuntime(connectorId, runtimeType, name, config, active).onSuccess { onChanged(connectorId) }
 
         override suspend fun renameDeviceRuntime(connectorId: String, runtimeId: String, name: String) =
-            delegate.renameDeviceRuntime(connectorId, runtimeId, name).onSuccess { onChanged() }
+            delegate.renameDeviceRuntime(connectorId, runtimeId, name).onSuccess { onChanged(connectorId) }
 
         override suspend fun saveDeviceRuntimeConfig(connectorId: String, runtimeId: String, config: Map<String, Any?>) =
-            delegate.saveDeviceRuntimeConfig(connectorId, runtimeId, config).onSuccess { onChanged() }
+            delegate.saveDeviceRuntimeConfig(connectorId, runtimeId, config).onSuccess { onChanged(connectorId) }
 
         override suspend fun setDeviceRuntimeActive(connectorId: String, runtimeId: String, active: Boolean) =
-            delegate.setDeviceRuntimeActive(connectorId, runtimeId, active).onSuccess { onChanged() }
+            delegate.setDeviceRuntimeActive(connectorId, runtimeId, active).onSuccess { onChanged(connectorId) }
 
         override suspend fun deleteDeviceRuntimeConfig(connectorId: String, runtimeId: String) =
-            delegate.deleteDeviceRuntimeConfig(connectorId, runtimeId).onSuccess { onChanged() }
+            delegate.deleteDeviceRuntimeConfig(connectorId, runtimeId).onSuccess { onChanged(connectorId) }
     }
 }
 

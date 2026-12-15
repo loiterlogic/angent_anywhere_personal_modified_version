@@ -1,7 +1,11 @@
 package com.agentsanywhere.app.ui.screens.sessiondetail
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
@@ -15,7 +19,6 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -25,9 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -52,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -69,7 +71,14 @@ import com.agentsanywhere.app.feature.sessiondetail.coerceInput
 import com.agentsanywhere.app.feature.sessiondetail.inputRequestForm
 import com.agentsanywhere.app.feature.sessiondetail.inputFields
 import com.agentsanywhere.app.feature.sessiondetail.isComplete
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
+import com.agentsanywhere.app.ui.designsystem.AAMotion
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AATextField
+import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.aaSpec
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.composables.icons.lucide.CircleAlert
 import com.composables.icons.lucide.CircleCheck
@@ -110,8 +119,14 @@ internal fun RuntimeCommandSuggestions(
         when {
             loading && commands.isEmpty() -> Text(stringResource(R.string.session_commands_loading), color = colors.muted)
             errorMessage != null && commands.isEmpty() -> {
-                Text(errorMessage, color = colors.errorText, fontSize = 13.sp)
-                onRetry?.let { TextButton(onClick = it) { Text(stringResource(R.string.common_retry)) } }
+                AuthErrorNotice(errorMessage)
+                onRetry?.let {
+                    AAButton(
+                        label = stringResource(R.string.common_retry),
+                        onClick = it,
+                        style = AAButtonStyle.Ghost,
+                    )
+                }
             }
             commands.isEmpty() -> Text(stringResource(R.string.session_commands_empty), color = colors.muted)
             else -> commands.forEach { command ->
@@ -134,7 +149,7 @@ internal fun RuntimeCommandSuggestions(
                             Text(
                                 text = " $hint",
                                 color = colors.muted,
-                                fontSize = 13.sp,
+                                style = AAText.body,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -143,7 +158,7 @@ internal fun RuntimeCommandSuggestions(
                         Text(
                             text = title,
                             color = colors.muted.copy(alpha = if (reason == null) 1f else 0.6f),
-                            fontSize = 13.sp,
+                            style = AAText.body,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -152,7 +167,7 @@ internal fun RuntimeCommandSuggestions(
                         Text(
                             it,
                             color = if (reason != null) colors.errorText else colors.muted,
-                            fontSize = 12.sp,
+                            style = AAText.secondary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -193,7 +208,7 @@ internal fun RuntimeNoticeCard(
                         onRespond(selected, input)
                     }
                 }
-                if (errorMessage != null) Text(errorMessage)
+                if (errorMessage != null) AuthErrorNotice(errorMessage)
             }
         }
         return
@@ -214,7 +229,7 @@ internal fun RuntimeNoticeCard(
     val accent = if (composerAdjacent && !destructive) colors.muted else semanticAccent
     val cardShape = RoundedCornerShape(
         when {
-            composerAdjacent -> 22.dp
+            composerAdjacent -> 16.dp
             compact -> 12.dp
             else -> 16.dp
         },
@@ -330,9 +345,9 @@ internal fun RuntimeNoticeCard(
             .background(
                 when {
                     composerAdjacent -> colors.raisedSurface
-                    destructive -> colors.errorIcon.copy(alpha = 0.06f)
-                    warning -> semanticAccent.copy(alpha = 0.05f)
-                    success -> semanticAccent.copy(alpha = 0.05f)
+                    destructive -> colors.signalDangerSoft
+                    warning -> colors.signalWarmSoft
+                    success -> colors.signalLiveSoft
                     else -> colors.canvas
                 },
             )
@@ -367,7 +382,7 @@ internal fun RuntimeNoticeCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 32.dp)
+                    .heightIn(min = 44.dp)
                     .noRippleClickable {
                         if (expanded) {
                             focusManager.clearFocus()
@@ -387,8 +402,7 @@ internal fun RuntimeNoticeCard(
                     },
                     modifier = Modifier.weight(1f),
                     color = colors.muted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
+                    style = AAText.secondary.copy(fontWeight = FontWeight.Medium),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -397,8 +411,7 @@ internal fun RuntimeNoticeCard(
                         if (expanded) R.string.session_notice_collapse else R.string.session_notice_expand,
                     ),
                     color = colors.inkSoft,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
+                    style = AAText.secondary.copy(fontWeight = FontWeight.Medium),
                 )
                 Icon(
                     imageVector = if (expanded) Lucide.ChevronDown else Lucide.ChevronUp,
@@ -409,108 +422,116 @@ internal fun RuntimeNoticeCard(
             }
         }
         // Keep this card mounted so collapsing never discards a selected answer or text draft.
-        if (!expanded) return@Column
-
-        if (inputRequestForm == null) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(9.dp),
-                verticalAlignment = Alignment.Top,
-            ) {
-                Icon(
-                    imageVector = when {
-                        destructive -> Lucide.CircleAlert
-                        notificationOnly && warning -> Lucide.TriangleAlert
-                        notificationOnly && success -> Lucide.CircleCheck
-                        notificationOnly -> Lucide.Info
-                        else -> Lucide.ShieldCheck
-                    },
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(17.dp),
-                )
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(
-                        text = localizedNoticeTitle(notice),
-                        color = colors.ink,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    notice.message?.takeIf(String::isNotBlank)?.let { message ->
-                        Text(text = message, color = colors.muted, fontSize = 13.sp, lineHeight = 18.sp)
-                    }
-                }
-                if (useHeaderIconActions) {
+        AnimatedVisibility(
+            visible = expanded,
+            modifier = Modifier.fillMaxWidth(),
+            enter = fadeIn(aaSpec(AAMotion.fade<Float>())) + expandVertically(aaSpec(AAMotion.accordion<IntSize>())),
+            exit = fadeOut(aaSpec(AAMotion.fade<Float>())) + shrinkVertically(aaSpec(AAMotion.accordion<IntSize>())),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(if (composerAdjacent) 14.dp else 11.dp)) {
+                if (inputRequestForm == null) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(9.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Icon(
+                            imageVector = when {
+                                destructive -> Lucide.CircleAlert
+                                notificationOnly && warning -> Lucide.TriangleAlert
+                                notificationOnly && success -> Lucide.CircleCheck
+                                notificationOnly -> Lucide.Info
+                                else -> Lucide.ShieldCheck
+                            },
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(17.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = localizedNoticeTitle(notice),
+                                color = colors.ink,
+                                style = AAText.cardTitle,
+                            )
+                            notice.message?.takeIf(String::isNotBlank)?.let { message ->
+                                Text(text = message, color = colors.muted, style = AAText.body)
+                            }
+                        }
+                        if (useHeaderIconActions) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                orderedActions.forEach { action ->
+                                    RuntimeNoticeIconActionButton(
+                                        action = action,
+                                        busy = busy && selectedActionId == action.actionId,
+                                        enabled = !disabled,
+                                        onClick = { triggerAction(action) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    RuntimeInputRequestFields(
+                        form = inputRequestForm,
+                        drafts = inputRequestDrafts,
+                        disabled = disabled,
+                        onDraftChange = { questionId, draft ->
+                            updateDraft(noticeDraft.copy(answers = inputRequestDrafts + (questionId to draft)))
+                        },
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .verticalScroll(inputScrollState),
+                    )
+                }
+
+                if (!notificationOnly && notice.actions.isNotEmpty() && !useHeaderIconActions) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(
+                            8.dp,
+                            if (inputRequestForm != null) Alignment.End else Alignment.CenterHorizontally,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         orderedActions.forEach { action ->
-                            RuntimeNoticeIconActionButton(
+                            val inputActionIncomplete = inputRequestForm?.let { form ->
+                                action.actionId == form.action.actionId && !form.isComplete(inputRequestDrafts)
+                            } ?: false
+                            RuntimeNoticeActionButton(
                                 action = action,
                                 busy = busy && selectedActionId == action.actionId,
-                                enabled = !disabled,
+                                enabled = !disabled && !inputActionIncomplete,
+                                composerAdjacent = composerAdjacent,
                                 onClick = { triggerAction(action) },
                             )
                         }
                     }
                 }
-            }
-        } else {
-            RuntimeInputRequestFields(
-                form = inputRequestForm,
-                drafts = inputRequestDrafts,
-                disabled = disabled,
-                onDraftChange = { questionId, draft ->
-                    updateDraft(noticeDraft.copy(answers = inputRequestDrafts + (questionId to draft)))
-                },
-                modifier = Modifier
-                    .weight(1f, fill = false)
-                    .verticalScroll(inputScrollState),
-            )
-        }
 
-        if (!notificationOnly && notice.actions.isNotEmpty() && !useHeaderIconActions) {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(
-                    8.dp,
-                    if (inputRequestForm != null) Alignment.End else Alignment.CenterHorizontally,
-                ),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                orderedActions.forEach { action ->
-                    val inputActionIncomplete = inputRequestForm?.let { form ->
-                        action.actionId == form.action.actionId && !form.isComplete(inputRequestDrafts)
-                    } ?: false
-                    RuntimeNoticeActionButton(
-                        action = action,
-                        busy = busy && selectedActionId == action.actionId,
-                        enabled = !disabled && !inputActionIncomplete,
-                        composerAdjacent = composerAdjacent,
-                        onClick = { triggerAction(action) },
+                if (selectedAction != null && fields.isNotEmpty() && !disabled) {
+                    fields.forEach { field ->
+                        AATextField(
+                            value = rawValues[field.key].orEmpty(),
+                            onValueChange = { updateDraft(noticeDraft.copy(rawValues = rawValues + (field.key to it))) },
+                            label = field.label,
+                            singleLine = field.type != "string",
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    validationError?.let { AuthErrorNotice(it) }
+                    AAButton(
+                        label = stringResource(R.string.session_notice_submit),
+                        onClick = { submit(selectedAction) },
+                        style = AAButtonStyle.Secondary,
                     )
                 }
+
+                errorMessage?.let { AuthErrorNotice(it) }
             }
         }
-
-        if (selectedAction != null && fields.isNotEmpty() && !disabled) {
-            fields.forEach { field ->
-                OutlinedTextField(
-                    value = rawValues[field.key].orEmpty(),
-                    onValueChange = { updateDraft(noticeDraft.copy(rawValues = rawValues + (field.key to it))) },
-                    label = { Text(field.label) },
-                    singleLine = field.type != "string",
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            validationError?.let { Text(it, color = colors.errorIcon, fontSize = 12.sp) }
-            TextButton(onClick = { submit(selectedAction) }) {
-                Text(stringResource(R.string.session_notice_submit))
-            }
-        }
-
-        errorMessage?.let { Text(it, color = colors.errorIcon, fontSize = 12.sp) }
     }
 }
 
@@ -531,7 +552,7 @@ private fun RuntimeNoticeIconActionButton(
     }
     Box(
         modifier = Modifier
-            .size(32.dp)
+            .size(44.dp)
             .clip(CircleShape)
             .background(if (primary) colors.primaryAction else colors.secondaryActionSurface)
             .graphicsLayer { alpha = buttonAlpha }
@@ -540,13 +561,13 @@ private fun RuntimeNoticeIconActionButton(
     ) {
         Crossfade(
             targetState = busy,
-            animationSpec = tween(durationMillis = 140),
+            animationSpec = com.agentsanywhere.app.ui.designsystem.AAMotion.fade(),
             label = "approval icon loading",
         ) { loading ->
             if (loading) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(16.dp),
-                    strokeWidth = 1.8.dp,
+                    strokeWidth = 2.dp,
                     color = contentColor,
                 )
             } else {
@@ -554,7 +575,7 @@ private fun RuntimeNoticeIconActionButton(
                     imageVector = noticeActionIcon(action.actionId),
                     contentDescription = localizedNoticeActionLabel(action),
                     tint = contentColor,
-                    modifier = Modifier.size(15.dp),
+                    modifier = Modifier.size(16.dp),
                 )
             }
         }
@@ -573,7 +594,7 @@ private fun RuntimeNoticeActionButton(
     val colors = LocalAAColors.current
     val primary = action.style == "primary"
     val danger = action.style == "danger"
-    val shape = RoundedCornerShape(if (composerAdjacent) 13.dp else 9.dp)
+    val shape = RoundedCornerShape(12.dp)
     val background = when {
         primary -> colors.primaryAction
         composerAdjacent -> colors.secondaryActionSurface
@@ -594,7 +615,7 @@ private fun RuntimeNoticeActionButton(
         Box(
             modifier = modifier
                 .widthIn(min = 68.dp)
-                .height(32.dp)
+                .heightIn(min = 44.dp)
                 .clip(shape)
                 .background(background)
                 .graphicsLayer { alpha = buttonAlpha }
@@ -604,21 +625,20 @@ private fun RuntimeNoticeActionButton(
         ) {
             Crossfade(
                 targetState = busy,
-                animationSpec = tween(durationMillis = 140),
+                animationSpec = AAMotion.fade(),
                 label = "approval action loading",
             ) {
                 if (it) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(15.dp),
-                        strokeWidth = 1.8.dp,
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
                         color = contentColor,
                     )
                 } else {
                     Text(
                         text = localizedNoticeActionLabel(action),
                         color = contentColor,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -628,43 +648,20 @@ private fun RuntimeNoticeActionButton(
         return
     }
 
-    TextButton(
+    AAButton(
+        label = localizedNoticeActionLabel(action),
         onClick = onClick,
+        modifier = modifier,
+        style = when {
+            danger -> AAButtonStyle.Danger
+            primary -> AAButtonStyle.Primary
+            else -> AAButtonStyle.Secondary
+        },
         enabled = enabled,
-        modifier = modifier
-            .heightIn(min = 34.dp)
-            .clip(shape)
-            .background(background)
-            .then(
-                if (composerAdjacent || primary) Modifier
-                else Modifier.border(1.dp, colors.border, shape),
-            ),
-    ) {
-        if (busy) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(14.dp),
-                strokeWidth = 2.dp,
-                color = contentColor,
-            )
-            Spacer(Modifier.size(6.dp))
-        } else {
-            Icon(
-                imageVector = noticeActionIcon(action.actionId),
-                contentDescription = null,
-                tint = contentColor,
-                modifier = Modifier.size(14.dp),
-            )
-            Spacer(Modifier.size(6.dp))
-        }
-        Text(
-            text = localizedNoticeActionLabel(action),
-            color = contentColor,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
+        loading = busy,
+        icon = noticeActionIcon(action.actionId),
+        height = 44.dp,
+    )
 }
 
 /** Runtime approval titles arrive in English; translate the known ones by their structured kind. */
@@ -737,16 +734,13 @@ private fun RuntimeInputRequestQuestionFields(
             Text(
                 text = header,
                 color = colors.muted,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
+                style = AAText.secondary.copy(fontWeight = FontWeight.Medium),
             )
         }
         Text(
             text = question.prompt,
             color = colors.ink,
-            fontSize = 14.sp,
-            lineHeight = 19.sp,
-            fontWeight = FontWeight.Medium,
+            style = AAText.cardTitle.copy(fontWeight = FontWeight.Medium),
         )
         question.options.forEach { option ->
             val selected = option.id in draft.optionIds
@@ -786,15 +780,13 @@ private fun RuntimeInputRequestQuestionFields(
                     Text(
                         text = option.label,
                         color = colors.ink.copy(alpha = if (disabled) 0.5f else 1f),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
+                        style = AAText.body.copy(fontWeight = FontWeight.Medium),
                     )
                     option.description?.let { description ->
                         Text(
                             text = description,
                             color = colors.muted.copy(alpha = if (disabled) 0.5f else 1f),
-                            fontSize = 12.sp,
-                            lineHeight = 16.sp,
+                            style = AAText.secondary,
                         )
                     }
                 }
@@ -859,11 +851,7 @@ private fun RuntimeInputRequestCustomAnswer(
             },
             enabled = !disabled,
             singleLine = true,
-            textStyle = TextStyle(
-                color = colors.ink,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-            ),
+            textStyle = AAText.body.copy(color = colors.ink, fontWeight = FontWeight.Medium),
             cursorBrush = SolidColor(colors.ink),
             modifier = Modifier
                 .weight(1f)
@@ -877,7 +865,7 @@ private fun RuntimeInputRequestCustomAnswer(
                                 else R.string.session_input_request_reply,
                             ),
                             color = colors.muted,
-                            fontSize = 13.sp,
+                            style = AAText.body,
                         )
                     }
                     innerTextField()

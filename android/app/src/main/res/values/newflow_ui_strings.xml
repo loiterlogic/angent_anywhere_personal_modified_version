@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="newflow_file_preview_empty_source">This file is empty.</string>
+    <string name="new_session_first_task">First task (optional)</string>
+    <string name="new_session_first_task_hint">What should the agent do first?</string>
+    <string name="new_session_model_and_permissions">Model and permissions</string>
+    <string name="new_session_adjust">Adjust</string>
+</resources>

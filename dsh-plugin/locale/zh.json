@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "远程控制与用量",
+    "description": "通过 Agents Anywhere 从手机或其他设备连接，并在 DSH、手机端和 Web 端看到同一份 Token 与费用统计。用量入口在「设置 → 用量与费用」，输入框费用条、每轮费用和今日费用都读同一份数据。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

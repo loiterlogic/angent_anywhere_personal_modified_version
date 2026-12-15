@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="authprofile_webview_outdated">请更新 Android System WebView 后继续登录。</string>
+    <string name="authprofile_webview_ssl_error">无法验证服务器证书。</string>
+    <string name="authprofile_webview_load_failed">无法加载网页登录页面。</string>
+    <string name="authprofile_webview_link_blocked">该链接无法在登录页面内打开。</string>
+</resources>

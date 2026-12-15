@@ -136,6 +136,38 @@ class DeviceAgentsControllerTest {
     }
 
     @Test
+    fun dashboardInventoryOnlyReadsMissingTypesAndCoalescesRefreshForTheSameDevice() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val fake = FakeDeviceAgentOperations(types = listOf(claude))
+        var instanceReads = 0
+        var typeReads = 0
+        val server = object : DeviceAgentOperations by fake {
+            override suspend fun listDeviceRuntimes(connectorId: String): Result<DeviceRuntimeList> {
+                instanceReads++
+                return fake.listDeviceRuntimes(connectorId)
+            }
+
+            override suspend fun listDeviceRuntimeTypes(connectorId: String, discover: Boolean): Result<List<DeviceRuntimeType>> {
+                typeReads++
+                entered.complete(Unit)
+                release.await()
+                return fake.listDeviceRuntimeTypes(connectorId, discover)
+            }
+        }
+        val controller = DeviceAgentsController("device", server)
+        val dashboard = listOf(runtime("rti_dashboard", name = "Dashboard Agent"))
+        val first = async { controller.refresh(dashboardRuntimes = dashboard) }
+        entered.await()
+        assertTrue(controller.refresh().exceptionOrNull() is DeviceAgentBusyException)
+        release.complete(Unit)
+        assertTrue(first.await().isSuccess)
+        assertEquals(0, instanceReads)
+        assertEquals(1, typeReads)
+        assertEquals(dashboard, controller.state.value.configuredRuntimes)
+    }
+
+    @Test
     fun deletingRemovesTheAgentFromTheList() = runBlocking {
         val server = FakeDeviceAgentOperations(runtimes = listOf(runtime("rti_1"), runtime("rti_2")), types = listOf(claude))
         val controller = DeviceAgentsController("device", server)

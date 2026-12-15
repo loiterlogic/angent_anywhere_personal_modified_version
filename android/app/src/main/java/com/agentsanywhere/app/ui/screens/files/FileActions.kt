@@ -61,7 +61,7 @@ internal fun rememberFileActionPerformer(toastHostState: SnackbarHostState): (Fi
                     message = message,
                     isError = isError,
                     duration = if (isError) SnackbarDuration.Long else SnackbarDuration.Short,
-                    timeoutMillis = if (isError) null else 2_600L,
+                    timeoutMillis = if (isError) 3_000L else 1_600L,
                 ),
             )
         }

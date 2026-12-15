@@ -1,11 +1,8 @@
 package com.agentsanywhere.app.ui.screens.devices
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,42 +32,49 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.devices.DeviceAgentPreviews
 import com.agentsanywhere.app.feature.devices.DeviceAgentPreviewState
 import com.agentsanywhere.app.feature.devices.DeviceRuntimeList
+import com.agentsanywhere.app.feature.devices.DeviceRuntime
 import com.agentsanywhere.app.feature.devices.onlineAgentCount
 import com.agentsanywhere.app.feature.sessions.SessionsState
 import com.agentsanywhere.app.model.AgentDevice
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
+import com.agentsanywhere.app.ui.designsystem.AAMotion
+import com.agentsanywhere.app.ui.designsystem.AASkeleton
+import com.agentsanywhere.app.ui.designsystem.AASpace
+import com.agentsanywhere.app.ui.designsystem.AASurfaceCard
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
+import com.agentsanywhere.app.ui.designsystem.BackIconButton
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.aaSpec
+import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.agentsanywhere.app.ui.screens.common.AppEmptyState
-import com.composables.icons.lucide.ChevronLeft
 import com.composables.icons.lucide.ChevronRight
 import com.composables.icons.lucide.Circle
 import com.composables.icons.lucide.CircleCheck
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Plus
-import com.valentinilk.shimmer.shimmer
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -87,8 +91,8 @@ fun DevicesScreen(
     val darkMode = colors.isDark
     val devices = remember(state.devices) { state.devices.sortedForDevicesPage() }
     val refreshState = rememberPullToRefreshState()
-    val refreshIndicatorContainer = if (darkMode) Color(0xFF27272A) else Color(0xFFF2F2F2)
-    val refreshIndicatorColor = if (darkMode) Color(0xFFE4E4E7) else Color(0xFF8E8E93)
+    val refreshIndicatorContainer = colors.subtle
+    val refreshIndicatorColor = colors.muted
     if (onBack != null) {
         BackHandler(onBack = onBack)
     }
@@ -103,10 +107,7 @@ fun DevicesScreen(
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.statusBars)
         ) {
-            DevicesHeader(
-                darkMode = darkMode,
-                onBack = onBack,
-            )
+            DevicesHeader(onBack = onBack)
 
             PullToRefreshBox(
                 isRefreshing = isRefreshing,
@@ -126,23 +127,20 @@ fun DevicesScreen(
                 },
             ) {
                 when {
-                    state.isLoading && !state.hasLoaded && state.devices.isEmpty() -> DevicesLoadingList(darkMode = darkMode)
+                    state.isLoading && !state.hasLoaded && state.devices.isEmpty() -> DevicesLoadingList()
                     else -> LazyColumn(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 24.dp),
+                            .padding(horizontal = AASpace.Page),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp),
                     ) {
                         item("add-device") {
-                            AddDeviceRow(
-                                darkMode = darkMode,
-                                onClick = onAddDevice,
-                            )
+                            AddDeviceRow(onClick = onAddDevice)
                         }
                         if (devices.isEmpty()) {
                             item("empty") {
-                                DevicesEmptyState(message = state.errorMessage)
+                                DevicesEmptyState(message = state.errorMessage, onRetry = onRefresh)
                             }
                         } else {
                             items(devices, key = { it.id }) { device ->
@@ -168,53 +166,69 @@ internal fun rememberDeviceAgentPreviews(
     isRefreshing: Boolean,
     refreshKey: Long,
     onListDeviceRuntimes: suspend (String) -> Result<DeviceRuntimeList>,
+    dashboardInventory: Map<String, List<DeviceRuntime>>? = null,
+    enabled: Boolean = true,
+    refreshDeviceKeys: Map<String, Long> = emptyMap(),
 ): DeviceAgentPreviews {
-    val onlineDeviceIds = remember(devices) {
-        devices.filter(AgentDevice::online).map(AgentDevice::id).toSet()
-    }
-    val onlineDeviceKey = remember(onlineDeviceIds) {
-        onlineDeviceIds.sorted().joinToString("|")
-    }
-    var previews by remember { mutableStateOf(DeviceAgentPreviews()) }
-
-    LaunchedEffect(onlineDeviceKey, isRefreshing, refreshKey) {
-        val refresh = previews.beginRefresh(onlineDeviceIds)
-        previews = refresh
-        val generation = refresh.generation
-        if (isRefreshing || onlineDeviceIds.isEmpty()) return@LaunchedEffect
-
-        coroutineScope {
-            onlineDeviceIds.forEach { deviceId ->
-                launch {
-                    val result = try {
-                        onListDeviceRuntimes(deviceId)
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        Result.failure(error)
-                    }
-                    previews = result.fold(
-                        onSuccess = { inventory ->
-                            previews.loaded(
-                                requestGeneration = generation,
-                                deviceId = deviceId,
-                                onlineAgentCount = inventory.onlineAgentCount(),
-                            )
-                        },
-                        onFailure = {
-                            previews.failed(generation, deviceId)
-                        },
-                    )
+    val onlineDeviceIds = remember(devices) { devices.filter(AgentDevice::online).map(AgentDevice::id).distinct() }
+    val previews = mutableMapOf<String, DeviceAgentPreviewState>()
+    for (deviceId in onlineDeviceIds) {
+        key(deviceId) {
+            val dashboardRuntimes = dashboardInventory?.get(deviceId)
+            val deviceRefreshKey = refreshDeviceKeys[deviceId] ?: 0L
+            var preview by remember { mutableStateOf<DeviceAgentPreviewState>(DeviceAgentPreviewState.Loading) }
+            var applied by remember { mutableStateOf<Pair<Long, Long>?>(null) }
+            var observedDashboard by remember { mutableStateOf<List<DeviceRuntime>?>(null) }
+            val requested = refreshKey to deviceRefreshKey
+            LaunchedEffect(enabled, isRefreshing, requested, dashboardRuntimes) {
+                val freshSnapshot = dashboardRuntimes != null && dashboardRuntimes != observedDashboard
+                observedDashboard = dashboardRuntimes
+                if (dashboardRuntimes != null && freshSnapshot && (applied == requested || requested == (0L to 0L))) {
+                    preview = DeviceAgentPreviewState.Loaded(dashboardRuntimes.onlineAgentCount())
+                    applied = requested
+                    return@LaunchedEffect
                 }
+                if (!enabled || isRefreshing || (dashboardRuntimes != null && applied == requested)) return@LaunchedEffect
+                val result = try {
+                    onListDeviceRuntimes(deviceId)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Result.failure(error)
+                }
+                currentCoroutineContext().ensureActive()
+                result.onSuccess { preview = DeviceAgentPreviewState.Loaded(it.runtimes.onlineAgentCount()) }
+                    .onFailure { if (preview !is DeviceAgentPreviewState.Loaded) preview = DeviceAgentPreviewState.Unavailable }
+                applied = requested
             }
+            previews[deviceId] = if (preview == DeviceAgentPreviewState.Loading && dashboardRuntimes != null) {
+                DeviceAgentPreviewState.Loaded(dashboardRuntimes.onlineAgentCount())
+            } else preview
         }
     }
-
-    return previews
+    return DeviceAgentPreviews(byDeviceId = previews)
 }
 
 @Composable
-private fun DevicesEmptyState(message: String?) {
+private fun DevicesEmptyState(message: String?, onRetry: (() -> Unit)? = null) {
+    if (message != null && onRetry != null) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = AASpace.Xxl),
+            verticalArrangement = Arrangement.spacedBy(AASpace.Md),
+        ) {
+            AuthErrorNotice(message = message)
+            AAButton(
+                label = stringResource(R.string.common_retry),
+                onClick = onRetry,
+                modifier = Modifier.fillMaxWidth(),
+                style = AAButtonStyle.Secondary,
+                height = AASpace.Touch,
+            )
+        }
+        return
+    }
     AppEmptyState(
         message = message ?: stringResource(R.string.devices_empty),
         modifier = Modifier
@@ -224,47 +238,24 @@ private fun DevicesEmptyState(message: String?) {
 }
 
 @Composable
-private fun DevicesHeader(
-    darkMode: Boolean,
-    onBack: (() -> Unit)?,
-) {
+private fun DevicesHeader(onBack: (() -> Unit)?) {
     val colors = LocalAAColors.current
-    val iconColor = if (darkMode) Color(0xFFE4E4E7) else Color(0xFF1C1C1E)
-    val iconSurface = colors.raisedSurface
-    val iconBorder = if (darkMode) colors.border else LocalAAColors.current.border
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(64.dp)
-            .padding(horizontal = 18.dp),
+            .padding(horizontal = AASpace.Header),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (onBack != null) {
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(iconSurface)
-                    .border(1.dp, iconBorder, CircleShape)
-                    .clickable(onClick = onBack),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Lucide.ChevronLeft,
-                    contentDescription = stringResource(R.string.common_back),
-                    tint = iconColor,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-            Spacer(Modifier.width(12.dp))
+            BackIconButton(onClick = onBack)
+            Spacer(Modifier.width(AASpace.Md))
         }
         Text(
             text = stringResource(R.string.devices_title),
             color = colors.ink,
-            fontSize = 17.sp,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = 22.sp,
+            style = AAText.pageTitle,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -272,74 +263,59 @@ private fun DevicesHeader(
 }
 
 @Composable
-private fun AddDeviceRow(
-    darkMode: Boolean,
-    onClick: () -> Unit,
-) {
+private fun AddDeviceRow(onClick: () -> Unit) {
     val colors = LocalAAColors.current
-    val surface = colors.raisedSurface
-    val border = if (darkMode) colors.border else Color(0xFFECECEC)
-    val title = if (darkMode) Color(0xFFDADADF) else Color(0xFF343436)
+    val title = colors.inkSoft
     val meta = colors.faint
-    val shape = RoundedCornerShape(15.dp)
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
     val haptic = LocalHapticFeedback.current
 
-    Row(
+    AASurfaceCard(
         modifier = Modifier
             .fillMaxWidth()
-            .height(60.dp)
-            .shadow(
-                if (pressed) 9.dp else 2.dp,
-                shape,
-                ambientColor = Color.Black.copy(alpha = if (pressed) 0.16f else if (darkMode) 0.20f else 0.03f),
-                spotColor = Color.Black.copy(alpha = if (pressed) 0.16f else if (darkMode) 0.20f else 0.03f),
-            )
-            .clip(shape)
-            .background(surface)
-            .border(1.dp, border, shape)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-            ) {
+            .noRippleClickable {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 onClick()
-            }
-            .padding(start = 12.dp, end = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            },
+        color = colors.raisedSurface,
+        borderColor = colors.border,
     ) {
-        Box(
+        Row(
             modifier = Modifier
-                .size(42.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(if (darkMode) Color(0xFF27272A) else Color(0xFFF3F2EF)),
-            contentAlignment = Alignment.Center,
+                .fillMaxWidth()
+                .height(60.dp)
+                .padding(start = 12.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            Box(
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.well),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Lucide.Plus,
+                    contentDescription = null,
+                    tint = title,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            Spacer(Modifier.width(11.dp))
+            Text(
+                text = stringResource(R.string.devices_add_new),
+                modifier = Modifier.weight(1f),
+                color = title,
+                style = AAText.cardTitle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Icon(
-                imageVector = Lucide.Plus,
+                imageVector = Lucide.ChevronRight,
                 contentDescription = null,
-                tint = title,
-                modifier = Modifier.size(22.dp),
+                tint = meta,
+                modifier = Modifier.size(20.dp),
             )
         }
-        Spacer(Modifier.width(11.dp))
-        Text(
-            text = stringResource(R.string.devices_add_new),
-            modifier = Modifier.weight(1f),
-            color = title,
-            fontSize = 17.sp,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = 21.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Icon(
-            imageVector = Lucide.ChevronRight,
-            contentDescription = null,
-            tint = meta,
-            modifier = Modifier.size(20.dp),
-        )
     }
 }
 
@@ -351,86 +327,76 @@ internal fun DeviceRow(
     onClick: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val surface = colors.raisedSurface
-    val border = if (darkMode) colors.border else Color(0xFFECECEC)
-    val title = if (darkMode) Color(0xFFDADADF) else Color(0xFF343436)
+    val title = colors.inkSoft
     val offlineTitle = colors.muted
-    val meta = if (darkMode) colors.muted else colors.faint
+    val meta = colors.muted
     val chevron = colors.faint
-    val shape = RoundedCornerShape(15.dp)
-    val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
     val haptic = LocalHapticFeedback.current
 
-    Row(
+    AASurfaceCard(
         modifier = Modifier
             .fillMaxWidth()
-            .height(60.dp)
-            .shadow(
-                if (pressed) 9.dp else 2.dp,
-                shape,
-                ambientColor = Color.Black.copy(alpha = if (pressed) 0.16f else if (darkMode) 0.20f else 0.03f),
-                spotColor = Color.Black.copy(alpha = if (pressed) 0.16f else if (darkMode) 0.20f else 0.03f),
-            )
-            .clip(shape)
-            .background(surface)
-            .border(1.dp, border, shape)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = null,
-            ) {
+            .noRippleClickable {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 onClick()
-            }
-            .padding(start = 12.dp, end = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            },
+        color = colors.raisedSurface,
+        borderColor = colors.border,
     ) {
-        DeviceIcon(device = device, darkMode = darkMode)
-        Spacer(Modifier.width(11.dp))
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.Center,
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(60.dp)
+                .padding(start = 12.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            DeviceIcon(device = device, darkMode = darkMode)
+            Spacer(Modifier.width(11.dp))
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.Center,
             ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = device.name,
+                        modifier = Modifier.weight(1f, fill = false),
+                        color = if (device.online) title else offlineTitle,
+                        style = AAText.cardTitle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    DeviceStatusLabel(online = device.online)
+                }
                 Text(
-                    text = device.name,
-                    modifier = Modifier.weight(1f, fill = false),
-                    color = if (device.online) title else offlineTitle,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    lineHeight = 21.sp,
+                    text = deviceAgentPreviewLabel(device, agentPreview),
+                    modifier = Modifier.fillMaxWidth(),
+                    color = meta,
+                    style = AAText.secondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                DeviceStatusLabel(online = device.online)
             }
-            Text(
-                text = deviceAgentPreviewLabel(device, agentPreview),
-                modifier = Modifier.fillMaxWidth(0.84f),
-                color = meta,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                lineHeight = 16.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            Icon(
+                imageVector = Lucide.ChevronRight,
+                contentDescription = null,
+                tint = chevron,
+                modifier = Modifier.size(20.dp),
             )
         }
-        Icon(
-            imageVector = Lucide.ChevronRight,
-            contentDescription = null,
-            tint = chevron,
-            modifier = Modifier.size(20.dp),
-        )
     }
 }
 
 @Composable
 private fun DeviceStatusLabel(online: Boolean) {
     val colors = LocalAAColors.current
-    val statusColor = if (online) Color(0xFF10B981) else colors.muted
+    val statusColor by animateColorAsState(
+        targetValue = if (online) colors.signalLive else colors.muted,
+        animationSpec = aaSpec(AAMotion.fade()),
+        label = "device-status-color",
+    )
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -445,9 +411,7 @@ private fun DeviceStatusLabel(online: Boolean) {
         Text(
             text = stringResource(if (online) R.string.devices_online else R.string.devices_offline),
             color = statusColor,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            lineHeight = 16.sp,
+            style = AAText.caption,
             maxLines = 1,
         )
     }
@@ -463,40 +427,41 @@ private fun DeviceIcon(device: AgentDevice, darkMode: Boolean) {
 }
 
 @Composable
-private fun DevicesLoadingList(darkMode: Boolean) {
+private fun DevicesLoadingList() {
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = AASpace.Page),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         repeat(4) {
-            LoadingRow(darkMode)
+            LoadingRow()
         }
     }
 }
 
 @Composable
-private fun LoadingRow(darkMode: Boolean) {
-    val surface = LocalAAColors.current.raisedSurface
-    val border = if (darkMode) Color(0xFF27272A) else Color(0xFFECECEC)
-    val line = if (darkMode) Color(0xFF27272A) else Color(0xFFF0F0F0)
-    val shape = RoundedCornerShape(15.dp)
+private fun LoadingRow() {
+    val colors = LocalAAColors.current
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(60.dp)
-            .shimmer()
-            .clip(shape)
-            .background(surface)
-            .border(1.dp, border, shape)
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    AASurfaceCard(
+        modifier = Modifier.fillMaxWidth(),
+        color = colors.raisedSurface,
+        borderColor = colors.border,
     ) {
-        Box(Modifier.size(42.dp).clip(RoundedCornerShape(10.dp)).background(line))
-        Spacer(Modifier.width(11.dp))
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Box(Modifier.size(width = 116.dp, height = 15.dp).clip(CircleShape).background(line))
-            Box(Modifier.size(width = 82.dp, height = 11.dp).clip(CircleShape).background(line))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(60.dp)
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            AASkeleton(modifier = Modifier.size(42.dp), shape = RoundedCornerShape(12.dp))
+            Spacer(Modifier.width(11.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                AASkeleton(modifier = Modifier.size(width = 116.dp, height = 15.dp), shape = CircleShape)
+                AASkeleton(modifier = Modifier.size(width = 82.dp, height = 11.dp), shape = CircleShape)
+            }
         }
     }
 }

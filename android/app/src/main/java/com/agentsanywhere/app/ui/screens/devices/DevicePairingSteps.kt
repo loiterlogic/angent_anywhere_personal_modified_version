@@ -19,6 +19,8 @@ import com.agentsanywhere.app.feature.devices.DevicePairingStep
 import com.agentsanywhere.app.feature.devices.DeviceSetupCredential
 import com.agentsanywhere.app.feature.devices.devicePairingCommand
 import com.agentsanywhere.app.feature.devices.deviceTokenCommand
+import com.agentsanywhere.app.ui.designsystem.AARadius
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.composables.icons.lucide.ExternalLink
 import com.composables.icons.lucide.Hash
@@ -93,10 +95,10 @@ internal fun DevicePairingStepContent(
             PairingStepHeading(stringResource(R.string.device_pairing_code_step_title), stringResource(R.string.device_pairing_code_step_description, name))
             credential?.let {
                 Surface(modifier = Modifier.fillMaxWidth(), color = LocalAAColors.current.raisedSurface,
-                    shape = RoundedCornerShape(18.dp), border = BorderStroke(1.dp, pairingBorder())) {
+                    shape = AARadius.Card, border = BorderStroke(1.dp, pairingBorder())) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(stringResource(R.string.device_pairing_pair_command), color = LocalAAColors.current.ink,
-                            fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            style = AAText.cardTitle)
                         PairingCodeBlock(devicePairingCommand(it.serverUrl), onCopyError)
                         PairingBodyText(stringResource(R.string.device_pairing_pair_command_hint))
                     }

@@ -15,11 +15,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.api.AuthConfigResponse
 import com.agentsanywhere.app.api.AuthMeResponse
 import com.agentsanywhere.app.api.EmailCodeResponse
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -115,14 +117,14 @@ internal fun EmailBindingDialog(
             }
         })
         when {
-            configLoading -> Text(stringResource(R.string.profile_loading_email_policy), color = LocalAAColors.current.muted)
+            configLoading -> Text(stringResource(R.string.profile_loading_email_policy), color = LocalAAColors.current.muted, style = AAText.caption)
             config == null -> ProfileDialogButton(
                 label = stringResource(R.string.profile_retry),
                 modifier = Modifier.fillMaxWidth(),
                 onClick = { configAttempt += 1 },
             )
             verificationRequired -> {
-                ProfileTextField(value = code, placeholder = stringResource(R.string.profile_email_code), onValueChange = {
+                ProfileTextField(value = code, placeholder = stringResource(R.string.profile_email_code), keyboardType = KeyboardType.Number, onValueChange = {
                     if (!busy) code = it.filter(Char::isDigit).take(6)
                 })
                 ProfileDialogButton(
@@ -144,9 +146,9 @@ internal fun EmailBindingDialog(
                         }
                     },
                 )
-                if (codeSent) Text(stringResource(R.string.profile_code_sent), color = LocalAAColors.current.muted)
+                if (codeSent) Text(stringResource(R.string.profile_code_sent), color = LocalAAColors.current.muted, style = AAText.caption)
             }
-            else -> Text(stringResource(R.string.profile_email_verification_disabled), color = LocalAAColors.current.muted)
+            else -> Text(stringResource(R.string.profile_email_verification_disabled), color = LocalAAColors.current.muted, style = AAText.caption)
         }
         error?.let { ProfileDialogHint(it) }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

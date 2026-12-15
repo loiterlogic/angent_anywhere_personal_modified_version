@@ -45,7 +45,7 @@ sealed interface RuntimeCommandUi {
     data class Selector(val target: String) : RuntimeCommandUi
 }
 
-enum class RuntimeCommandBlock { Disabled, Busy, ReadOnly, Offline, Unavailable }
+enum class RuntimeCommandBlock { Disabled, Busy, Offline, Unavailable }
 
 data class RuntimeCommandRequest(
     val command: String,
@@ -157,14 +157,12 @@ fun RuntimeCommand.allowed(status: SessionRuntimeStatus): Boolean {
 fun RuntimeCommand.block(
     status: SessionRuntimeStatus,
     capability: Boolean,
-    writable: Boolean,
     online: Boolean,
 ): RuntimeCommandBlock? = when {
     // A command whose `metadata.ui` this client does not understand is never run.
     !enabled || ui == null -> RuntimeCommandBlock.Disabled
     !online -> RuntimeCommandBlock.Offline
     !capability -> RuntimeCommandBlock.Unavailable
-    !writable -> RuntimeCommandBlock.ReadOnly
     !allowed(status) -> RuntimeCommandBlock.Busy
     else -> null
 }

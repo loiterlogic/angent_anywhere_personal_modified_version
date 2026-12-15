@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.ui.screens.files
 
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +37,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -47,7 +49,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.agentsanywhere.app.R
@@ -66,9 +67,17 @@ import com.agentsanywhere.app.feature.files.preview.PreviewLabels
 import com.agentsanywhere.app.feature.files.remoteFileFailure
 import com.agentsanywhere.app.feature.files.remoteRootForPath
 import com.agentsanywhere.app.feature.files.windowsDriveRoot
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
+import com.agentsanywhere.app.ui.designsystem.AAIconButton
+import com.agentsanywhere.app.ui.designsystem.AAMotion
+import com.agentsanywhere.app.ui.designsystem.AASpace
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.AAToastHost
 import com.agentsanywhere.app.ui.designsystem.AAToastVisuals
+import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.aaSpec
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.agentsanywhere.app.ui.screens.sessiondetail.FullscreenSystemBars
 import com.agentsanywhere.app.ui.screens.sessiondetail.formatBytes
@@ -329,7 +338,7 @@ internal fun FilePreviewScaffold(
                 onToggleSource = { showSource = it },
                 onCopyPath = {
                     clipboard.setText(AnnotatedString(state.path))
-                    scope.launch { toastHostState.showSnackbar(AAToastVisuals(message = copiedMessage)) }
+                    scope.launch { toastHostState.showSnackbar(AAToastVisuals(message = copiedMessage, timeoutMillis = 1_600L)) }
                 },
             )
             Box(
@@ -365,14 +374,21 @@ internal fun FilePreviewScaffold(
                         actionLabel = stringResource(R.string.file_preview_large_action),
                         onActionClick = onDownloadForPreview,
                     )
-                    is FilePreviewPhase.Failed -> FileInfoCard(
-                        state = state,
-                        icon = Lucide.FileWarning,
-                        title = phase.message,
-                        body = null,
-                        actionLabel = stringResource(R.string.common_retry),
-                        onActionClick = onRetry,
-                    )
+                    is FilePreviewPhase.Failed -> Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 28.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        AuthErrorNotice(message = phase.message)
+                        AAButton(
+                            label = stringResource(R.string.common_retry),
+                            onClick = onRetry,
+                            modifier = Modifier.padding(top = 16.dp),
+                            style = AAButtonStyle.Secondary,
+                        )
+                    }
                 }
             }
             FileActionBar(
@@ -411,20 +427,27 @@ private fun FilePreviewHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        HeaderIconButton(icon = Lucide.ChevronLeft, contentDescription = stringResource(R.string.common_back), onClick = onBack)
+        AAIconButton(
+            icon = Lucide.ChevronLeft,
+            contentDescription = stringResource(R.string.common_back),
+            onClick = onBack,
+            size = AASpace.Touch,
+            iconSize = 20.dp,
+            tint = colors.inkSoft,
+            background = colors.subtle,
+        )
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = state.name,
+                style = AAText.cardTitle,
                 color = colors.ink,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.MiddleEllipsis,
             )
             Text(
                 text = subtitle,
+                style = AAText.secondary,
                 color = colors.muted,
-                fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -432,22 +455,15 @@ private fun FilePreviewHeader(
         if (state.kind.hasSourceView() && state.phase == FilePreviewPhase.Ready) {
             SourceToggle(showSource = showSource, onToggle = onToggleSource)
         }
-        HeaderIconButton(icon = Lucide.Copy, contentDescription = stringResource(R.string.files_copy_path), onClick = onCopyPath)
-    }
-}
-
-@Composable
-private fun HeaderIconButton(icon: ImageVector, contentDescription: String, onClick: () -> Unit) {
-    val colors = LocalAAColors.current
-    Box(
-        modifier = Modifier
-            .size(38.dp)
-            .clip(CircleShape)
-            .background(colors.subtle)
-            .noRippleClickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(icon, contentDescription = contentDescription, tint = colors.inkSoft, modifier = Modifier.size(18.dp))
+        AAIconButton(
+            icon = Lucide.Copy,
+            contentDescription = stringResource(R.string.files_copy_path),
+            onClick = onCopyPath,
+            size = AASpace.Touch,
+            iconSize = 20.dp,
+            tint = colors.inkSoft,
+            background = colors.subtle,
+        )
     }
 }
 
@@ -456,28 +472,41 @@ private fun SourceToggle(showSource: Boolean, onToggle: (Boolean) -> Unit) {
     val colors = LocalAAColors.current
     Row(
         modifier = Modifier
-            .height(32.dp)
+            .height(AASpace.Touch)
             .clip(CircleShape)
             .background(colors.subtle)
-            .padding(3.dp),
+            .padding(4.dp),
     ) {
         listOf(false to R.string.file_preview_mode_preview, true to R.string.file_preview_mode_source).forEach { (source, label) ->
             val selected = showSource == source
+            // The selected pill fills the 44dp track; the resting one sits inset.
+            val inset by animateDpAsState(
+                targetValue = if (selected) 0.dp else 4.dp,
+                animationSpec = aaSpec(AAMotion.snappy()),
+                label = "source-toggle-inset",
+            )
             Box(
                 modifier = Modifier
-                    .clip(CircleShape)
-                    .background(if (selected) colors.raisedSurface else Color.Transparent)
+                    .height(AASpace.Touch)
                     .noRippleClickable { onToggle(source) }
-                    .padding(horizontal = 10.dp)
-                    .heightIn(min = 26.dp),
+                    .padding(vertical = inset),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    text = stringResource(label),
-                    color = if (selected) colors.ink else colors.muted,
-                    fontSize = 12.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                )
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 36.dp)
+                        .clip(CircleShape)
+                        .background(if (selected) colors.raisedSurface else Color.Transparent)
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = stringResource(label),
+                        style = AAText.secondary,
+                        color = if (selected) colors.ink else colors.muted,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    )
+                }
             }
         }
     }
@@ -499,10 +528,10 @@ private fun DownloadProgress(state: FilePreviewUiState) {
                 progress = { (state.downloadedBytes.toFloat() / total).coerceIn(0f, 1f) },
                 color = colors.ink,
                 trackColor = colors.subtle,
-                modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                modifier = Modifier.fillMaxWidth().height(2.dp).clip(CircleShape),
             )
         } else {
-            LinearProgressIndicator(color = colors.ink, trackColor = colors.subtle, modifier = Modifier.fillMaxWidth().height(4.dp))
+            LinearProgressIndicator(color = colors.ink, trackColor = colors.subtle, modifier = Modifier.fillMaxWidth().height(2.dp))
         }
         Text(
             text = if (total > 0) {
@@ -510,8 +539,8 @@ private fun DownloadProgress(state: FilePreviewUiState) {
             } else {
                 stringResource(R.string.file_preview_downloading_indeterminate)
             },
+            style = AAText.secondary,
             color = colors.muted,
-            fontSize = 13.sp,
             modifier = Modifier.padding(top = 14.dp),
         )
     }
@@ -537,7 +566,7 @@ private fun FileInfoCard(
         Box(
             modifier = Modifier
                 .size(72.dp)
-                .clip(RoundedCornerShape(20.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(colors.subtle),
             contentAlignment = Alignment.Center,
         ) {
@@ -545,9 +574,8 @@ private fun FileInfoCard(
         }
         Text(
             text = state.name,
+            style = AAText.cardTitle,
             color = colors.ink,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold,
             textAlign = TextAlign.Center,
             maxLines = 3,
             overflow = TextOverflow.MiddleEllipsis,
@@ -555,17 +583,16 @@ private fun FileInfoCard(
         )
         Text(
             text = title,
+            style = AAText.body,
             color = colors.inkSoft,
-            fontSize = 14.sp,
             textAlign = TextAlign.Center,
             modifier = Modifier.padding(top = 10.dp),
         )
         body?.let {
             Text(
                 text = it,
+                style = AAText.secondary,
                 color = colors.muted,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.padding(top = 6.dp),
             )
@@ -578,29 +605,23 @@ private fun FileInfoCard(
                 } else {
                     stringResource(R.string.file_preview_downloading_indeterminate)
                 },
+                style = AAText.caption,
                 color = colors.muted,
-                fontSize = 12.sp,
                 modifier = Modifier.padding(top = 16.dp),
             )
             LinearProgressIndicator(
                 progress = { if (total > 0) (state.downloadedBytes.toFloat() / total).coerceIn(0f, 1f) else 0f },
                 color = colors.ink,
                 trackColor = colors.subtle,
-                modifier = Modifier.padding(top = 8.dp).widthIn(max = 240.dp).fillMaxWidth().height(4.dp).clip(CircleShape),
+                modifier = Modifier.padding(top = 8.dp).widthIn(max = 240.dp).fillMaxWidth().height(2.dp).clip(CircleShape),
             )
         } else if (actionLabel != null) {
-            Box(
-                modifier = Modifier
-                    .padding(top = 18.dp)
-                    .height(40.dp)
-                    .clip(CircleShape)
-                    .background(colors.primaryAction)
-                    .noRippleClickable(onClick = onActionClick)
-                    .padding(horizontal = 20.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(actionLabel, color = colors.onPrimaryAction, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-            }
+            AAButton(
+                label = actionLabel,
+                onClick = onActionClick,
+                modifier = Modifier.padding(top = 18.dp),
+                height = 48.dp,
+            )
         }
     }
 }
@@ -617,7 +638,7 @@ private fun FileActionBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(colors.canvas)
-            .border(width = 0.5.dp, color = colors.border.takeIf { it != Color.Transparent } ?: colors.subtle)
+            .border(width = 1.dp, color = colors.border.takeIf { it != Color.Transparent } ?: colors.subtle)
             .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = bottomPadding + 10.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -633,6 +654,8 @@ private fun FileActionBar(
                 modifier = Modifier
                     .weight(1f)
                     .height(58.dp)
+                    // A disabled primary action fades as a whole, not just its content.
+                    .then(if (primary && !enabled) Modifier.alpha(0.38f) else Modifier)
                     .clip(RoundedCornerShape(16.dp))
                     .background(if (primary) colors.primaryAction else colors.subtle)
                     .noRippleClickable(enabled = enabled && !state.downloading) { onAction(action) },
@@ -640,20 +663,19 @@ private fun FileActionBar(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 if (busy) {
-                    CircularProgressIndicator(color = content, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                    CircularProgressIndicator(color = content, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
                 } else {
                     Icon(
                         icon,
                         contentDescription = null,
                         tint = content.copy(alpha = if (enabled) 1f else 0.4f),
-                        modifier = Modifier.size(19.dp),
+                        modifier = Modifier.size(20.dp),
                     )
                 }
                 Text(
                     text = stringResource(label),
+                    style = AAText.label,
                     color = content.copy(alpha = if (enabled) 1f else 0.4f),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.padding(top = 4.dp, start = 4.dp, end = 4.dp),

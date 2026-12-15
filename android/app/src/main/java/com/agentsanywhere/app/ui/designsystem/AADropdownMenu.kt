@@ -52,7 +52,7 @@ import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.Lucide
 import kotlin.math.roundToInt
 
-private val MenuShape = RoundedCornerShape(18.dp)
+private val MenuShape = AARadius.Card
 private val MenuWidth = 286.dp
 private val MenuMaxHeight = 328.dp
 private val MenuVerticalPadding = 14.dp
@@ -140,9 +140,7 @@ fun AADropdownMenuItem(
             Text(
                 text = text,
                 color = textColor,
-                fontSize = 14.sp,
-                lineHeight = 19.sp,
-                fontWeight = FontWeight.SemiBold,
+                style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -150,8 +148,7 @@ fun AADropdownMenuItem(
                 Text(
                     text = description,
                     color = colors.inkSoft.copy(alpha = if (enabled) 0.72f else 0.42f),
-                    fontSize = 11.sp,
-                    lineHeight = 14.sp,
+                    style = AAText.caption,
                     maxLines = supportingTextMaxLines,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -168,14 +165,14 @@ fun AADropdownMenuLabel(text: String) {
         text = text,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         color = LocalAAColors.current.inkSoft.copy(alpha = 0.72f),
-        fontSize = 12.sp,
+        style = AAText.caption,
     )
 }
 
 private fun Modifier.menuSurface(colors: AgentsAnywhereColors): Modifier =
     clip(MenuShape)
         .background(if (colors.isDark) colors.subtle else colors.raisedSurface)
-        .border(1.dp, if (colors.isDark) Color.Transparent else colors.border, MenuShape)
+        .border(1.dp, colors.border, MenuShape)
 
 /** Window positioning shared with existing project action popups. */
 @Composable

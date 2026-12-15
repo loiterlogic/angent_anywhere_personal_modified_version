@@ -40,6 +40,7 @@ import androidx.compose.ui.window.Dialog
 import com.agentsanywhere.app.api.PlanDocument
 import com.agentsanywhere.app.api.RemotePlanningState
 import com.agentsanywhere.app.feature.sessiondetail.planReviewStatus
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.composables.icons.lucide.Check
@@ -65,7 +66,7 @@ internal fun SessionPlanningPanel(state: RemotePlanningState?, darkMode: Boolean
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (mode != null || execution != null) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Lucide.ListChecks, contentDescription = null, tint = colors.muted, modifier = Modifier.size(14.dp))
-            Text(listOfNotNull(mode, execution).joinToString(" · "), color = colors.muted, fontSize = 12.sp)
+            Text(listOfNotNull(mode, execution).joinToString(" · "), color = colors.muted, style = AAText.secondary)
         }
         state.draft?.let { draft -> key("${draft.planId}:${draft.revision}") {
             PlanCard(PlanningCard("${draft.planId}:${draft.revision}", draft = draft), darkMode, status = null, onRead = {})
@@ -78,18 +79,31 @@ internal fun SessionPlanningPanel(state: RemotePlanningState?, darkMode: Boolean
 internal fun PlanReaderDialog(reader: MutableState<PlanDocument?>, darkMode: Boolean) {
     val positions = remember { mutableMapOf<String, androidx.compose.foundation.ScrollState>() }
     val context = LocalContext.current
+    val colors = LocalAAColors.current
     val exportTitle = stringResource(R.string.planning_export_title)
     reader.value?.let { document ->
         val position = positions.getOrPut("${document.planId}:${document.revision}") { androidx.compose.foundation.ScrollState(0) }
         Dialog(onDismissRequest = { reader.value = null }, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
-            Surface(Modifier.fillMaxSize()) {
+            com.agentsanywhere.app.ui.designsystem.AASurfaceCard(modifier = Modifier.fillMaxSize(), color = colors.dialogSurface) {
                 Column(Modifier.systemBarsPadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(document.title, style = MaterialTheme.typography.titleLarge)
+                    Text(document.title, style = com.agentsanywhere.app.ui.designsystem.AAText.pageTitle, color = colors.ink)
                     Box(Modifier.weight(1f).verticalScroll(position)) { AgentMarkdownText(document.markdown, darkMode, onOpenFile = {}) }
-                    Row {
-                        TextButton(onClick = { (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText(document.title, document.markdown)) }) { Text(stringResource(R.string.planning_copy)) }
-                        TextButton(onClick = { context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/markdown").putExtra(Intent.EXTRA_TEXT, document.markdown).putExtra(Intent.EXTRA_TITLE, "PLAN.md"), exportTitle)) }) { Text(stringResource(R.string.planning_export)) }
-                        TextButton(onClick = { reader.value = null }) { Text(stringResource(R.string.planning_close)) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        com.agentsanywhere.app.ui.designsystem.AAButton(
+                            label = stringResource(R.string.planning_copy),
+                            onClick = { (context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText(document.title, document.markdown)) },
+                            style = com.agentsanywhere.app.ui.designsystem.AAButtonStyle.Ghost,
+                        )
+                        com.agentsanywhere.app.ui.designsystem.AAButton(
+                            label = stringResource(R.string.planning_export),
+                            onClick = { context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/markdown").putExtra(Intent.EXTRA_TEXT, document.markdown).putExtra(Intent.EXTRA_TITLE, "PLAN.md"), exportTitle)) },
+                            style = com.agentsanywhere.app.ui.designsystem.AAButtonStyle.Ghost,
+                        )
+                        com.agentsanywhere.app.ui.designsystem.AAButton(
+                            label = stringResource(R.string.planning_close),
+                            onClick = { reader.value = null },
+                            style = com.agentsanywhere.app.ui.designsystem.AAButtonStyle.Ghost,
+                        )
                     }
                 }
             }
@@ -112,7 +126,7 @@ private fun PlanningWritingTitle(writing: Boolean) {
     LaunchedEffect(writing, foreground, visible) {
         if (writing && foreground && visible && android.animation.ValueAnimator.areAnimatorsEnabled()) opacity.animateTo(.55f, infiniteRepeatable(tween(1200), RepeatMode.Reverse)) else opacity.snapTo(1f)
     }
-    Text(if (writing) stringResource(R.string.planning_writing) else stringResource(R.string.planning_interrupted), color = LocalAAColors.current.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.alpha(opacity.value).onGloballyPositioned { coordinates ->
+    Text(if (writing) stringResource(R.string.planning_writing) else stringResource(R.string.planning_interrupted), color = LocalAAColors.current.ink, style = AAText.cardTitle, modifier = Modifier.alpha(opacity.value).onGloballyPositioned { coordinates ->
         val bounds = coordinates.boundsInWindow()
         val window = android.graphics.Rect().also(view::getWindowVisibleDisplayFrame)
         visible = bounds.bottom > window.top && bounds.top < window.bottom
@@ -137,9 +151,9 @@ internal fun PlanTimelineEntry(state: RemotePlanningState?, document: PlanDocume
             Icon(Lucide.FileText, contentDescription = null, tint = colors.muted, modifier = Modifier.size(14.dp))
             Text(
                 listOf(document.title, stringResource(R.string.planning_version, document.revision), stringResource(R.string.planning_superseded, latestRevision)).joinToString(" · "),
-                Modifier.weight(1f), color = colors.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                Modifier.weight(1f), color = colors.muted, style = AAText.secondary, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
-            Text(stringResource(R.string.planning_open), color = colors.inkSoft, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Text(stringResource(R.string.planning_open), color = colors.inkSoft, style = AAText.secondary.copy(fontWeight = FontWeight.Medium))
         }
         return
     }
@@ -176,8 +190,8 @@ private fun PlanCard(entry: PlanningCard, darkMode: Boolean, status: String?, on
             Icon(Lucide.FileText, contentDescription = null, tint = colors.muted, modifier = Modifier.size(17.dp))
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                 entry.draft?.let { PlanningWritingTitle(it.contentState == "drafting") }
-                    ?: Text(document!!.title, color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                Text(if (entry.draft != null) stringResource(R.string.planning_streaming) else listOfNotNull(stringResource(R.string.planning_version, document!!.revision), status).joinToString(" · "), color = colors.muted, fontSize = 12.sp)
+                    ?: Text(document!!.title, color = colors.ink, style = AAText.cardTitle)
+                Text(if (entry.draft != null) stringResource(R.string.planning_streaming) else listOfNotNull(stringResource(R.string.planning_version, document!!.revision), status).joinToString(" · "), color = colors.muted, style = AAText.secondary)
             }
             document?.let { PlanActionButton(stringResource(R.string.planning_open), onClick = { onRead(it) }) }
         }
@@ -193,7 +207,7 @@ private fun PlanCard(entry: PlanningCard, darkMode: Boolean, status: String?, on
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(if (expanded) Lucide.ChevronUp else Lucide.ChevronDown, contentDescription = null, tint = colors.inkSoft, modifier = Modifier.size(14.dp))
-            Text(if (expanded) stringResource(R.string.planning_collapse) else stringResource(R.string.planning_expand), color = colors.inkSoft, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Text(if (expanded) stringResource(R.string.planning_collapse) else stringResource(R.string.planning_expand), color = colors.inkSoft, style = AAText.secondary.copy(fontWeight = FontWeight.Medium))
         }
     }
 }
@@ -217,23 +231,28 @@ internal fun PlanningReviewPanel(target: RemotePlanningState, busy: Boolean, onR
         onRespond(action, if (action == "request_revision") feedback.trim() else "")
     }
     LaunchedEffect(editing) { if (editing) focus.requestFocus() }
-    Box(Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 4.dp)) {
+    Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 4.dp)) {
         Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(colors.raisedSurface)
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(colors.raisedSurface)
                 .heightIn(max = 320.dp).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.Top) {
                 Icon(Lucide.ListChecks, contentDescription = null, tint = colors.muted, modifier = Modifier.size(17.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(if (open) stringResource(R.string.planning_review_title) else stringResource(R.string.planning_execution_rejected), color = colors.ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Text(stringResource(R.string.planning_version, document.revision), color = colors.muted, fontSize = 12.sp)
-                    if (target.freshness != "fresh") Text(stringResource(R.string.planning_refresh_before_review), color = colors.muted, fontSize = 12.sp)
+                    Text(if (open) stringResource(R.string.planning_review_title) else stringResource(R.string.planning_execution_rejected), color = colors.ink, style = AAText.cardTitle)
+                    Text(stringResource(R.string.planning_version, document.revision), color = colors.muted, style = AAText.secondary)
+                    if (target.freshness != "fresh") Text(stringResource(R.string.planning_refresh_before_review), color = colors.muted, style = AAText.secondary)
                 }
             }
-            if (editing) OutlinedTextField(
-                value = feedback, onValueChange = { feedback = it }, placeholder = { Text(stringResource(R.string.planning_feedback_placeholder)) }, minLines = 2, maxLines = 4,
-                enabled = !busy, modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            if (editing) com.agentsanywhere.app.ui.designsystem.AATextField(
+                value = feedback,
+                onValueChange = { feedback = it },
+                placeholder = stringResource(R.string.planning_feedback_placeholder),
+                singleLine = false,
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth(),
+                fieldModifier = Modifier.focusRequester(focus).heightIn(min = 56.dp),
             )
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 fun loading(action: String) = busy && pending == action
@@ -260,7 +279,7 @@ private fun PlanActionButton(label: String, icon: ImageVector? = null, primary: 
     val colors = LocalAAColors.current
     val contentColor = if (primary) colors.onPrimaryAction else colors.ink
     Row(
-        Modifier.widthIn(min = 68.dp).height(32.dp).clip(RoundedCornerShape(13.dp))
+        Modifier.widthIn(min = 68.dp).heightIn(min = 44.dp).clip(RoundedCornerShape(12.dp))
             .background(if (primary) colors.primaryAction else colors.secondaryActionSurface)
             .graphicsLayer { alpha = if (enabled || busy) 1f else 0.28f }
             .then(if (enabled && !busy) Modifier.noRippleClickable(onClick = onClick) else Modifier)
@@ -268,8 +287,8 @@ private fun PlanActionButton(label: String, icon: ImageVector? = null, primary: 
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (busy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.8.dp, color = contentColor)
-        else icon?.let { Icon(it, contentDescription = null, tint = contentColor, modifier = Modifier.size(14.dp)) }
-        Text(label, color = contentColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = contentColor)
+        else icon?.let { Icon(it, contentDescription = null, tint = contentColor, modifier = Modifier.size(16.dp)) }
+        Text(label, style = com.agentsanywhere.app.ui.designsystem.AAText.secondary.copy(fontWeight = FontWeight.SemiBold), color = contentColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

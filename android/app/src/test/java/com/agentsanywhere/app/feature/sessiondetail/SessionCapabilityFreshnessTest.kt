@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.feature.sessiondetail
 
+import com.agentsanywhere.app.feature.sessions.SessionLabels
 import com.agentsanywhere.app.api.ApiClient
 import com.agentsanywhere.app.api.ApiException
 import com.agentsanywhere.app.api.RealtimeTransport
@@ -42,16 +43,16 @@ import java.util.concurrent.atomic.AtomicReference
 class SessionCapabilityFreshnessTest {
     @Test
     fun returningToCachedSessionAcceptsRepeatedOnlinePresenceAtTheSameSequence() {
-        val online = metaEvent(sequence = 5, takeover = true).copy(eventId = "presence-online")
-        val offline = metaEvent(sequence = 5, takeover = true, connectorStatus = "offline")
+        val online = metaEvent(sequence = 5).copy(eventId = "presence-online")
+        val offline = metaEvent(sequence = 5, connectorStatus = "offline")
             .copy(eventId = "presence-offline")
-        val beforeLeaving = reduceRealtimeEvents(openedSession(takeover = true), listOf(online, offline), emptyList())
+        val beforeLeaving = reduceRealtimeEvents(testLabels, openedSession(), listOf(online, offline), emptyList())
         assertFalse(beforeLeaving.session!!.connectorOnline)
 
         val cache = SessionStateCache()
         cache.close(cache.open("account", SESSION_ID, "token"), beforeLeaving)
         val cached = cache.open("account", SESSION_ID, "token").cached!!
-        val recovered = reduceRealtimeEvents(cached, listOf(online), emptyList())
+        val recovered = reduceRealtimeEvents(testLabels, cached, listOf(online), emptyList())
 
         assertTrue(recovered.session!!.connectorOnline)
         assertEquals("seq:5", recovered.realtime.cursor)
@@ -63,13 +64,13 @@ class SessionCapabilityFreshnessTest {
             .copy(eventId = "capabilities-available")
         val unavailable = capabilityEvent(sequence = 5, revision = 5, allowed = true, available = false)
             .copy(eventId = "capabilities-unavailable")
-        val beforeLeaving = reduceRealtimeEvents(openedSession(takeover = true), listOf(available, unavailable), emptyList())
+        val beforeLeaving = reduceRealtimeEvents(testLabels, openedSession(), listOf(available, unavailable), emptyList())
         assertFalse(beforeLeaving.composerEnabled())
 
         val cache = SessionStateCache()
         cache.close(cache.open("account", SESSION_ID, "token"), beforeLeaving)
         val cached = cache.open("account", SESSION_ID, "token").cached!!
-        val recovered = reduceRealtimeEvents(cached, listOf(available), emptyList())
+        val recovered = reduceRealtimeEvents(testLabels, cached, listOf(available), emptyList())
 
         assertTrue(recovered.composerEnabled())
     }
@@ -77,39 +78,28 @@ class SessionCapabilityFreshnessTest {
     @Test
     fun returningToCachedSessionStillDeduplicatesDurableEvents() {
         val snapshot = event("timeline.snapshot", sequence = 5, RemoteSessionEventPayload())
-        val beforeLeaving = reduceRealtimeEvents(openedSession(), listOf(snapshot), emptyList())
+        val beforeLeaving = reduceRealtimeEvents(testLabels, openedSession(), listOf(snapshot), emptyList())
         val cache = SessionStateCache()
         cache.close(cache.open("account", SESSION_ID, "token"), beforeLeaving)
         val cached = cache.open("account", SESSION_ID, "token").cached!!
 
-        assertSame(cached, reduceRealtimeEvent(cached, snapshot, emptyList()))
-        assertSame(cached, reduceRealtimeEvents(cached, listOf(snapshot), emptyList()))
-    }
-
-    @Test
-    fun takeoverPushAfterStoredCapabilitiesEnablesComposer() {
-        // The connector's report of its reconnect arrives first.
-        val stored = reduceRealtimeEvents(
-            openedSession(available = false),
-            listOf(capabilityEvent(sequence = 6, revision = STORED_REVISION, allowed = false)),
-            devices = emptyList(),
-        )
-        assertEquals(STORED_REVISION, stored.capabilities.revision)
-
-        val state = reduceRealtimeEvents(stored, takeoverPush(sequence = 7), devices = emptyList())
-
-        assertTrue(state.composerEnabled())
+        assertSame(cached, reduceRealtimeEvent(testLabels, cached, snapshot, emptyList()))
+        assertSame(cached, reduceRealtimeEvents(testLabels, cached, listOf(snapshot), emptyList()))
     }
 
     @Test
     fun recoveredCapabilitiesDoNotReplaceALaterPushWhileTheConnectorIsOnline() {
-        // The recovery was computed before takeover but answers after its push.
-        val pushed = reduceRealtimeEvents(openedSession(), takeoverPush(sequence = 6), devices = emptyList())
+        // The recovery was computed before the push but answers after it.
+        val pushed = reduceRealtimeEvents(testLabels, 
+            openedSession(allowed = false),
+            listOf(capabilityEvent(sequence = 6, revision = 6, allowed = true)),
+            devices = emptyList(),
+        )
 
         val state = recover(
             pushed,
             listOf(
-                metaEvent(sequence = 5, takeover = false),
+                metaEvent(sequence = 5),
                 capabilityEvent(sequence = 5, revision = STORED_REVISION, allowed = false),
             ),
         )
@@ -121,9 +111,9 @@ class SessionCapabilityFreshnessTest {
     fun recoveredCapabilitiesApplyWhileTheConnectorIsOffline() {
         // The live read cannot succeed offline, so recovery is the only source.
         val state = recover(
-            openedSession(takeover = true),
+            openedSession(),
             listOf(
-                metaEvent(sequence = 6, takeover = true, connectorStatus = "offline"),
+                metaEvent(sequence = 6, connectorStatus = "offline"),
                 capabilityEvent(sequence = 6, revision = STORED_REVISION, allowed = true, available = false),
             ),
         )
@@ -134,7 +124,7 @@ class SessionCapabilityFreshnessTest {
 
     @Test
     fun failedBackgroundCapabilityReadKeepsTheComposerEnabled() = withRuntimeServer { controller ->
-        val current = openedSession(takeover = true)
+        val current = openedSession()
 
         val refreshed = runBlocking { controller.refreshRuntimeLiveDomains(SESSION_ID, current) }
         val state = controller.mergeRuntimeLiveState(current, current, refreshed)
@@ -145,7 +135,7 @@ class SessionCapabilityFreshnessTest {
 
     @Test
     fun failedFirstCapabilityReadIsReported() = withRuntimeServer { controller ->
-        val current = openedSession(takeover = true).copy(capabilities = EffectiveCapabilities())
+        val current = openedSession().copy(capabilities = EffectiveCapabilities())
 
         val refreshed = runBlocking { controller.refreshRuntimeLiveDomains(SESSION_ID, current) }
 
@@ -173,10 +163,14 @@ class SessionCapabilityFreshnessTest {
 
     @Test
     fun snapshotKeepsCapabilitiesPushedWhileItWasInFlight() {
-        val requestState = openedSession().beginSnapshotLoad(clearErrors = false)
-        val live = reduceRealtimeEvents(requestState, takeoverPush(sequence = 6), devices = emptyList())
-        // Read before takeover, while the connector reported only stored facts.
-        val snapshot = openedSession(capabilityRevision = STORED_REVISION)
+        val requestState = openedSession(allowed = false).beginSnapshotLoad(clearErrors = false)
+        val live = reduceRealtimeEvents(testLabels, 
+            requestState,
+            listOf(capabilityEvent(sequence = 6, revision = 6, allowed = true)),
+            devices = emptyList(),
+        )
+        // Read before the push, while the connector reported only stored facts.
+        val snapshot = openedSession(allowed = false, capabilityRevision = STORED_REVISION)
 
         val state = reduceSnapshotWithLiveState(snapshot, live, requestState).completeSnapshotLoad()
 
@@ -185,9 +179,9 @@ class SessionCapabilityFreshnessTest {
 
     @Test
     fun snapshotReplacesCapabilitiesUnchangedSinceItsRequest() {
-        val requestState = openedSession(takeover = true, available = false, capabilityRevision = STORED_REVISION)
+        val requestState = openedSession(available = false, capabilityRevision = STORED_REVISION)
             .beginSnapshotLoad(clearErrors = false)
-        val snapshot = openedSession(takeover = true)
+        val snapshot = openedSession()
 
         val state = reduceSnapshotWithLiveState(snapshot, requestState, requestState).completeSnapshotLoad()
 
@@ -295,7 +289,7 @@ class SessionCapabilityFreshnessTest {
             scope = this,
             sessionId = SESSION_ID,
             cursor = { "seq:5" },
-            onEvents = { events -> synchronized(lock) { state = reduceRealtimeEvents(state, events, emptyList()) } },
+            onEvents = { events -> synchronized(lock) { state = reduceRealtimeEvents(testLabels, state, events, emptyList()) } },
             onCursorAdvanced = { recoveryApplied.complete(Unit) },
             onSnapshotRequired = {},
             onRuntimeRefreshRequired = { _, _ -> liveReadRequested.complete(Unit) },
@@ -335,7 +329,7 @@ class SessionCapabilityFreshnessTest {
         server.start()
         try {
             val origin = "http://127.0.0.1:${server.port}"
-            block(SessionDetailController(SessionsApi(ApiClient()), auth(origin)))
+            block(SessionDetailController(testLabels, SessionsApi(ApiClient()), auth(origin)))
         } finally {
             server.shutdown()
         }
@@ -424,14 +418,13 @@ class SessionCapabilityFreshnessTest {
             .setHeader("Content-Type", "application/json")
             .setBody(body)
 
-        fun remoteSession(takeover: Boolean, updatedSeq: Int, connectorStatus: String = "online") =
+        fun remoteSession(updatedSeq: Int, connectorStatus: String = "online") =
             SessionsApi().parseSession(
                 JSONObject()
                     .put("id", SESSION_ID)
                     .put("connectorId", CONNECTOR_ID)
                     .put("connectorStatus", connectorStatus)
                     .put("runtime", "codex")
-                    .put("takeover", takeover)
                     .put("updatedSeq", updatedSeq),
             )
 
@@ -447,7 +440,7 @@ class SessionCapabilityFreshnessTest {
                     supported = true,
                     available = available,
                     allowed = allowed,
-                    unavailableReason = if (!available) "connector_offline" else if (!allowed) "takeover_required" else null,
+                    unavailableReason = if (!available) "connector_offline" else if (!allowed) "not_allowed" else null,
                     parameters = emptyMap(),
                     runtimeId = "codex",
                 ),
@@ -455,11 +448,11 @@ class SessionCapabilityFreshnessTest {
         )
 
         fun openedSession(
-            takeover: Boolean = false,
+            allowed: Boolean = true,
             available: Boolean = true,
             capabilityRevision: Long = 5,
         ) = SessionDetailState(
-            meta = SessionMeta(session = remoteSession(takeover, updatedSeq = 5).toAgentSession(emptyMap())),
+            meta = SessionMeta(session = remoteSession(updatedSeq = 5).toAgentSession(testLabels, emptyMap())),
             runtime = SessionRuntimeState(
                 sessionId = SESSION_ID,
                 runtime = "codex",
@@ -467,7 +460,7 @@ class SessionCapabilityFreshnessTest {
                 updatedSeq = 5,
                 isLoaded = true,
             ),
-            capabilities = capabilitySet(capabilityRevision, allowed = takeover, available = available)
+            capabilities = capabilitySet(capabilityRevision, allowed = allowed, available = available)
                 .toEffectiveCapabilities(CONNECTOR_ID, serverTime = null),
             initialized = true,
         )
@@ -483,22 +476,16 @@ class SessionCapabilityFreshnessTest {
             payload = payload,
         )
 
-        fun metaEvent(sequence: Long, takeover: Boolean, connectorStatus: String = "online") = event(
+        fun metaEvent(sequence: Long, connectorStatus: String = "online") = event(
             "session.meta.updated",
             sequence,
-            RemoteSessionEventPayload(session = remoteSession(takeover, sequence.toInt(), connectorStatus)),
+            RemoteSessionEventPayload(session = remoteSession(sequence.toInt(), connectorStatus)),
         )
 
         fun capabilityEvent(sequence: Long, revision: Long, allowed: Boolean, available: Boolean = true) = event(
             "runtime.capability.updated",
             sequence,
             RemoteSessionEventPayload(capabilitySet = capabilitySet(revision, allowed, available)),
-        )
-
-        // Enabling takeover pushes session meta with live capabilities.
-        fun takeoverPush(sequence: Long) = listOf(
-            metaEvent(sequence, takeover = true),
-            capabilityEvent(sequence, revision = sequence, allowed = true),
         )
 
         // Mirrors the composer gate in SessionDetailScreen.
@@ -513,3 +500,5 @@ class SessionCapabilityFreshnessTest {
         )
     }
 }
+
+private val testLabels = SessionLabels { id, _ -> id.toString() }

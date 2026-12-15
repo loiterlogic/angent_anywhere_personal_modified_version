@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.feature.sessiondetail
 
+import com.agentsanywhere.app.feature.sessions.SessionLabels
 import com.agentsanywhere.app.api.RemoteRuntimeNotice
 import com.agentsanywhere.app.api.RemoteSessionEventEnvelope
 import com.agentsanywhere.app.feature.sessions.toAgentSession
@@ -14,11 +15,13 @@ private val LIVE_PROJECTION_EVENT_TYPES = setOf(
 )
 
 internal fun reduceRealtimeEvent(
+    labels: SessionLabels,
     current: SessionDetailState,
     event: RemoteSessionEventEnvelope,
     devices: List<AgentDevice>,
 ): SessionDetailState {
     if (event.protocolVersion !in setOf("1.0", "1.1") || event.sessionId != current.session?.id) return current
+    if (event.type == "session.subscribed") return current // Server head is not an applied history cursor.
     if (event.type == "runtime.queue.updated") {
         // The queue orders itself by revision. Its envelope borrows the session's
         // current sequence, so it neither advances the cursor nor deduplicates.
@@ -43,7 +46,7 @@ internal fun reduceRealtimeEvent(
         }
         "session.subscribed" -> Unit
         "session.meta.updated" -> event.payload.session?.let { session ->
-            val observed = session.toAgentSession(devices.associateBy { it.id })
+            val observed = session.toAgentSession(labels, devices.associateBy { it.id })
             val existing = next.session
             if (existing == null || observed.updatedSeq >= existing.updatedSeq) {
                 next = next.applyMetaObservation(observed, event.emittedAt)
@@ -126,6 +129,7 @@ internal fun reduceRealtimeEvent(
 }
 
 internal fun reduceRealtimeEvents(
+    labels: SessionLabels,
     current: SessionDetailState,
     events: List<RemoteSessionEventEnvelope>,
     devices: List<AgentDevice>,
@@ -161,7 +165,7 @@ internal fun reduceRealtimeEvents(
             pendingTimeline += event
         } else {
             flushTimeline()
-            next = reduceRealtimeEvent(next, event, devices)
+            next = reduceRealtimeEvent(labels, next, event, devices)
         }
     }
     flushTimeline()

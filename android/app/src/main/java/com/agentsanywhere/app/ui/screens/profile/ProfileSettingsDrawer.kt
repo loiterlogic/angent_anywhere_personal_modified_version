@@ -5,17 +5,25 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -24,19 +32,28 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.api.AuthMeResponse
 import com.agentsanywhere.app.config.AppConfig
+import com.agentsanywhere.app.feature.notifications.SessionMonitorService
+import com.agentsanywhere.app.ui.designsystem.AABottomSheetDefaults
+import com.agentsanywhere.app.ui.designsystem.AAMotion
+import com.agentsanywhere.app.ui.designsystem.AASpace
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.rememberReducedMotion
 import com.composables.icons.lucide.Archive
 import com.composables.icons.lucide.Bell
 import com.composables.icons.lucide.ChevronsUpDown
+import com.composables.icons.lucide.Coins
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Moon
+import com.composables.icons.lucide.SlidersHorizontal
 import kotlinx.coroutines.launch
 
 private enum class ProfileDetailPage { None, Account }
@@ -66,6 +83,7 @@ fun ProfileSettingsDrawer(
     onClearAvatar: suspend () -> Result<AuthMeResponse>,
     onChangePassword: suspend (String) -> Result<Unit>,
     onOpenArchivedSessions: () -> Unit,
+    onOpenUsage: (() -> Unit)? = null,
     onSignOut: () -> Unit,
     onClose: () -> Unit,
     onNotice: (String, Boolean) -> Unit,
@@ -129,24 +147,51 @@ fun ProfileSettingsDrawer(
             .onFailure { onNotice(it.message ?: context.getString(R.string.profile_account_load_failed), true) }
     }
 
+    val reducedMotion = rememberReducedMotion()
+    val slideSpec = if (reducedMotion) snap() else AAMotion.navigation(IntOffset.VisibilityThreshold)
+    val fadeSpec = if (reducedMotion) snap() else AAMotion.fade<Float>()
     AnimatedVisibility(
         visible = open,
-        enter = slideInHorizontally(initialOffsetX = { -it }) + fadeIn(),
-        exit = slideOutHorizontally(targetOffsetX = { -it }) + fadeOut(),
+        enter = fadeIn(animationSpec = fadeSpec),
+        exit = fadeOut(animationSpec = fadeSpec),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(profilePageBackground(colors)),
+                .background(AABottomSheetDefaults.colors().scrim)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onClose,
+                ),
         ) {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .padding(horizontal = 18.dp),
-                contentPadding = PaddingValues(top = 0.dp, bottom = 28.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+            AnimatedVisibility(
+                visible = open,
+                modifier = Modifier.align(Alignment.CenterStart),
+                enter = slideInHorizontally(animationSpec = slideSpec, initialOffsetX = { -it }),
+                exit = slideOutHorizontally(animationSpec = slideSpec, targetOffsetX = { -it }),
             ) {
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = 360.dp)
+                        .fillMaxWidth(0.86f)
+                        .fillMaxHeight()
+                        .background(colors.canvas)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {},
+                        ),
+                ) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .padding(horizontal = AASpace.Page),
+                        contentPadding = PaddingValues(top = 0.dp, bottom = 28.dp),
+                        verticalArrangement = Arrangement.spacedBy(AASpace.Md),
+                    ) {
                 if (detailPage != ProfileDetailPage.None) {
                     item("account-detail-header") {
                         ProfileHeader(title = detailPage.titleLabel(), onClose = { detailPage = ProfileDetailPage.None })
@@ -220,6 +265,33 @@ fun ProfileSettingsDrawer(
                             )
                         }
                     }
+                    if (notificationsEnabled) item("session-monitor-notification") {
+                        val monitorHidden = SessionMonitorService.isMonitorChannelBlocked(context)
+                        ProfileCard {
+                            ProfileRow(
+                                icon = Lucide.Bell,
+                                title = stringResource(R.string.session_monitor_notification_title),
+                                subtitle = stringResource(R.string.session_monitor_notification_description),
+                                trailing = if (monitorHidden) {
+                                    stringResource(R.string.session_monitor_notification_hidden)
+                                } else {
+                                    stringResource(R.string.session_monitor_notification_action)
+                                },
+                                trailingIcon = Lucide.ChevronsUpDown,
+                                showChevron = false,
+                                onClick = { SessionMonitorService.openNotificationSettings(context) },
+                            )
+                        }
+                    }
+                    if (onOpenUsage != null) item("usage") {
+                        ProfileCard {
+                            ProfileRow(
+                                icon = Lucide.Coins,
+                                title = stringResource(R.string.usage_title),
+                                onClick = onOpenUsage,
+                            )
+                        }
+                    }
                     item("archived-sessions") {
                         ProfileCard {
                             ProfileRow(
@@ -232,9 +304,11 @@ fun ProfileSettingsDrawer(
                     item("sign-out") {
                         SignOutCard(onClick = { signOutOpen = true })
                     }
+                    }
                 }
             }
         }
+    }
     }
 
     if (nicknameOpen) {

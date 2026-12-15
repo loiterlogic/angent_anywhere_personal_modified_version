@@ -7,7 +7,9 @@ import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -85,6 +87,21 @@ class ApiClient(
             headers = headers,
         )
     }
+
+    internal fun postJsonFile(
+        serverUrl: String,
+        path: String,
+        body: File,
+        authorizationToken: String,
+    ): JSONObject = requestJson(
+        serverUrl = serverUrl,
+        path = path,
+        method = "POST",
+        bodyText = null,
+        authorizationToken = authorizationToken,
+        readTimeoutSeconds = 180,
+        requestBody = body.asRequestBody(JSON_MEDIA_TYPE),
+    )
 
     fun postForm(
         serverUrl: String,
@@ -337,15 +354,22 @@ class ApiClient(
         url: String,
         authorizationToken: String? = null,
         consume: (InputStream) -> T,
-    ): T {
-        return withTokenRefresh(serverUrl, authorizationToken) { token ->
-            downloadStreamOnce(url, token, consume)
-        }
+    ): T = downloadStream(serverUrl, url, authorizationToken, null, consume)
+
+    internal fun <T> downloadStream(
+        serverUrl: String,
+        url: String,
+        authorizationToken: String?,
+        acceptedContentType: String?,
+        consume: (InputStream) -> T,
+    ): T = withTokenRefresh(serverUrl, authorizationToken) { token ->
+        downloadStreamOnce(url, token, acceptedContentType, consume)
     }
 
     private fun <T> downloadStreamOnce(
         url: String,
         authorizationToken: String?,
+        acceptedContentType: String?,
         consume: (InputStream) -> T,
     ): T {
         return try {
@@ -369,6 +393,10 @@ class ApiClient(
                     )
                 }
                 val body = response.body ?: throw ApiException("The server returned an empty file.", response.code)
+                val actualContentType = response.header("Content-Type")?.substringBefore(';')?.trim()
+                if (acceptedContentType != null && !acceptedContentType.equals(actualContentType, ignoreCase = true)) {
+                    throw ApiException("Unexpected file content type.", response.code)
+                }
                 body.byteStream().use(consume)
             }
         } catch (exc: ApiException) {

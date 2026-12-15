@@ -12,7 +12,6 @@ data class RemoteSession(
     val title: String?,
     val cwd: String?,
     val status: String,
-    val takeover: Boolean,
     val pinned: Boolean,
     val pinnedAt: String?,
     val archived: Boolean,
@@ -29,6 +28,10 @@ data class RemoteSession(
     val runtimeId: String = runtime,
     val runtimeType: String = runtime,
     val runtimeName: String = runtimeType,
+    /** `chat` or `subagent`; Servers that predate subagents omit it. */
+    val kind: String = "chat",
+    /** The parent conversation's AA session id; null for a chat and for an unresolved parent. */
+    val parentSessionId: String? = null,
 )
 
 data class RemoteSessionResponse(
@@ -161,6 +164,13 @@ data class RemoteRuntimeNoticeActionInput(
     val required: Boolean,
     val schema: Map<String, Any?>?,
     val uiSchema: Map<String, Any?>?,
+)
+
+data class RemoteSessionHistorySnapshot(
+    val session: RemoteSession,
+    val timeline: RemoteSessionTimelineSnapshot,
+    val eventCursor: String,
+    val serverTime: String?,
 )
 
 data class RemoteSessionSnapshot(

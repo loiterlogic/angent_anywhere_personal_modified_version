@@ -1,5 +1,7 @@
 package com.agentsanywhere.app.feature.devices
 
+import com.agentsanywhere.app.api.RemoteDashboardSnapshot
+
 sealed interface DeviceAgentPreviewState {
     data object Loading : DeviceAgentPreviewState
 
@@ -54,8 +56,16 @@ data class DeviceAgentPreviews(
     }
 }
 
-internal fun DeviceRuntimeList.onlineAgentCount(): Int {
-    return runtimes.count { runtime ->
+/** An empty entry is a known device with no Agents, not a missing snapshot. */
+fun RemoteDashboardSnapshot.deviceRuntimeInventory(): Map<String, List<DeviceRuntime>> {
+    val byConnector = runtimes.groupBy { it.connectorId }
+    return devices.associate { device ->
+        device.id to byConnector[device.id].orEmpty().distinctBy { it.runtimeId }.map { it.toDeviceRuntime() }
+    }
+}
+
+internal fun List<DeviceRuntime>.onlineAgentCount(): Int {
+    return count { runtime ->
         runtime.configured &&
             runtime.active &&
             runtime.status == DeviceRuntimeStatus.Running

@@ -92,33 +92,33 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.files.inlineCodeFilePath
-import com.agentsanywhere.app.feature.files.normalizeSpacedLinkDestinations
 import com.agentsanywhere.app.feature.files.saveCsvToDownloads
 import com.agentsanywhere.app.feature.files.savingDownloadsNeedsPermission
 import com.agentsanywhere.app.feature.files.sessionFileLinkPath
+import com.agentsanywhere.app.feature.sessiondetail.MarkdownMathSource
+import com.agentsanywhere.app.feature.sessiondetail.MathDisplayStyle
+import com.agentsanywhere.app.feature.sessiondetail.MathExpression
+import com.agentsanywhere.app.feature.sessiondetail.SessionStateCache
+import com.agentsanywhere.app.feature.sessiondetail.SessionVisit
+import com.agentsanywhere.app.feature.sessiondetail.parseSessionMarkdown
+import com.agentsanywhere.app.ui.designsystem.AAFont
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.regex.Matcher
 import java.util.regex.Pattern
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import org.commonmark.Extension
-import org.commonmark.ext.autolink.AutolinkExtension
 import org.commonmark.ext.gfm.strikethrough.Strikethrough
-import org.commonmark.ext.gfm.strikethrough.StrikethroughExtension
 import org.commonmark.ext.gfm.tables.TableBlock
 import org.commonmark.ext.gfm.tables.TableCell
 import org.commonmark.ext.gfm.tables.TableRow
-import org.commonmark.ext.gfm.tables.TablesExtension
 import org.commonmark.ext.task.list.items.TaskListItemMarker
-import org.commonmark.ext.task.list.items.TaskListItemsExtension
 import org.commonmark.node.BlockQuote
 import org.commonmark.node.BulletList
 import org.commonmark.node.Code
-import org.commonmark.node.Document
 import org.commonmark.node.Emphasis
 import org.commonmark.node.FencedCodeBlock
 import org.commonmark.node.HardLineBreak
@@ -136,7 +136,6 @@ import org.commonmark.node.SoftLineBreak
 import org.commonmark.node.StrongEmphasis
 import org.commonmark.node.Text
 import org.commonmark.node.ThematicBreak
-import org.commonmark.parser.Parser
 import org.scilab.forge.jlatexmath.Atom
 import org.scilab.forge.jlatexmath.Box as JlmBox
 import org.scilab.forge.jlatexmath.ColorAtom
@@ -157,21 +156,10 @@ private const val AnnotationFile = "aa-file"
 private const val AnnotationUrl = "aa-url"
 private const val AnnotationPhone = "aa-phone"
 private const val SelectionCodeTokenPrefix = "[[AA_SELECT_CODE:"
-private val TableDelimiterCellRegex = Regex(""":?-{1,}:?""")
-private val MathExtractionRegex = Regex(
-    pattern = """(?m:^[ ]{0,3}(`{3,}|~{3,})[^\n]*\n(?s:.*?)(?:^[ ]{0,3}\1[ \t]*(?:\n|$)|\z))|(`+)(?s:.*?)\2(?!`)|\]\([^\n]*\)|\\\\|\\\$|(\$\$(?s:.+?)\$\$)|(\\\[(?s:.+?)\\\])|(\\\([^\n]+?\\\))|(\$(?!\$|\s)(?:\\.|[^$\n])*?[^\s\\]\$(?!\d)|\$[^\s$\\]\$(?!\d))""",
-)
+/** Notices raised by nested blocks (save / copy results); the host wires them to its toast. */
+internal val LocalSessionMarkdownVisit = androidx.compose.runtime.staticCompositionLocalOf<SessionVisit?> { null }
 
-private val markdownParser = Parser.builder()
-    .extensions(
-        listOf<Extension>(
-            AutolinkExtension.create(),
-            StrikethroughExtension.create(),
-            TablesExtension.create(),
-            TaskListItemsExtension.create(),
-        ),
-    )
-    .build()
+private val LocalMarkdownNotice = androidx.compose.runtime.staticCompositionLocalOf<(String) -> Unit> { {} }
 
 @Composable
 internal fun AgentMarkdownText(
@@ -179,17 +167,18 @@ internal fun AgentMarkdownText(
     darkMode: Boolean,
     onOpenFile: (String) -> Unit = {},
     compact: Boolean = false,
+    onNotice: (String) -> Unit = {},
+    settledCache: SessionStateCache? = null,
 ) {
     val context = LocalContext.current
     remember(context) {
         ensureLatexExtensionsRegistered(context)
     }
     val uriHandler = LocalUriHandler.current
-    val (mathSource, document) = remember(text) {
-        val raw = normalizeSpacedLinkDestinations(text.ifBlank { "_(no content)_" })
-        val extracted = MarkdownMathSource.parse(raw)
-        val parsed = markdownParser.parse(normalizeMarkdownTables(extracted.markdown)) as Document
-        extracted to parsed
+    val visit = LocalSessionMarkdownVisit.current
+    val (mathSource, blocks) = remember(text, visit, settledCache) {
+        if (settledCache != null && visit != null) settledCache.markdown(visit, text)
+        else parseSessionMarkdown(text)
     }
     val styles = markdownStyles(darkMode, compact)
     val openUrl: (String) -> Unit = { url ->
@@ -203,7 +192,7 @@ internal fun AgentMarkdownText(
         verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
     ) {
         MarkdownBlocks(
-            nodes = document.children(),
+            nodes = blocks,
             mathSource = mathSource,
             darkMode = darkMode,
             styles = styles,
@@ -349,9 +338,7 @@ private fun MarkdownList(
                     Text(
                         text = markerText,
                         color = styles.muted,
-                        fontSize = 16.sp,
-                        lineHeight = 24.sp,
-                        fontFamily = if (marker != null) FontFamily.Monospace else FontFamily.SansSerif,
+                        style = if (marker != null) AAText.numericLarge else AAText.pageTitle,
                     )
                     Column(
                         modifier = Modifier.weight(1f),
@@ -414,6 +401,7 @@ private fun MarkdownTable(
     val parentPart = LocalReadingPart.current
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val onNotice = LocalMarkdownNotice.current
     val rows = remember(table) { table.tableRows().map { it.children().filterIsInstance<TableCell>() } }
     val plainRows = remember(rows, mathSource) {
         rows.map { row -> row.map { cell -> mathSource.restoreLiteral(cell.plainTableText()) } }
@@ -435,14 +423,10 @@ private fun MarkdownTable(
         scope.launch {
             saveCsvToDownloads(context, "table-${System.currentTimeMillis()}.csv", csv)
                 .onSuccess { saved ->
-                    Toast.makeText(
-                        context,
-                        context.getString(R.string.file_preview_saved, saved.displayName),
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    onNotice(context.getString(R.string.file_preview_saved, saved.displayName))
                 }
                 .onFailure {
-                    Toast.makeText(context, R.string.file_preview_save_failed, Toast.LENGTH_SHORT).show()
+                    onNotice(context.getString(R.string.file_preview_save_failed))
                 }
         }
     }
@@ -452,7 +436,7 @@ private fun MarkdownTable(
         if (granted && csv != null) {
             saveCsv(csv)
         } else if (!granted) {
-            Toast.makeText(context, R.string.file_preview_save_permission_required, Toast.LENGTH_SHORT).show()
+            onNotice(context.getString(R.string.file_preview_save_permission_required))
         }
     }
 
@@ -571,11 +555,7 @@ private fun MarkdownTable(
                                     onPlainTap = {
                                         if (cellText.isNotEmpty()) {
                                             clipboard.setText(AnnotatedString(cellText))
-                                            Toast.makeText(
-                                                context,
-                                                R.string.markdown_table_cell_copied,
-                                                Toast.LENGTH_SHORT,
-                                            ).show()
+                                            onNotice(context.getString(R.string.markdown_table_cell_copied))
                                         }
                                     },
                                 )
@@ -623,7 +603,7 @@ private fun MarkdownTable(
                 Text(
                     text = title,
                     color = styles.muted,
-                    style = styles.body.copy(fontSize = 13.sp),
+                    style = AAText.secondary,
                     modifier = Modifier.weight(1f),
                 )
                 MarkdownTableButton(
@@ -675,7 +655,7 @@ private fun MarkdownTable(
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 16.dp),
                     color = styles.muted,
-                    style = styles.body.copy(fontSize = 13.sp),
+                    style = AAText.secondary,
                     textAlign = TextAlign.Center,
                 )
                 Box(
@@ -684,18 +664,18 @@ private fun MarkdownTable(
                         .height(0.5.dp)
                         .background(styles.border),
                 )
-                TableSheetAction(stringResource(R.string.markdown_table_call), textColor = MaterialTheme.colorScheme.primary) {
+                TableSheetAction(stringResource(R.string.markdown_table_call), textColor = LocalAAColors.current.primaryAction) {
                     phoneSheet = null
-                    dialPhoneNumber(context, phone)
+                    dialPhoneNumber(context, phone, onNotice)
                 }
                 TableSheetAction(stringResource(R.string.markdown_table_copy_number), textColor = styles.bodyColor) {
                     phoneSheet = null
                     clipboard.setText(AnnotatedString(phone))
-                    android.widget.Toast.makeText(context, R.string.markdown_table_cell_copied, android.widget.Toast.LENGTH_SHORT).show()
+                    onNotice(context.getString(R.string.markdown_table_cell_copied))
                 }
                 TableSheetAction(stringResource(R.string.markdown_table_add_contact), textColor = styles.bodyColor) {
                     phoneSheet = null
-                    addPhoneContact(context, phone)
+                    addPhoneContact(context, phone, onNotice)
                 }
                 TableSheetAction(stringResource(R.string.markdown_table_cancel), textColor = styles.muted) {
                     phoneSheet = null
@@ -724,7 +704,7 @@ private fun MarkdownTable(
                     Text(
                         text = title,
                         color = styles.bodyColor,
-                        style = styles.body.copy(fontSize = 17.sp, fontWeight = FontWeight.Bold),
+                        style = AAText.reading.copy(fontWeight = FontWeight.Bold),
                         modifier = Modifier.weight(1f),
                     )
                     MarkdownTableButton(
@@ -766,7 +746,7 @@ private fun MarkdownTableButton(
 ) {
     Box(
         modifier = Modifier
-            .size(32.dp)
+            .size(44.dp)
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -900,15 +880,15 @@ private fun String.toDialNumber(): String {
     return number + if (extension != null) ",$extension" else ""
 }
 
-private fun dialPhoneNumber(context: Context, phone: String) {
+private fun dialPhoneNumber(context: Context, phone: String, onNotice: (String) -> Unit = {}) {
     try {
         context.startActivity(android.content.Intent(android.content.Intent.ACTION_DIAL, android.net.Uri.parse("tel:" + phone.toDialNumber())))
     } catch (error: Throwable) {
-        android.widget.Toast.makeText(context, R.string.markdown_table_open_failed, android.widget.Toast.LENGTH_SHORT).show()
+        onNotice(context.getString(R.string.markdown_table_open_failed))
     }
 }
 
-private fun addPhoneContact(context: Context, phone: String) {
+private fun addPhoneContact(context: Context, phone: String, onNotice: (String) -> Unit = {}) {
     try {
         val intent = android.content.Intent(android.content.Intent.ACTION_INSERT).apply {
             type = android.provider.ContactsContract.Contacts.CONTENT_TYPE
@@ -916,7 +896,7 @@ private fun addPhoneContact(context: Context, phone: String) {
         }
         context.startActivity(intent)
     } catch (error: Throwable) {
-        android.widget.Toast.makeText(context, R.string.markdown_table_open_failed, android.widget.Toast.LENGTH_SHORT).show()
+        onNotice(context.getString(R.string.markdown_table_open_failed))
     }
 }
 
@@ -929,7 +909,7 @@ private fun TableSheetAction(label: String, textColor: Color, onClick: () -> Uni
             .padding(vertical = 17.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = label, color = textColor, style = TextStyle(fontSize = 16.sp))
+        Text(text = label, color = textColor, style = AAText.pageTitle)
     }
 }
 
@@ -1119,8 +1099,8 @@ private fun buildMarkdownInline(
                                 SpanStyle(
                                     color = if (path != null) styles.linkColor else styles.bodyColor,
                                     background = styles.codeBackground,
-                                    fontSize = 14.sp,
-                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = AAText.numericLarge.fontSize,
+                                    fontFamily = AAFont.Mono,
                                     fontWeight = FontWeight.Normal,
                                     textDecoration = if (path != null) TextDecoration.Underline else null,
                                 ),
@@ -1200,11 +1180,8 @@ private fun codeInlineContent(
     density: Density,
     onOpenFile: (String) -> Unit,
 ): InlineTextContent {
-    val codeStyle = TextStyle(
+    val codeStyle = AAText.numericLarge.copy(
         color = if (path != null) styles.linkColor else styles.bodyColor,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        fontFamily = FontFamily.Monospace,
         textDecoration = if (path != null) TextDecoration.Underline else null,
     )
     val measured = textMeasurer.measure(code, style = codeStyle, maxLines = 1)
@@ -1217,9 +1194,9 @@ private fun codeInlineContent(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(start = 1.dp, top = 3.dp, end = 1.dp, bottom = 1.dp)
-                .clip(RoundedCornerShape(5.dp))
+                .clip(RoundedCornerShape(8.dp))
                 .background(styles.codeBackground)
-                .border(1.dp, styles.codeBorder, RoundedCornerShape(5.dp))
+                .border(1.dp, styles.codeBorder, RoundedCornerShape(8.dp))
                 .then(if (path != null) Modifier.noRippleClickable { onOpenFile(path) } else Modifier)
                 .padding(horizontal = 7.dp, vertical = 2.dp),
             contentAlignment = Alignment.Center,
@@ -1236,20 +1213,17 @@ private fun MarkdownWrappingCodeChip(
     styles: MarkdownStyles,
     onOpenFile: (String) -> Unit,
 ) {
-    val codeStyle = TextStyle(
+    val codeStyle = AAText.numericLarge.copy(
         color = if (path != null) styles.linkColor else styles.bodyColor,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-        fontFamily = FontFamily.Monospace,
         textDecoration = if (path != null) TextDecoration.Underline else null,
     )
     val blockKey = "block:${LocalReadingMessage.current}:${LocalReadingPart.current}"
     Box(
         modifier = Modifier
             .readingRegion(blockKey)
-            .clip(RoundedCornerShape(5.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(styles.codeBackground)
-            .border(1.dp, styles.codeBorder, RoundedCornerShape(5.dp))
+            .border(1.dp, styles.codeBorder, RoundedCornerShape(8.dp))
             .then(if (path != null) Modifier.noRippleClickable { onOpenFile(path) } else Modifier)
             .padding(horizontal = 7.dp, vertical = 4.dp),
     ) {
@@ -1357,21 +1331,19 @@ private fun MarkdownCodePanelContent(label: String, code: String, darkMode: Bool
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var copied by remember(code) { mutableStateOf(false) }
-    val panelShape = RoundedCornerShape(20.dp)
+    val panelShape = RoundedCornerShape(16.dp)
     val panelBackground = if (darkMode) LocalAAColors.current.raisedSurface else LocalAAColors.current.subtle
-    val labelColor = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF191A18)
+    val labelColor = LocalAAColors.current.ink
     val copyIcon = if (darkMode) R.drawable.ic_copy_bash_command_light else R.drawable.ic_copy_bash_command_dark
-    val shadow = if (darkMode) Color(0x66000000) else Color(0x0A000000)
     val codeHeight = (code.lineSequence().count().coerceAtLeast(1) * 15 + 12).dp
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 112.dp)
-            .shadow(20.dp, panelShape, ambientColor = shadow, spotColor = shadow)
             .clip(panelShape)
             .background(panelBackground)
-            .then(if (darkMode) Modifier.border(1.dp, Color(0xFF27272A), panelShape) else Modifier)
+            .border(1.dp, LocalAAColors.current.border, panelShape)
             .padding(start = 18.dp, top = 17.dp, end = 18.dp, bottom = 12.dp),
     ) {
         Row(
@@ -1382,9 +1354,7 @@ private fun MarkdownCodePanelContent(label: String, code: String, darkMode: Bool
             Text(
                 text = label,
                 color = labelColor,
-                fontSize = 14.sp,
-                lineHeight = 18.sp,
-                fontWeight = FontWeight.Bold,
+                style = AAText.cardTitle.copy(fontWeight = FontWeight.Bold),
             )
             Box(
                 modifier = Modifier
@@ -1402,7 +1372,7 @@ private fun MarkdownCodePanelContent(label: String, code: String, darkMode: Bool
             ) {
                 if (copied) CheckMiniGlyph(labelColor) else Image(
                     painter = painterResource(copyIcon),
-                    contentDescription = "Copy code",
+                    contentDescription = stringResource(R.string.markdown_code_copy),
                     modifier = Modifier.size(23.dp),
                 )
             }
@@ -1427,20 +1397,18 @@ private fun BashCommandCard(label: String, code: String, darkMode: Boolean, styl
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var copied by remember(code) { mutableStateOf(false) }
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(16.dp)
     val cardBackground = if (darkMode) LocalAAColors.current.raisedSurface else LocalAAColors.current.subtle
-    val labelColor = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF191A18)
+    val labelColor = LocalAAColors.current.ink
     val copyIcon = if (darkMode) R.drawable.ic_copy_bash_command_light else R.drawable.ic_copy_bash_command_dark
-    val shadow = if (darkMode) Color(0x66000000) else Color(0x0A000000)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 112.dp)
-            .shadow(20.dp, shape, ambientColor = shadow, spotColor = shadow)
             .clip(shape)
             .background(cardBackground)
-            .then(if (darkMode) Modifier.border(1.dp, Color(0xFF27272A), shape) else Modifier)
+            .border(1.dp, LocalAAColors.current.border, shape)
             .padding(start = 18.dp, top = 17.dp, end = 18.dp, bottom = 18.dp),
     ) {
         Row(
@@ -1451,9 +1419,7 @@ private fun BashCommandCard(label: String, code: String, darkMode: Boolean, styl
             Text(
                 text = label,
                 color = labelColor,
-                fontSize = 14.sp,
-                lineHeight = 18.sp,
-                fontWeight = FontWeight.Bold,
+                style = AAText.cardTitle.copy(fontWeight = FontWeight.Bold),
             )
             Box(
                 modifier = Modifier
@@ -1471,7 +1437,7 @@ private fun BashCommandCard(label: String, code: String, darkMode: Boolean, styl
             ) {
                 if (copied) CheckMiniGlyph(labelColor) else Image(
                     painter = painterResource(copyIcon),
-                    contentDescription = "Copy command",
+                    contentDescription = stringResource(R.string.markdown_command_copy),
                     modifier = Modifier.size(23.dp),
                 )
             }
@@ -1490,32 +1456,26 @@ private fun BashCommandCard(label: String, code: String, darkMode: Boolean, styl
 
 @Composable
 private fun BashCommandLine(line: String, darkMode: Boolean) {
+    val colors = LocalAAColors.current
     val command = line.trim()
     val first = command.substringBefore(' ')
     val rest = command.removePrefix(first).trimStart()
-    val promptColor = if (darkMode) Color(0xFFE8798F) else Color(0xFFC45D74)
-    val textColor = if (darkMode) Color(0xFFFAFAFA) else Color(0xFF181916)
+    val commandStyle = com.agentsanywhere.app.ui.designsystem.AAText.code.copy(fontWeight = FontWeight.Medium)
     Row(
         horizontalArrangement = Arrangement.spacedBy(7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = first,
-            color = promptColor,
-            fontSize = 16.sp,
-            lineHeight = 22.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium,
+            style = commandStyle,
+            color = colors.muted,
             maxLines = 1,
         )
         if (rest.isNotBlank()) {
             Text(
                 text = rest,
-                color = textColor,
-                fontSize = 16.sp,
-                lineHeight = 22.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Medium,
+                style = commandStyle,
+                color = colors.ink,
                 maxLines = 1,
             )
         }
@@ -1557,20 +1517,20 @@ private fun CheckMiniGlyph(color: Color) {
 
 @Composable
 private fun markdownStyles(darkMode: Boolean, compact: Boolean): MarkdownStyles {
-    val body = if (darkMode) Color(0xFFEDEDEF) else Color(0xFF242522)
-    val muted = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF7C7B76)
-    val border = if (darkMode) Color(0xFF27272A) else Color(0xFFE4E1DB)
+    val colors = LocalAAColors.current
+    val body = colors.inkSoft
+    val muted = colors.muted
+    val border = colors.border
+    val reading = if (compact) com.agentsanywhere.app.ui.designsystem.AAText.readingCompact else com.agentsanywhere.app.ui.designsystem.AAText.reading
     return MarkdownStyles(
         bodyColor = body,
         muted = muted,
         border = border,
-        codeBackground = if (darkMode) LocalAAColors.current.subtle else LocalAAColors.current.subtle,
-        codeBorder = if (darkMode) Color(0xFF27272A) else Color(0xFFE4E1DB),
-        linkColor = Color(0xFFEBB353),
-        body = TextStyle(
+        codeBackground = colors.well,
+        codeBorder = colors.border,
+        linkColor = colors.ink,
+        body = reading.copy(
             color = body,
-            fontSize = if (compact) 14.sp else 17.sp,
-            lineHeight = if (compact) 21.sp else 27.sp,
             // Not Light: expanded reasoning was the app's only weight-300 text, and expanding it
             // crashed on Xiaomi HyperOS 4 devices, whose system font layer resolves weights itself.
             fontWeight = FontWeight.Normal,
@@ -1633,58 +1593,6 @@ private fun Node.tableRows(): List<TableRow> {
     }
     children().forEach(::visit)
     return out
-}
-
-private fun normalizeMarkdownTables(markdown: String): String {
-    if (!markdown.contains('|')) return markdown
-
-    val lines = markdown.lines()
-    if (lines.size < 2) return markdown
-
-    val normalized = mutableListOf<String>()
-    var inFence = false
-
-    lines.forEachIndexed { index, line ->
-        if (
-            !inFence &&
-            index + 1 < lines.size &&
-            isPotentialTableHeaderRow(line) &&
-            isTableDelimiterRow(lines[index + 1]) &&
-            normalized.lastOrNull()?.isNotBlank() == true
-        ) {
-            normalized += ""
-        }
-
-        normalized += line
-
-        if (line.isMarkdownFenceBoundary()) {
-            inFence = !inFence
-        }
-    }
-
-    return normalized.joinToString("\n")
-}
-
-private fun isPotentialTableHeaderRow(line: String): Boolean {
-    if (isTableDelimiterRow(line)) return false
-    val cells = splitTableRowCells(line)
-    return cells.size >= 2 && cells.any { it.trim().isNotEmpty() }
-}
-
-private fun isTableDelimiterRow(line: String): Boolean {
-    val cells = splitTableRowCells(line)
-    return cells.size >= 2 && cells.all { it.trim().matches(TableDelimiterCellRegex) }
-}
-
-private fun splitTableRowCells(line: String): List<String> {
-    val trimmed = line.trim().trim('|')
-    if (trimmed.isBlank()) return emptyList()
-    return trimmed.split('|')
-}
-
-private fun String.isMarkdownFenceBoundary(): Boolean {
-    val trimmed = trimStart()
-    return trimmed.startsWith("```") || trimmed.startsWith("~~~")
 }
 
 private val latexExtensionsRegistered = AtomicBoolean(false)
@@ -2109,123 +2017,4 @@ private fun splitParagraphSegments(
     flushInline()
 
     return segments
-}
-
-private enum class MathDisplayStyle {
-    Inline,
-    Block,
-}
-
-private data class MathExpression(
-    val token: String,
-    val tex: String,
-    val source: String,
-    val displayStyle: MathDisplayStyle,
-)
-
-private class MarkdownMathSource private constructor(
-    val markdown: String,
-    private val expressionsByToken: Map<String, MathExpression>,
-    private val tokenRegex: Regex?,
-) {
-    val hasMath: Boolean get() = expressionsByToken.isNotEmpty()
-
-    fun expressionForToken(text: String): MathExpression? = expressionsByToken[text]
-
-    fun restoreLiteral(text: String): String {
-        val regex = tokenRegex ?: return text
-        if (!text.contains("AAMATH")) return text
-        return regex.replace(text) { match ->
-            expressionsByToken[match.value]?.source ?: match.value
-        }
-    }
-
-    sealed interface InlineSegment {
-        data class Literal(val text: String) : InlineSegment
-        data class Math(val expression: MathExpression) : InlineSegment
-    }
-
-    fun splitInlineSegments(text: String): List<InlineSegment> {
-        val regex = tokenRegex ?: return listOf(InlineSegment.Literal(text))
-        if (!text.contains("AAMATH")) return listOf(InlineSegment.Literal(text))
-        val segments = mutableListOf<InlineSegment>()
-        var cursor = 0
-        for (match in regex.findAll(text)) {
-            if (match.range.first > cursor) {
-                segments += InlineSegment.Literal(text.substring(cursor, match.range.first))
-            }
-            val expr = expressionsByToken[match.value]
-            if (expr != null) {
-                segments += InlineSegment.Math(expr)
-            } else {
-                segments += InlineSegment.Literal(match.value)
-            }
-            cursor = match.range.last + 1
-        }
-        if (cursor < text.length) {
-            segments += InlineSegment.Literal(text.substring(cursor))
-        }
-        return segments
-    }
-
-    companion object {
-        fun parse(markdown: String): MarkdownMathSource {
-            if (!mayContainMath(markdown)) {
-                return MarkdownMathSource(markdown, emptyMap(), null)
-            }
-            val nonce = UUID.randomUUID().toString().replace("-", "").uppercase()
-            val expressions = LinkedHashMap<String, MathExpression>()
-            var index = 0
-
-            val rewritten = MathExtractionRegex.replace(markdown) { match ->
-                val block = match.groups[3]?.value
-                val bracket = match.groups[4]?.value
-                val paren = match.groups[5]?.value
-                val inline = match.groups[6]?.value
-
-                val extracted: Triple<String, String, MathDisplayStyle>? = when {
-                    block != null -> {
-                        val body = block.removePrefix("$$").removeSuffix("$$").trim()
-                        if (body.isNotEmpty()) Triple(body, block, MathDisplayStyle.Block) else null
-                    }
-                    bracket != null -> {
-                        val body = bracket.removePrefix("\\[").removeSuffix("\\]").trim()
-                        if (body.isNotEmpty()) Triple(body, bracket, MathDisplayStyle.Block) else null
-                    }
-                    paren != null -> {
-                        val body = paren.removePrefix("\\(").removeSuffix("\\)").trim()
-                        if (body.isNotEmpty()) Triple(body, paren, MathDisplayStyle.Inline) else null
-                    }
-                    inline != null -> {
-                        val body = inline.removePrefix("$").removeSuffix("$").trim()
-                        if (body.isNotEmpty()) Triple(body, inline, MathDisplayStyle.Inline) else null
-                    }
-                    else -> null
-                }
-
-                if (extracted == null) {
-                    match.value
-                } else {
-                    val token = "AAMATH${nonce}X${index++}Z"
-                    expressions[token] = MathExpression(
-                        token = token,
-                        tex = extracted.first,
-                        source = extracted.second,
-                        displayStyle = extracted.third,
-                    )
-                    token
-                }
-            }
-
-            if (expressions.isEmpty()) {
-                return MarkdownMathSource(markdown, emptyMap(), null)
-            }
-            val tokenRegex = Regex("AAMATH${Regex.escape(nonce)}X\\d+Z")
-            return MarkdownMathSource(rewritten, expressions, tokenRegex)
-        }
-
-        private fun mayContainMath(markdown: String): Boolean {
-            return markdown.contains('$') || markdown.contains("\\(") || markdown.contains("\\[")
-        }
-    }
 }

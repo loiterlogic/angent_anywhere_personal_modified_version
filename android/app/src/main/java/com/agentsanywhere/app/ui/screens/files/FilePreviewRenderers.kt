@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -46,17 +45,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -83,6 +78,8 @@ import com.agentsanywhere.app.feature.files.preview.SVG_PREVIEW_SOURCE
 import com.agentsanywhere.app.feature.files.preview.SpreadsheetHtmlConverter
 import com.agentsanywhere.app.feature.files.preview.readPreviewText
 import com.agentsanywhere.app.feature.files.preview.svgPreviewHtml
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.agentsanywhere.app.ui.screens.sessiondetail.FullscreenSystemBars
@@ -356,24 +353,32 @@ private fun TextFilePreview(file: File, darkMode: Boolean, modifier: Modifier) {
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .background(if (darkMode) Color(0xFF111113) else Color.White),
+                .background(colors.well),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
         ) {
+            if (text.text.isBlank()) {
+                item {
+                    Text(
+                        text = stringResource(R.string.newflow_file_preview_empty_source),
+                        style = AAText.secondary,
+                        color = colors.muted,
+                        modifier = Modifier.padding(top = 12.dp),
+                    )
+                }
+            }
             items(lines.size) { index ->
                 Text(
                     text = lines[index].trimEnd('\r'),
+                    style = AAText.code,
                     color = colors.ink,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.5.sp,
-                    lineHeight = 19.sp,
                 )
             }
             if (text.truncated) {
                 item {
                     Text(
                         text = stringResource(R.string.file_preview_text_truncated),
+                        style = AAText.caption,
                         color = colors.muted,
-                        fontSize = 12.sp,
                         modifier = Modifier.padding(top = 12.dp),
                     )
                 }
@@ -432,7 +437,6 @@ private fun PdfFilePreview(file: File, name: String, modifier: Modifier) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(aspect)
-                        .shadow(1.dp, RoundedCornerShape(2.dp))
                         .background(Color.White)
                         .noRippleClickable { zoomPage = index },
                 ) {
@@ -448,14 +452,13 @@ private fun PdfFilePreview(file: File, name: String, modifier: Modifier) {
         }
         Text(
             text = stringResource(R.string.file_preview_page_indicator, currentPage.coerceAtMost(pdf.pageCount), pdf.pageCount),
-            color = Color.White,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
+            style = AAText.caption,
+            color = colors.onPrimaryAction,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(16.dp)
                 .clip(CircleShape)
-                .background(Color(0x99000000))
+                .background(colors.ink)
                 .padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
@@ -466,6 +469,7 @@ private fun PdfFilePreview(file: File, name: String, modifier: Modifier) {
 
 @Composable
 private fun PdfPageZoomDialog(pdf: PdfDocument, index: Int, name: String, onDismiss: () -> Unit) {
+    val colors = LocalAAColors.current
     var bitmap by remember(pdf, index) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(pdf, index) {
         bitmap = pdf.render(index, 2400)
@@ -479,7 +483,7 @@ private fun PdfPageZoomDialog(pdf: PdfDocument, index: Int, name: String, onDism
         Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
             val image = bitmap
             if (image == null) {
-                CircularProgressIndicator(color = Color.White, modifier = Modifier.align(Alignment.Center).size(28.dp))
+                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.align(Alignment.Center).size(16.dp))
             } else {
                 ZoomableAsyncImage(
                     model = image,
@@ -494,11 +498,11 @@ private fun PdfPageZoomDialog(pdf: PdfDocument, index: Int, name: String, onDism
                     .padding(top = statusTop + 12.dp, end = 16.dp)
                     .size(44.dp)
                     .clip(CircleShape)
-                    .background(Color(0xD93F3F46))
+                    .background(colors.raisedSurface)
                     .noRippleClickable(onClick = onDismiss),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Lucide.X, contentDescription = stringResource(R.string.common_close), tint = Color.White, modifier = Modifier.size(20.dp))
+                Icon(Lucide.X, contentDescription = stringResource(R.string.common_close), tint = colors.onRaisedSurface, modifier = Modifier.size(20.dp))
             }
         }
     }
@@ -560,11 +564,11 @@ internal fun PreviewProgress(message: String, modifier: Modifier = Modifier) {
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        CircularProgressIndicator(color = colors.muted, strokeWidth = 2.dp, modifier = Modifier.size(26.dp))
+        CircularProgressIndicator(color = colors.ink, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
         Text(
             text = message,
+            style = AAText.secondary,
             color = colors.muted,
-            fontSize = 13.sp,
             modifier = Modifier.padding(top = 12.dp),
         )
     }
@@ -572,8 +576,7 @@ internal fun PreviewProgress(message: String, modifier: Modifier = Modifier) {
 
 @Composable
 internal fun PreviewFailure(message: String, modifier: Modifier = Modifier) {
-    val colors = LocalAAColors.current
     Box(modifier = modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Text(text = message, color = colors.muted, fontSize = 13.sp, lineHeight = 19.sp)
+        AuthErrorNotice(message = message)
     }
 }

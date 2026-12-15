@@ -1,8 +1,14 @@
 package com.agentsanywhere.app.ui.screens.home
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -80,7 +87,20 @@ import com.agentsanywhere.app.model.AgentDevice
 import com.agentsanywhere.app.model.AgentProject
 import com.agentsanywhere.app.model.AgentSession
 import com.agentsanywhere.app.model.runtimeTypeLabel
+import com.agentsanywhere.app.ui.designsystem.AABottomSheet
+import com.agentsanywhere.app.ui.designsystem.AABottomSheetDefaults
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
+import com.agentsanywhere.app.ui.designsystem.AAConfirmDialog
+import com.agentsanywhere.app.ui.designsystem.AAMotion
+import com.agentsanywhere.app.ui.designsystem.AARadius
+import com.agentsanywhere.app.ui.designsystem.AASpace
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AATextField
+import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.aaSpec
+import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.agentsanywhere.app.ui.screens.common.AppEmptyState
 import com.composables.icons.lucide.Archive
 import com.composables.icons.lucide.ChevronDown
@@ -127,6 +147,11 @@ internal fun HomeProjectList(
     onSessionLongPress: (AgentSession, Rect) -> Unit,
     onOpenSession: (AgentSession) -> Unit,
     selectedSessionId: String? = null,
+    ungroupedSessions: List<AgentSession> = emptyList(),
+    canManage: Boolean = true,
+    showLoadMore: Boolean = false,
+    loadingMore: Boolean = false,
+    onLoadMore: () -> Unit = {},
 ) {
     var pinnedExpanded by rememberSaveable { mutableStateOf(true) }
     val listState = rememberLazyListState()
@@ -140,18 +165,19 @@ internal fun HomeProjectList(
     val agentLabel = deviceAgentFilter.runtime?.runtimeTypeLabel()
     val filtersActive = deviceAgentFilter.active || projectSessionStatus != ProjectSessionStatusFilter.Active
 
-    if (projects.isEmpty() && pinnedSessions.isEmpty()) {
+    if (projects.isEmpty() && pinnedSessions.isEmpty() && ungroupedSessions.isEmpty() && !showLoadMore) {
         Box(Modifier.fillMaxSize()) {
             AppEmptyState(
                 message = stringResource(
-                    if (deviceAgentFilter.active && loadingProjectIds.isNotEmpty()) R.string.home_project_filter_loading
+                    if (!canManage && !filtersActive) R.string.dashboard_no_saved_sessions
+                    else if (deviceAgentFilter.active && loadingProjectIds.isNotEmpty()) R.string.home_project_filter_loading
                     else if (deviceAgentFilter.active) R.string.home_project_filter_empty else when (projectSessionStatus) {
                         ProjectSessionStatusFilter.Active -> R.string.home_no_active_projects_create
                         ProjectSessionStatusFilter.Archived -> R.string.home_no_archived_projects_yet
                         ProjectSessionStatusFilter.All -> R.string.home_no_projects_create
                     },
                 ),
-                buttonLabel = stringResource(if (filtersActive) R.string.home_project_filter_clear else R.string.new_session_create_project),
+                buttonLabel = if (filtersActive || canManage) stringResource(if (filtersActive) R.string.home_project_filter_clear else R.string.new_session_create_project) else null,
                 buttonIcon = if (filtersActive) Lucide.X else Lucide.Plus,
                 onButtonClick = if (filtersActive) projectPreferences::clearFilters else onCreateProject,
             )
@@ -186,11 +212,11 @@ internal fun HomeProjectList(
                         expanded = project.id in expandedProjectIds,
                         loading = project.id in loadingProjectIds,
                         onExpandedChange = { onProjectExpandedChange(project, it) },
-                        onMenu = onProjectMenu,
+                        onMenu = onProjectMenu.takeIf { canManage },
                         error = projectErrors[project.id],
                         onRetry = { onRetryProject(project.id) },
-                        onNewSession = { onNewSession(project) },
-                        onSessionLongPress = onSessionLongPress,
+                        onNewSession = if (canManage) ({ onNewSession(project) }) else null,
+                        onSessionLongPress = onSessionLongPress.takeIf { canManage },
                         onOpenSession = onOpenSession,
                         selectedSessionId = selectedSessionId,
                     )
@@ -200,13 +226,26 @@ internal fun HomeProjectList(
                         session = session,
                         selected = session.id == selectedSessionId,
                         inset = false,
+                        deviceOnline = session.connectorOnline,
                         onClick = { onOpenSession(session) },
-                        onLongPress = { onSessionLongPress(session, it) },
+                        onLongPress = if (canManage) ({ onSessionLongPress(session, it) }) else null,
+                        showPresence = canManage,
                     )
                 }
             }
         }
 
+        items(ungroupedSessions, key = { "ungrouped-session-${it.id}" }) { session ->
+            HomeProjectSessionRow(
+                session = session,
+                selected = session.id == selectedSessionId,
+                inset = false,
+                deviceOnline = session.connectorOnline,
+                onClick = { onOpenSession(session) },
+                onLongPress = if (canManage) ({ onSessionLongPress(session, it) }) else null,
+                showPresence = canManage,
+            )
+        }
         item("projects-title") {
             HomeListSectionHeader(
                 label = stringResource(R.string.home_projects),
@@ -215,7 +254,7 @@ internal fun HomeProjectList(
                 onFilter = { filterAnchor = it },
                 filterExpanded = filterAnchor != null,
                 filterActive = filtersActive,
-                onCreate = onCreateProject,
+                onCreate = onCreateProject.takeIf { canManage },
             )
         }
         if (projectsExpanded) {
@@ -236,16 +275,23 @@ internal fun HomeProjectList(
                         expanded = project.id in expandedProjectIds,
                         loading = project.id in loadingProjectIds,
                         onExpandedChange = { onProjectExpandedChange(project, it) },
-                        onMenu = onProjectMenu,
+                        onMenu = onProjectMenu.takeIf { canManage },
                         error = projectErrors[project.id],
                         onRetry = { onRetryProject(project.id) },
-                        onNewSession = { onNewSession(project) },
-                        onSessionLongPress = onSessionLongPress,
+                        onNewSession = if (canManage) ({ onNewSession(project) }) else null,
+                        onSessionLongPress = onSessionLongPress.takeIf { canManage },
                         onOpenSession = onOpenSession,
                         selectedSessionId = selectedSessionId,
                     )
                 }
             }
+        }
+        if (showLoadMore) item("dashboard-load-more") {
+            androidx.compose.material3.TextButton(
+                onClick = onLoadMore,
+                enabled = !loadingMore,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            ) { Text(stringResource(if (loadingMore) R.string.dashboard_retrying else R.string.dashboard_load_more)) }
         }
     }
     filterAnchor?.let { anchor ->
@@ -272,11 +318,11 @@ private fun HomeProjectTreeItem(
     expanded: Boolean,
     loading: Boolean,
     onExpandedChange: (Boolean) -> Unit,
-    onMenu: (HomeProjectActionMenu) -> Unit,
+    onMenu: ((HomeProjectActionMenu) -> Unit)?,
     error: String?,
     onRetry: () -> Unit,
-    onNewSession: () -> Unit,
-    onSessionLongPress: (AgentSession, Rect) -> Unit,
+    onNewSession: (() -> Unit)?,
+    onSessionLongPress: ((AgentSession, Rect) -> Unit)?,
     onOpenSession: (AgentSession) -> Unit,
     selectedSessionId: String? = null,
 ) {
@@ -288,52 +334,68 @@ private fun HomeProjectTreeItem(
         onMenu = onMenu,
         onNewSession = onNewSession,
     )
-    if (expanded) {
-        if (error != null) {
-            Text(
-                text = stringResource(R.string.home_project_load_retry),
-                color = LocalAAColors.current.errorText,
-                fontSize = 13.sp,
-                modifier = Modifier.fillMaxWidth().clickable(onClick = onRetry).padding(start = 34.dp, top = 10.dp, bottom = 10.dp),
-            )
-        }
-        when {
-            loading && sessions.isEmpty() -> Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .padding(start = 38.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    color = LocalAAColors.current.muted,
-                    strokeWidth = 2.dp,
-                )
-            }
-
-            sessions.isEmpty() && error == null -> Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(42.dp)
-                    .padding(start = 38.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
+    AnimatedVisibility(
+        visible = expanded,
+        enter = expandVertically(animationSpec = aaSpec(AAMotion.accordion())) +
+            fadeIn(animationSpec = aaSpec(AAMotion.fade())),
+        exit = shrinkVertically(animationSpec = aaSpec(AAMotion.accordion())) +
+            fadeOut(animationSpec = aaSpec(AAMotion.fade())),
+    ) {
+        // AnimatedVisibility places every direct child at the same origin, so the
+        // rows must live inside a single Column; emitting them side by side drew
+        // each session on top of the previous one.
+        Column {
+            if (error != null) {
                 Text(
-                    text = stringResource(R.string.home_project_no_sessions),
-                    color = LocalAAColors.current.faint,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    text = stringResource(R.string.home_project_load_retry),
+                    color = LocalAAColors.current.errorText,
+                    style = AAText.secondary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .noRippleClickable(onClick = onRetry)
+                        .padding(start = 34.dp, top = 10.dp, bottom = 10.dp),
                 )
             }
+            when {
+                loading && sessions.isEmpty() -> Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .padding(start = 38.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        color = LocalAAColors.current.ink,
+                        strokeWidth = 2.dp,
+                    )
+                }
 
-            else -> sessions.forEach { session ->
-                HomeProjectSessionRow(
-                    session = session,
-                    selected = session.id == selectedSessionId,
-                    onClick = { onOpenSession(session) },
-                    onLongPress = { onSessionLongPress(session, it) },
-                )
+                sessions.isEmpty() && error == null -> Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(42.dp)
+                        .padding(start = 38.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = stringResource(R.string.home_project_no_sessions),
+                        color = LocalAAColors.current.faint,
+                        style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                }
+
+                else -> sessions.forEach { session ->
+                    HomeProjectSessionRow(
+                        session = session,
+                        selected = session.id == selectedSessionId,
+                        deviceOnline = session.connectorOnline,
+                        onClick = { onOpenSession(session) },
+                        onLongPress = onSessionLongPress?.let { callback -> { callback(session, it) } },
+                        showPresence = onSessionLongPress != null,
+                    )
+                }
             }
         }
     }
@@ -345,8 +407,8 @@ private fun HomeProjectRow(
     agentLabel: String?,
     expanded: Boolean,
     onClick: () -> Unit,
-    onMenu: (HomeProjectActionMenu) -> Unit,
-    onNewSession: () -> Unit,
+    onMenu: ((HomeProjectActionMenu) -> Unit)?,
+    onNewSession: (() -> Unit)?,
 ) {
     val colors = LocalAAColors.current
     val haptic = LocalHapticFeedback.current
@@ -363,38 +425,44 @@ private fun HomeProjectRow(
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         onClick()
                     },
-                    onLongPress = {
+                    onLongPress = onMenu?.let { callback -> {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onMenu(HomeProjectActionMenu(project, bounds, expanded = expanded))
-                    },
+                        callback(HomeProjectActionMenu(project, bounds, expanded = expanded))
+                    } },
                 )
             }
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Icon(
-            imageVector = if (expanded) Lucide.FolderOpen else Lucide.Folder,
-            contentDescription = null,
-            tint = colors.faint,
-            modifier = Modifier.size(21.dp),
-        )
+        Crossfade(
+            targetState = expanded,
+            animationSpec = aaSpec(AAMotion.fade()),
+            label = "project-folder",
+        ) { open ->
+            Icon(
+                imageVector = if (open) Lucide.FolderOpen else Lucide.Folder,
+                contentDescription = null,
+                tint = colors.faint,
+                modifier = Modifier.size(20.dp),
+            )
+        }
         Column(modifier = Modifier.weight(1f)) {
             HomeProjectTitle(project, Modifier.fillMaxWidth())
             if (agentLabel != null) Text(
                 text = agentLabel,
                 color = colors.faint,
-                fontSize = 11.sp,
+                style = AAText.caption,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        HomeProjectIconButton(Lucide.Ellipsis, stringResource(R.string.home_project_options)) { anchor ->
+        if (onMenu != null) HomeProjectIconButton(Lucide.Ellipsis, stringResource(R.string.home_project_options)) { anchor ->
             onMenu(HomeProjectActionMenu(project, bounds, anchorBounds = anchor, expanded = expanded))
         }
-        Box(
+        if (onNewSession != null) Box(
             modifier = Modifier
-                .size(38.dp)
+                .size(44.dp)
                 .clip(CircleShape)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -407,7 +475,7 @@ private fun HomeProjectRow(
                 imageVector = Lucide.SquarePen,
                 contentDescription = stringResource(R.string.home_new_session_in_project, project.name),
                 tint = colors.faint,
-                modifier = Modifier.size(19.dp),
+                modifier = Modifier.size(20.dp),
             )
         }
     }
@@ -419,8 +487,7 @@ private fun HomeProjectTitle(project: AgentProject, modifier: Modifier = Modifie
         text = project.name,
         modifier = modifier,
         color = LocalAAColors.current.inkSoft,
-        fontSize = 16.sp,
-        fontWeight = FontWeight.Bold,
+        style = AAText.pageTitle,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
     )
@@ -438,6 +505,11 @@ internal fun HomeListSectionHeader(
 ) {
     val colors = LocalAAColors.current
     val haptic = LocalHapticFeedback.current
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 0f else -90f,
+        animationSpec = aaSpec(AAMotion.snappy()),
+        label = "section-chevron",
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -460,8 +532,7 @@ internal fun HomeListSectionHeader(
             Text(
                 text = label,
                 color = colors.faint,
-                fontSize = 13.2.sp,
-                fontWeight = FontWeight.ExtraBold,
+                style = AAText.label,
                 maxLines = 1,
             )
             Icon(
@@ -470,7 +541,7 @@ internal fun HomeListSectionHeader(
                 tint = colors.faint,
                 modifier = Modifier
                     .size(16.dp)
-                    .graphicsLayer { rotationZ = if (expanded) 0f else -90f },
+                    .graphicsLayer { rotationZ = chevronRotation },
             )
         }
         onFilter?.let { onShow ->
@@ -490,7 +561,7 @@ internal fun HomeListSectionHeader(
 private fun HomeProjectFilterButton(expanded: Boolean, active: Boolean, onClick: (Rect) -> Unit) {
     val rotation by animateFloatAsState(
         targetValue = if (expanded) -90f else 0f,
-        animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing),
+        animationSpec = aaSpec(AAMotion.snappy()),
         label = "project-filter-chevron-rotation",
     )
     HomeProjectIconButton(
@@ -506,16 +577,16 @@ private fun HomeProjectFilterButton(expanded: Boolean, active: Boolean, onClick:
 private fun HomeProjectIconButton(icon: ImageVector, description: String, active: Boolean = false, iconRotation: Float = 0f, onClick: (Rect) -> Unit) {
     var bounds by remember { mutableStateOf(Rect.Zero) }
     Box(
-        modifier = Modifier.size(38.dp).clip(CircleShape)
+        modifier = Modifier.size(44.dp).clip(CircleShape)
             .onGloballyPositioned { bounds = it.boundsInWindow() }
-            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onClick(bounds) },
+            .noRippleClickable { onClick(bounds) },
         contentAlignment = Alignment.Center,
     ) {
         Icon(
             icon,
             contentDescription = description,
             tint = if (active) LocalAAColors.current.inkSoft else LocalAAColors.current.faint,
-            modifier = Modifier.size(19.dp).rotate(iconRotation),
+            modifier = Modifier.size(20.dp).rotate(iconRotation),
         )
     }
 }
@@ -525,14 +596,13 @@ private fun HomeProjectEmptyText(message: String) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(110.dp),
+            .height(72.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = message,
             color = LocalAAColors.current.faint,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
+            style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
         )
     }
 }
@@ -553,7 +623,7 @@ internal fun HomeProjectActionOverlay(
     val gapPx = with(density) { 10.dp.toPx() }
     val marginPx = with(density) { 18.dp.toPx() }
     val menuHeightPx = with(density) { menuHeight.toPx() }
-    val highlightShape = RoundedCornerShape(15.dp)
+    val highlightShape = AARadius.Control
 
     BoxWithConstraints(
         modifier = Modifier.fillMaxSize()
@@ -587,7 +657,7 @@ internal fun HomeProjectActionOverlay(
         ) {
             Box(Modifier.width(maxWidth).height(maxHeight)) {
                 Box(Modifier.fillMaxSize()
-                    .background(if (darkMode) Color(0x99000000) else Color(0x66000000))
+                    .background(AABottomSheetDefaults.colors().scrim)
                     .pointerInput(Unit) { detectTapGestures(onTap = { onDismiss() }) })
                 Box(
                     modifier = Modifier
@@ -595,7 +665,7 @@ internal fun HomeProjectActionOverlay(
                         .width(with(density) { row.width.toDp() })
                         .height(with(density) { row.height.toDp() })
                         .clip(highlightShape)
-                        .background(if (darkMode) Color(0xFF202020) else Color.White)
+                        .background(colors.raisedSurface)
                         .clearAndSetSemantics { },
                 ) {
                     HomeProjectHighlightRow(menu.project, menu.expanded)
@@ -622,14 +692,13 @@ private fun HomeProjectHighlightRow(project: AgentProject, expanded: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Icon(if (expanded) Lucide.FolderOpen else Lucide.Folder, contentDescription = null, tint = colors.faint, modifier = Modifier.size(21.dp))
+        Icon(if (expanded) Lucide.FolderOpen else Lucide.Folder, contentDescription = null, tint = colors.faint, modifier = Modifier.size(20.dp))
         Column(modifier = Modifier.weight(1f)) {
             HomeProjectTitle(project, Modifier.fillMaxWidth())
             Text(
                 text = project.workspacePath,
                 color = colors.faint,
-                fontSize = 11.2.sp,
-                fontFamily = FontFamily.Monospace,
+                style = AAText.code,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -646,16 +715,12 @@ private fun HomeProjectActionCard(
     onArchive: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.isDark
-    val surface = if (darkMode) Color(0xFF181818) else Color.White
-    val border = if (darkMode) Color(0xFF2D2D2F) else Color(0xFFEFEDE9)
     Column(
         modifier = modifier
-            .height(168.dp)
-            .clip(RoundedCornerShape(22.dp))
-            .background(surface)
-            .border(1.dp, border, RoundedCornerShape(22.dp))
-            .padding(vertical = 7.dp),
+            .clip(AARadius.Card)
+            .background(colors.raisedSurface)
+            .border(1.dp, colors.border, AARadius.Card)
+            .padding(AASpace.Xs),
     ) {
         HomeProjectActionRow(Lucide.Pencil, stringResource(R.string.home_project_edit), false, onEdit)
         HomeProjectActionRow(
@@ -676,32 +741,29 @@ private fun HomeProjectActionRow(
     onClick: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.isDark
-    val tint = if (danger) {
-        if (darkMode) Color(0xFFF87171) else Color(0xFFB94848)
-    } else {
-        colors.ink
-    }
+    val tint = if (danger) colors.signalDanger else colors.ink
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(50.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
-            .padding(horizontal = 20.dp),
+            .heightIn(min = 50.dp)
+            .clip(AARadius.Control)
+            .noRippleClickable(onClick = onClick)
+            .padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, modifier = Modifier.weight(1f).padding(end = 8.dp), color = tint, fontSize = 16.sp,
-            fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(21.dp))
+        Text(
+            text = label,
+            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            color = tint,
+            style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun HomeProjectEditSheet(
     project: AgentProject,
@@ -714,153 +776,85 @@ internal fun HomeProjectEditSheet(
     onSave: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.isDark
     val canSave = !busy && name.trim().isNotEmpty() && name.trim() != project.name
-
-    ModalBottomSheet(
-        onDismissRequest = { if (!busy) onDismiss() },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-        containerColor = colors.raisedSurface,
-        contentColor = colors.ink,
-        dragHandle = null,
-        scrimColor = if (darkMode) Color(0x99000000) else Color(0x66000000),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(start = 22.dp, end = 22.dp, top = 12.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Box(modifier = Modifier.fillMaxWidth().height(12.dp), contentAlignment = Alignment.Center) {
-                Box(
-                    modifier = Modifier
-                        .width(40.dp)
-                        .height(4.dp)
-                        .clip(CircleShape)
-                        .background(if (darkMode) Color(0xFF3F3F46) else Color(0xFFD8D6D0)),
-                )
-            }
-            Text(
-                text = stringResource(R.string.home_project_edit_title),
-                color = colors.ink,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.ExtraBold,
-            )
-            ProjectFieldLabel(stringResource(R.string.home_project_name))
-            BasicTextField(
-                value = name,
-                onValueChange = { if (it.codePointCount(0, it.length) <= 255) onNameChange(it) },
-                enabled = !busy,
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(50.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (darkMode) Color(0xFF111113) else Color(0xFFF7F7F5))
-                    .border(1.dp, colors.border, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 14.dp),
-                textStyle = TextStyle(color = colors.ink, fontSize = 16.sp, fontWeight = FontWeight.Bold),
-                cursorBrush = SolidColor(colors.ink),
-                decorationBox = { inner -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterStart) { inner() } },
-            )
-            ProjectFieldLabel(stringResource(R.string.home_project_device))
-            ProjectReadOnlyField(deviceName)
-            ProjectFieldLabel(stringResource(R.string.home_project_path))
-            ProjectReadOnlyField(project.workspacePath, monospace = true)
-            Text(
-                text = stringResource(R.string.home_project_path_immutable),
-                color = colors.faint,
-                fontSize = 12.5.sp,
-                lineHeight = 17.sp,
-            )
-            errorMessage?.let {
-                Text(it, color = colors.errorText, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            }
+    AABottomSheet(
+        title = stringResource(R.string.home_project_edit_title),
+        onDismissRequest = onDismiss,
+        dismissEnabled = !busy,
+        bottomBar = {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 6.dp),
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                ProjectSheetButton(
+                AAButton(
                     label = stringResource(R.string.common_cancel),
-                    enabled = !busy,
-                    primary = false,
-                    modifier = Modifier.weight(1f),
                     onClick = onDismiss,
-                )
-                ProjectSheetButton(
-                    label = if (busy) stringResource(R.string.common_saving) else stringResource(R.string.common_save),
-                    enabled = canSave,
-                    primary = true,
                     modifier = Modifier.weight(1f),
+                    style = AAButtonStyle.Secondary,
+                    enabled = !busy,
+                )
+                AAButton(
+                    label = stringResource(R.string.common_save),
                     onClick = onSave,
+                    modifier = Modifier.weight(1f),
+                    enabled = canSave,
+                    loading = busy,
                 )
             }
+        },
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            AATextField(
+                value = name,
+                onValueChange = { if (it.codePointCount(0, it.length) <= 255) onNameChange(it) },
+                label = stringResource(R.string.home_project_name),
+                enabled = !busy,
+            )
+            ProjectReadOnlyRow(stringResource(R.string.home_project_device), deviceName, mono = false)
+            ProjectReadOnlyRow(stringResource(R.string.home_project_path), project.workspacePath, mono = true)
+            Text(
+                text = stringResource(R.string.home_project_path_immutable),
+                style = AAText.caption,
+                color = colors.faint,
+            )
+            errorMessage?.takeIf(String::isNotBlank)?.let { AuthErrorNotice(it) }
         }
     }
 }
 
 @Composable
-private fun ProjectFieldLabel(label: String) {
-    Text(label, color = LocalAAColors.current.inkSoft, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-}
-
-@Composable
-private fun ProjectReadOnlyField(value: String, monospace: Boolean = false) {
+private fun ProjectReadOnlyRow(label: String, value: String, mono: Boolean) {
     val colors = LocalAAColors.current
-    val darkMode = colors.isDark
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(50.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(if (darkMode) Color(0xFF111113) else Color(0xFFF7F7F5))
-            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
-            .padding(horizontal = 14.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        Text(
-            text = value,
-            color = colors.faint,
-            fontSize = if (monospace) 13.sp else 15.sp,
-            fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(text = label, style = AAText.caption, color = colors.faint)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(AARadius.Control)
+                .background(colors.well)
+                .border(1.dp, colors.border, AARadius.Control)
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Text(
+                text = value,
+                style = if (mono) AAText.code else AAText.body,
+                color = colors.faint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
-@Composable
-private fun ProjectSheetButton(
-    label: String,
-    enabled: Boolean,
-    primary: Boolean,
-    modifier: Modifier,
-    onClick: () -> Unit,
-) {
-    val colors = LocalAAColors.current
-    val background = if (primary) colors.primaryAction else colors.secondaryActionSurface
-    val content = if (primary) colors.onPrimaryAction else colors.ink
-    Box(
-        modifier = modifier
-            .height(50.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(background.copy(alpha = if (enabled) 1f else 0.38f))
-            .clickable(
-                enabled = enabled,
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(label, color = content, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-    }
-}
-
+/** Archiving is reversible, so this is a plain confirm rather than a danger one. */
 @Composable
 internal fun HomeArchiveProjectDialog(
     project: AgentProject,
@@ -868,51 +862,12 @@ internal fun HomeArchiveProjectDialog(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    val colors = LocalAAColors.current
-    val shape = RoundedCornerShape(26.dp)
-    Dialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Column(
-            modifier = Modifier
-                .padding(horizontal = 22.dp)
-                .widthIn(max = 380.dp)
-                .shadow(34.dp, shape)
-                .clip(shape)
-                .background(colors.dialogSurface)
-                .border(1.dp, colors.border, shape)
-                .padding(22.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.home_project_archive_title),
-                color = colors.ink,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.ExtraBold,
-            )
-            Text(
-                text = stringResource(R.string.home_project_archive_description, project.name),
-                color = colors.muted,
-                fontSize = 14.sp,
-                lineHeight = 20.sp,
-            )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                ProjectSheetButton(
-                    label = stringResource(R.string.common_cancel),
-                    enabled = !busy,
-                    primary = false,
-                    modifier = Modifier.weight(1f),
-                    onClick = onDismiss,
-                )
-                ProjectSheetButton(
-                    label = stringResource(R.string.home_project_archive),
-                    enabled = !busy,
-                    primary = true,
-                    modifier = Modifier.weight(1f),
-                    onClick = onConfirm,
-                )
-            }
-        }
-    }
+    AAConfirmDialog(
+        title = stringResource(R.string.home_project_archive_title),
+        body = stringResource(R.string.home_project_archive_description, project.name),
+        confirmLabel = stringResource(R.string.home_project_archive),
+        busy = busy,
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+    )
 }

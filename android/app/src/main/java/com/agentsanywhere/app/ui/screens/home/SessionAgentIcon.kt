@@ -25,6 +25,8 @@ internal fun SessionAgentIcon(
         "codex" -> R.drawable.ic_session_agent_codex
         "claude", "claudecode" -> R.drawable.ic_session_agent_claude
         "dsh", "deepseek", "deepseekharness" -> R.drawable.ic_session_agent_deepseek
+        "antigravity", "antigravitydesktop", "agy" -> R.drawable.ic_session_agent_antigravity
+        "raccoon", "sensetime", "sensetimeraccoon" -> R.drawable.ic_session_agent_raccoon
         else -> null
     }
     val label = when (drawable) {
@@ -32,6 +34,8 @@ internal fun SessionAgentIcon(
         R.drawable.ic_session_agent_codex -> "Codex"
         R.drawable.ic_session_agent_claude -> "Claude Code"
         R.drawable.ic_session_agent_deepseek -> "DeepSeek Harness"
+        R.drawable.ic_session_agent_antigravity -> "Antigravity"
+        R.drawable.ic_session_agent_raccoon -> "商汤小浣熊"
         else -> runtime
     }
     if (drawable != null) {

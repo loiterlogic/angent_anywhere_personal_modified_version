@@ -30,22 +30,12 @@ import com.agentsanywhere.app.api.RemoteDeviceMemoryMetrics
 import com.agentsanywhere.app.api.RemoteDeviceTemperatureMetrics
 import com.agentsanywhere.app.feature.devices.DeviceMetricsController
 import com.agentsanywhere.app.feature.devices.DeviceMetricsFormat
-import com.agentsanywhere.app.feature.devices.DeviceMetricsOperations
 import com.agentsanywhere.app.ui.designsystem.AAMetricCard
 import com.agentsanywhere.app.ui.designsystem.AAMetricSeverityRules
 import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import java.time.Instant
 import kotlinx.coroutines.delay
-
-/** Kept across recompositions; the page disposes it when it is left. */
-@Composable
-private fun rememberDeviceMetricsController(
-    connectorId: String,
-    operations: DeviceMetricsOperations,
-): DeviceMetricsController {
-    return remember(connectorId, operations) { DeviceMetricsController(operations) }
-}
 
 /**
  * Live health of the working device. The Connector samples on demand, so the
@@ -56,14 +46,14 @@ private fun rememberDeviceMetricsController(
 internal fun DeviceMetricsSection(
     connectorId: String,
     online: Boolean,
-    operations: DeviceMetricsOperations,
+    controller: DeviceMetricsController,
+    visible: Boolean,
 ) {
-    val controller = rememberDeviceMetricsController(connectorId, operations)
     val colors = LocalAAColors.current
     val state = controller.state
 
-    LaunchedEffect(controller, online) {
-        if (online) controller.start(this, connectorId) else controller.stop()
+    LaunchedEffect(controller, online, visible) {
+        if (online && visible) controller.start(this, connectorId) else controller.stop()
     }
     DisposableEffect(controller) {
         onDispose { controller.stop() }
@@ -75,8 +65,8 @@ internal fun DeviceMetricsSection(
     var nowMillis by remember(metrics?.capturedAt, state.lastUpdatedAt) {
         mutableLongStateOf(System.currentTimeMillis())
     }
-    LaunchedEffect(metrics?.capturedAt, state.lastUpdatedAt) {
-        while (true) {
+    LaunchedEffect(metrics?.capturedAt, state.lastUpdatedAt, visible) {
+        while (visible) {
             delay(1_000)
             nowMillis = System.currentTimeMillis()
         }
@@ -186,9 +176,7 @@ internal fun DeviceMetricsSection(
                 Text(
                     text = metricsErrorText(state.errorStatus, state.error.orEmpty()),
                     color = colors.errorText,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    lineHeight = 17.sp,
+                    style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
                     modifier = Modifier.padding(vertical = 8.dp),
                 )
             }
@@ -202,9 +190,7 @@ internal fun DeviceMetricsSection(
         Text(
             text = stringResource(R.string.device_metrics_stale),
             color = colors.muted,
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Medium,
-            lineHeight = 15.sp,
+            style = AAText.caption,
         )
     }
 }
@@ -257,8 +243,7 @@ private fun LoadingRow() {
         Text(
             text = stringResource(R.string.device_metrics_loading),
             color = colors.muted,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium,
+            style = AAText.body.copy(fontWeight = FontWeight.Medium),
         )
     }
 }

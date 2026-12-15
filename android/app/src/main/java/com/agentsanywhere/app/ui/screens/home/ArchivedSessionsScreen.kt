@@ -21,6 +21,7 @@ import com.agentsanywhere.app.feature.sessions.SessionPageAppend
 import com.agentsanywhere.app.feature.sessions.groupArchivedSessions
 import com.agentsanywhere.app.model.AgentProject
 import com.agentsanywhere.app.model.AgentSession
+import com.agentsanywhere.app.ui.designsystem.AASpace
 import com.agentsanywhere.app.ui.designsystem.AAToastHost
 import com.agentsanywhere.app.ui.designsystem.AAToastVisuals
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
@@ -117,7 +118,7 @@ fun ArchivedSessionsScreen(
         topBar = { ArchivedPageHeader(onBack = onBack) },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
-            Column(Modifier.fillMaxSize().navigationBarsPadding().padding(start = 18.dp, end = 18.dp, top = 12.dp)) {
+            Column(Modifier.fillMaxSize().navigationBarsPadding().padding(start = AASpace.Page, end = AASpace.Page, top = 12.dp)) {
                 ArchivedProjectSelector(
                     project = selectedProject,
                     expanded = filterOpen,

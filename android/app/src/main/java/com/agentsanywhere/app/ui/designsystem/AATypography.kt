@@ -117,6 +117,60 @@ object AAText {
         fontWeight = FontWeight.Medium,
         fontFeatureSettings = "tnum",
     )
+
+    /** 指标值 / 金额 / Token · mono tabular 13.5sp */
+    val numericLarge = TextStyle(
+        fontFamily = AAFont.Mono,
+        fontSize = 13.5.sp,
+        lineHeight = 17.sp,
+        fontWeight = FontWeight.Medium,
+        fontFeatureSettings = "tnum",
+        lineHeightStyle = tabular,
+    )
+
+    /** 用量页主数值 · mono tabular 28sp */
+    val heroValue = TextStyle(
+        fontFamily = AAFont.Mono,
+        fontSize = 28.sp,
+        lineHeight = 32.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.02).em(),
+        fontFeatureSettings = "tnum",
+        lineHeightStyle = tabular,
+    )
+
+    /** Agent 回复正文 · 17sp / 27sp，长文阅读尺寸 */
+    val reading = TextStyle(
+        fontFamily = AAFont.Sans,
+        fontSize = 17.sp,
+        lineHeight = 27.sp,
+        fontWeight = FontWeight.Normal,
+    )
+
+    /** 展开的推理 / 紧凑正文 · 14sp / 21sp */
+    val readingCompact = TextStyle(
+        fontFamily = AAFont.Sans,
+        fontSize = 14.sp,
+        lineHeight = 21.sp,
+        fontWeight = FontWeight.Normal,
+    )
+
+    /** 用户消息气泡 · 16.5sp / 24sp */
+    val bubble = TextStyle(
+        fontFamily = AAFont.Sans,
+        fontSize = 16.5.sp,
+        lineHeight = 24.sp,
+        fontWeight = FontWeight.Normal,
+    )
+
+    /** 登录 / 欢迎页大标题 · 24sp semibold */
+    val display = TextStyle(
+        fontFamily = AAFont.Sans,
+        fontSize = 24.sp,
+        lineHeight = 30.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.02).em(),
+    )
 }
 
 private fun Double.em() = androidx.compose.ui.unit.TextUnit(

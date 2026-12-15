@@ -63,7 +63,7 @@ internal fun GeneratedFileCards(
 private fun GeneratedFileCard(path: String, onClick: () -> Unit) {
     val colors = LocalAAColors.current
     val extension = fileExtension(path)
-    val (icon, accent) = fileCardStyle(extension)
+    val icon = fileCardIcon(extension)
     val shape = RoundedCornerShape(12.dp)
     Row(
         modifier = Modifier
@@ -80,18 +80,17 @@ private fun GeneratedFileCard(path: String, onClick: () -> Unit) {
         Box(
             modifier = Modifier
                 .size(36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(accent.copy(alpha = if (colors.isDark) 0.22f else 0.12f)),
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.subtle),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(19.dp))
+            Icon(icon, contentDescription = null, tint = colors.inkSoft, modifier = Modifier.size(20.dp))
         }
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = fileNameFromRemotePath(path),
                 color = colors.ink,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
+                style = com.agentsanywhere.app.ui.designsystem.AAText.body.copy(fontWeight = FontWeight.SemiBold),
                 maxLines = 1,
                 overflow = TextOverflow.MiddleEllipsis,
             )
@@ -100,7 +99,7 @@ private fun GeneratedFileCard(path: String, onClick: () -> Unit) {
                     .filter { it.isNotBlank() }
                     .joinToString(" · "),
                 color = colors.muted,
-                fontSize = 12.sp,
+                style = com.agentsanywhere.app.ui.designsystem.AAText.caption,
                 maxLines = 1,
             )
         }
@@ -108,13 +107,14 @@ private fun GeneratedFileCard(path: String, onClick: () -> Unit) {
     }
 }
 
-private fun fileCardStyle(extension: String): Pair<ImageVector, Color> {
+/** File types read as one monochrome family; colour no longer carries the category. */
+private fun fileCardIcon(extension: String): ImageVector {
     return when (extension) {
-        "pdf" -> Lucide.FileText to Color(0xFFE5484D)
-        "doc", "docx", "rtf", "odt", "pages" -> Lucide.FileText to Color(0xFF2F6FDB)
-        "ppt", "pptx", "pps", "ppsx", "odp", "key" -> Lucide.Presentation to Color(0xFFE07B24)
-        "xls", "xlsx", "xlsm", "ods", "numbers", "csv", "tsv" -> Lucide.FileSpreadsheet to Color(0xFF2E9A5B)
-        "html", "htm", "epub" -> Lucide.FileCode to Color(0xFF8B5CF6)
-        else -> Lucide.File to Color(0xFF8A8984)
+        "pdf" -> Lucide.FileText
+        "doc", "docx", "rtf", "odt", "pages" -> Lucide.FileText
+        "ppt", "pptx", "pps", "ppsx", "odp", "key" -> Lucide.Presentation
+        "xls", "xlsx", "xlsm", "ods", "numbers", "csv", "tsv" -> Lucide.FileSpreadsheet
+        "html", "htm", "epub" -> Lucide.FileCode
+        else -> Lucide.File
     }
 }

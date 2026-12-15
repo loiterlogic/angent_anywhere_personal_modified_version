@@ -16,6 +16,9 @@ data class SessionDetailState(
     val commands: RuntimeCommands = RuntimeCommands(),
     val realtime: SessionRealtimeState = SessionRealtimeState(),
     val initialized: Boolean = false,
+    /** Action authority is re-observed for each foreground visit, never hydrated from history. */
+    val liveMetaConfirmed: Boolean = false,
+    val liveNoticesConfirmed: Boolean = false,
     val actionError: String? = null,
     val sending: Boolean = false,
     val interrupting: Boolean = false,
@@ -36,6 +39,17 @@ data class SessionDetailState(
         get() = timeline.hasMore
 
     fun withSession(session: AgentSession?): SessionDetailState = copy(meta = meta.copy(session = session))
+
+    internal fun withoutLiveAuthority() = copy(
+        liveMetaConfirmed = false,
+        liveNoticesConfirmed = false,
+        runtime = SessionRuntimeState(),
+        capabilities = EffectiveCapabilities(),
+        runtimeCapabilities = RuntimeCapabilities(),
+        notices = RuntimeNotices(),
+        planning = null,
+        queue = null,
+    )
 }
 
 data class SessionRealtimeState(
@@ -67,6 +81,7 @@ internal fun laterEventCursor(current: String, incoming: String): String {
 
 data class SessionMeta(
     val session: AgentSession? = null,
+    val offlinePreview: Boolean = false,
     val serverTime: String? = null,
     val isLoading: Boolean = false,
     val errorMessage: String? = null,

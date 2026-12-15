@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.feature.sessiondetail
 
+import com.agentsanywhere.app.feature.sessions.SessionLabels
 import com.agentsanywhere.app.api.SessionsApi
 import com.agentsanywhere.app.feature.sessions.toAgentSession
 import org.json.JSONObject
@@ -125,6 +126,8 @@ class SessionStateCacheTest {
 
     private fun loaded(id: String) = SessionDetailState(initialized = true, meta = SessionMeta(
         session = SessionsApi().parseSession(JSONObject().put("id", id).put("connectorId", "device")
-            .put("runtime", "codex").put("takeover", true).put("updatedSeq", 10)).toAgentSession(emptyMap()),
+            .put("runtime", "codex").put("updatedSeq", 10)).toAgentSession(testLabels, emptyMap()),
     ))
 }
+
+private val testLabels = SessionLabels { id, _ -> id.toString() }

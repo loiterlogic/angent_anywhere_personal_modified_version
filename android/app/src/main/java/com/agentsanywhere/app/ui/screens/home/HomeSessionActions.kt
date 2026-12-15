@@ -1,20 +1,8 @@
 package com.agentsanywhere.app.ui.screens.home
 
-import android.graphics.Typeface
-import android.text.Editable
-import android.text.InputType
-import android.text.TextWatcher
-import android.util.TypedValue
-import android.view.Gravity
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -28,41 +16,58 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.model.AgentSession
+import com.agentsanywhere.app.ui.designsystem.AABottomSheetDefaults
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
+import com.agentsanywhere.app.ui.designsystem.AARadius
 import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AATextField
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.noRippleClickable
+import com.composables.icons.lucide.Archive
+import com.composables.icons.lucide.ArchiveRestore
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Pencil
+import com.composables.icons.lucide.Pin
 import kotlin.math.roundToInt
 
 internal data class HomeSessionActionMenu(
@@ -92,8 +97,7 @@ internal fun HomeSessionActionOverlay(
     val menuHeightPx = with(density) { menuHeight.toPx() }
     val gapPx = with(density) { gap.toPx() }
     val marginPx = with(density) { margin.toPx() }
-    val highlightShape = RoundedCornerShape(15.dp)
-    val highlightSurface = if (darkMode) Color(0xFF202020) else Color.White
+    val highlightShape = AARadius.Control
 
     BoxWithConstraints(
         modifier = Modifier
@@ -122,7 +126,7 @@ internal fun HomeSessionActionOverlay(
         ) {
             Box(
                 Modifier.width(maxWidth).height(maxHeight)
-                    .background(if (darkMode) Color(0x99000000) else Color(0x66000000))
+                    .background(AABottomSheetDefaults.colors().scrim)
                     .pointerInput(Unit) { detectTapGestures(onTap = { onDismiss() }) },
             ) {
                 Box(
@@ -130,9 +134,8 @@ internal fun HomeSessionActionOverlay(
                         .offset { IntOffset(row.left.roundToInt(), row.top.roundToInt()) }
                         .width(with(density) { row.width.toDp() })
                         .height(with(density) { row.height.toDp() })
-                        .shadow(18.dp, highlightShape, ambientColor = Color(0x22000000), spotColor = Color(0x22000000))
                         .clip(highlightShape)
-                        .background(highlightSurface)
+                        .background(colors.raisedSurface)
                         .clearAndSetSemantics { },
                 ) {
                     if (menu.projectView) {
@@ -213,37 +216,33 @@ private fun HomeSessionActionMenuCard(
     onToggleArchived: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.isDark
-    val surface = if (darkMode) Color(0xFF181818) else Color.White
-    val border = if (darkMode) Color(0xFF2D2D2F) else Color(0xFFEFEDE9)
-    val shadow = if (darkMode) Color(0x80000000) else Color(0x1A000000)
-    val text = if (darkMode) Color(0xFFF4F4F5) else Color(0xFF2F302D)
 
     Column(
         modifier = modifier
-            .height(168.dp)
-            .shadow(34.dp, RoundedCornerShape(22.dp), ambientColor = shadow, spotColor = shadow)
-            .clip(RoundedCornerShape(22.dp))
-            .background(surface)
-            .border(1.dp, border, RoundedCornerShape(22.dp))
+            .shadow(
+                if (colors.isDark) 0.dp else 8.dp,
+                AARadius.Card,
+                ambientColor = colors.appShadow,
+                spotColor = colors.appShadow,
+            )
+            .clip(AARadius.Card)
+            .background(colors.raisedSurface)
+            .border(1.dp, colors.border, AARadius.Card)
             .padding(vertical = 7.dp),
     ) {
         HomeSessionActionMenuRow(
             label = stringResource(R.string.home_rename),
-            iconRes = if (darkMode) R.drawable.ic_session_action_rename_white else R.drawable.ic_session_action_rename_black,
-            textColor = text,
+            icon = Lucide.Pencil,
             onClick = onRename,
         )
         HomeSessionActionMenuRow(
             label = stringResource(if (session.archived) R.string.home_unarchive else R.string.home_archive),
-            iconRes = if (darkMode) R.drawable.ic_session_action_archive_white else R.drawable.ic_session_action_archive_black,
-            textColor = text,
+            icon = if (session.archived) Lucide.ArchiveRestore else Lucide.Archive,
             onClick = onToggleArchived,
         )
         HomeSessionActionMenuRow(
             label = stringResource(if (session.pinned) R.string.home_unpin else R.string.home_pin),
-            iconRes = if (darkMode) R.drawable.ic_session_action_unpin_white else R.drawable.ic_session_action_unpin_black,
-            textColor = text,
+            icon = Lucide.Pin,
             onClick = onTogglePinned,
         )
     }
@@ -252,19 +251,16 @@ private fun HomeSessionActionMenuCard(
 @Composable
 private fun HomeSessionActionMenuRow(
     label: String,
-    iconRes: Int,
-    textColor: Color,
+    icon: ImageVector,
     onClick: () -> Unit,
 ) {
+    val colors = LocalAAColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(50.dp)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            )
+            .clip(AARadius.Control)
+            .noRippleClickable(onClick = onClick)
             .padding(horizontal = 20.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -274,19 +270,19 @@ private fun HomeSessionActionMenuRow(
             modifier = Modifier.weight(1f).padding(end = 8.dp),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            color = textColor,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.Bold,
-            lineHeight = 20.sp,
+            color = colors.ink,
+            style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
         )
-        Image(
-            painter = androidx.compose.ui.res.painterResource(iconRes),
+        Icon(
+            imageVector = icon,
             contentDescription = null,
-            modifier = Modifier.size(22.dp),
+            tint = colors.ink,
+            modifier = Modifier.size(20.dp),
         )
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun HomeRenameSessionDialog(
     session: AgentSession,
@@ -296,15 +292,14 @@ internal fun HomeRenameSessionDialog(
     onSave: (String) -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.isDark
-    val shape = RoundedCornerShape(26.dp)
+    val shape = AARadius.Card
     val surface = colors.dialogSurface
-    val fieldColor = if (darkMode) LocalAAColors.current.canvas else Color(0xFFF7F7F7)
-    val secondaryButton = colors.secondaryActionSurface
     var name by remember(session.id) { mutableStateOf(session.title) }
     var fieldError by remember(session.id, errorMessage) { mutableStateOf(errorMessage) }
     val titleRequired = stringResource(R.string.home_title_required)
     val canSave = name != session.title && !busy
+    val focusRequester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
 
     fun submit() {
         when {
@@ -312,6 +307,11 @@ internal fun HomeRenameSessionDialog(
             name.isEmpty() -> fieldError = titleRequired
             else -> onSave(name)
         }
+    }
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+        keyboard?.show()
     }
 
     Dialog(
@@ -322,7 +322,12 @@ internal fun HomeRenameSessionDialog(
             modifier = Modifier
                 .padding(horizontal = 22.dp)
                 .widthIn(max = 380.dp)
-                .shadow(34.dp, shape, ambientColor = Color(0x33000000), spotColor = Color(0x33000000))
+                .shadow(
+                    if (colors.isDark) 0.dp else 8.dp,
+                    shape,
+                    ambientColor = colors.appShadow,
+                    spotColor = colors.appShadow,
+                )
                 .clip(shape)
                 .background(surface)
                 .border(1.dp, colors.border, shape)
@@ -332,81 +337,43 @@ internal fun HomeRenameSessionDialog(
             Text(
                 text = stringResource(R.string.home_rename_session),
                 color = colors.ink,
-                fontSize = 24.sp,
-                fontWeight = FontWeight.ExtraBold,
-                lineHeight = 29.sp,
+                style = AAText.pageTitle,
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(fieldColor)
-                    .border(1.dp, colors.border, RoundedCornerShape(16.dp))
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                AndroidView(
-                    factory = { viewContext ->
-                        EditText(viewContext).apply {
-                            configureRenameInput(colors.ink, onDone = { submit() })
-                            setText(name)
-                            setSelection(text.length)
-                            addTextChangedListener(
-                                object : TextWatcher {
-                                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                                    override fun afterTextChanged(s: Editable?) {
-                                        val next = s?.toString().orEmpty()
-                                        if (next != name) {
-                                            name = next
-                                            fieldError = null
-                                        }
-                                    }
-                                },
-                            )
-                            post { focusAtTextEnd(viewContext) }
-                            postDelayed({ focusAtTextEnd(viewContext, forceKeyboard = true) }, 180L)
-                        }
-                    },
-                    update = { input ->
-                        input.configureRenameInput(colors.ink, onDone = { submit() })
-                        if (input.text.toString() != name) {
-                            input.setText(name)
-                            input.setSelection(input.text.length)
-                            input.bringPointIntoView(input.selectionEnd)
-                        }
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            fieldError?.let { message ->
-                Text(
-                    text = message,
-                    color = colors.errorText,
-                    fontSize = 13.sp,
-                    lineHeight = 17.sp,
-                )
-            }
+            AATextField(
+                value = name,
+                onValueChange = { next ->
+                    name = next
+                    fieldError = null
+                },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                isError = fieldError != null,
+                supportingText = fieldError,
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(onDone = { submit() }),
+                fieldModifier = Modifier.focusRequester(focusRequester),
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                HomeDialogButton(
+                AAButton(
                     label = stringResource(R.string.common_cancel),
-                    background = secondaryButton,
-                    content = colors.ink,
-                    modifier = Modifier.weight(1f),
                     onClick = onDismiss,
-                )
-                HomeDialogButton(
-                    label = stringResource(R.string.common_save),
-                    background = colors.primaryAction.copy(alpha = if (canSave) 1f else 0.38f),
-                    content = colors.onPrimaryAction,
                     modifier = Modifier.weight(1f),
+                    style = AAButtonStyle.Secondary,
+                )
+                AAButton(
+                    label = stringResource(R.string.common_save),
                     onClick = { submit() },
+                    modifier = Modifier.weight(1f),
+                    style = AAButtonStyle.Primary,
+                    enabled = canSave,
                 )
             }
         }
@@ -416,80 +383,4 @@ internal fun HomeRenameSessionDialog(
 internal fun String.sessionDisplayTitle(): String {
     if (length <= SESSION_TITLE_DISPLAY_MAX_CHARS) return this
     return "${take(SESSION_TITLE_DISPLAY_MAX_CHARS).trimEnd()}..."
-}
-
-private fun EditText.configureRenameInput(
-    textColor: Color,
-    onDone: () -> Unit,
-) {
-    isFocusable = true
-    isFocusableInTouchMode = true
-    setSingleLine(true)
-    setHorizontallyScrolling(true)
-    setBackgroundColor(android.graphics.Color.TRANSPARENT)
-    setTextColor(textColor.toArgb())
-    setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-    gravity = Gravity.CENTER_VERTICAL
-    includeFontPadding = false
-    minHeight = 0
-    minimumHeight = 0
-    setPadding(0, 0, 0, 0)
-    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-    imeOptions = EditorInfo.IME_ACTION_DONE
-    setOnEditorActionListener { _, actionId, _ ->
-        if (actionId == EditorInfo.IME_ACTION_DONE) {
-            onDone()
-            true
-        } else {
-            false
-        }
-    }
-}
-
-@Suppress("DEPRECATION")
-private fun EditText.focusAtTextEnd(
-    context: android.content.Context,
-    forceKeyboard: Boolean = false,
-) {
-    requestFocus()
-    setSelection(text.length)
-    post {
-        setSelection(text.length)
-        bringPointIntoView(selectionEnd)
-        context.getSystemService(InputMethodManager::class.java)?.showSoftInput(
-            this,
-            if (forceKeyboard) InputMethodManager.SHOW_FORCED else InputMethodManager.SHOW_IMPLICIT,
-        )
-    }
-}
-
-@Composable
-private fun HomeDialogButton(
-    label: String,
-    background: Color,
-    content: Color,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = modifier
-            .height(50.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(background)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = content,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.Bold,
-            lineHeight = 19.sp,
-        )
-    }
 }

@@ -1,6 +1,8 @@
 package com.agentsanywhere.app.app
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.Text
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
@@ -31,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.agentsanywhere.app.feature.auth.WebLoginViewModel
 import com.agentsanywhere.app.feature.devices.DeviceAgentOperations
@@ -38,7 +42,8 @@ import com.agentsanywhere.app.feature.devices.DeviceAppsOperations
 import com.agentsanywhere.app.feature.devices.DeviceMetricsOperations
 import com.agentsanywhere.app.feature.devices.DevicePowerOperations
 import com.agentsanywhere.app.feature.devices.hasConfiguredDeviceAgents
-import com.agentsanywhere.app.feature.devices.observingChanges
+import com.agentsanywhere.app.feature.devices.observingDeviceChanges
+import com.agentsanywhere.app.feature.devices.DeviceRuntime
 import com.agentsanywhere.app.feature.devices.DevicePairingStatus
 import com.agentsanywhere.app.feature.devices.DeviceRuntimeList
 import com.agentsanywhere.app.feature.devices.DeviceSetupCredential
@@ -46,6 +51,7 @@ import com.agentsanywhere.app.feature.devices.DeviceSettingsOperations
 import com.agentsanywhere.app.feature.files.FilesController
 import com.agentsanywhere.app.feature.realtime.SessionRealtimeController
 import com.agentsanywhere.app.feature.sessiondetail.SessionDetailController
+import com.agentsanywhere.app.feature.tasks.TasksController
 import com.agentsanywhere.app.feature.sessions.NewSessionCreateDraft
 import com.agentsanywhere.app.feature.sessions.NewSessionCreateOutcome
 import com.agentsanywhere.app.feature.sessions.NewSessionDirectory
@@ -62,9 +68,11 @@ import com.agentsanywhere.app.model.AgentProject
 import com.agentsanywhere.app.model.AgentSession
 import com.agentsanywhere.app.model.MobileLoginQrPayload
 import com.agentsanywhere.app.navigation.AppDestination
+import com.agentsanywhere.app.ui.designsystem.AAMotion
 import com.agentsanywhere.app.ui.designsystem.AAToastHost
 import com.agentsanywhere.app.ui.designsystem.AAToastVisuals
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.rememberReducedMotion
 import com.agentsanywhere.app.ui.screens.auth.LoginMethodsScreen
 import com.agentsanywhere.app.ui.screens.auth.QrLoginScreen
 import com.agentsanywhere.app.ui.screens.auth.QrWaitingScreen
@@ -78,6 +86,7 @@ import com.agentsanywhere.app.ui.screens.home.ArchivedSessionsScreen
 import com.agentsanywhere.app.ui.screens.home.HomeScreen
 import com.agentsanywhere.app.ui.screens.home.HomeTab
 import com.agentsanywhere.app.ui.screens.home.NewSessionScreen
+import com.agentsanywhere.app.ui.screens.tasks.TasksScreen
 import com.agentsanywhere.app.ui.screens.profile.ProfileSettingsDrawer
 import com.agentsanywhere.app.ui.screens.sessiondetail.SessionComposerDraftStore
 import com.agentsanywhere.app.ui.screens.sessiondetail.SessionDetailScreen
@@ -87,6 +96,12 @@ import kotlinx.coroutines.launch
 internal fun AgentsAnywhereNavHost(
     currentDestination: AppDestination,
     sessionsState: SessionsState,
+    dashboardPreview: com.agentsanywhere.app.feature.sessions.DashboardPreview?,
+    dashboardActiveLoaded: Boolean,
+    dashboardProjectsLoaded: Boolean,
+    dashboardDevicesLoaded: Boolean,
+    dashboardShowingStale: Boolean,
+    dashboardReadOnly: Boolean,
     isRefreshingSessions: Boolean,
     selectedSessionId: String?,
     preparedSessionDraft: NewSessionDraft?,
@@ -103,6 +118,7 @@ internal fun AgentsAnywhereNavHost(
     projectSessionErrors: Map<ProjectSessionLoadKey, String>,
     initialNewSessionProjectId: String?,
     sessionDetailController: SessionDetailController,
+    tasksController: TasksController? = null,
     sessionRealtimeController: SessionRealtimeController,
     filesController: FilesController,
     pendingMobileLoginQr: MobileLoginQrPayload?,
@@ -111,6 +127,7 @@ internal fun AgentsAnywhereNavHost(
     onRefreshSessions: () -> Unit,
     onLoadMoreSessions: (Boolean) -> Unit,
     onOpenSession: (AgentSession) -> Unit,
+    onOpenSessionId: (String) -> Unit,
     onOpenDevice: (AgentDevice) -> Unit,
     onHomeTabSelected: (HomeTab) -> Unit,
     onAppearanceModeChange: (String) -> Unit,
@@ -164,20 +181,29 @@ internal fun AgentsAnywhereNavHost(
     onLoadNewSessionPermissionCatalog: suspend (String, String) -> Result<NewSessionPermissionCatalog>,
     onSessionChanged: (AgentSession) -> Unit,
     onMobileLoginQrRequested: (MobileLoginQrPayload) -> Unit,
+    usageController: com.agentsanywhere.app.feature.usage.UsageController? = null,
+    appVisible: Boolean = true,
+    dashboardInventory: Map<String, List<DeviceRuntime>>? = null,
 ) {
     val context = LocalContext.current
     val colors = LocalAAColors.current
     var profileOpen by rememberSaveable(serverUrl, userId) { mutableStateOf(false) }
-    var deviceAgentPreviewRefreshKey by remember { mutableLongStateOf(0L) }
+    var usageReturnDestination by rememberSaveable(serverUrl, userId) { mutableStateOf(AppDestination.Sessions.name) }
+    var deviceAgentRefreshKeys by remember(serverUrl, userId) { mutableStateOf(emptyMap<String, Long>()) }
     val deviceAgentPreviews = rememberDeviceAgentPreviews(
         devices = sessionsState.devices,
         isRefreshing = isRefreshingSessions,
-        refreshKey = deviceAgentPreviewRefreshKey,
+        refreshKey = 0L,
         onListDeviceRuntimes = onListDeviceRuntimes,
+        dashboardInventory = dashboardInventory,
+        enabled = appVisible && currentDestination == AppDestination.Devices,
+        refreshDeviceKeys = deviceAgentRefreshKeys,
     )
     // Agent counts on the device list follow every Agent change made in this app.
-    val agentOperations = remember(deviceAgents) {
-        deviceAgents.observingChanges { deviceAgentPreviewRefreshKey += 1L }
+    val agentOperations = remember(deviceAgents, serverUrl, userId) {
+        deviceAgents.observingDeviceChanges { id ->
+            deviceAgentRefreshKeys = deviceAgentRefreshKeys + (id to ((deviceAgentRefreshKeys[id] ?: 0L) + 1L))
+        }
     }
     val checkAgents: suspend () -> Result<Boolean> = {
         runCatching { hasConfiguredDeviceAgents(sessionsState.devices, onListDeviceRuntimes) }
@@ -258,23 +284,27 @@ internal fun AgentsAnywhereNavHost(
             color = colors.canvas,
         ) {
             Box(Modifier.fillMaxSize()) {
+                val reducedMotion = rememberReducedMotion()
                 AnimatedContent(
                     targetState = animationDestination,
                     transitionSpec = {
                         val forward = targetState.ordinal > initialState.ordinal
                         val enterOffset: (Int) -> Int = { width -> if (forward) width / 5 else -width / 5 }
                         val exitOffset: (Int) -> Int = { width -> if (forward) -width / 5 else width / 5 }
+                        val slide = if (reducedMotion) snap() else AAMotion.navigation(IntOffset.VisibilityThreshold)
+                        val fadeInSpec = if (reducedMotion) snap() else AAMotion.fade<Float>()
+                        val fadeOutSpec = if (reducedMotion) snap() else tween<Float>(durationMillis = 160)
 
                         slideInHorizontally(
-                            animationSpec = tween(durationMillis = 260),
+                            animationSpec = slide,
                             initialOffsetX = enterOffset,
                         ) + fadeIn(
-                            animationSpec = tween(durationMillis = 180),
+                            animationSpec = fadeInSpec,
                         ) togetherWith slideOutHorizontally(
-                            animationSpec = tween(durationMillis = 260),
+                            animationSpec = slide,
                             targetOffsetX = exitOffset,
                         ) + fadeOut(
-                            animationSpec = tween(durationMillis = 160),
+                            animationSpec = fadeOutSpec,
                         )
                     },
                     label = "App destination transition",
@@ -299,7 +329,14 @@ internal fun AgentsAnywhereNavHost(
                             home = { compact, onCollapse ->
                                 HomeScreen(
                                     navigate = navigate,
-                                    state = sessionsState,
+                                     state = sessionsState.copy(
+                                        sessions = if (dashboardActiveLoaded) sessionsState.sessions else dashboardPreview?.sessions.orEmpty(),
+                                        projects = if (dashboardProjectsLoaded) sessionsState.projects else dashboardPreview?.projects.orEmpty(),
+                                    ),
+                                    showingStale = dashboardShowingStale,
+                                    readOnly = dashboardReadOnly,
+                                    devicesLoaded = dashboardDevicesLoaded,
+                                    projectsLoaded = dashboardProjectsLoaded,
                                     selectedTab = selectedHomeTab,
                                     onLoadProjects = onLoadProjects,
                                     isRefreshing = isRefreshingSessions,
@@ -330,9 +367,10 @@ internal fun AgentsAnywhereNavHost(
                                     onCollapseSidebar = onCollapse,
                                 )
                             },
-                            detail = {
+                            detail = { wide ->
                                 SessionDetailScreen(
                                     navigate = navigate,
+                                    wideLayout = wide,
                                     sessionId = selectedSessionId,
                                     initialSession = preparedSessionDraft?.previewSession()
                                         ?: sessionsState.sessions.asSequence()
@@ -351,6 +389,8 @@ internal fun AgentsAnywhereNavHost(
                                     composerDraftStore = sessionComposerDraftStore,
                                     backHandlingEnabled = !profileOpen,
                                     onSessionChanged = onSessionChanged,
+                                    usageController = usageController,
+                                    onOpenSessionId = onOpenSessionId,
                                 )
                             },
                         )
@@ -389,9 +429,25 @@ internal fun AgentsAnywhereNavHost(
                             metricsOperations = deviceMetrics,
                             powerOperations = devicePower,
                             agentsRefreshKey = agentSetupFinishedCount,
+                            appVisible = appVisible,
+                            dashboardRuntimes = selectedDeviceId?.let { dashboardInventory?.get(it) },
                             onBulkSetSessionsArchived = onBulkSetSessionsArchived,
                             onArchiveAllDeviceSessions = onArchiveAllDeviceSessions,
                         )
+                        AppDestination.Tasks -> {
+                            val controller = tasksController
+                            if (controller == null) {
+                                Text(stringResource(R.string.tasks_unavailable))
+                            } else {
+                                TasksScreen(
+                                    controller = controller,
+                                    sessionsState = sessionsState,
+                                    onBack = { navigate(AppDestination.Sessions) },
+                                    onOpenSession = onOpenSession,
+                                    onSessionCreated = onOpenSession,
+                                )
+                            }
+                        }
                         AppDestination.Devices -> DevicesScreen(
                             state = sessionsState,
                             isRefreshing = isRefreshingSessions,
@@ -418,6 +474,15 @@ internal fun AgentsAnywhereNavHost(
                                 onWaitForDevice = onWaitForPairingDevice,
                                 onClearPairing = onClearDevicePairing,
                             )
+                        }
+                        AppDestination.Usage -> {
+                            val closeUsage = {
+                                navigate(AppDestination.valueOf(usageReturnDestination))
+                                profileOpen = true
+                            }
+                            if (usageController != null) {
+                                com.agentsanywhere.app.ui.screens.usage.UsageScreen(usageController, onBack = closeUsage)
+                            }
                         }
                         AppDestination.ArchivedSessions -> androidx.compose.runtime.key(serverUrl, userId) {
                             ArchivedSessionsScreen(
@@ -447,6 +512,11 @@ internal fun AgentsAnywhereNavHost(
                     onUpdateAvatar = onUpdateAvatar,
                     onClearAvatar = onClearAvatar,
                     onChangePassword = onChangePassword,
+                    onOpenUsage = if (usageController != null) ({
+                        usageReturnDestination = currentDestination.name
+                        profileOpen = false
+                        navigate(AppDestination.Usage)
+                    }) else null,
                     onOpenArchivedSessions = {
                         profileOpen = false
                         navigate(AppDestination.ArchivedSessions)

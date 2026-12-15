@@ -1,5 +1,8 @@
 package com.agentsanywhere.app.feature.sessions
 
+import android.content.Context
+import androidx.annotation.StringRes
+import com.agentsanywhere.app.R
 import com.agentsanywhere.app.api.RemoteSession
 import com.agentsanywhere.app.model.AgentDevice
 import com.agentsanywhere.app.model.AgentSession
@@ -9,15 +12,27 @@ import java.time.Duration
 import java.time.Instant
 import java.time.format.DateTimeParseException
 
-internal fun RemoteSession.toAgentSession(devicesById: Map<String, AgentDevice>): AgentSession {
+/**
+ * Resolves string resources outside composables. Controllers get one from the
+ * composition; plain JVM tests pass a literal lambda.
+ */
+fun interface SessionLabels {
+    fun text(@StringRes id: Int, vararg args: Any): String
+
+    companion object {
+        fun of(context: Context): SessionLabels = SessionLabels { id, args -> context.getString(id, *args) }
+    }
+}
+
+internal fun RemoteSession.toAgentSession(labels: SessionLabels, devicesById: Map<String, AgentDevice>): AgentSession {
     val workspace = cwd.workspaceName()
     val statusValue = status.toSessionStatus()
     val displayTitle = title?.takeIf { it.isNotBlank() }
         ?: externalSessionId?.takeIf { it.isNotBlank() }
-        ?: "Untitled session"
+        ?: labels.text(R.string.session_untitled)
     val activityAt = sortAt ?: lastActivityAt ?: lastItemAt ?: lastSyncedAt ?: sourceObservedAt
     val runtimeLabels = runtimeInstanceLabels(runtimeName, runtimeType)
-    val deviceName = devicesById[connectorId]?.name ?: connectorId.take(8).ifBlank { "Device" }
+    val deviceName = devicesById[connectorId]?.name ?: connectorId.take(8).ifBlank { labels.text(R.string.session_device_fallback) }
     val metaParts = listOfNotNull(
         runtimeLabels.primary,
         runtimeLabels.secondary,
@@ -31,20 +46,19 @@ internal fun RemoteSession.toAgentSession(devicesById: Map<String, AgentDevice>)
         projectId = projectId,
         deviceName = deviceName,
         title = displayTitle,
-        summary = summaryText(statusValue, cwd, connectorStatus),
+        summary = summaryText(labels, statusValue, cwd, connectorStatus),
         cwd = cwd,
         workspaceLabel = workspace,
         runtime = runtimeType,
         runtimeLabel = runtimeLabels.primary,
         status = statusValue,
-        statusLabel = statusValue.statusLabel(),
-        updatedAtLabel = activityAt.relativeTimeLabel(),
+        statusLabel = statusValue.statusLabel(labels),
+        updatedAtLabel = activityAt.relativeTimeLabel(labels),
         metaLabel = metaParts.joinToString("  ·  "),
         pinned = pinned,
         archived = archived,
         unread = unread,
         lastReadSeq = lastReadSeq,
-        takeover = takeover,
         connectorOnline = connectorStatus == "online",
         live = statusValue in setOf(
             SessionStatus.Waiting,
@@ -59,17 +73,19 @@ internal fun RemoteSession.toAgentSession(devicesById: Map<String, AgentDevice>)
         runtimeName = this.runtimeName,
         archivedAt = archivedAt,
         sortAt = sortAt,
+        kind = kind,
+        parentSessionId = parentSessionId,
     )
 }
 
-private fun summaryText(status: SessionStatus, cwd: String?, connectorStatus: String): String {
+private fun summaryText(labels: SessionLabels, status: SessionStatus, cwd: String?, connectorStatus: String): String {
     return when {
-        status == SessionStatus.WaitingApproval -> "Waiting for approval."
-        status in setOf(SessionStatus.Waiting, SessionStatus.Pending, SessionStatus.Running) -> "Running now."
-        status == SessionStatus.Error -> "Needs attention."
+        status == SessionStatus.WaitingApproval -> labels.text(R.string.session_summary_waiting_approval)
+        status in setOf(SessionStatus.Waiting, SessionStatus.Pending, SessionStatus.Running) -> labels.text(R.string.session_summary_running)
+        status == SessionStatus.Error -> labels.text(R.string.session_summary_error)
         !cwd.isNullOrBlank() -> cwd
-        connectorStatus == "offline" -> "Device is offline."
-        else -> "Ready for the next update."
+        connectorStatus == "offline" -> labels.text(R.string.session_summary_offline)
+        else -> labels.text(R.string.session_summary_ready)
     }
 }
 
@@ -87,17 +103,17 @@ internal fun String.toSessionStatus(): SessionStatus {
     }
 }
 
-private fun SessionStatus.statusLabel(): String {
+private fun SessionStatus.statusLabel(labels: SessionLabels): String {
     return when (this) {
-        SessionStatus.Idle -> "Idle"
-        SessionStatus.Waiting -> "Waiting"
-        SessionStatus.Pending -> "Pending"
-        SessionStatus.Running -> "Running"
-        SessionStatus.Stopping -> "Stopping"
-        SessionStatus.WaitingApproval -> "Approval"
-        SessionStatus.Error -> "Error"
-        SessionStatus.Blocked -> "Blocked"
-        SessionStatus.Unknown -> "Unknown"
+        SessionStatus.Idle -> labels.text(R.string.session_status_idle)
+        SessionStatus.Waiting -> labels.text(R.string.session_status_waiting)
+        SessionStatus.Pending -> labels.text(R.string.session_status_pending)
+        SessionStatus.Running -> labels.text(R.string.session_status_running)
+        SessionStatus.Stopping -> labels.text(R.string.session_status_stopping)
+        SessionStatus.WaitingApproval -> labels.text(R.string.session_status_waiting_approval)
+        SessionStatus.Error -> labels.text(R.string.session_status_error)
+        SessionStatus.Blocked -> labels.text(R.string.session_status_blocked)
+        SessionStatus.Unknown -> labels.text(R.string.session_status_unknown)
     }
 }
 
@@ -107,7 +123,7 @@ private fun String?.workspaceName(): String {
     return trimmed.substringAfterLast('/').ifBlank { trimmed }
 }
 
-private fun String?.relativeTimeLabel(): String {
+internal fun String?.relativeTimeLabel(labels: SessionLabels): String {
     if (isNullOrBlank()) return ""
     val instant = try {
         Instant.parse(this)
@@ -119,12 +135,12 @@ private fun String?.relativeTimeLabel(): String {
     val hours = elapsed.toHours()
     val days = elapsed.toDays()
     return when {
-        minutes < 1 -> "now"
-        minutes < 60 -> "${minutes}m"
-        hours < 24 -> "${hours}h"
-        days == 1L -> "Yest."
-        days < 7 -> "${days}d"
-        days < 365 -> "${days / 7}w"
-        else -> "${days / 365}y"
+        minutes < 1 -> labels.text(R.string.session_time_now)
+        minutes < 60 -> labels.text(R.string.session_time_minutes, minutes)
+        hours < 24 -> labels.text(R.string.session_time_hours, hours)
+        days == 1L -> labels.text(R.string.session_time_yesterday)
+        days < 7 -> labels.text(R.string.session_time_days, days)
+        days < 365 -> labels.text(R.string.session_time_weeks, days / 7)
+        else -> labels.text(R.string.session_time_years, days / 365)
     }
 }

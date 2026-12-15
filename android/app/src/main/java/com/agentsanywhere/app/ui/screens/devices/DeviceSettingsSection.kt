@@ -16,6 +16,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.devices.DeviceSettingsState
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.RefreshCw
@@ -44,15 +45,12 @@ internal fun DeviceSettingsSection(
                 Text(
                     text = stringResource(R.string.device_settings_confirm_quit_title),
                     color = colors.ink,
-                    fontSize = 16.5.sp,
-                    fontWeight = FontWeight.Bold,
+                    style = AAText.pageTitle.copy(fontWeight = FontWeight.Bold),
                 )
                 Text(
                     text = stringResource(R.string.device_settings_confirm_quit_description),
                     color = colors.muted,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    lineHeight = 15.sp,
+                    style = AAText.caption,
                 )
             }
             AgentSwitch(
@@ -65,9 +63,7 @@ internal fun DeviceSettingsSection(
             Text(
                 text = stringResource(R.string.device_settings_load_failed),
                 color = colors.errorText,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                lineHeight = 17.sp,
+                style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
                 modifier = Modifier.padding(vertical = 8.dp),
             )
             SmallActionButton(

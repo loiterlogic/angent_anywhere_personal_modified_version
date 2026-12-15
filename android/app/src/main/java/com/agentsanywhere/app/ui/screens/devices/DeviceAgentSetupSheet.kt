@@ -41,6 +41,7 @@ import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.devices.DeviceAgentOperations
 import com.agentsanywhere.app.model.AgentDevice
 import com.agentsanywhere.app.ui.designsystem.AABottomSheet
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.AAToastHost
 import com.agentsanywhere.app.ui.designsystem.AAToastVisuals
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
@@ -103,14 +104,12 @@ internal fun DeviceAgentSetupSheet(
                     device.name,
                 ),
                 color = colors.inkSoft,
-                fontSize = 14.sp,
-                lineHeight = 20.sp,
+                style = AAText.readingCompact,
             )
             Text(
                 text = stringResource(R.string.agent_setup_hint),
                 color = colors.muted,
-                fontSize = 12.5.sp,
-                lineHeight = 17.sp,
+                style = AAText.secondary,
             )
             if (devices.size > 1) {
                 DeviceChooser(
@@ -126,11 +125,11 @@ internal fun DeviceAgentSetupSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.ink, strokeWidth = 2.dp)
                     Text(
                         text = stringResource(R.string.device_pairing_waiting_online),
                         color = colors.muted,
-                        fontSize = 13.sp,
+                        style = AAText.secondary,
                     )
                 }
             }
@@ -192,15 +191,9 @@ private fun DeviceChooser(
             val selected = device.id == selectedId
             Box(
                 modifier = Modifier
-                    .height(34.dp)
+                    .height(44.dp)
                     .clip(CircleShape)
-                    .background(
-                        when {
-                            selected && colors.isDark -> Color(0xFFE4E4E7)
-                            selected -> Color(0xFF181816)
-                            else -> Color.Transparent
-                        },
-                    )
+                    .background(if (selected) colors.primaryAction else Color.Transparent)
                     .border(1.dp, if (selected) Color.Transparent else colors.border, CircleShape)
                     .semantics {
                         role = Role.RadioButton
@@ -212,13 +205,8 @@ private fun DeviceChooser(
             ) {
                 Text(
                     text = device.name,
-                    color = when {
-                        selected && colors.isDark -> Color(0xFF181816)
-                        selected -> Color.White
-                        else -> colors.ink
-                    },
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    color = if (selected) colors.onPrimaryAction else colors.ink,
+                    style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )

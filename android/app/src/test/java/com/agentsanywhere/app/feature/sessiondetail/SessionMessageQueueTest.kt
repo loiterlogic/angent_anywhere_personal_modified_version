@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.feature.sessiondetail
 
+import com.agentsanywhere.app.feature.sessions.SessionLabels
 import com.agentsanywhere.app.api.ApiClient
 import com.agentsanywhere.app.api.RemoteSessionEventEnvelope
 import com.agentsanywhere.app.api.RemoteSessionQueueItem
@@ -21,13 +22,13 @@ import org.junit.Test
 class SessionMessageQueueTest {
     @Test
     fun queueEventReplacesTheWholeQueueAndIgnoresOlderRevisions() {
-        val first = reduceRealtimeEvents(opened(), listOf(queueEvent(revision = 2, "a", "b")), emptyList())
+        val first = reduceRealtimeEvents(testLabels, opened(), listOf(queueEvent(revision = 2, "a", "b")), emptyList())
         assertEquals(listOf("a", "b"), first.queue!!.items.map { it.messageId })
 
-        val stale = reduceRealtimeEvents(first, listOf(queueEvent(revision = 1, "old")), emptyList())
+        val stale = reduceRealtimeEvents(testLabels, first, listOf(queueEvent(revision = 1, "old")), emptyList())
         assertEquals(2L, stale.queue!!.revision)
 
-        val cleared = reduceRealtimeEvents(stale, listOf(queueEvent(revision = 3)), emptyList())
+        val cleared = reduceRealtimeEvents(testLabels, stale, listOf(queueEvent(revision = 3)), emptyList())
         assertTrue(cleared.queue!!.items.isEmpty())
         // The envelope borrows the session's sequence; it must not move the cursor.
         assertEquals("seq:0", cleared.realtime.cursor)
@@ -38,8 +39,8 @@ class SessionMessageQueueTest {
         // The queue is a live projection: the same event id can carry a newer queue.
         val first = queueEvent(revision = 1, "a").copy(eventId = "queue")
         val second = queueEvent(revision = 2).copy(eventId = "queue")
-        val state = reduceRealtimeEvents(opened(), listOf(first), emptyList())
-        assertEquals(2L, reduceRealtimeEvents(state, listOf(second), emptyList()).queue!!.revision)
+        val state = reduceRealtimeEvents(testLabels, opened(), listOf(first), emptyList())
+        assertEquals(2L, reduceRealtimeEvents(testLabels, state, listOf(second), emptyList()).queue!!.revision)
     }
 
     @Test
@@ -141,7 +142,7 @@ class SessionMessageQueueTest {
         server.start()
         try {
             val origin = "http://127.0.0.1:${server.port}"
-            block(server, SessionDetailController(SessionsApi(ApiClient()), auth(origin)))
+            block(server, SessionDetailController(testLabels, SessionsApi(ApiClient()), auth(origin)))
         } finally {
             server.shutdown()
         }
@@ -159,7 +160,7 @@ class SessionMessageQueueTest {
             meta = SessionMeta(
                 session = SessionsApi().parseSession(
                     JSONObject().put("id", SESSION_ID).put("connectorId", "c").put("runtime", "codex").put("updatedSeq", 1),
-                ).toAgentSession(emptyMap()),
+                ).toAgentSession(testLabels, emptyMap()),
             ),
             initialized = true,
         )
@@ -225,3 +226,5 @@ class SessionMessageQueueTest {
             .put("payload", payload)
     }
 }
+
+private val testLabels = SessionLabels { id, _ -> id.toString() }

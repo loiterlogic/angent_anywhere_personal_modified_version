@@ -16,6 +16,7 @@ interface RealtimeTransport {
         sessionId: String,
     ): RemoteWsTicket
     fun dashboardWebSocketUrl(serverUrl: String, ticket: String): String
+    fun dashboardDeltaWebSocketUrl(serverUrl: String, ticket: String): String = dashboardWebSocketUrl(serverUrl, ticket)
     fun sessionWebSocketUrl(serverUrl: String, sessionId: String, ticket: String): String
     fun recoverSessionEvents(
         serverUrl: String,
@@ -24,6 +25,8 @@ interface RealtimeTransport {
         after: String,
     ): RemoteEventRecoveryResponse
     fun parseDashboardMessage(text: String): RemoteDashboardSnapshot?
+    fun parseDashboardFrame(text: String): RemoteDashboardFrame? =
+        parseDashboardMessage(text)?.let { RemoteDashboardFrame.Snapshot(it, revision = null) }
     fun parseSessionMessage(text: String): RemoteSessionEventEnvelope?
     fun openWebSocket(url: String, listener: WebSocketListener): WebSocket
 }
@@ -62,6 +65,9 @@ class RealtimeApi(
         "/dashboard/ws?ticket=${ticket.urlEncode()}",
     )
 
+    override fun dashboardDeltaWebSocketUrl(serverUrl: String, ticket: String): String =
+        dashboardWebSocketUrl(serverUrl, ticket) + "&mode=$DASHBOARD_DELTA_PROTOCOL"
+
     override fun sessionWebSocketUrl(serverUrl: String, sessionId: String, ticket: String): String = webSocketApiUrl(
         serverUrl,
         "/sessions/${sessionId.urlEncode()}/ws?ticket=${ticket.urlEncode()}",
@@ -86,23 +92,63 @@ class RealtimeApi(
         )
     }
 
-    override fun parseDashboardMessage(text: String): RemoteDashboardSnapshot? {
-        val message = runCatching { JSONObject(text) }.getOrNull() ?: return null
-        if (message.optString("type") != "dashboard.snapshot") return null
-        val sessionPages = message.optJSONObject("sessionPages") ?: return null
-        val activePage = sessionPages.optJSONObject("active") ?: return null
-        val archivedPage = sessionPages.optJSONObject("archived") ?: return null
-        return RemoteDashboardSnapshot(
-            devices = message.optJSONArray("connectors").toObjectList { devicesApi.parseDevice(this) },
-            projects = message.optJSONArray("projects").toObjectList { sessionsApi.parseProject(this) },
-            sessions = message.optJSONArray("sessions").toObjectList { sessionsApi.parseSession(this) },
-            activePage = activePage.toRemoteSessionPageInfo(),
-            archivedPage = archivedPage.toRemoteSessionPageInfo(),
-            serverTime = message.optNullableString("serverTime"),
-            runtimes = message.optJSONArray("runtimes").toObjectList { runCatching { devicesApi.parseDeviceRuntime(this) }.getOrNull() }
-                .filterNotNull(),
-        )
-    }
+    override fun parseDashboardMessage(text: String): RemoteDashboardSnapshot? =
+        (parseDashboardFrame(text) as? RemoteDashboardFrame.Snapshot)?.inventory
+
+    override fun parseDashboardFrame(text: String): RemoteDashboardFrame? = runCatching {
+        val message = JSONObject(text)
+        if (message.optString("type") == "keepalive") return RemoteDashboardFrame.Keepalive
+        val revision = if (!message.has("dashboardProtocol") && !message.has("revision")) {
+            null
+        } else {
+            require(message.get("dashboardProtocol") == DASHBOARD_DELTA_PROTOCOL)
+            val rawRevision = message.get("revision")
+            require(rawRevision is Int || rawRevision is Long)
+            (rawRevision as Number).toLong().also { require(it > 0L) }
+        }
+        when (message.optString("type")) {
+            "dashboard.snapshot" -> {
+                val sessionPages = message.getJSONObject("sessionPages")
+                val sessions = if (revision != null) {
+                    message.getJSONArray("sessions").let { array ->
+                        List(array.length()) { i -> sessionsApi.parseSession(array.getJSONObject(i)) }
+                    }
+                } else {
+                    message.optJSONArray("sessions").toObjectList { sessionsApi.parseSession(this) }
+                }
+                if (revision != null) require(sessions.map { it.id }.toSet().size == sessions.size)
+                RemoteDashboardFrame.Snapshot(
+                    inventory = RemoteDashboardSnapshot(
+                        devices = message.getJSONArray("connectors").toObjectList { devicesApi.parseDevice(this) },
+                        projects = message.getJSONArray("projects").toObjectList { sessionsApi.parseProject(this) },
+                        sessions = sessions,
+                        activePage = sessionPages.getJSONObject("active").toRemoteSessionPageInfo(),
+                        archivedPage = sessionPages.getJSONObject("archived").toRemoteSessionPageInfo(),
+                        serverTime = message.optNullableString("serverTime"),
+                        runtimes = message.optJSONArray("runtimes").toObjectList {
+                            runCatching { devicesApi.parseDeviceRuntime(this) }.getOrNull()
+                        }.filterNotNull(),
+                    ),
+                    revision = revision,
+                )
+            }
+            "dashboard.delta" -> {
+                requireNotNull(revision)
+                val upsert = message.getJSONArray("sessionsUpsert")
+                val remove = message.getJSONArray("sessionIdsRemoved")
+                require(upsert.length() <= 64 && remove.length() <= 64 && upsert.length() + remove.length() in 1..64)
+                val sessions = List(upsert.length()) { i -> sessionsApi.parseSession(upsert.getJSONObject(i)) }
+                val removedIds = List(remove.length()) { i ->
+                    (remove.get(i) as String).also { require(it.isNotBlank()) }
+                }.toSet()
+                val upsertIds = sessions.map { it.id }.toSet()
+                require(upsertIds.size == sessions.size && removedIds.size == remove.length())
+                require(upsertIds.none { it.isBlank() || it in removedIds })
+                RemoteDashboardFrame.Delta(revision, sessions, removedIds, message.optNullableString("serverTime"))
+            }
+            else -> null
+        }
+    }.getOrNull()
 
     override fun parseSessionMessage(text: String): RemoteSessionEventEnvelope? {
         val message = runCatching { JSONObject(text) }.getOrNull() ?: return null

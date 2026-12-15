@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -85,7 +86,8 @@ private fun AAToast(data: SnackbarData) {
             )
             .clip(RoundedCornerShape(999.dp))
             .background(container)
-            .padding(horizontal = 16.dp, vertical = 11.dp),
+            .heightIn(min = AASpace.Touch)
+            .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -106,7 +108,8 @@ private fun AAToast(data: SnackbarData) {
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .noRippleClickable(interactionSource = interaction) { data.performAction() }
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                    .heightIn(min = AASpace.Touch)
+                    .padding(horizontal = 8.dp),
             )
         }
     }

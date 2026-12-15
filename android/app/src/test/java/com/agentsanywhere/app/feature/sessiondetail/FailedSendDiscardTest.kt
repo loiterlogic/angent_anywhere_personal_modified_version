@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.feature.sessiondetail
 
+import com.agentsanywhere.app.feature.sessions.SessionLabels
 import com.agentsanywhere.app.api.SessionsApi
 import com.agentsanywhere.app.feature.auth.AuthSessionReader
 import com.agentsanywhere.app.feature.sessions.toAgentSession
@@ -98,7 +99,7 @@ class FailedSendDiscardTest {
             session = SessionsApi().parseSession(
                 JSONObject().put("id", SESSION_ID).put("connectorId", "connector")
                     .put("runtime", "codex").put("updatedSeq", 10),
-            ).toAgentSession(emptyMap()),
+            ).toAgentSession(testLabels, emptyMap()),
         ),
         timeline = SessionTimelineState(
             messages = listOf(TimelineMessage("server", author = MessageAuthor.Agent, text = "ready", orderSeq = 1)),
@@ -123,7 +124,7 @@ class FailedSendDiscardTest {
             }
         }
         server.start()
-        val controller = SessionDetailController(SessionsApi(), object : AuthSessionReader {
+        val controller = SessionDetailController(testLabels, SessionsApi(), object : AuthSessionReader {
             override fun readServerUrl() = "http://127.0.0.1:${server.port}"
             override fun readAccessToken() = "token"
         })
@@ -140,3 +141,5 @@ class FailedSendDiscardTest {
         const val FAILED_ID = "opt_1"
     }
 }
+
+private val testLabels = SessionLabels { id, _ -> id.toString() }

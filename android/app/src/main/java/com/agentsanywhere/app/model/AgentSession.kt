@@ -19,7 +19,6 @@ data class AgentSession(
     val archived: Boolean,
     val unread: Boolean,
     val lastReadSeq: Int,
-    val takeover: Boolean,
     val connectorOnline: Boolean,
     val live: Boolean,
     val sortKey: String,
@@ -31,7 +30,14 @@ data class AgentSession(
     val optimisticTopUntil: Long = 0L,
     // Preserve the canonical timestamp, including null, separately from the display activity fallback.
     val sortAt: String? = null,
+    /** `chat` or `subagent`. A subagent is never listed; it is read-only inside its parent. */
+    val kind: String = "chat",
+    /** The parent conversation's AA session id; null unless this is a subagent with a resolved parent. */
+    val parentSessionId: String? = null,
 ) {
+    val isSubagent: Boolean
+        get() = kind == "subagent"
+
     val runtimeLabels: RuntimeInstanceLabels
         get() = runtimeInstanceLabels(runtimeName, runtimeType)
 

@@ -1,3 +1,5 @@
+@file:OptIn(ExperimentalFoundationApi::class)
+
 package com.agentsanywhere.app.ui.screens.sessiondetail
 
 import android.net.Uri
@@ -85,8 +87,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.Font
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -126,15 +126,25 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.abs
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.foundation.ExperimentalFoundationApi
+import com.agentsanywhere.app.ui.designsystem.AAIconButton
+import com.agentsanywhere.app.ui.designsystem.AAMotion
+import com.agentsanywhere.app.ui.designsystem.AASpace
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.aaSpec
+import com.agentsanywhere.app.ui.designsystem.rememberReducedMotion
+import com.composables.icons.lucide.Check
+import com.composables.icons.lucide.Copy
 
 private const val SESSION_WELCOME_WRITE_MS = 58L
 private const val SESSION_WELCOME_ERASE_MS = 22L
 private const val SESSION_WELCOME_HOLD_MS = 15_000L
 private const val LOAD_OLDER_VISIBLE_THRESHOLD = 3
 private const val RETURN_TO_LATEST_ANIMATION_WINDOW = 12
-private val SessionWelcomeFontFamily = FontFamily(
-    Font(R.font.newsreader_opsz_wght, FontWeight(650)),
-)
 
 internal sealed interface TimelineRenderItem {
     val key: String
@@ -266,6 +276,8 @@ internal fun MessageList(
     planDocuments: List<PlanDocument> = emptyList(),
     planEntry: (@Composable (PlanDocument) -> Unit)? = null,
     hideMessage: (TimelineMessage) -> Boolean = { false },
+    /** Session usage for the per-turn cost line; null hides it. */
+    usageSession: com.agentsanywhere.app.api.UsageSession? = null,
     messages: List<TimelineMessage>,
     darkMode: Boolean,
     sessionId: String,
@@ -282,6 +294,8 @@ internal fun MessageList(
     respondingNoticeIds: Set<String> = emptySet(),
     noticeResponseErrors: Map<String, String> = emptyMap(),
     bottomContentPadding: Dp = 168.dp,
+    /** Space the transcript keeps clear for whatever sits over its top edge. */
+    topContentPadding: Dp = 74.dp,
     hasMore: Boolean,
     loadingOlder: Boolean,
     historyError: Boolean = false,
@@ -325,7 +339,7 @@ internal fun MessageList(
     var returnToLatestJob by remember(sessionId) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val scrollButtonBottomPadding = bottomContentPadding.coerceAtLeast(24.dp)
     val density = LocalDensity.current
-    val topReadingInset = with(density) { 74.dp.toPx() }
+    val topReadingInset = with(density) { topContentPadding.toPx() }
     val bottomReadingInset = with(density) { bottomContentPadding.toPx() }
 
     val hasPlanningItem = planningContent != null || planPlacement.end.isNotEmpty()
@@ -340,7 +354,7 @@ internal fun MessageList(
         onDispose { returnToLatestJob?.cancel() }
     }
     DisposableEffect(reading, listState) {
-        reading.attach(listState)
+        reading.attach(listState, scope)
         onDispose {
             visit?.readingPosition?.let { position ->
                 position.firstVisibleItemIndex = listState.firstVisibleItemIndex
@@ -353,14 +367,12 @@ internal fun MessageList(
 
     LaunchedEffect(visit, reading, listState) {
         if (visit != null) snapshotFlow {
-            com.agentsanywhere.app.feature.sessiondetail.SessionReadingPosition(
-                listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset, reading.snapshot(),
-            )
-        }.collectLatest { saved ->
+            Triple(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset, reading.snapshot())
+        }.collectLatest { (index, offset, snapshot) ->
             visit.readingPosition.apply {
-                firstVisibleItemIndex = saved.firstVisibleItemIndex
-                firstVisibleItemScrollOffset = saved.firstVisibleItemScrollOffset
-                this.reading = saved.reading
+                firstVisibleItemIndex = index
+                firstVisibleItemScrollOffset = offset
+                this.reading = snapshot
             }
         }
     }
@@ -498,7 +510,7 @@ internal fun MessageList(
                                 }
                             }
                         }
-                        .padding(horizontal = 20.dp),
+                        .padding(horizontal = AASpace.Page),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     item(key = "bottom-space") { Spacer(Modifier.height(bottomContentPadding)) }
@@ -523,11 +535,15 @@ internal fun MessageList(
                             errorMessage = noticeResponseErrors[notice.noticeId],
                             onRespond = { action, input -> onRespondNotice(notice, action, input) },
                             notificationOnly = notice.type == "notification",
+                            modifier = Modifier.animateItem(),
                         )
                     }
                     items(timelineItems.asReversed(), key = { it.key }) { item ->
                         CompositionLocalProvider(LocalReadingMessage provides item.messages.first().id) {
-                            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Column(
+                                modifier = Modifier.animateItem(),
+                                verticalArrangement = Arrangement.spacedBy(7.dp),
+                            ) {
                                 // Plans that preceded this group, e.g. the plan an implementation started from.
                                 val plans = planPlacement.before[item.key].orEmpty()
                                 if (planEntry != null && plans.isNotEmpty()) Column(Modifier.padding(bottom = 9.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -570,6 +586,15 @@ internal fun MessageList(
                                         darkMode = darkMode,
                                     )
                                 }
+                                if (usageSession != null) {
+                                    agentActionsByTurnEnd[item.key]?.let { action ->
+                                        SessionTurnCost(
+                                            session = usageSession,
+                                            turnId = usageSession.turns.keys.elementAtOrNull(action.turnIndex - 1),
+                                            darkMode = darkMode,
+                                        )
+                                    }
+                                }
                                 agentActionsByTurnEnd[item.key]?.let { action ->
                                     DisableSelection {
                                         AgentReplyActions(
@@ -590,11 +615,19 @@ internal fun MessageList(
                             }
                         }
                     }
-                    item(key = "top-space") { Spacer(Modifier.height(74.dp)) }
+                    item(key = "top-space") { Spacer(Modifier.height(topContentPadding)) }
                 }
             }
 
-            if (showScrollToBottom) {
+            AnimatedVisibility(
+                visible = showScrollToBottom,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .imePadding()
+                    .padding(bottom = scrollButtonBottomPadding),
+                enter = fadeIn(aaSpec(AAMotion.snappy<Float>())) + scaleIn(aaSpec(AAMotion.snappy<Float>())),
+                exit = fadeOut(aaSpec(AAMotion.fade<Float>())),
+            ) {
                 ScrollToBottomButton(
                     onClick = {
                         returnToLatestJob?.cancel()
@@ -609,10 +642,6 @@ internal fun MessageList(
                             }
                         }
                     },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .imePadding()
-                        .padding(bottom = scrollButtonBottomPadding),
                 )
             }
         }
@@ -663,15 +692,11 @@ private fun AgentReplyActions(
 
 @Composable
 private fun MessageShareButton(onClick: () -> Unit) {
-    Icon(
-        imageVector = Lucide.SquareArrowOutUpRight,
+    AAIconButton(
+        icon = Lucide.SquareArrowOutUpRight,
         contentDescription = stringResource(R.string.session_share),
+        onClick = onClick,
         tint = LocalAAColors.current.muted,
-        modifier = Modifier
-            .size(30.dp)
-            .clip(CircleShape)
-            .noRippleClickable(onClick = onClick)
-            .padding(7.dp),
     )
 }
 
@@ -750,6 +775,8 @@ internal fun groupTimelineMessages(
 private data class AgentReplyAction(
     val copyText: String,
     val itemIds: List<String>,
+    /** 1-based ordinal of the settled turn, used to address its usage row. */
+    val turnIndex: Int,
 )
 
 private fun buildAgentActionsByTurnEnd(
@@ -761,12 +788,14 @@ private fun buildAgentActionsByTurnEnd(
         val replyItemIds = linkedSetOf<String>()
         var turnEndKey: String? = null
         var hasOpenTurn = false
+        var turnCount = 0
 
         fun finishTurn(includeCopyAction: Boolean = true) {
             val copyText = replyParts
                 .filter(String::isNotBlank)
                 .joinToString("\n\n")
                 .trim()
+            if (hasOpenTurn) turnCount += 1
             if (includeCopyAction && replyItemIds.isNotEmpty()) {
                 turnEndKey?.let {
                     put(
@@ -774,6 +803,7 @@ private fun buildAgentActionsByTurnEnd(
                         AgentReplyAction(
                             copyText = copyText,
                             itemIds = replyItemIds.toList(),
+                            turnIndex = turnCount,
                         ),
                     )
                 }
@@ -882,7 +912,7 @@ private fun ToolRunGroup(
     if (!expanded) {
         Row(
             modifier = modifier
-                .heightIn(min = 34.dp)
+                .heightIn(min = 44.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(surface)
                 .noRippleClickable(onClick = ::toggleExpanded)
@@ -903,9 +933,7 @@ private fun ToolRunGroup(
                 darkMode = darkMode,
                 modifier = Modifier.weight(1f),
                 color = if (failed) LocalAAColors.current.errorIcon else muted,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
+                style = AAText.code.copy(fontWeight = FontWeight.Bold),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -920,7 +948,7 @@ private fun ToolRunGroup(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 34.dp)
+                .heightIn(min = 44.dp)
                 .noRippleClickable(onClick = ::toggleExpanded)
                 .padding(horizontal = 6.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -939,9 +967,7 @@ private fun ToolRunGroup(
                 darkMode = darkMode,
                 modifier = Modifier.weight(1f),
                 color = if (failed) LocalAAColors.current.errorIcon else primary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
+                style = AAText.code.copy(fontWeight = FontWeight.Bold),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1017,9 +1043,7 @@ private fun AgentCallGroup(
                 darkMode = darkMode,
                 modifier = Modifier.weight(1f),
                 color = if (failed) colors.errorIcon else muted,
-                fontSize = 13.sp,
-                fontWeight = TimelineActivityLabelWeight,
-                fontFamily = FontFamily.Monospace,
+                style = AAText.code,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1055,32 +1079,49 @@ private fun AgentCallMarkerRow(
     val colors = LocalAAColors.current
     val active = message.status in setOf("pending", "running", "waiting_approval")
     val failed = message.status in setOf("failed", "cancelled", "interrupted")
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 34.dp)
-            .padding(horizontal = 6.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = Lucide.Bot,
-            contentDescription = null,
-            tint = if (failed) colors.errorIcon else colors.muted,
-            modifier = Modifier.size(16.dp),
-        )
-        TimelineShimmerText(
-            text = agentCallSummary(message),
-            active = active,
-            darkMode = darkMode,
-            modifier = Modifier.weight(1f),
-            color = if (failed) colors.errorIcon else colors.muted,
-            fontSize = 13.sp,
-            fontWeight = TimelineActivityLabelWeight,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+    val hasDetail = message.input.isNotBlank() || message.output.isNotBlank()
+    var expanded by remember(message.id) { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 34.dp)
+                .noRippleClickable(enabled = hasDetail) { expanded = !expanded }
+                .padding(horizontal = 6.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Lucide.Bot,
+                contentDescription = null,
+                tint = if (failed) colors.errorIcon else colors.muted,
+                modifier = Modifier.size(16.dp),
+            )
+            TimelineShimmerText(
+                text = agentCallSummary(message),
+                active = active,
+                darkMode = darkMode,
+                modifier = Modifier.weight(1f),
+                color = if (failed) colors.errorIcon else colors.muted,
+                style = AAText.code,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (hasDetail) TimelineChevron(expanded = expanded, tint = colors.muted)
+        }
+        if (expanded) {
+            Column(
+                modifier = Modifier.padding(start = 30.dp, end = 8.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (message.input.isNotBlank()) {
+                    Text(text = message.input, color = colors.muted, style = AAText.caption)
+                }
+                if (message.output.isNotBlank()) {
+                    Text(text = message.output, color = colors.ink, style = AAText.caption)
+                }
+            }
+        }
     }
 }
 
@@ -1136,9 +1177,7 @@ private fun ReconnectGroup(messages: List<TimelineMessage>, darkMode: Boolean) {
             Text(
                 text = stringResource(R.string.session_reconnect_summary, range),
                 color = muted,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
+                style = AAText.code.copy(fontWeight = FontWeight.Bold),
             )
         }
         if (expanded) {
@@ -1159,16 +1198,16 @@ private fun WorkingIndicator(label: String) {
         Text(
             text = label,
             color = muted,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Bold,
+            style = AAText.body.copy(fontWeight = FontWeight.Bold),
         )
     }
 }
 
 @Composable
 private fun WorkingSpinner(color: Color) {
+    val reducedMotion = rememberReducedMotion()
     val transition = rememberInfiniteTransition(label = "agent-working")
-    val rotation by transition.animateFloat(
+    val animated by transition.animateFloat(
         initialValue = 0f,
         targetValue = 360f,
         animationSpec = infiniteRepeatable(
@@ -1176,6 +1215,8 @@ private fun WorkingSpinner(color: Color) {
         ),
         label = "agent-working-rotation",
     )
+    // Reduced motion: a still arc rather than a spin.
+    val rotation = if (reducedMotion) 0f else animated
 
     Canvas(
         modifier = Modifier
@@ -1335,7 +1376,10 @@ private fun AgentMessageContent(
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (message.text.isNotBlank()) {
-            AgentMarkdownText(message.text, darkMode, onOpenFile = onOpenFile)
+            AgentMarkdownText(
+                message.text, darkMode, onOpenFile = onOpenFile,
+                settledCache = controller.sessionCache.takeIf { message.status == "done" && !message.optimistic },
+            )
             GeneratedFileCards(markdown = message.text, onOpenFile = onOpenFile)
         }
         UserAttachmentStrip(
@@ -1439,9 +1483,7 @@ private fun UserBubble(
                                 Text(
                                     text = text,
                                     color = LocalAAColors.current.sessionMessageText,
-                                    fontSize = 16.5.sp,
-                                    lineHeight = 24.sp,
-                                    fontWeight = FontWeight.Normal,
+                                    style = AAText.pageTitle.copy(fontWeight = FontWeight.Normal),
                                     maxLines = if (expanded) Int.MAX_VALUE else 8,
                                     overflow = TextOverflow.Ellipsis,
                                     onTextLayout = { result ->
@@ -1457,8 +1499,7 @@ private fun UserBubble(
                                                 stringResource(R.string.session_read_more)
                                             },
                                             color = LocalAAColors.current.noticeWarning,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold,
+                                            style = AAText.secondary.copy(fontWeight = FontWeight.Bold),
                                             modifier = Modifier.noRippleClickable { reading.toggle(message.id, "header:${message.id}") },
                                         )
                                     }
@@ -1480,8 +1521,7 @@ private fun UserBubble(
                             } else {
                                 LocalAAColors.current.muted
                             },
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            style = AAText.caption.copy(fontWeight = FontWeight.SemiBold),
                         )
                     }
                 }
@@ -1517,8 +1557,7 @@ private fun FailedSendMarker(onClick: () -> Unit) {
         Text(
             text = stringResource(R.string.session_failed_send_status),
             color = color,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
+            style = AAText.caption.copy(fontWeight = FontWeight.SemiBold),
         )
     }
 }
@@ -1558,9 +1597,7 @@ private fun MessageCopyButton(
             Text(
                 text = label,
                 color = contentColor,
-                fontSize = 12.sp,
-                lineHeight = 14.sp,
-                fontWeight = FontWeight.SemiBold,
+                style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
             )
         }
     }
@@ -1641,15 +1678,14 @@ private fun UserFileAttachmentCard(
             Text(
                 text = attachment.name,
                 color = colors.sessionMessageText,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
+                style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = formatBytes(attachment.size),
                 color = colors.muted,
-                fontSize = 11.sp,
+                style = AAText.caption,
                 maxLines = 1,
             )
         }
@@ -1705,9 +1741,7 @@ private fun ReasoningSection(
                 text = title,
                 modifier = Modifier.weight(1f),
                 color = colors.ink,
-                fontSize = 13.sp,
-                fontWeight = TimelineActivityLabelWeight,
-                fontFamily = FontFamily.Monospace,
+                style = AAText.code.copy(fontWeight = TimelineActivityLabelWeight),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1817,9 +1851,6 @@ private fun ToolActivityCard(
                 darkMode = darkMode,
                 modifier = Modifier.weight(1f),
                 color = if (failed) LocalAAColors.current.errorIcon else primary,
-                fontSize = 13.sp,
-                fontWeight = TimelineActivityLabelWeight,
-                fontFamily = FontFamily.Monospace,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1971,10 +2002,7 @@ private fun ToolActivityDetailCard(
                             Text(
                                 text = workspaceDisplayPath(change.path, workspaceRoot),
                                 color = muted,
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
-                                fontWeight = FontWeight.Medium,
-                                fontFamily = FontFamily.Monospace,
+                                style = AAText.code.copy(fontWeight = FontWeight.Medium),
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
@@ -2000,8 +2028,7 @@ private fun ToolActivityDetailCard(
                     Text(
                         text = message.detail,
                         color = muted,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
+                        style = AAText.code,
                         modifier = Modifier.noRippleClickable { onOpenFile(message.detail) },
                     )
                 }
@@ -2086,7 +2113,7 @@ private fun WorkspaceImagePreview(
             .fillMaxWidth()
             .heightIn(min = 72.dp, max = 300.dp)
             .clip(shape)
-            .background(if (darkMode) Color(0xFF18181B) else Color(0xFFF5F4F0))
+            .background(LocalAAColors.current.well)
             .border(1.dp, colors.border, shape)
             .noRippleClickable {
                 when {
@@ -2121,7 +2148,7 @@ private fun WorkspaceImagePreview(
                     stringResource(R.string.session_workspace_image_tap_to_load)
                 },
                 color = colors.muted,
-                fontSize = 12.sp,
+                style = AAText.secondary,
                 modifier = Modifier.padding(12.dp),
             )
         }
@@ -2198,8 +2225,7 @@ private fun CommandLineBar(command: String, darkMode: Boolean) {
             Text(
                 text = stringResource(R.string.session_command),
                 color = colors.muted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
+                style = AAText.caption.copy(fontWeight = FontWeight.Bold),
                 maxLines = 1,
             )
             CopyToolValueButton(value = command, darkMode = darkMode)
@@ -2217,21 +2243,14 @@ private fun CommandLineBar(command: String, darkMode: Boolean) {
             Text(
                 text = "$",
                 color = colors.muted,
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
-                fontWeight = FontWeight.ExtraBold,
-                fontFamily = FontFamily.Monospace,
+                style = AAText.code.copy(fontWeight = FontWeight.Bold),
             )
             Text(
                 text = command,
                 color = colors.inkSoft,
-                fontSize = 13.sp,
-                lineHeight = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
+                style = AAText.code.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp),
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
-                style = TextStyle(letterSpacing = 0.sp),
                 modifier = Modifier.weight(1f),
             )
         }
@@ -2256,8 +2275,7 @@ private fun CommandPreviewSection(
             Text(
                 text = label,
                 color = muted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
+                style = AAText.caption.copy(fontWeight = FontWeight.Bold),
                 maxLines = 1,
             )
             CopyToolValueButton(value = text, darkMode = darkMode)
@@ -2313,7 +2331,7 @@ private fun ToolActivityIcon(
 private fun TimelineChevron(expanded: Boolean, tint: Color) {
     val rotation by animateFloatAsState(
         targetValue = if (expanded) 0f else -90f,
-        animationSpec = tween(durationMillis = 200),
+        animationSpec = aaSpec(AAMotion.snappy<Float>()),
         label = "timeline-chevron-rotation",
     )
     Icon(
@@ -2346,9 +2364,7 @@ private fun CompactStatusPill(label: String, destructive: Boolean = false) {
             text = label,
             color = if (destructive) colors.errorText
             else colors.sessionStatusNeutralText,
-            fontSize = 11.sp,
-            lineHeight = 11.sp,
-            fontWeight = FontWeight.Bold,
+            style = AAText.caption.copy(fontWeight = FontWeight.Bold, lineHeight = 15.sp),
             maxLines = 1,
         )
     }
@@ -2361,27 +2377,23 @@ private fun TimelineShimmerText(
     darkMode: Boolean,
     color: Color,
     modifier: Modifier = Modifier,
-    fontSize: androidx.compose.ui.unit.TextUnit,
-    fontWeight: FontWeight,
-    fontFamily: FontFamily? = null,
+    style: TextStyle = TextStyle.Default,
     maxLines: Int = Int.MAX_VALUE,
     overflow: TextOverflow = TextOverflow.Clip,
 ) {
+    val reducedMotion = rememberReducedMotion()
     var textWidth by remember(text) { mutableIntStateOf(1) }
-    val progress = if (active) {
-        val transition = rememberInfiniteTransition(label = "timeline-text-shimmer")
-        val animated by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1_400, easing = LinearEasing),
-            ),
-            label = "timeline-text-shimmer-progress",
-        )
-        animated
-    } else {
-        0f
-    }
+    val transition = rememberInfiniteTransition(label = "timeline-text-shimmer")
+    val animated by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1_400, easing = LinearEasing),
+        ),
+        label = "timeline-text-shimmer-progress",
+    )
+    val sweeping = active && !reducedMotion
+    val progress = if (sweeping) animated else 0f
     val sweepWidth = (textWidth * 0.28f).coerceAtLeast(48f)
     val center = -sweepWidth + progress * (textWidth + sweepWidth * 2f)
     val shimmerBrush = Brush.linearGradient(
@@ -2396,13 +2408,10 @@ private fun TimelineShimmerText(
     Text(
         text = text,
         modifier = modifier,
-        color = if (active) Color.Unspecified else color,
-        fontSize = fontSize,
-        fontWeight = fontWeight,
-        fontFamily = fontFamily,
+        color = if (sweeping) Color.Unspecified else color,
         maxLines = maxLines,
         overflow = overflow,
-        style = if (active) TextStyle(brush = shimmerBrush) else TextStyle.Default,
+        style = if (sweeping) style.copy(brush = shimmerBrush) else style,
         onTextLayout = { result ->
             textWidth = if (result.lineCount == 0) {
                 1
@@ -2485,8 +2494,7 @@ private fun ToolPlaceholder(
                 text = displayText,
                 modifier = Modifier.weight(1f, fill = false),
                 color = muted,
-                fontSize = 13.sp,
-                fontWeight = if (message.kind == TimelineMessageKind.Diagnostic) FontWeight.Medium else FontWeight.Bold,
+                style = AAText.body,
             )
             if (message.kind == TimelineMessageKind.Diagnostic && onCopyMessage != null) {
                 MessageCopyButton(
@@ -2541,8 +2549,6 @@ private fun CompactTimelineSeparator(
             active = active,
             darkMode = darkMode,
             color = color,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Normal,
             maxLines = 1,
         )
         Box(
@@ -2563,8 +2569,7 @@ internal fun EmptyDetailMessage(message: String) {
         Text(
             text = message,
             color = LocalAAColors.current.muted,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Medium,
+            style = AAText.cardTitle.copy(fontWeight = FontWeight.Medium),
         )
     }
 }
@@ -2616,10 +2621,7 @@ internal fun SessionWelcomeMessage() {
         Text(
             text = typedTitle,
             color = colors.ink,
-            fontSize = 32.sp,
-            fontWeight = FontWeight(650),
-            fontFamily = SessionWelcomeFontFamily,
-            lineHeight = 34.sp,
+            style = AAText.display,
             textAlign = TextAlign.Center,
             modifier = Modifier.width(310.dp),
         )

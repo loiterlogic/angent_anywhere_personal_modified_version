@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="runtime_config_group_fields">配置项</string>
+    <string name="device_power_display_confirm_title">立即关屏？</string>
+    <string name="device_power_display_confirm_body">屏幕会立刻熄灭，机器继续运行。在本机按任意键即可恢复。</string>
+    <string name="device_power_display_sent_ago">已于 %1$d 秒前发送熄屏指令</string>
+    <string name="device_pairing_step_progress">第 %1$d / %2$d 步</string>
+    <string name="device_pairing_waiting_elapsed">正在等待设备 · %1$d 秒</string>
+    <string name="device_pairing_device_online">设备已上线</string>
+</resources>

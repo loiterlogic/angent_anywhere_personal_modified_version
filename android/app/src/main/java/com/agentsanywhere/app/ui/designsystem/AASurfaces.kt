@@ -1,10 +1,9 @@
 package com.agentsanywhere.app.ui.designsystem
 
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -17,9 +16,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -37,6 +38,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.animation.core.VisibilityThreshold
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -79,6 +81,9 @@ fun AASurfaceCard(
 /**
  * Underline tab row (DESIGN.md §5.1.2): active item gets a 2dp indicator that
  * animates with a spring, not a heavy pill segment control.
+ *
+ * [scrollable] keeps a row that cannot fit its labels on one line reachable by
+ * dragging it sideways, and moves the selected tab into view; labels never wrap.
  */
 @Composable
 fun AAUnderlineTabs(
@@ -87,22 +92,35 @@ fun AAUnderlineTabs(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
     contentDescription: String? = null,
+    scrollable: Boolean = false,
 ) {
     val colors = LocalAAColors.current
+    val scrollState = rememberScrollState()
+    if (scrollable) {
+        LaunchedEffect(selectedIndex, labels.size, scrollState.maxValue) {
+            if (scrollState.maxValue > 0) scrollState.animateScrollTo(scrollState.maxValue * selectedIndex / (labels.size - 1).coerceAtLeast(1))
+        }
+    }
     Row(
         modifier = modifier
             .semantics { if (contentDescription != null) role = Role.Tab }
+            .then(if (scrollable) Modifier.horizontalScroll(scrollState) else Modifier)
             .heightIn(min = 44.dp),
-        horizontalArrangement = Arrangement.spacedBy(20.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (scrollable) 16.dp else 20.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         labels.forEachIndexed { index, label ->
             val selected = index == selectedIndex
+            val indicatorWidth by animateDpAsState(
+                targetValue = if (selected) 18.dp else 0.dp,
+                animationSpec = aaSpec(AAMotion.snappy(Dp.VisibilityThreshold)),
+                label = "aa-tab-indicator",
+            )
             Box(
                 modifier = Modifier
                     .heightIn(min = 44.dp)
                     .semantics { this.selected = selected }
-                    .noRippleClickable { onSelect(index) },
+                    .noRippleClickable(role = Role.Tab) { onSelect(index) },
                 contentAlignment = Alignment.Center,
             ) {
                 androidx.compose.foundation.layout.Column(
@@ -114,12 +132,14 @@ fun AAUnderlineTabs(
                         text = label,
                         style = AAText.body.copy(fontWeight = FontWeight.Medium),
                         color = if (selected) colors.ink else colors.muted,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                     Box(
                         modifier = Modifier
                             .padding(top = 5.dp)
-                            .height(1.5.dp)
-                            .width(if (selected) 18.dp else 0.dp)
+                            .height(2.dp)
+                            .width(indicatorWidth)
                             .clip(RoundedCornerShape(1.dp))
                             .background(colors.ink),
                     )

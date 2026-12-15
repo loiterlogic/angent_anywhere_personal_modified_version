@@ -24,6 +24,8 @@ data class NewSessionDraft(
     val localSessionId: String = newLocalSessionId(),
     val projectId: String = "",
     val preparedWorkspace: PreparedRuntimeWorkspace? = null,
+    /** Optional first task typed on the new-session form; prefills the composer. */
+    val initialPrompt: String? = null,
 ) {
     fun previewSession(): AgentSession {
         return AgentSession(
@@ -45,7 +47,6 @@ data class NewSessionDraft(
             archived = false,
             unread = false,
             lastReadSeq = 0,
-            takeover = true,
             connectorOnline = true,
             live = true,
             sortKey = "",

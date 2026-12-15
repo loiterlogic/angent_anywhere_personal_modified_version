@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.ui.screens.sessiondetail
 
+import com.agentsanywhere.app.feature.sessions.SessionLabels
 import android.content.Context
 import android.content.res.Configuration
 import androidx.activity.ComponentActivity
@@ -64,7 +65,7 @@ class MessageListRestorationTest {
     private val context: Context = ApplicationProvider.getApplicationContext<Context>().let {
         it.createConfigurationContext(Configuration(it.resources.configuration).apply { setLocale(Locale.ENGLISH) })
     }
-    private val controller = SessionDetailController(SessionsApi(), object : AuthSessionReader {
+    private val controller = SessionDetailController(testLabels, SessionsApi(), object : AuthSessionReader {
         override fun readServerUrl() = "https://example.invalid"
         override fun readAccessToken() = "test-token"
     })
@@ -336,3 +337,5 @@ class MessageListRestorationTest {
         )
     }
 }
+
+private val testLabels = SessionLabels { id, _ -> id.toString() }

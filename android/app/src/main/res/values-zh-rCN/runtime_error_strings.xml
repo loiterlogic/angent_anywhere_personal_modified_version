@@ -123,7 +123,6 @@
     <string name="runtime_error_runtime_stopping">Runtime 正在关闭。</string>
     <string name="runtime_error_session_not_ready">会话尚未空闲或需要恢复。</string>
     <string name="runtime_error_sync_backpressure">同步积压已达到上限，请恢复连接。</string>
-    <string name="runtime_error_takeover_required">请先授权工作台控制此会话。</string>
     <string name="runtime_error_unsupported_acp_version">该入口只启用了 ACP v1。</string>
     <string name="runtime_error_unsupported_operation">Agent 尚未提供此操作。</string>
     <string name="runtime_error_worker_capacity">Agent 执行进程已达到上限。</string>

@@ -12,6 +12,7 @@ fun String.runtimeTypeLabel(): String {
         "dsh" -> "DeepSeek Harness"
         "antigravity" -> "Google Antigravity"
         "antigravity-desktop" -> "Antigravity Desktop (Bridge)"
+        "raccoon" -> "商汤小浣熊"
         else -> replaceFirstChar { char ->
             if (char.isLowerCase()) char.titlecase() else char.toString()
         }

@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.geometry.Rect
@@ -25,7 +26,9 @@ import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.TextLayoutResult
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 internal val LocalTimelineReading = staticCompositionLocalOf<TimelineReadingState?> { null }
@@ -134,12 +137,16 @@ internal class TimelineReadingState {
 
     fun remove(key: String) { regions.remove(key); invalidate() }
 
-    fun attach(list: LazyListState) {
+    fun attach(list: LazyListState, scope: CoroutineScope? = null) {
         this.list = list
+        remeasureScope = scope
     }
 
     fun detach(list: LazyListState) {
-        if (this.list === list) this.list = null
+        if (this.list === list) {
+            this.list = null
+            remeasureScope = null
+        }
     }
 
     /** A region's positioned callback ran: this frame is laid out but not drawn. Never call it while measuring. */
@@ -324,12 +331,30 @@ internal class TimelineReadingState {
 
         correcting = true
         try {
-            if (abs(list.dispatchRawDelta(delta)) > 0.5f) remeasurement?.forceRemeasure()
+            if (abs(list.dispatchRawDelta(delta)) > 0.5f) remeasurement?.let(::requestRemeasureOutsideLayout)
         } finally {
             correcting = false
             snapshotItems(list.layoutInfo.visibleItemsInfo)
         }
     }
+
+    /**
+     * [holdInFrame] runs from `onGloballyPositioned`, i.e. inside measure/layout, where Compose
+     * rejects a remeasure ("performMeasureAndLayout called during measure layout"). Expanding a
+     * command or file-change card resizes a row while the user is reading further up, so the
+     * remeasure always happened at the worst moment and killed the session screen. Applying it on
+     * the next frame keeps the scroll correction without measuring during layout.
+     */
+    private fun requestRemeasureOutsideLayout(remeasurement: Remeasurement) {
+        val scope = remeasureScope ?: return
+        scope.launch {
+            withFrameNanos { }
+            remeasurement.forceRemeasure()
+        }
+    }
+
+    /** Set by the list host; without it a correction applies on the following frame instead. */
+    private var remeasureScope: CoroutineScope? = null
 
     private fun snapshotItems(visible: List<LazyListItemInfo>) {
         rowTops = visible.associate { it.key to it.offset + it.size }
@@ -373,12 +398,11 @@ internal class TimelineReadingState {
 
     fun snapshot(): List<String> {
         val held = anchor ?: if (!following) capture() else null
-        return listOf("following:$following") + expanded.map { "e:${it.key}:${it.value}" } +
+        return listOf("following:$following") + held?.let {
+            listOf("a:key:${it.key}", "a:row:${it.row}", "a:offset:${it.offset}", "a:context:${it.context}", "a:y:${it.y}")
+        }.orEmpty() + expanded.map { "e:${it.key}:${it.value}" } +
             groupMembers.map { "g:${it.key}:${it.value}" } +
-            codePositions.map { "c:${it.key}:${it.value.first}:${it.value.second}" } +
-            held?.let {
-                listOf("a:key:${it.key}", "a:row:${it.row}", "a:offset:${it.offset}", "a:context:${it.context}", "a:y:${it.y}")
-            }.orEmpty()
+            codePositions.map { "c:${it.key}:${it.value.first}:${it.value.second}" }
     }
 
     companion object {

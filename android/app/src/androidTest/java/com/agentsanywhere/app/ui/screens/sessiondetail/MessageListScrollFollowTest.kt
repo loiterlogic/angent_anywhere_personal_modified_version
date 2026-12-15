@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.ui.screens.sessiondetail
 
+import com.agentsanywhere.app.feature.sessions.SessionLabels
 import android.content.Context
 import android.content.res.Configuration
 import java.util.Locale
@@ -86,7 +87,7 @@ class MessageListScrollFollowTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
 
-    private val controller = SessionDetailController(SessionsApi(), ScrollTestAuthReader())
+    private val controller = SessionDetailController(testLabels, SessionsApi(), ScrollTestAuthReader())
     private val context: Context = ApplicationProvider.getApplicationContext<Context>().let {
         it.createConfigurationContext(Configuration(it.resources.configuration).apply { setLocale(Locale.ENGLISH) })
     }
@@ -769,7 +770,7 @@ class MessageListScrollFollowTest {
             .put("runtime", "dsh"))
         return SessionDetailState(
             initialized = true,
-            meta = SessionMeta(session = remote.toAgentSession(emptyMap())),
+            meta = SessionMeta(session = remote.toAgentSession(testLabels, emptyMap())),
             timeline = SessionTimelineState(messages = session.messages, hasMore = true),
         )
     }
@@ -939,3 +940,5 @@ class MessageListScrollFollowTest {
         )
     }
 }
+
+private val testLabels = SessionLabels { id, _ -> id.toString() }

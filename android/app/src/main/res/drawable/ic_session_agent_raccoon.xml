@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 商汤小浣熊: ringed head with ears and the masked eyes, drawn as hairline geometry. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="16dp"
+    android:height="16dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M5.4 8.6L4.3 3.6L9.2 5.7Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M18.6 8.6L19.7 3.6L14.8 5.7Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M4.2 13.8a7.8 7.8 0 1 0 15.6 0 7.8 7.8 0 1 0 -15.6 0Z M6 13.8a6 6 0 1 1 12 0 6 6 0 1 1 -12 0Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8 11.6a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0 -3 0Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M13 11.6a1.5 1.5 0 1 0 3 0 1.5 1.5 0 1 0 -3 0Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.4 16.4a1.2 1.2 0 1 0 2.4 0 1.2 1.2 0 1 0 -2.4 0Z" />
+</vector>

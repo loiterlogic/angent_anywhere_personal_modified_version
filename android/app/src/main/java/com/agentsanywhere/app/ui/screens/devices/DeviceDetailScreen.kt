@@ -1,6 +1,12 @@
 package com.agentsanywhere.app.ui.screens.devices
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -11,10 +17,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.SnackbarHostState
@@ -24,11 +32,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,17 +47,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.devices.DeviceDetailState
 import com.agentsanywhere.app.feature.devices.DeviceAgentOperations
 import com.agentsanywhere.app.feature.devices.DeviceAppsOperations
 import com.agentsanywhere.app.feature.devices.DeviceMetricsOperations
+import com.agentsanywhere.app.feature.devices.DeviceMetricsController
 import com.agentsanywhere.app.feature.devices.DevicePowerOperations
+import com.agentsanywhere.app.feature.devices.DevicePowerController
+import com.agentsanywhere.app.feature.devices.DeviceRuntime
 import com.agentsanywhere.app.feature.devices.deviceDetailState
 import com.agentsanywhere.app.feature.devices.DeviceSetupCredential
 import com.agentsanywhere.app.feature.devices.DeviceSettingsOperations
@@ -59,10 +69,17 @@ import com.agentsanywhere.app.feature.sessions.SessionBatchUpdate
 import com.agentsanywhere.app.model.AgentDevice
 import com.agentsanywhere.app.model.AgentSession
 import com.agentsanywhere.app.navigation.AppDestination
-import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.AAMotion
+import com.agentsanywhere.app.ui.designsystem.AASpace
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.AAToastHost
 import com.agentsanywhere.app.ui.designsystem.AAToastVisuals
+import com.agentsanywhere.app.ui.designsystem.AAUnderlineTabs
+import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
+import com.agentsanywhere.app.ui.designsystem.BackIconButton
+import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.ScreenScaffold
+import com.agentsanywhere.app.ui.designsystem.aaSpec
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.composables.icons.lucide.ChevronLeft
 import com.composables.icons.lucide.Check
@@ -71,6 +88,9 @@ import com.composables.icons.lucide.CircleCheck
 import com.composables.icons.lucide.List as ListIcon
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Ellipsis
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 
 private enum class DeviceSessionsFilter { Active, Archived, All }
@@ -94,6 +114,8 @@ fun DeviceDetailScreen(
     agentsRefreshKey: Long = 0L,
     onBulkSetSessionsArchived: suspend (List<String>, Boolean) -> Result<SessionBatchUpdate>,
     onArchiveAllDeviceSessions: suspend (String, Boolean, String) -> Result<List<AgentSession>>,
+    appVisible: Boolean = true,
+    dashboardRuntimes: List<DeviceRuntime>? = null,
 ) {
     val context = LocalContext.current
     val detail = remember(state, selectedDeviceId) { state.deviceDetailState(selectedDeviceId) }
@@ -104,14 +126,32 @@ fun DeviceDetailScreen(
     var actionError by remember { mutableStateOf<String?>(null) }
     var actionsSheetOpen by remember { mutableStateOf(false) }
     var appsSheetOpen by remember { mutableStateOf(false) }
-    val agentsController = detail.device?.let { device ->
-        rememberDeviceAgentsController(device.id, device.online, agentOperations)
+    val listState = rememberLazyListState()
+    var visibleSections by remember(selectedDeviceId) { mutableStateOf(emptySet<Any>()) }
+    LaunchedEffect(listState, selectedDeviceId) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.map { it.key }.toSet() }
+            .collect { visibleSections = it }
     }
-    var seenAgentsRefreshKey by remember { mutableLongStateOf(agentsRefreshKey) }
-    LaunchedEffect(agentsRefreshKey) {
-        if (agentsRefreshKey == seenAgentsRefreshKey) return@LaunchedEffect
-        seenAgentsRefreshKey = agentsRefreshKey
-        agentsController?.refresh()
+    val agentsVisible = appVisible && "agents" in visibleSections
+    val metricsVisible = appVisible && "device-metrics" in visibleSections
+    val powerVisible = appVisible && "device-power" in visibleSections
+    val settingsVisible = appVisible && "device-settings" in visibleSections
+    val agentsController = detail.device?.let { device ->
+        rememberDeviceAgentsController(
+            device.id, device.online, agentOperations,
+            visible = agentsVisible,
+            dashboardRuntimes = dashboardRuntimes,
+            refreshKey = agentsRefreshKey,
+        )
+    }
+    val metricsController = remember(detail.device?.id, metricsOperations) { DeviceMetricsController(metricsOperations) }
+    val powerController = detail.device?.let { device ->
+        remember(device.id, powerOperations) { DevicePowerController(device.id, powerOperations.bindCurrentPowerSession()) }
+    }
+    val livePower = powerVisible && detail.device?.online == true
+    LaunchedEffect(powerController, livePower) {
+        powerController?.setAvailable(livePower)
+        if (livePower) powerController?.refresh()
     }
     var sessionsFilter by remember(selectedDeviceId) { mutableStateOf(DeviceSessionsFilter.Active) }
     var sessionSelectMode by remember(selectedDeviceId) { mutableStateOf(false) }
@@ -120,7 +160,7 @@ fun DeviceDetailScreen(
     var sessionBulkMessage by remember { mutableStateOf<String?>(null) }
     var pendingArchiveAll by remember { mutableStateOf<DeviceArchiveAllRequest?>(null) }
     val settingsDeviceId = detail.device?.takeIf { it.hasDeviceSettings }?.id
-    var deviceSettingsState by remember(settingsDeviceId) { mutableStateOf(DeviceSettingsState()) }
+    var deviceSettingsState by remember(settingsDeviceId, deviceSettings) { mutableStateOf(DeviceSettingsState()) }
 
     fun showToast(message: String, isError: Boolean = false) {
         scope.launch {
@@ -130,18 +170,26 @@ fun DeviceDetailScreen(
     }
 
     suspend fun loadDeviceSettings(connectorId: String) {
+        if (deviceSettingsState.loading || deviceSettingsState.saving) return
         deviceSettingsState = deviceSettingsState.loadStarted()
-        deviceSettings.getDeviceSettings(connectorId)
-            .onSuccess { result -> deviceSettingsState = deviceSettingsState.loaded(result) }
-            .onFailure { deviceSettingsState = deviceSettingsState.loadFailed() }
+        try {
+            val result = deviceSettings.getDeviceSettings(connectorId)
+            currentCoroutineContext().ensureActive()
+            result.onSuccess { deviceSettingsState = deviceSettingsState.loaded(it) }
+                .onFailure { deviceSettingsState = deviceSettingsState.loadFailed() }
+        } finally {
+            if (deviceSettingsState.loading) deviceSettingsState = deviceSettingsState.copy(loading = false)
+        }
     }
 
-    LaunchedEffect(settingsDeviceId) {
-        settingsDeviceId?.let { loadDeviceSettings(it) }
+    LaunchedEffect(settingsDeviceId, deviceSettings, settingsVisible) {
+        if (settingsVisible && deviceSettingsState.settings == null && !deviceSettingsState.loadFailed) {
+            settingsDeviceId?.let { loadDeviceSettings(it) }
+        }
     }
 
     fun setConfirmQuitOnShutdown(connectorId: String, value: Boolean) {
-        if (!deviceSettingsState.canEdit) return
+        if (!settingsVisible || !deviceSettingsState.canEdit) return
         val previous = deviceSettingsState.settings
         deviceSettingsState = deviceSettingsState.saveStarted(value)
         scope.launch {
@@ -225,7 +273,7 @@ fun DeviceDetailScreen(
                 device = device,
                 onBack = { navigate(backDestination) },
                 onMore = { actionsSheetOpen = true },
-                modifier = Modifier.padding(horizontal = 24.dp),
+                modifier = Modifier.padding(horizontal = AASpace.Page),
             )
         }
         Box(
@@ -234,42 +282,33 @@ fun DeviceDetailScreen(
                 .weight(1f),
         ) {
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp),
+                    .padding(horizontal = AASpace.Page),
                 contentPadding = PaddingValues(top = if (detail.device == null) 24.dp else 8.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
                 if (detail.device == null) {
                     item("missing") {
-                        MissingDevice()
+                        MissingDevice(onBack = { navigate(backDestination) })
                     }
                 } else {
                     if (actionError != null && confirmAction == null) {
                         item("action-error") {
-                            Text(
-                                text = actionError.orEmpty(),
-                                color = LocalAAColors.current.errorText,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                lineHeight = 17.sp,
-                            )
+                            AuthErrorNotice(message = actionError.orEmpty())
                         }
                     }
                     detail.device?.let { device ->
                         item("device-metrics") {
-                            DeviceMetricsSection(
-                                connectorId = device.id,
-                                online = device.online,
-                                operations = metricsOperations,
-                            )
+                            key(device.id) {
+                                DeviceMetricsSection(device.id, device.online, metricsController, metricsVisible)
+                            }
                         }
                         item("device-power") {
-                            DevicePowerSection(
-                                connectorId = device.id,
-                                online = device.online,
-                                operations = powerOperations,
-                            )
+                            if (powerController != null) key(device.id) {
+                                DevicePowerSection(device.online, livePower, powerController)
+                            }
                         }
                     }
                     agentsController?.let { controller ->
@@ -287,7 +326,7 @@ fun DeviceDetailScreen(
                             DeviceSettingsSection(
                                 state = deviceSettingsState,
                                 onConfirmQuitOnShutdownChange = { setConfirmQuitOnShutdown(connectorId, it) },
-                                onRetry = { scope.launch { loadDeviceSettings(connectorId) } },
+                                onRetry = { if (settingsVisible) scope.launch { loadDeviceSettings(connectorId) } },
                             )
                         }
                     }
@@ -371,7 +410,7 @@ fun DeviceDetailScreen(
                 hostState = snackbarHostState,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 12.dp, start = 22.dp, end = 22.dp),
+                    .padding(top = 62.dp, start = 22.dp, end = 22.dp),
             )
         }
     }
@@ -431,7 +470,7 @@ private data class DeviceArchiveAllRequest(
 )
 
 @Composable
-private fun MissingDevice() {
+private fun MissingDevice(onBack: () -> Unit) {
     val colors = LocalAAColors.current
 
     Column(
@@ -440,18 +479,18 @@ private fun MissingDevice() {
             .padding(top = 120.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        BackIconButton(onClick = onBack)
+        Spacer(Modifier.height(AASpace.Md))
         Text(
             text = stringResource(R.string.device_detail_not_found),
             color = colors.ink,
-            fontSize = 24.sp,
-            fontWeight = FontWeight.ExtraBold,
+            style = AAText.display,
         )
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(AASpace.Sm))
         Text(
             text = stringResource(R.string.device_detail_refresh_try_again),
             color = colors.muted,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Medium,
+            style = AAText.body,
         )
     }
 }
@@ -487,9 +526,7 @@ private fun DeviceDetailHeader(
                 text = device.name,
                 modifier = Modifier.weight(1f, fill = false),
                 color = colors.ink,
-                fontSize = 25.sp,
-                fontWeight = FontWeight.ExtraBold,
-                lineHeight = 29.sp,
+                style = AAText.pageTitle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -507,7 +544,11 @@ private fun DeviceDetailHeader(
 @Composable
 private fun DeviceStatusLabel(online: Boolean) {
     val colors = LocalAAColors.current
-    val statusColor = if (online) Color(0xFF10B981) else colors.muted
+    val statusColor by animateColorAsState(
+        targetValue = if (online) colors.signalLive else colors.muted,
+        animationSpec = aaSpec(AAMotion.fade()),
+        label = "device-status-color",
+    )
 
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -522,9 +563,7 @@ private fun DeviceStatusLabel(online: Boolean) {
         Text(
             text = if (online) stringResource(R.string.devices_online) else stringResource(R.string.devices_offline),
             color = statusColor,
-            fontSize = 13.sp,
-            lineHeight = 16.sp,
-            fontWeight = FontWeight.Medium,
+            style = AAText.caption,
             maxLines = 1,
         )
     }
@@ -579,48 +618,45 @@ private fun SessionsSection(
             }
         },
     ) {
-        Row(
+        val sessionFilters = listOf(
+            DeviceSessionsFilter.Active,
+            DeviceSessionsFilter.Archived,
+            DeviceSessionsFilter.All,
+        )
+        AAUnderlineTabs(
+            labels = listOf(
+                stringResource(R.string.home_tab_active),
+                stringResource(R.string.home_tab_archived),
+                stringResource(R.string.common_all),
+            ),
+            selectedIndex = sessionFilters.indexOf(selectedFilter),
+            onSelect = { index -> onFilterSelected(sessionFilters[index]) },
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp)
                 .padding(bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            DeviceSessionFilterTag(
-                label = stringResource(R.string.home_tab_active),
-                selected = selectedFilter == DeviceSessionsFilter.Active,
-                onClick = { onFilterSelected(DeviceSessionsFilter.Active) },
-            )
-            DeviceSessionFilterTag(
-                label = stringResource(R.string.home_tab_archived),
-                selected = selectedFilter == DeviceSessionsFilter.Archived,
-                onClick = { onFilterSelected(DeviceSessionsFilter.Archived) },
-            )
-            DeviceSessionFilterTag(
-                label = stringResource(R.string.common_all),
-                selected = selectedFilter == DeviceSessionsFilter.All,
-                onClick = { onFilterSelected(DeviceSessionsFilter.All) },
-            )
-        }
+        )
         if (selectMode) {
-            SessionBulkBar(
-                allSelected = allSelected,
-                selectedCount = selectedCount,
-                actionLabel = bulkActionLabel(selectedFilter, sessions, selectedIds),
-                busy = busy,
-                enabled = selectedCount > 0,
-                onSelectAll = { onSelectAll(sessions) },
-                onAction = { onBulkArchive(sessions) },
-            )
+            AnimatedVisibility(
+                visible = true,
+                enter = fadeIn(animationSpec = aaSpec(AAMotion.fade())) +
+                    expandVertically(animationSpec = aaSpec(AAMotion.accordion())),
+            ) {
+                SessionBulkBar(
+                    allSelected = allSelected,
+                    selectedCount = selectedCount,
+                    actionLabel = bulkActionLabel(selectedFilter, sessions, selectedIds),
+                    busy = busy,
+                    enabled = selectedCount > 0,
+                    onSelectAll = { onSelectAll(sessions) },
+                    onAction = { onBulkArchive(sessions) },
+                )
+            }
         }
         message?.let {
             Text(
                 text = it,
                 color = LocalAAColors.current.muted,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                lineHeight = 16.sp,
+                style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
                 modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
             )
         }
@@ -659,33 +695,36 @@ private fun SessionBulkBar(
     onAction: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.isDark
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(44.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(if (darkMode) colors.subtle else Color(0xFFF6F6F4))
+            .background(colors.subtle)
             .border(1.dp, colors.border, RoundedCornerShape(8.dp))
             .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
-            modifier = Modifier.noRippleClickable(enabled = !busy, onClick = onSelectAll),
+            modifier = Modifier
+                .heightIn(min = AASpace.Touch)
+                .noRippleClickable(enabled = !busy, onClick = onSelectAll),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             SelectionCircle(selected = allSelected)
-            Text(stringResource(R.string.common_all), color = colors.muted, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+            Text(
+                text = stringResource(R.string.common_all),
+                color = colors.muted,
+                style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+            )
         }
         Text(
             text = stringResource(R.string.device_detail_selected_count, selectedCount),
             modifier = Modifier.weight(1f),
             color = colors.faint,
-            fontSize = 11.5.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
+            style = AAText.numeric,
             maxLines = 1,
         )
         MiniTextAction(
@@ -716,30 +755,32 @@ private fun SessionDetailRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (selectMode) {
-            SelectionCircle(selected = selected)
+            AnimatedVisibility(
+                visible = true,
+                enter = fadeIn(animationSpec = aaSpec(AAMotion.fade())) +
+                    expandHorizontally(animationSpec = aaSpec(AAMotion.accordion())),
+            ) {
+                SelectionCircle(selected = selected)
+            }
         }
         Icon(
             imageVector = Lucide.ListIcon,
             contentDescription = null,
             tint = colors.faint,
-            modifier = Modifier.size(14.dp),
+            modifier = Modifier.size(16.dp),
         )
         Text(
             text = session.title,
             modifier = Modifier.weight(1f),
             color = colors.inkSoft,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.Bold,
-            lineHeight = 20.sp,
+            style = AAText.cardTitle,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
         Text(
             text = session.updatedAtLabel.ifBlank { stringResource(R.string.common_now) },
             color = colors.faint,
-            fontSize = 10.8.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
+            style = AAText.caption,
             maxLines = 1,
         )
     }
@@ -748,12 +789,7 @@ private fun SessionDetailRow(
 @Composable
 private fun SelectionCircle(selected: Boolean) {
     val colors = LocalAAColors.current
-    val darkMode = colors.isDark
-    val fill = when {
-        selected && darkMode -> Color(0xFFE4E4E7)
-        selected -> Color(0xFF181816)
-        else -> Color.Transparent
-    }
+    val fill = if (selected) colors.primaryAction else Color.Transparent
     val border = if (selected) fill else colors.border
 
     Box(
@@ -768,8 +804,8 @@ private fun SelectionCircle(selected: Boolean) {
             Icon(
                 imageVector = Lucide.Check,
                 contentDescription = null,
-                tint = if (darkMode) Color(0xFF181816) else Color.White,
-                modifier = Modifier.size(13.dp),
+                tint = colors.onPrimaryAction,
+                modifier = Modifier.size(16.dp),
             )
         }
     }
@@ -783,7 +819,7 @@ private fun SessionDivider() {
         modifier = Modifier
             .fillMaxWidth()
             .height(1.dp)
-            .background(if (colors.isDark) Color(0xFF27272A) else Color(0xFFE9E8E5)),
+            .background(colors.border),
     )
 }
 
@@ -800,7 +836,7 @@ internal fun SectionBlock(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(34.dp),
+                .heightIn(min = AASpace.Touch),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -816,8 +852,7 @@ private fun SectionTitle(title: String) {
     Text(
         text = title,
         color = LocalAAColors.current.faint,
-        fontSize = 14.sp,
-        fontWeight = FontWeight.Bold,
+        style = AAText.label,
         maxLines = 1,
     )
 }
@@ -830,9 +865,7 @@ internal fun EmptyText(text: String) {
             .fillMaxWidth()
             .padding(vertical = 14.dp),
         color = LocalAAColors.current.muted,
-        fontSize = 13.sp,
-        fontWeight = FontWeight.Medium,
-        lineHeight = 17.sp,
+        style = AAText.body,
     )
 }
 
@@ -847,40 +880,6 @@ internal fun DetailDivider() {
 }
 
 @Composable
-private fun DeviceSessionFilterTag(label: String, selected: Boolean, onClick: () -> Unit) {
-    val colors = LocalAAColors.current
-    val darkMode = colors.isDark
-    val shape = CircleShape
-    val background = when {
-        selected && darkMode -> Color(0xFF27272A)
-        selected -> Color(0xFFECECE9)
-        else -> Color.Transparent
-    }
-
-    Box(
-        modifier = Modifier
-            .height(34.dp)
-            .clip(shape)
-            .background(background)
-            .noRippleClickable(onClick = onClick)
-            .padding(horizontal = 14.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = when {
-                selected -> colors.ink
-                darkMode -> Color(0xFFA1A1AA)
-                else -> Color(0xFF8A8A88)
-            },
-            fontSize = 14.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
 private fun MiniTextAction(
     label: String,
     enabled: Boolean,
@@ -888,22 +887,12 @@ private fun MiniTextAction(
     onClick: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.isDark
-    val surface = when {
-        primary && darkMode -> Color(0xFFE4E4E7)
-        primary -> Color(0xFF181816)
-        darkMode -> colors.subtle
-        else -> Color(0xFFECECE9)
-    }
-    val content = when {
-        primary && darkMode -> Color(0xFF181816)
-        primary -> Color.White
-        else -> colors.ink
-    }
+    val surface = if (primary) colors.primaryAction else colors.subtle
+    val content = if (primary) colors.onPrimaryAction else colors.ink
 
     Box(
         modifier = Modifier
-            .height(30.dp)
+            .heightIn(min = AASpace.Touch)
             .clip(CircleShape)
             .background(surface.copy(alpha = if (enabled) 1f else 0.45f))
             .noRippleClickable(enabled = enabled, onClick = onClick)
@@ -913,8 +902,7 @@ private fun MiniTextAction(
         Text(
             text = label,
             color = content.copy(alpha = if (enabled) 1f else 0.6f),
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Bold,
+            style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
             maxLines = 1,
         )
     }
@@ -966,27 +954,27 @@ internal fun SmallActionButton(
     danger: Boolean,
     enabled: Boolean = true,
     loading: Boolean = false,
+    /** A chosen option, not a warning: filled with the primary action colour. */
+    selected: Boolean = false,
     contentDescription: String = label,
     onClick: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val darkMode = colors.isDark
     val surface = when {
-        danger && darkMode -> Color(0xFF2A1418)
-        danger -> Color(0xFFFFF3F3)
-        darkMode -> colors.subtle
-        else -> Color(0xFFF4F4F2)
+        selected -> colors.primaryAction
+        danger -> colors.signalDangerSoft
+        else -> colors.subtle
     }
     val tint = when {
-        danger && darkMode -> Color(0xFFF87171)
-        danger -> Color(0xFFB94848)
+        selected -> colors.onPrimaryAction
+        danger -> colors.signalDanger
         else -> colors.ink
     }
 
     Row(
         modifier = Modifier
-            .height(34.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .heightIn(min = AASpace.Touch)
+            .clip(RoundedCornerShape(8.dp))
             .background(surface)
             .semantics { this.contentDescription = contentDescription }
             .noRippleClickable(enabled = enabled, onClick = onClick)
@@ -998,22 +986,21 @@ internal fun SmallActionButton(
             CircularProgressIndicator(
                 color = tint,
                 strokeWidth = 2.dp,
-                modifier = Modifier.size(15.dp),
+                modifier = Modifier.size(16.dp),
             )
         } else {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = tint.copy(alpha = if (enabled) 1f else 0.4f),
-                modifier = Modifier.size(15.dp),
+                modifier = Modifier.size(16.dp),
             )
         }
         Spacer(Modifier.width(5.dp))
         Text(
             text = label,
             color = tint.copy(alpha = if (enabled) 1f else 0.4f),
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold,
+            style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
             maxLines = 1,
         )
     }

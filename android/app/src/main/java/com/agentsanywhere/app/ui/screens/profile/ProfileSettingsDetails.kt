@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,15 +23,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.res.vectorResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.shape.CircleShape
 import coil3.compose.AsyncImage
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.api.AuthMeResponse
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.composables.icons.lucide.ChevronRight
@@ -38,6 +37,7 @@ import com.composables.icons.lucide.KeyRound
 import com.composables.icons.lucide.LogOut
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.MailCheck
+import com.composables.icons.lucide.Pencil
 
 @Composable
 internal fun IdentityCard(
@@ -61,18 +61,14 @@ internal fun IdentityCard(
                 Text(
                     text = account.accountLabel.ifBlank { stringResource(R.string.profile_account_fallback) },
                     color = colors.ink,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    lineHeight = 21.sp,
+                    style = AAText.pageTitle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = serviceLabel,
                     color = colors.muted,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    lineHeight = 16.sp,
+                    style = AAText.secondary,
                     maxLines = 1,
                 )
             }
@@ -109,17 +105,20 @@ internal fun AccountDetailPage(
         ) {
             ProfileAvatar(account = account, size = 86)
         }
-        Text(
-            text = if (avatarBusy) stringResource(R.string.profile_avatar_updating) else stringResource(R.string.profile_avatar_change),
+        Box(
             modifier = Modifier
-                .padding(top = 15.dp)
+                .padding(top = 4.dp)
+                .heightIn(min = 44.dp)
                 .noRippleClickable(enabled = !avatarBusy, onClick = onChangeAvatar),
-            color = colors.muted,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = 20.sp,
-            maxLines = 1,
-        )
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = if (avatarBusy) stringResource(R.string.profile_avatar_updating) else stringResource(R.string.profile_avatar_change),
+                color = colors.muted,
+                style = AAText.body,
+                maxLines = 1,
+            )
+        }
         Spacer(Modifier.height(28.dp))
         ProfileCard {
             AccountInfoRow(
@@ -137,7 +136,7 @@ internal fun AccountDetailPage(
         Spacer(Modifier.height(24.dp))
         ProfileCard {
             AccountActionRow(
-                icon = ImageVector.vectorResource(R.drawable.ic_user_round_arrow_left),
+                icon = Lucide.Pencil,
                 text = stringResource(R.string.profile_edit_nickname),
                 onClick = onChangeNickname,
             )
@@ -175,23 +174,19 @@ private fun AccountInfoRow(
             text = label,
             modifier = Modifier.weight(1f),
             color = colors.ink,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = 20.sp,
+            style = AAText.body,
             maxLines = 1,
         )
         Text(
             text = value,
             color = colors.muted,
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = 19.sp,
+            style = AAText.secondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
         if (showChevron) {
             Spacer(Modifier.width(8.dp))
-            Icon(Lucide.ChevronRight, contentDescription = null, tint = colors.faint, modifier = Modifier.size(19.dp))
+            Icon(Lucide.ChevronRight, contentDescription = null, tint = colors.faint, modifier = Modifier.size(20.dp))
         }
     }
 }
@@ -218,9 +213,7 @@ private fun AccountActionRow(
         Text(
             text = text,
             color = contentColor,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            lineHeight = 20.sp,
+            style = AAText.body,
             maxLines = 1,
         )
     }
@@ -234,7 +227,7 @@ private fun ProfileAvatar(account: AuthMeResponse, size: Int) {
         modifier = Modifier
             .size(size.dp)
             .clip(CircleShape)
-            .background(Color(0xFF7857D8)),
+            .background(colors.subtle),
         contentAlignment = Alignment.Center,
     ) {
         if (!account.avatar.isNullOrBlank()) {
@@ -247,9 +240,8 @@ private fun ProfileAvatar(account: AuthMeResponse, size: Int) {
         } else {
             Text(
                 text = letter,
-                color = Color.White,
-                fontSize = (size * 0.52f).sp,
-                fontWeight = FontWeight.Medium,
+                color = colors.ink,
+                style = AAText.display,
             )
         }
         if (account.disabled) {

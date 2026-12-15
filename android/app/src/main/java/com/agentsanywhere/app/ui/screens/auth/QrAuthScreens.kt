@@ -26,8 +26,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -47,11 +48,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -63,11 +62,13 @@ import com.agentsanywhere.app.feature.auth.QrLoginState
 import com.agentsanywhere.app.feature.auth.QrWaitingState
 import com.agentsanywhere.app.model.MobileLoginQrPayload
 import com.agentsanywhere.app.navigation.AppDestination
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.AgentsAnywhereTheme
 import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
 import com.agentsanywhere.app.ui.designsystem.BackPill
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.ScreenScaffold
+import com.agentsanywhere.app.ui.designsystem.rememberReducedMotion
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Monitor
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
@@ -127,11 +128,14 @@ fun QrLoginScreen(
                 .fillMaxSize()
                 .padding(horizontal = 32.dp)
                 .padding(top = 74.dp, bottom = 30.dp),
-            verticalArrangement = Arrangement.spacedBy(128.dp),
         ) {
             BackPill(label = stringResource(R.string.common_back), onClick = navigateBack)
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(top = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(34.dp),
             ) {
@@ -165,16 +169,13 @@ fun QrLoginScreen(
                     Text(
                         text = stringResource(R.string.qr_help_title),
                         color = colors.ink,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        lineHeight = 21.sp,
+                        style = AAText.cardTitle,
                         textAlign = TextAlign.Center,
                     )
                     Text(
                         text = stringResource(R.string.qr_help_body),
                         color = colors.muted,
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
+                        style = AAText.body,
                         textAlign = TextAlign.Center,
                     )
                     state.errorMessage?.let { message ->
@@ -253,38 +254,26 @@ fun QrWaitingScreen(
                 .fillMaxSize()
                 .padding(horizontal = 32.dp)
                 .padding(top = 74.dp, bottom = 30.dp),
-            verticalArrangement = Arrangement.spacedBy(42.dp),
         ) {
             BackPill(label = stringResource(R.string.common_back), onClick = navigateBack)
-            Box(
+            Column(
                 modifier = Modifier
+                    .weight(1f)
                     .fillMaxWidth()
-                    .padding(top = 168.dp),
-                contentAlignment = Alignment.Center,
+                    .verticalScroll(rememberScrollState())
+                    .padding(top = 48.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
-                ) {
-                    QrWaitingMonitorIcon()
-                    Text(
-                        text = qrWaitingTitle(state),
-                        color = colors.ink,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Medium,
-                        lineHeight = 22.5.sp,
-                        textAlign = TextAlign.Center,
-                    )
-                    state.errorMessage?.let { message ->
-                        Text(
-                            text = message,
-                            color = MaterialTheme.colorScheme.error,
-                            fontSize = 12.5.sp,
-                            lineHeight = 16.sp,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
+                QrWaitingMonitorIcon()
+                Text(
+                    text = qrWaitingTitle(state),
+                    color = colors.ink,
+                    style = AAText.cardTitle,
+                    textAlign = TextAlign.Center,
+                )
+                state.errorMessage?.let { message ->
+                    AuthErrorNotice(message = message)
                 }
             }
         }
@@ -302,7 +291,7 @@ private fun QrScannerFrame(
     Box(
         modifier = Modifier
             .size(286.dp)
-            .clip(RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(colors.raisedSurface),
         contentAlignment = Alignment.Center,
     ) {
@@ -316,12 +305,14 @@ private fun QrScannerFrame(
                 modifier = Modifier.padding(horizontal = 28.dp),
                 text = stringResource(R.string.qr_camera_access_needed),
                 color = colors.muted,
-                fontSize = 12.5.sp,
-                lineHeight = 16.sp,
+                style = AAText.caption,
                 textAlign = TextAlign.Center,
             )
         }
-        QrScannerOverlay(isScanning = isScanning && hasCameraPermission)
+        QrScannerOverlay(
+            isScanning = isScanning && hasCameraPermission,
+            hasCameraPermission = hasCameraPermission,
+        )
     }
 }
 
@@ -391,9 +382,14 @@ private fun QrCameraPreview(
 }
 
 @Composable
-private fun QrScannerOverlay(isScanning: Boolean) {
+private fun QrScannerOverlay(
+    isScanning: Boolean,
+    hasCameraPermission: Boolean = true,
+) {
+    val colors = LocalAAColors.current
+    val reducedMotion = rememberReducedMotion()
     val transition = rememberInfiniteTransition(label = "qr-scan-line")
-    val scanProgress by transition.animateFloat(
+    val animatedProgress by transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(
@@ -402,12 +398,13 @@ private fun QrScannerOverlay(isScanning: Boolean) {
         ),
         label = "qr-scan-progress",
     )
+    val scanProgress = if (reducedMotion) 0.5f else animatedProgress
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         val inset = 26.dp.toPx()
         val length = 22.dp.toPx()
         val strokeWidth = 2.3.dp.toPx()
-        val cornerColor = Color.White
+        val cornerColor = if (hasCameraPermission) Color.White else colors.ink
         drawLine(cornerColor, Offset(inset, inset), Offset(inset + length, inset), strokeWidth = strokeWidth, cap = StrokeCap.Square)
         drawLine(cornerColor, Offset(inset, inset), Offset(inset, inset + length), strokeWidth = strokeWidth, cap = StrokeCap.Square)
         drawLine(cornerColor, Offset(size.width - inset, inset), Offset(size.width - inset - length, inset), strokeWidth = strokeWidth, cap = StrokeCap.Square)
@@ -419,7 +416,7 @@ private fun QrScannerOverlay(isScanning: Boolean) {
         if (isScanning) {
             val lineY = inset + ((size.height - inset * 2f) * scanProgress)
             drawLine(
-                color = Color(0xFF4F7BFF),
+                color = Color.White,
                 start = Offset(size.width * 0.24f, lineY),
                 end = Offset(size.width * 0.76f, lineY),
                 strokeWidth = 1.6.dp.toPx(),

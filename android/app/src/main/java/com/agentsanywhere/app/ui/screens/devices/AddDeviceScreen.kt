@@ -1,15 +1,23 @@
 package com.agentsanywhere.app.ui.screens.devices
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -28,15 +36,39 @@ import com.agentsanywhere.app.feature.devices.DevicePairingStep
 import com.agentsanywhere.app.feature.devices.DeviceSetupCredential
 import com.agentsanywhere.app.feature.devices.randomPairingDeviceName
 import com.agentsanywhere.app.model.AgentDevice
+import com.agentsanywhere.app.ui.designsystem.AAIconButton
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.AAToastHost
 import com.agentsanywhere.app.ui.designsystem.AAToastVisuals
 import com.agentsanywhere.app.ui.designsystem.BackIconButton
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.ScreenScaffold
+import com.agentsanywhere.app.ui.designsystem.rememberReducedMotion
+import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.X
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+@Composable
+private fun PairingWaitingDot() {
+    val colors = LocalAAColors.current
+    val reduced = rememberReducedMotion()
+    val transition = rememberInfiniteTransition(label = "pairing-wait")
+    val pulse by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(durationMillis = 900), RepeatMode.Reverse),
+        label = "pairing-wait-pulse",
+    )
+    Box(
+        modifier = Modifier
+            .size(8.dp)
+            .clip(CircleShape)
+            .background(colors.signalLive.copy(alpha = if (reduced) 1f else pulse)),
+    )
+}
 
 /** Desktop pairing steps presented with the Android full-screen page shell. */
 @Composable
@@ -70,6 +102,8 @@ fun AddDeviceScreen(
     var showAgentReminder by remember { mutableStateOf(false) }
     var showExitConfirmation by remember { mutableStateOf(false) }
     var setupDeviceId by remember { mutableStateOf<String?>(null) }
+    var onlineSuccess by remember { mutableStateOf(false) }
+    var waitingSeconds by remember { mutableIntStateOf(0) }
     val connectorId = credential?.device?.id
     fun isOnline(id: String) = pairingStates[id] == DevicePairingStatus.Online || devices.any { it.id == id && it.online }
     val online = connectorId != null && isOnline(connectorId)
@@ -184,11 +218,22 @@ fun AddDeviceScreen(
     }
 
     LaunchedEffect(step) { scrollState.scrollTo(0) }
+    LaunchedEffect(waitingOnline) {
+        waitingSeconds = 0
+        while (waitingOnline) {
+            delay(1_000)
+            waitingSeconds += 1
+        }
+    }
     LaunchedEffect(waitingOnline, online, connectorId) {
         if (waitingOnline && online && connectorId != null) {
             onClearPairing(connectorId)
             unfocus()
             waitingOnline = false
+            // Let the user see that it worked before the Agent setup sheet takes over.
+            onlineSuccess = true
+            delay(1_200)
+            onlineSuccess = false
             setupDeviceId = connectorId
         }
     }
@@ -199,17 +244,44 @@ fun AddDeviceScreen(
             detectTapGestures(onTap = { unfocus() })
         }) {
             Column(Modifier.widthIn(max = 640.dp).fillMaxSize().align(Alignment.TopCenter)) {
-                Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                     BackIconButton(onClick = ::goBack, enabled = !busy)
                     Text(stringResource(R.string.device_setup_page_title), modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-                        color = colors.ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
-                    if (step == DevicePairingStep.ConnectionMethod) Spacer(Modifier.size(40.dp)) else {
-                        IconButton(onClick = ::leave, enabled = !busy, modifier = Modifier.size(40.dp)) {
-                            Icon(Lucide.X, stringResource(R.string.common_close), tint = colors.muted, modifier = Modifier.size(21.dp))
-                        }
+                        color = colors.ink, style = AAText.pageTitle, textAlign = TextAlign.Center)
+                    if (step == DevicePairingStep.ConnectionMethod) Spacer(Modifier.size(44.dp)) else {
+                        AAIconButton(
+                            icon = Lucide.X,
+                            contentDescription = stringResource(R.string.common_close),
+                            onClick = ::leave,
+                            enabled = !busy,
+                            size = 44.dp,
+                            iconSize = 20.dp,
+                            tint = colors.muted,
+                        )
                     }
                 }
-                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(scrollState).padding(horizontal = 18.dp, vertical = 18.dp),
+                val stepIndex = DevicePairingStep.entries.indexOf(step) + 1
+                val stepCount = DevicePairingStep.entries.size
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.device_pairing_step_progress, stepIndex, stepCount),
+                        style = AAText.caption,
+                        color = colors.faint,
+                    )
+                    Box(Modifier.fillMaxWidth().height(2.dp).clip(CircleShape).background(colors.subtle)) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(stepIndex.toFloat() / stepCount)
+                                .height(2.dp)
+                                .clip(CircleShape)
+                                .background(colors.ink),
+                        )
+                    }
+                }
+                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(scrollState).padding(horizontal = 16.dp, vertical = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(20.dp)) {
                     key(step) {
                         DevicePairingStepContent(
@@ -221,8 +293,21 @@ fun AddDeviceScreen(
                         )
                     }
                 }
-                Column(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 12.dp),
+                Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (waitingOnline) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            PairingWaitingDot()
+                            Text(
+                                text = stringResource(R.string.device_pairing_waiting_elapsed, waitingSeconds),
+                                style = AAText.caption,
+                                color = colors.muted,
+                            )
+                        }
+                    }
                     DevicePairingStepActions(
                         step = step, name = name, code = pairCode, busy = busy || waitingOnline, onStep = ::showStep,
                         onCreate = ::createCredential, onClaim = ::claimPairCode, onComplete = ::completeSetup,
@@ -233,7 +318,36 @@ fun AddDeviceScreen(
                     )
                 }
             }
-            AAToastHost(toastState, Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 18.dp, end = 18.dp))
+            if (onlineSuccess) {
+                Box(
+                    modifier = Modifier.fillMaxSize().background(colors.canvas),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier.size(48.dp).clip(CircleShape).background(colors.signalLiveSoft),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Lucide.Check,
+                                contentDescription = null,
+                                tint = colors.signalLive,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.device_pairing_device_online),
+                            style = AAText.pageTitle,
+                            color = colors.ink,
+                        )
+                    }
+                }
+            }
+            // AAToastHost already pads 8dp, so 54dp lands the capsule 62dp from the top.
+            AAToastHost(toastState, Modifier.align(Alignment.TopCenter).padding(top = 54.dp, start = 16.dp, end = 16.dp))
         }
     }
 

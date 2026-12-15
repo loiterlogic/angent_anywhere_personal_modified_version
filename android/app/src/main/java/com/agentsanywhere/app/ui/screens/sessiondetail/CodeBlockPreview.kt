@@ -85,6 +85,8 @@ internal fun SoraCodeBlock(
     scalable: Boolean = true,
 ) {
     val context = LocalContext.current
+    val aaColors = com.agentsanywhere.app.ui.designsystem.LocalAAColors.current
+    val palette = SoraPalette(aaColors.ink, aaColors.inkSoft, aaColors.muted, aaColors.faint, aaColors.well, aaColors.border)
     val reading = LocalTimelineReading.current
     val message = LocalReadingMessage.current
     val part = LocalReadingPart.current
@@ -97,7 +99,7 @@ internal fun SoraCodeBlock(
         }
     }
     val shape = RoundedCornerShape(12.dp)
-    val border = if (darkMode) Color(0xFF27272A) else Color(0xFFE4E1DB)
+    val border = aaColors.border
     val viewModifier = (fixedHeight?.let { modifier.fillMaxWidth().height(it) }
         ?: modifier.fillMaxWidth().heightIn(min = 64.dp, max = maxHeight))
         .then(if (framed) Modifier.clip(shape).border(1.dp, border, shape) else Modifier)
@@ -115,6 +117,7 @@ internal fun SoraCodeBlock(
                 subscribeEvent(SelectionChangeEvent::class.java) { _, _ -> reading?.invalidate() }
                 configureReadOnlyCodeEditor(
                     darkMode = darkMode,
+                    palette = palette,
                     editorBackground = editorBackground,
                     verticalScrollEnabled = verticalScrollEnabled,
                     horizontalTouchOnly = horizontalTouchOnly,
@@ -134,6 +137,7 @@ internal fun SoraCodeBlock(
             val configuration = listOf(darkMode, editorBackground?.toArgb(), verticalScrollEnabled, horizontalTouchOnly, scalable)
             if (previous?.configuration != configuration) editor.configureReadOnlyCodeEditor(
                 darkMode = darkMode,
+                palette = palette,
                 editorBackground = editorBackground,
                 verticalScrollEnabled = verticalScrollEnabled,
                 horizontalTouchOnly = horizontalTouchOnly,
@@ -350,8 +354,19 @@ internal enum class DiffLineTone {
     Deleted,
 }
 
+/** AA token snapshot for the editor, which is configured outside composition. */
+private data class SoraPalette(
+    val ink: Color,
+    val inkSoft: Color,
+    val muted: Color,
+    val faint: Color,
+    val well: Color,
+    val border: Color,
+)
+
 private fun CodeEditor.configureReadOnlyCodeEditor(
     darkMode: Boolean,
+    palette: SoraPalette? = null,
     editorBackground: Color? = null,
     verticalScrollEnabled: Boolean = true,
     horizontalTouchOnly: Boolean = false,
@@ -375,8 +390,10 @@ private fun CodeEditor.configureReadOnlyCodeEditor(
     setCursorBlinkPeriod(0)
     setTextSize(12f)
     setLineSpacing(0f, 1.08f)
-    typefaceText = Typeface.MONOSPACE
-    typefaceLineNumber = Typeface.MONOSPACE
+    val mono = androidx.core.content.res.ResourcesCompat.getFont(context, com.agentsanywhere.app.R.font.jetbrains_mono_wght)
+        ?: Typeface.MONOSPACE
+    typefaceText = mono
+    typefaceLineNumber = mono
     setDividerWidth(0f)
     setDividerMargin(0f)
     setLineNumberMarginLeft(8f)
@@ -402,16 +419,37 @@ private fun CodeEditor.configureReadOnlyCodeEditor(
     props.drawCustomLineBgOnCurrentLine = true
     props.scrollFling = true
     val bg = editorBackground?.toArgb()
+        ?: palette?.well?.toArgb()
         ?: if (darkMode) 0xFF09090B.toInt() else 0xFFFFFFFF.toInt()
     colorScheme.apply {
         setColor(EditorColorScheme.WHOLE_BACKGROUND, bg)
         setColor(EditorColorScheme.LINE_NUMBER_BACKGROUND, bg)
-        setColor(EditorColorScheme.LINE_NUMBER, if (darkMode) 0xFFA1A1AA.toInt() else 0xFF8D8B84.toInt())
-        setColor(EditorColorScheme.LINE_DIVIDER, if (darkMode) 0xFF27272A.toInt() else 0xFFE4E1DB.toInt())
+        setColor(EditorColorScheme.LINE_NUMBER, palette?.faint?.toArgb() ?: if (darkMode) 0xFFA1A1AA.toInt() else 0xFF8D8B84.toInt())
+        setColor(EditorColorScheme.LINE_DIVIDER, palette?.border?.toArgb() ?: if (darkMode) 0xFF27272A.toInt() else 0xFFE4E1DB.toInt())
         setColor(EditorColorScheme.CURRENT_LINE, android.graphics.Color.TRANSPARENT)
         setColor(EditorColorScheme.BLOCK_LINE, android.graphics.Color.TRANSPARENT)
         setColor(EditorColorScheme.BLOCK_LINE_CURRENT, android.graphics.Color.TRANSPARENT)
         setColor(EditorColorScheme.SIDE_BLOCK_LINE, android.graphics.Color.TRANSPARENT)
+        if (palette != null) {
+            // Quiet monochrome syntax: TextMate only classifies tokens, AA ink shades colour them.
+            val ink = palette.ink.toArgb()
+            val soft = palette.inkSoft.toArgb()
+            val dim = palette.ink.copy(alpha = 0.7f).toArgb()
+            val faint = palette.faint.toArgb()
+            setColor(EditorColorScheme.TEXT_NORMAL, soft)
+            setColor(EditorColorScheme.KEYWORD, ink)
+            setColor(EditorColorScheme.COMMENT, faint)
+            setColor(EditorColorScheme.LITERAL, dim)
+            setColor(EditorColorScheme.OPERATOR, ink)
+            setColor(EditorColorScheme.FUNCTION_NAME, ink)
+            setColor(EditorColorScheme.IDENTIFIER_NAME, soft)
+            setColor(EditorColorScheme.IDENTIFIER_VAR, soft)
+            setColor(EditorColorScheme.ANNOTATION, faint)
+            setColor(EditorColorScheme.ATTRIBUTE_NAME, ink)
+            setColor(EditorColorScheme.ATTRIBUTE_VALUE, dim)
+            setColor(EditorColorScheme.HTML_TAG, ink)
+            setColor(EditorColorScheme.SELECTED_TEXT_BACKGROUND, palette.ink.copy(alpha = 0.16f).toArgb())
+        }
     }
 }
 

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -28,7 +29,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -51,6 +54,9 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,8 +77,12 @@ import com.agentsanywhere.app.feature.sessions.sessionListComparator
 import com.agentsanywhere.app.model.AgentDevice
 import com.agentsanywhere.app.model.AgentProject
 import com.agentsanywhere.app.model.AgentSession
+import com.agentsanywhere.app.model.SessionStatus
 import com.agentsanywhere.app.model.runtimeTypeLabel
 import com.agentsanywhere.app.navigation.AppDestination
+import com.agentsanywhere.app.ui.designsystem.AAIconButton
+import com.agentsanywhere.app.ui.designsystem.AAMotion
+import com.agentsanywhere.app.ui.designsystem.AASpace
 import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.AAToastHost
 import com.agentsanywhere.app.ui.designsystem.AAUnderlineTabs
@@ -80,6 +90,7 @@ import com.agentsanywhere.app.ui.designsystem.AAToastVisuals
 import com.agentsanywhere.app.ui.designsystem.AAWordmark
 import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.aaPressScale
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.agentsanywhere.app.ui.screens.common.AppEmptyState
 import com.composables.icons.lucide.Folder
@@ -125,6 +136,10 @@ fun HomeScreen(
     metricsOperations: DeviceMetricsOperations,
     selectedSessionId: String? = null,
     compact: Boolean = false,
+    showingStale: Boolean = false,
+    readOnly: Boolean = false,
+    devicesLoaded: Boolean = true,
+    projectsLoaded: Boolean = true,
     onCollapseSidebar: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -141,18 +156,18 @@ fun HomeScreen(
     val projectErrors = projectSessionErrors.filterKeys { it.archived in projectSessionStatus.archiveStates }
         .entries.associate { it.key.projectId to it.value }
     val expandedProjectIds = projectPreferences.expandedIds
-    val prefetchedProjectIds = remember(serverUrl, userId, projectSessionStatus) { mutableSetOf<String>() }
-    val loadedSessions = remember(projectSessionsById, state.sessions, state.archivedSessions) {
-        (projectSessionsById.values.flatten() + state.sessions + state.archivedSessions).associateBy { it.id }.values.toList()
+    val filterApplied = projectPreferences.selectedDeviceId != null || projectPreferences.selectedAgentRuntime != null
+    val projectRefreshTargets = remember(state.projects, expandedProjectIds, filterApplied) {
+        state.projects.filter { it.id in expandedProjectIds || filterApplied }.map(AgentProject::id)
     }
-    LaunchedEffect(expandedProjectIds, state.projects, loadedSessions, state.hasLoaded, projectSessionStatus) {
-        val targets = state.projects.filter { projectHasVisibleSessions(it, loadedSessions, projectSessionStatus) }
-            .sortedWith(compareByDescending<AgentProject> { it.id in expandedProjectIds }.thenByDescending { it.pinned })
-            .map { it.id }
-        prefetchedProjectIds.retainAll(targets.toSet())
-        if (state.hasLoaded) targets.filterNot { it in prefetchedProjectIds }.forEach { id ->
-            prefetchedProjectIds.add(id)
-            onLoadProjectSessions(id, projectSessionStatus)
+    LaunchedEffect(projectRefreshTargets, projectSessionStatus, projectsLoaded, readOnly, isRefreshing) {
+        if (projectsLoaded && !readOnly && !isRefreshing) projectRefreshTargets.forEach { onLoadProjectSessions(it, projectSessionStatus) }
+    }
+    LaunchedEffect(readOnly) {
+        if (readOnly) {
+            actionMenu = null
+            projectActionMenu = null
+            renamingSession = null
         }
     }
     var editingProject by remember { mutableStateOf<AgentProject?>(null) }
@@ -161,16 +176,26 @@ fun HomeScreen(
     var projectEditName by remember { mutableStateOf("") }
     var projectToArchive by remember { mutableStateOf<AgentProject?>(null) }
     var projectArchiveBusy by remember { mutableStateOf(false) }
+    LaunchedEffect(readOnly) {
+        if (readOnly) {
+            editingProject = null
+            projectToArchive = null
+        }
+    }
 
-    fun showToast(message: String, isError: Boolean = false) {
+    fun showToast(message: String, isError: Boolean = false, undo: (suspend () -> Unit)? = null) {
         scope.launch {
-            snackbarHostState.showSnackbar(
+            val result = snackbarHostState.showSnackbar(
                 AAToastVisuals(
                     message = message,
+                    actionLabel = if (undo != null) context.getString(R.string.home_undo) else null,
                     isError = isError,
                     duration = if (isError) SnackbarDuration.Long else SnackbarDuration.Short,
                 ),
             )
+            if (result == SnackbarResult.ActionPerformed && undo != null) {
+                runCatching { undo() }
+            }
         }
     }
 
@@ -190,6 +215,10 @@ fun HomeScreen(
                 state = state,
                 selectedTab = selectedTab,
                 isRefreshing = isRefreshing,
+                showingStale = showingStale,
+                readOnly = readOnly,
+                devicesLoaded = devicesLoaded,
+                projectsLoaded = projectsLoaded,
                 projectSessionsById = projectSessionsById,
                 loadingProjectIds = loadingProjectIds,
                 expandedProjectIds = expandedProjectIds,
@@ -246,7 +275,12 @@ fun HomeScreen(
                         actionMenu = null
                         scope.launch {
                             onSetSessionPinned(session.id, !session.pinned)
-                                .onSuccess { showToast(context.getString(if (it.pinned) R.string.home_session_pinned else R.string.home_session_unpinned)) }
+                                .onSuccess {
+                                    showToast(
+                                        context.getString(if (it.pinned) R.string.home_session_pinned else R.string.home_session_unpinned),
+                                        undo = { onSetSessionPinned(session.id, session.pinned) },
+                                    )
+                                }
                                 .onFailure { showToast(it.message ?: context.getString(R.string.home_pin_update_failed), isError = true) }
                         }
                     },
@@ -256,7 +290,10 @@ fun HomeScreen(
                         scope.launch {
                             onSetSessionArchived(session.id, !session.archived)
                                 .onSuccess {
-                                    showToast(context.getString(if (it.archived) R.string.home_session_archived else R.string.home_session_restored))
+                                    showToast(
+                                        context.getString(if (it.archived) R.string.home_session_archived else R.string.home_session_restored),
+                                        undo = { onSetSessionArchived(session.id, session.archived) },
+                                    )
                                 }
                                 .onFailure {
                                     showToast(
@@ -308,7 +345,7 @@ fun HomeScreen(
                 hostState = snackbarHostState,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 86.dp, start = 22.dp, end = 22.dp),
+                    .padding(top = 62.dp, start = 22.dp, end = 22.dp),
             )
         }
     }
@@ -399,10 +436,13 @@ fun HomeScreen(
                     projectArchiveBusy = true
                     scope.launch {
                         onArchiveProjectSessions(project.id)
-                            .onSuccess {
+                            .onSuccess { archived ->
                                 projectPreferences.setProjectExpanded(project.id, false)
                                 projectToArchive = null
-                                showToast(context.getString(R.string.home_project_archived))
+                                showToast(
+                                    context.getString(R.string.home_project_archived),
+                                    undo = { archived.forEach { onSetSessionArchived(it.id, false) } },
+                                )
                             }
                             .onFailure {
                                 showToast(
@@ -426,6 +466,10 @@ private fun HomeContent(
     state: SessionsState,
     selectedTab: HomeTab,
     isRefreshing: Boolean,
+    showingStale: Boolean,
+    readOnly: Boolean,
+    devicesLoaded: Boolean,
+    projectsLoaded: Boolean,
     projectSessionsById: Map<String, List<AgentSession>>,
     loadingProjectIds: Set<String>,
     expandedProjectIds: Set<String>,
@@ -455,8 +499,9 @@ private fun HomeContent(
     val colors = LocalAAColors.current
     val darkMode = colors.isDark
     val refreshState = rememberPullToRefreshState()
-    val indicatorContainer = if (darkMode) Color(0xFF27272A) else Color(0xFFF2F2F2)
-    val indicatorColor = if (darkMode) Color(0xFFE4E4E7) else Color(0xFF8E8E93)
+    val indicatorContainer = colors.raisedSurface
+    val indicatorColor = colors.muted
+    var showInbox by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -475,12 +520,49 @@ private fun HomeContent(
             compact = compact,
             onCollapseSidebar = onCollapseSidebar,
             userInitial = "",
-            hasDeviceAlert = state.devices.any { it.online },
+            hasDeviceAlert = !readOnly && state.devices.any { it.online },
         )
+        if (showingStale || (readOnly && state.sessions.isNotEmpty())) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = stringResource(when {
+                        state.sessions.isEmpty() && state.projects.isEmpty() -> R.string.dashboard_unavailable
+                        !projectsLoaded || !state.hasLoaded -> R.string.dashboard_cached
+                        else -> R.string.dashboard_realtime_unavailable
+                    }),
+                    modifier = Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
+                    style = AAText.secondary,
+                    color = colors.muted,
+                )
+                TextButton(onClick = onRefresh, enabled = !isRefreshing, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(if (isRefreshing) R.string.dashboard_retrying else R.string.dashboard_retry))
+                }
+            }
+        }
+        // DESIGN.md §5.2: pending approvals are the first thing on the screen.
+        val approvalSessions = remember(state.sessions) {
+            state.sessions.filter { it.status == SessionStatus.WaitingApproval }
+        }
+        if (!readOnly && state.hasLoaded) {
+            HomeNowPanel(
+                sessions = state.sessions,
+                projects = state.projects,
+                onOpenSession = onOpenSession,
+                onOpenInbox = { showInbox = true },
+                onOpenTasks = { navigate(AppDestination.Tasks) },
+            )
+        }
+        if (!readOnly && approvalSessions.isNotEmpty()) {
+            HomeApprovalCard(approvalSessions, onOpenSession)
+        }
         // The working machine's health, directly under the header: this is the
         // screen the user actually opens, so it must not need a second tap.
         HomeMetricsStrip(
-            devices = state.devices,
+            devices = if (readOnly) emptyList() else state.devices,
             operations = metricsOperations,
             compact = compact,
             onOpenDevice = onOpenDevice,
@@ -549,20 +631,37 @@ private fun HomeContent(
                 onOpenSession = onOpenSession,
                 onPairDevice = onPairDevice,
                 selectedSessionId = selectedSessionId,
+                devicesLoaded = devicesLoaded,
+                projectsLoaded = projectsLoaded,
+                readOnly = readOnly,
+                onLoadMoreActive = { onLoadMore(HomeTab.Active) },
             )
         }
     }
 
-    Box(
+    if (!readOnly) Box(
         modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.BottomEnd,
     ) {
         FloatingHomeButton(
             onClick = { navigate(AppDestination.NewSession) },
-            modifier = Modifier.padding(end = 18.dp, bottom = 32.dp),
+            modifier = Modifier.navigationBarsPadding().padding(end = 18.dp, bottom = 32.dp),
+        )
+    }
+
+    if (showInbox) {
+        HomeInboxSheet(
+            sessions = state.sessions,
+            projects = state.projects,
+            onOpenSession = { session ->
+                showInbox = false
+                onOpenSession(session)
+            },
+            onDismiss = { showInbox = false },
         )
     }
 }
+
 
 @Composable
 private fun HomeProjectModeList(
@@ -583,14 +682,18 @@ private fun HomeProjectModeList(
     onOpenSession: (AgentSession) -> Unit,
     onPairDevice: () -> Unit,
     selectedSessionId: String?,
+    devicesLoaded: Boolean,
+    projectsLoaded: Boolean,
+    readOnly: Boolean,
+    onLoadMoreActive: () -> Unit,
 ) {
     when {
-        state.isLoading && !state.hasLoaded -> HomeLoadingState()
+        state.isLoading && !state.hasLoaded && state.sessions.isEmpty() && state.projects.isEmpty() -> HomeLoadingState()
         state.errorMessage != null && !state.hasLoaded -> AuthErrorNotice(
             message = state.errorMessage,
             modifier = Modifier.padding(top = 10.dp),
         )
-        state.devices.isEmpty() -> AppEmptyState(
+        devicesLoaded && !readOnly && state.devices.isEmpty() && state.sessions.isEmpty() && state.projects.isEmpty() -> AppEmptyState(
             message = stringResource(R.string.home_pair_device_first),
             buttonLabel = stringResource(R.string.home_pair_new_device),
             buttonIcon = Lucide.Monitor,
@@ -613,8 +716,19 @@ private fun HomeProjectModeList(
                     .groupBy { it.projectId.orEmpty() }
                     .mapValues { (_, sessions) -> sessions.sortedWith(sessionListComparator()) }
             }
+            val displayedProjects = state.projects.filter { projectHasVisibleSessions(it, allSessions, projectSessionStatus, deviceAgentFilter) }
+            val displayedIds = displayedProjects.mapTo(mutableSetOf(), AgentProject::id)
+            val ungroupedSessions = allSessions.filter {
+                projectSessionMatchesStatus(it, projectSessionStatus) && deviceAgentFilter.matches(it) &&
+                    it.projectId !in displayedIds && (!projectsLoaded || it.projectId == null)
+            }.sortedWith(sessionListComparator())
             HomeProjectList(
-                projects = state.projects.filter { projectHasVisibleSessions(it, allSessions, projectSessionStatus, deviceAgentFilter) },
+                projects = displayedProjects,
+                ungroupedSessions = ungroupedSessions,
+                canManage = !readOnly,
+                showLoadMore = !readOnly && state.activeHasMore && projectSessionStatus != ProjectSessionStatusFilter.Archived,
+                loadingMore = state.isLoadingMoreActive,
+                onLoadMore = onLoadMoreActive,
                 devices = state.devices,
                 agentRuntimes = remember(allSessions) {
                     allSessions.map(AgentSession::runtime).filter(String::isNotBlank).distinct().sortedBy(String::runtimeTypeLabel)
@@ -657,22 +771,37 @@ private fun HomeHeader(
 
     if (compact) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            AAWordmark(color = colors.ink, fontSize = 26.sp, lineHeight = 34.sp)
+            Text(
+                text = stringResource(R.string.home_app_title),
+                style = AAText.pageTitle,
+                color = colors.ink,
+                modifier = Modifier.padding(horizontal = AASpace.Header),
+                maxLines = 1,
+            )
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                IconButton(onClick = onProfile, modifier = Modifier.size(48.dp)) {
-                    Icon(Lucide.UserRound, contentDescription = stringResource(R.string.profile_settings), tint = colors.inkSoft)
-                }
-                IconButton(onClick = onDevices, modifier = Modifier.size(48.dp)) {
-                    Icon(Lucide.Monitor, contentDescription = stringResource(R.string.devices_title), tint = colors.inkSoft)
-                }
+                AAIconButton(
+                    icon = Lucide.UserRound,
+                    contentDescription = stringResource(R.string.profile_settings),
+                    onClick = onProfile,
+                    tint = colors.inkSoft,
+                )
+                AAIconButton(
+                    icon = Lucide.Monitor,
+                    contentDescription = stringResource(R.string.devices_title),
+                    onClick = onDevices,
+                    tint = colors.inkSoft,
+                )
                 if (onCollapseSidebar != null) {
-                    IconButton(onClick = onCollapseSidebar, modifier = Modifier.size(48.dp)) {
-                        Icon(Lucide.PanelLeftClose, contentDescription = stringResource(R.string.workspace_collapse_sidebar), tint = colors.inkSoft)
-                    }
+                    AAIconButton(
+                        icon = Lucide.PanelLeftClose,
+                        contentDescription = stringResource(R.string.workspace_collapse_sidebar),
+                        onClick = onCollapseSidebar,
+                        tint = colors.inkSoft,
+                    )
                 }
             }
         }
@@ -685,7 +814,7 @@ private fun HomeHeader(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 54.dp)
-            .padding(horizontal = 4.dp),
+            .padding(horizontal = AASpace.Header),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -720,18 +849,12 @@ private fun HomeHeader(
             maxLines = 1,
         )
 
-        Box(
-            modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .noRippleClickable(onClick = onDevices),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = Lucide.Monitor,
+        Box(modifier = Modifier.size(44.dp)) {
+            AAIconButton(
+                icon = Lucide.Monitor,
                 contentDescription = stringResource(R.string.devices_title),
+                onClick = onDevices,
                 tint = colors.inkSoft,
-                modifier = Modifier.size(18.dp),
             )
             if (hasDeviceAlert) {
                 Box(
@@ -759,19 +882,14 @@ private fun FloatingHomeButton(
     val colors = LocalAAColors.current
     val haptic = LocalHapticFeedback.current
     val interactionSource = remember { MutableInteractionSource() }
-    val pressed by interactionSource.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.96f else 1f, label = "home-fab-scale")
 
     // DESIGN.md §5.2: monochrome pill FAB with icon + label, not a bare circle.
     Row(
         modifier = modifier
             .height(48.dp)
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
+            .aaPressScale(interactionSource, AAMotion.PressIcon)
             .shadow(
-                elevation = if (colors.isDark) 0.dp else 10.dp,
+                elevation = if (colors.isDark) 0.dp else 8.dp,
                 shape = RoundedCornerShape(999.dp),
                 ambientColor = colors.appShadow,
                 spotColor = colors.appShadow,

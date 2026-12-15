@@ -399,79 +399,54 @@ class DevicesController(
         }
     }
 
-    override suspend fun getDevicePower(connectorId: String): Result<RemoteDevicePowerState> {
-        val auth = authSession()
-            ?: return Result.failure(IllegalStateException("Sign in again to load device power."))
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                devicesApi.getDevicePower(
-                    serverUrl = auth.serverUrl,
-                    authorizationToken = auth.accessToken,
-                    deviceId = connectorId,
-                )
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not load device power.", error)
+    override fun bindCurrentPowerSession(): DevicePowerOperations {
+        val login = sessionStore.readAuthSessionId()
+        val origin = sessionStore.readServerUrl()
+        val userId = sessionStore.readUserId()
+        return object : DevicePowerOperations {
+            private fun stillCurrent() = login != null && login == sessionStore.readAuthSessionId() &&
+                origin == sessionStore.readServerUrl() && userId == sessionStore.readUserId()
+
+            override suspend fun getDevicePower(connectorId: String) = powerRequest(::stillCurrent) { auth ->
+                devicesApi.getDevicePower(auth.serverUrl, auth.accessToken, connectorId)
+            }
+
+            override suspend fun setDeviceSleepInhibit(connectorId: String, active: Boolean) = powerRequest(::stillCurrent) { auth ->
+                devicesApi.setDeviceSleepInhibit(auth.serverUrl, auth.accessToken, connectorId, active)
+            }
+
+            override suspend fun turnOffDeviceDisplay(connectorId: String) = powerRequest(::stillCurrent) { auth ->
+                devicesApi.turnOffDeviceDisplay(auth.serverUrl, auth.accessToken, connectorId)
+            }
+
+            override suspend fun setDevicePowerProfile(connectorId: String, profile: String) = powerRequest(::stillCurrent) { auth ->
+                devicesApi.setDevicePowerProfile(auth.serverUrl, auth.accessToken, connectorId, profile)
             }
         }
     }
 
-    override suspend fun setDeviceSleepInhibit(
-        connectorId: String,
-        active: Boolean,
-    ): Result<RemoteDevicePowerState> {
-        val auth = authSession()
-            ?: return Result.failure(IllegalStateException("Sign in again to change device power."))
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                devicesApi.setDeviceSleepInhibit(
-                    serverUrl = auth.serverUrl,
-                    authorizationToken = auth.accessToken,
-                    deviceId = connectorId,
-                    active = active,
-                )
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not change device power.", error)
-            }
-        }
-    }
+    override suspend fun getDevicePower(connectorId: String) = bindCurrentPowerSession().getDevicePower(connectorId)
+    override suspend fun setDeviceSleepInhibit(connectorId: String, active: Boolean) =
+        bindCurrentPowerSession().setDeviceSleepInhibit(connectorId, active)
+    override suspend fun turnOffDeviceDisplay(connectorId: String) = bindCurrentPowerSession().turnOffDeviceDisplay(connectorId)
+    override suspend fun setDevicePowerProfile(connectorId: String, profile: String) =
+        bindCurrentPowerSession().setDevicePowerProfile(connectorId, profile)
 
-    override suspend fun turnOffDeviceDisplay(connectorId: String): Result<RemoteDevicePowerState> {
-        val auth = authSession()
-            ?: return Result.failure(IllegalStateException("Sign in again to change device power."))
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                devicesApi.turnOffDeviceDisplay(
-                    serverUrl = auth.serverUrl,
-                    authorizationToken = auth.accessToken,
-                    deviceId = connectorId,
-                )
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not change device power.", error)
-            }
-        }
-    }
-
-    override suspend fun setDevicePowerProfile(
-        connectorId: String,
-        profile: String,
-    ): Result<RemoteDevicePowerState> {
-        val auth = authSession()
-            ?: return Result.failure(IllegalStateException("Sign in again to change device power."))
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                devicesApi.setDevicePowerProfile(
-                    serverUrl = auth.serverUrl,
-                    authorizationToken = auth.accessToken,
-                    deviceId = connectorId,
-                    profile = profile,
-                )
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not change device power.", error)
-            }
+    private suspend fun powerRequest(
+        stillCurrent: () -> Boolean,
+        work: (ApiAuth) -> RemoteDevicePowerState,
+    ): Result<RemoteDevicePowerState> = withContext(Dispatchers.IO) {
+        try {
+            check(stillCurrent()) { "Sign in again to use device power." }
+            val auth = checkNotNull(authSession()) { "Sign in again to use device power." }
+            check(stillCurrent()) { "Sign in again to use device power." }
+            val result = work(auth)
+            check(stillCurrent()) { "Sign in again to use device power." }
+            Result.success(result)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Result.failure(error)
         }
     }
 

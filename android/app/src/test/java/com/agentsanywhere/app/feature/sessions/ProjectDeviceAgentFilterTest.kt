@@ -44,7 +44,6 @@ class ProjectDeviceAgentFilterTest {
         archived = archived,
         unread = false,
         lastReadSeq = 0,
-        takeover = false,
         connectorOnline = true,
         live = false,
         sortKey = "",

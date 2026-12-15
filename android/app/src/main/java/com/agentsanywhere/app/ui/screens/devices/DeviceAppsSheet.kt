@@ -1,10 +1,13 @@
 package com.agentsanywhere.app.ui.screens.devices
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -19,13 +22,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.api.RemoteDeviceApp
 import com.agentsanywhere.app.feature.devices.DeviceAppsOperations
 import com.agentsanywhere.app.model.AgentDevice
 import com.agentsanywhere.app.ui.designsystem.AABottomSheet
 import com.agentsanywhere.app.ui.designsystem.AABottomSheetItem
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AAToastHost
+import com.agentsanywhere.app.ui.designsystem.AAToastVisuals
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.composables.icons.lucide.AppWindow
 import com.composables.icons.lucide.Lucide
@@ -44,6 +49,7 @@ internal fun DeviceAppsSheet(
     val context = LocalContext.current
     val colors = LocalAAColors.current
     val scope = rememberCoroutineScope()
+    val toastHostState = remember { SnackbarHostState() }
     var apps by remember(device.id) { mutableStateOf<List<RemoteDeviceApp>?>(null) }
     var loadError by remember(device.id) { mutableStateOf<String?>(null) }
     var launchingId by remember(device.id) { mutableStateOf<String?>(null) }
@@ -82,72 +88,67 @@ internal fun DeviceAppsSheet(
         }
     }
 
+    LaunchedEffect(launchedMessage) {
+        launchedMessage?.let { message -> toastHostState.showSnackbar(AAToastVisuals(message = message)) }
+    }
+
     AABottomSheet(
         title = stringResource(R.string.device_apps_title),
         onDismissRequest = onDismiss,
         dismissEnabled = launchingId == null,
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            val currentApps = apps
-            when {
-                loadError != null -> Text(
-                    text = loadError!!,
-                    color = colors.errorText,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(vertical = 12.dp),
-                )
-                currentApps == null -> Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    CircularProgressIndicator()
+        Box(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val currentApps = apps
+                when {
+                    loadError != null -> Text(
+                        text = loadError!!,
+                        color = colors.errorText,
+                        style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                    currentApps == null -> Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.ink, strokeWidth = 2.dp)
+                    }
+                    currentApps.isEmpty() -> Text(
+                        text = stringResource(R.string.device_apps_empty),
+                        color = colors.muted,
+                        style = AAText.body,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                    else -> currentApps.forEach { app ->
+                        AABottomSheetItem(
+                            icon = Lucide.AppWindow,
+                            text = app.name,
+                            supportingText = if (app.running) {
+                                stringResource(R.string.device_apps_running)
+                            } else {
+                                null
+                            },
+                            enabled = launchingId == null,
+                            loading = launchingId == app.appId,
+                            onClick = { launch(app) },
+                        )
+                    }
                 }
-                currentApps.isEmpty() -> Text(
-                    text = stringResource(R.string.device_apps_empty),
-                    color = colors.muted,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(vertical = 12.dp),
-                )
-                else -> currentApps.forEach { app ->
-                    AABottomSheetItem(
-                        icon = Lucide.AppWindow,
-                        text = app.name,
-                        supportingText = if (app.running) {
-                            stringResource(R.string.device_apps_running)
-                        } else {
-                            null
-                        },
-                        enabled = launchingId == null,
-                        loading = launchingId == app.appId,
-                        onClick = { launch(app) },
+                launchError?.let { message ->
+                    Text(
+                        text = message,
+                        color = colors.errorText,
+                        style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+                        modifier = Modifier.padding(top = 4.dp),
                     )
                 }
             }
-            launchedMessage?.let { message ->
-                Text(
-                    text = message,
-                    color = colors.ink,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(top = 4.dp),
-                )
-            }
-            launchError?.let { message ->
-                Text(
-                    text = message,
-                    color = colors.errorText,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(top = 4.dp),
-                )
-            }
+            AAToastHost(hostState = toastHostState, modifier = Modifier.align(Alignment.TopCenter))
         }
     }
 }

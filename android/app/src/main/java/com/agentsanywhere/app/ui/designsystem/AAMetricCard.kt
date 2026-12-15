@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.ui.designsystem
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -20,6 +22,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -42,6 +45,8 @@ fun AAMetricCard(
     /** Recent samples, oldest first. Locally normalised, so any unit works. */
     samples: List<Float> = emptyList(),
     severity: AAMetricSeverity = AAMetricSeverity.Normal,
+    /** Live numbers in the detail line need mono tabular figures. */
+    detailStyle: TextStyle = AAText.caption,
 ) {
     val colors = LocalAAColors.current
     AASurfaceCard(modifier = modifier) {
@@ -57,7 +62,7 @@ fun AAMetricCard(
                 maxLines = 1,
             )
             detail?.let {
-                Text(text = it, style = AAText.caption, color = colors.muted, maxLines = 1)
+                Text(text = it, style = detailStyle, color = colors.muted, maxLines = 1)
             }
             if (samples.size >= 2) {
                 AASparkline(
@@ -140,6 +145,11 @@ fun AAHealthBar(
     height: androidx.compose.ui.unit.Dp = 3.dp,
 ) {
     val colors = LocalAAColors.current
+    val animated by animateFloatAsState(
+        targetValue = fraction.coerceIn(0f, 1f),
+        animationSpec = aaSpec(AAMotion.snappy()),
+        label = "aa-health-bar",
+    )
     Box(
         modifier = modifier
             .fillMaxWidth()
@@ -149,7 +159,7 @@ fun AAHealthBar(
     ) {
         Box(
             modifier = Modifier
-                .fillMaxWidth(fraction.coerceIn(0f, 1f))
+                .fillMaxWidth(animated)
                 .height(height)
                 .clip(RoundedCornerShape(999.dp))
                 .background(color),

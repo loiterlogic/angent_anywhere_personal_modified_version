@@ -183,7 +183,7 @@ class HomeSidebarTest {
         id = title, connectorId = "device", projectId = projectId, deviceName = "Device", title = title,
         summary = "", cwd = "/workspace", workspaceLabel = "workspace", runtime = "codex", runtimeLabel = "Codex",
         status = SessionStatus.WaitingApproval, statusLabel = "Approval", updatedAtLabel = "now", metaLabel = "",
-        pinned = pinned, archived = false, unread = false, lastReadSeq = 0, takeover = false,
+        pinned = pinned, archived = false, unread = false, lastReadSeq = 0,
         connectorOnline = true, live = false, sortKey = "", updatedSeq = 0,
     )
 

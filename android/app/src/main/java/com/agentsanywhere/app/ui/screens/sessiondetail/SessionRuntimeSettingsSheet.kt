@@ -42,6 +42,7 @@ import com.agentsanywhere.app.ui.designsystem.AABottomSheet
 import com.agentsanywhere.app.ui.designsystem.AABottomSheetColors
 import com.agentsanywhere.app.ui.designsystem.AABottomSheetDefaults
 import com.agentsanywhere.app.ui.designsystem.AABottomSheetItem
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 
 private enum class RuntimeSettingsPage {
@@ -294,7 +295,7 @@ private fun ModeEffortPage(
         Text(
             text = nextTurnLabel,
             color = palette.secondaryContent,
-            fontSize = 11.5.sp,
+            style = AAText.caption,
         )
     }
 }
@@ -372,7 +373,7 @@ private fun EffortSelectionSection(
                 Text(
                     text = "${option.effortDisplayLabel(defaultEffortLabel)}: $reason",
                     color = palette.secondaryContent,
-                    fontSize = 11.5.sp,
+                    style = AAText.caption,
                 )
             }
         }
@@ -452,9 +453,7 @@ private fun EffortSegments(
                     text = option.effortDisplayLabel(defaultEffortLabel),
                     color = (if (selected) palette.content else palette.secondaryContent)
                         .copy(alpha = if (option.enabled || selected) 1f else 0.45f),
-                    fontSize = 10.sp,
-                    lineHeight = 11.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    style = AAText.caption,
                     maxLines = 2,
                 )
             }
@@ -515,7 +514,7 @@ private fun SheetEmpty(palette: AABottomSheetColors) {
         Text(
             text = stringResource(R.string.session_runtime_no_settings),
             color = palette.secondaryContent,
-            fontSize = 13.sp,
+            style = AAText.body,
         )
     }
 }
@@ -523,7 +522,7 @@ private fun SheetEmpty(palette: AABottomSheetColors) {
 @Composable
 private fun SectionLabel(text: String, palette: AABottomSheetColors) {
     Text(text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-        color = palette.secondaryContent, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+        color = palette.secondaryContent, style = AAText.secondary.copy(fontWeight = FontWeight.Medium))
 }
 
 @Composable

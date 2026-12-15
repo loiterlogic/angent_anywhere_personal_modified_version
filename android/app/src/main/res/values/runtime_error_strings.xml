@@ -123,7 +123,6 @@
     <string name="runtime_error_runtime_stopping">The runtime is shutting down.</string>
     <string name="runtime_error_session_not_ready">The session is not idle yet or needs to be recovered.</string>
     <string name="runtime_error_sync_backpressure">Too much sync work is pending. Restore the connection.</string>
-    <string name="runtime_error_takeover_required">Allow the workbench to control this session first.</string>
     <string name="runtime_error_unsupported_acp_version">This executable only supports ACP v1.</string>
     <string name="runtime_error_unsupported_operation">The agent does not provide this operation yet.</string>
     <string name="runtime_error_worker_capacity">Too many agent processes are running.</string>

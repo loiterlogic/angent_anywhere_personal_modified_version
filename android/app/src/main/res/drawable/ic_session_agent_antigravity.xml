@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Antigravity: the "A" chevron with the quiet base rule from src/components/AgentGlyph.tsx. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="16dp"
+    android:height="16dp"
+    android:viewportWidth="20"
+    android:viewportHeight="20">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10 3.2L15.8 14.6H13.2L10 8.2L6.8 14.6H4.2L10 3.2Z" />
+    <path
+        android:fillAlpha="0.45"
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M6 16.1H14V17.5H6Z" />
+</vector>

@@ -20,8 +20,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 
 @Composable
@@ -57,9 +57,8 @@ internal fun NewSessionSetupPanel(
             Spacer(Modifier.height(24.dp))
             Text(
                 text = stringResource(message),
+                style = AAText.body,
                 color = colors.inkSoft,
-                fontSize = 16.sp,
-                lineHeight = 25.sp,
                 textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(28.dp))

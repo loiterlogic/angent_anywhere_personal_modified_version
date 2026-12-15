@@ -7,14 +7,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.sessions.ProjectDeviceAgentFilter
 import com.agentsanywhere.app.feature.sessions.ProjectSessionStatusFilter
@@ -22,8 +20,11 @@ import com.agentsanywhere.app.model.AgentDevice
 import com.agentsanywhere.app.model.runtimeTypeLabel
 import com.agentsanywhere.app.ui.designsystem.AAAnchoredDropdownMenu
 import com.agentsanywhere.app.ui.designsystem.AAAnchoredPopup
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
 import com.agentsanywhere.app.ui.designsystem.AADropdownMenuItem
 import com.agentsanywhere.app.ui.designsystem.AADropdownMenuLabel
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 
 @Composable
@@ -58,14 +59,15 @@ internal fun HomeProjectFilterMenu(
                     text = stringResource(R.string.home_project_session_status),
                     modifier = Modifier.weight(1f),
                     color = LocalAAColors.current.inkSoft.copy(alpha = 0.72f),
-                    fontSize = 12.sp,
+                    style = AAText.caption,
                 )
                 if (deviceAgentFilter.active || selected != ProjectSessionStatusFilter.Active) {
-                    TextButton(
+                    AAButton(
+                        label = stringResource(R.string.home_project_filter_clear),
                         onClick = onClearFilters,
-                    ) {
-                        Text(stringResource(R.string.home_project_filter_clear))
-                    }
+                        style = AAButtonStyle.Ghost,
+                        height = 44.dp,
+                    )
                 }
             }
         }

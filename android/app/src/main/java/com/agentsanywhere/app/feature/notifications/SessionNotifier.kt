@@ -5,9 +5,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.RemoteInput
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.agentsanywhere.app.MainActivity
@@ -68,7 +70,7 @@ internal class SessionNotifier(private val context: Context) {
         }
         val body = notification.title.takeIf { it.isNotBlank() }
             ?: context.getString(R.string.session_notification_untitled)
-        val built: Notification = Notification.Builder(context, CHANNEL_ID)
+        val builder = Notification.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(context.getString(title))
             .setContentText(body)
@@ -78,14 +80,61 @@ internal class SessionNotifier(private val context: Context) {
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_MESSAGE)
-            .build()
+        if (notification.kind == SessionNotificationKind.WaitingForInput) {
+            builder.addAction(approveAction(notification.sessionId))
+            builder.addAction(replyAction(notification.sessionId))
+        }
+        val built = builder.build()
         // One notification per session: a new event replaces the previous one
         // for the same session instead of stacking duplicates.
         manager.notify(notification.sessionId.hashCode(), built)
     }
 
+    private fun approveAction(sessionId: String): Notification.Action {
+        val approveIntent = Intent(context, NotificationApproveReceiver::class.java)
+            .setAction(ACTION_APPROVE)
+            .putExtra(EXTRA_SESSION_ID, sessionId)
+        val approvePending = PendingIntent.getBroadcast(
+            context,
+            sessionId.hashCode() xor 0x41505052,
+            approveIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return Notification.Action.Builder(
+            Icon.createWithResource(context, R.drawable.ic_launcher_foreground),
+            context.getString(R.string.session_notification_approve),
+            approvePending,
+        ).build()
+    }
+
+    private fun replyAction(sessionId: String): Notification.Action {
+        val remoteInput = RemoteInput.Builder(EXTRA_REPLY_TEXT)
+            .setLabel(context.getString(R.string.session_notification_reply_hint))
+            .build()
+        val replyIntent = Intent(context, NotificationReplyReceiver::class.java)
+            .setAction(ACTION_REPLY)
+            .putExtra(EXTRA_SESSION_ID, sessionId)
+        val replyPending = PendingIntent.getBroadcast(
+            context,
+            sessionId.hashCode() xor 0x5245504C,
+            replyIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+        )
+        return Notification.Action.Builder(
+            Icon.createWithResource(context, R.drawable.ic_launcher_foreground),
+            context.getString(R.string.session_notification_reply),
+            replyPending,
+        )
+            .addRemoteInput(remoteInput)
+            .setAllowGeneratedReplies(true)
+            .build()
+    }
+
     companion object {
         const val CHANNEL_ID = "session_updates"
         const val EXTRA_SESSION_ID = "com.agentsanywhere.app.extra.SESSION_ID"
+        const val EXTRA_REPLY_TEXT = "com.agentsanywhere.app.extra.REPLY_TEXT"
+        const val ACTION_REPLY = "com.agentsanywhere.app.action.SESSION_REPLY"
+        const val ACTION_APPROVE = "com.agentsanywhere.app.action.SESSION_APPROVE"
     }
 }

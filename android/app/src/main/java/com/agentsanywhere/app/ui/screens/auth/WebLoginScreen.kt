@@ -16,6 +16,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -47,9 +49,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -60,10 +60,14 @@ import com.agentsanywhere.app.feature.auth.WebLoginState
 import com.agentsanywhere.app.feature.auth.WebLoginViewModel
 import com.agentsanywhere.app.feature.auth.registerWebLoginScripts
 import com.agentsanywhere.app.navigation.AppDestination
+import com.agentsanywhere.app.ui.designsystem.AABottomSheetDefaults
+import com.agentsanywhere.app.ui.designsystem.AAMotion
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.AuthErrorNotice
 import com.agentsanywhere.app.ui.designsystem.BackPill
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.ScreenScaffold
+import com.agentsanywhere.app.ui.designsystem.aaSpec
 import com.composables.icons.lucide.Info
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Server
@@ -132,23 +136,20 @@ private fun HostChoiceScreen(
                 Text(
                     text = stringResource(R.string.auth_host_choice_title),
                     color = colors.ink,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    lineHeight = 34.sp,
+                    style = AAText.display,
                 )
                 Row(verticalAlignment = Alignment.Top) {
                     Icon(
                         imageVector = Lucide.Info,
                         contentDescription = null,
                         tint = colors.faint,
-                        modifier = Modifier.size(17.dp),
+                        modifier = Modifier.size(16.dp),
                     )
                     Text(
                         modifier = Modifier.padding(start = 9.dp),
                         text = stringResource(R.string.auth_host_choice_hint),
                         color = colors.muted,
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
+                        style = AAText.secondary,
                     )
                 }
             }
@@ -176,16 +177,16 @@ private fun HostChoiceScreen(
                 }
                 AnimatedVisibility(
                     visible = state.selfHostExpanded,
-                    enter = expandVertically() + fadeIn(),
+                    enter = expandVertically(animationSpec = aaSpec(AAMotion.accordion())) + fadeIn(),
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            HorizontalDivider(Modifier.weight(1f), color = colors.ink.copy(alpha = 0.12f))
-                            Text(stringResource(R.string.auth_or), color = colors.muted, fontSize = 14.sp)
-                            HorizontalDivider(Modifier.weight(1f), color = colors.ink.copy(alpha = 0.12f))
+                            HorizontalDivider(Modifier.weight(1f), color = colors.border)
+                            Text(stringResource(R.string.auth_or), color = colors.muted, style = AAText.body)
+                            HorizontalDivider(Modifier.weight(1f), color = colors.border)
                         }
                         SelfHostLoginForm(state, onServerUrlChanged, onConnect)
                     }
@@ -214,9 +215,7 @@ private fun SelfHostLoginForm(
         Text(
             text = stringResource(R.string.auth_self_host_service),
             color = colors.ink,
-            fontSize = 15.3.sp,
-            fontWeight = FontWeight.Medium,
-            lineHeight = 21.sp,
+            style = AAText.cardTitle,
         )
         AuthInputRow(
             value = state.serverUrl,
@@ -249,12 +248,19 @@ private fun EmbeddedWebLogin(
     var webView by remember(session) { mutableStateOf<WebView?>(null) }
     var loading by remember(session) { mutableStateOf(true) }
 
+    val colors = LocalAAColors.current
+    val outdatedWebViewMessage = stringResource(R.string.authprofile_webview_outdated)
+    val sslErrorMessage = stringResource(R.string.authprofile_webview_ssl_error)
+    val loadFailedMessage = stringResource(R.string.authprofile_webview_load_failed)
+    val blockedLinkMessage = stringResource(R.string.authprofile_webview_link_blocked)
+
     BackHandler(onBack = onBack)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.statusBars),
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .navigationBarsPadding(),
     ) {
         Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
             BackPill(label = stringResource(R.string.common_back), onClick = onBack)
@@ -281,7 +287,7 @@ private fun EmbeddedWebLogin(
                                 WebViewCompat.addDocumentStartJavaScript(this, script, allowedOrigins)
                             }
                         } else {
-                            onWebError("Update Android System WebView to continue signing in.")
+                            onWebError(outdatedWebViewMessage)
                             return@apply
                         }
                         webChromeClient = object : WebChromeClient() {
@@ -292,6 +298,9 @@ private fun EmbeddedWebLogin(
                             onLoadingChanged = { loading = it },
                             onCallback = onCallback,
                             onError = onWebError,
+                            sslErrorMessage = sslErrorMessage,
+                            loadFailedMessage = loadFailedMessage,
+                            blockedLinkMessage = blockedLinkMessage,
                         )
                         val restored = takeSavedState()
                         if (restored == null || restoreState(restored) == null) {
@@ -301,8 +310,13 @@ private fun EmbeddedWebLogin(
                 },
             )
             if (loading || exchanging) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator()
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(AABottomSheetDefaults.colors().scrim),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.ink, strokeWidth = 2.dp)
                 }
             }
         }
@@ -328,6 +342,9 @@ private class SecureLoginWebViewClient(
     private val onLoadingChanged: (Boolean) -> Unit,
     private val onCallback: (String) -> Unit,
     private val onError: (String) -> Unit,
+    private val sslErrorMessage: String,
+    private val loadFailedMessage: String,
+    private val blockedLinkMessage: String,
 ) : WebViewClient() {
     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
         onLoadingChanged(true)
@@ -346,12 +363,12 @@ private class SecureLoginWebViewClient(
 
     override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler, error: SslError?) {
         handler.cancel()
-        onError("The server certificate could not be verified.")
+        onError(sslErrorMessage)
     }
 
     override fun onReceivedError(view: WebView?, request: WebResourceRequest, error: WebResourceError?) {
         if (request.isForMainFrame) {
-            onError(error?.description?.toString().orEmpty().ifBlank { "Could not load the web login page." })
+            onError(error?.description?.toString().orEmpty().ifBlank { loadFailedMessage })
         }
     }
 
@@ -362,7 +379,7 @@ private class SecureLoginWebViewClient(
         }
         val scheme = runCatching { java.net.URI(url).scheme?.lowercase() }.getOrNull()
         if (scheme == "http" || scheme == "https") return false
-        onError("This link cannot be opened inside the sign-in page.")
+        onError(blockedLinkMessage)
         return true
     }
 }

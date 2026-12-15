@@ -30,6 +30,7 @@ import java.security.MessageDigest
 import java.util.Base64
 
 class SessionsController(
+    private val labels: SessionLabels,
     private val sessionsApi: SessionsApi,
     private val devicesApi: DevicesApi,
     private val filesApi: FilesApi,
@@ -49,51 +50,31 @@ class SessionsController(
 
     fun dashboardSnapshotState(snapshot: RemoteDashboardSnapshot): SessionsState {
         return toState(
-            remoteSessions = snapshot.sessions,
+            // Defensive: a Server that still lists subagents must not put them in the sidebar.
+            remoteSessions = snapshot.sessions.withoutSubagents(),
             remoteDevices = snapshot.devices,
             remoteProjects = snapshot.projects,
             activePage = snapshot.activePage,
             archivedPage = snapshot.archivedPage,
         )
     }
-    suspend fun loadSessions(): Result<SessionsState> {
-        val serverUrl = sessionStore.readServerUrl()
-        val accessToken = sessionStore.readAccessToken()
-        if (serverUrl.isBlank() || accessToken.isBlank()) {
-            return Result.failure(IllegalStateException("Sign in again to load sessions."))
-        }
-
+    internal suspend fun loadDashboardActivePage(devices: List<AgentDevice>): Result<DashboardFetchPage> {
+        val auth = newSessionAuth() ?: return Result.failure(IllegalStateException("Sign in again to load sessions."))
         return withContext(Dispatchers.IO) {
             runCatching {
-                val activePage = sessionsApi.listSessions(
-                    serverUrl = serverUrl,
-                    authorizationToken = accessToken,
-                    archived = false,
-                )
-                val archivedPage = sessionsApi.listSessions(
-                    serverUrl = serverUrl,
-                    authorizationToken = accessToken,
-                    archived = true,
-                )
-                val devices = devicesApi.listDevices(
-                    serverUrl = serverUrl,
-                    authorizationToken = accessToken,
-                )
-                val projects = sessionsApi.listProjects(
-                    serverUrl = serverUrl,
-                    authorizationToken = accessToken,
-                )
-                toState(
-                    remoteSessions = activePage.sessions + archivedPage.sessions,
-                    remoteDevices = devices,
-                    remoteProjects = projects.projects,
-                    activePage = activePage.pageInfo(),
-                    archivedPage = archivedPage.pageInfo(),
-                )
-            }.recoverCatching { error ->
-                if (error is CancellationException || error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not load sessions.", error)
-            }
+                val page = sessionsApi.listSessions(auth.serverUrl, auth.accessToken, archived = false)
+                val devicesById = devices.associateBy(AgentDevice::id)
+                DashboardFetchPage(page.sessions.withoutSubagents().map { it.toAgentSession(labels, devicesById) }, page.hasMore, page.nextCursor)
+            }.wrapNewSessionFailure("Could not load sessions.")
+        }
+    }
+
+    suspend fun loadDashboardDevices(): Result<List<AgentDevice>> {
+        val auth = newSessionAuth() ?: return Result.failure(IllegalStateException("Sign in again to load devices."))
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                devicesApi.listDevices(auth.serverUrl, auth.accessToken).map { it.toAgentDevice() }.sortedBy { it.name.lowercase() }
+            }.wrapNewSessionFailure("Could not load devices.")
         }
     }
 
@@ -117,7 +98,7 @@ class SessionsController(
                 )
                 val devicesById = devices.associateBy { it.id }
                 SessionPageAppend(
-                    sessions = page.sessions.map { it.toAgentSession(devicesById) },
+                    sessions = page.sessions.withoutSubagents().map { it.toAgentSession(labels, devicesById) },
                     archived = archived,
                     hasMore = page.hasMore,
                     nextCursor = page.nextCursor,
@@ -216,7 +197,7 @@ class SessionsController(
                     ),
                 )
                 NewSessionCreateOutcome.Created(
-                    session = response.session.toAgentSession(devices.associateBy { it.id }),
+                    session = response.session.toAgentSession(labels, devices.associateBy { it.id }),
                 )
             } catch (error: CancellationException) {
                 throw error
@@ -243,7 +224,7 @@ class SessionsController(
 
     private suspend fun bindAcceptedWorkflowSession(devices: List<AgentDevice>): AgentSession =
         workflows.bindAcceptedCreation { server, token, id ->
-            sessionsApi.getWorkflowSession(server, token, id).toAgentSession(devices.associateBy { it.id })
+            sessionsApi.getWorkflowSession(server, token, id).toAgentSession(labels, devices.associateBy { it.id })
         }
 
     suspend fun openAcceptedWorkflow(devices: List<AgentDevice>): Result<AgentSession> = try {
@@ -262,7 +243,7 @@ class SessionsController(
             val archivedPage = sessionsApi.listSessions(serverUrl, accessToken, archived = true)
             val projects = sessionsApi.listProjects(serverUrl, accessToken)
             toState(
-                remoteSessions = activePage.sessions + archivedPage.sessions,
+                remoteSessions = (activePage.sessions + archivedPage.sessions).withoutSubagents(),
                 remoteDevices = devicesApi.listDevices(serverUrl, accessToken),
                 remoteProjects = projects.projects,
                 activePage = activePage.pageInfo(),
@@ -437,7 +418,7 @@ class SessionsController(
             runCatching {
                 val page = if (projectId == null) sessionsApi.listSessions(auth.serverUrl, auth.accessToken, archived = true, limit = 100, cursor = cursor)
                     else sessionsApi.listProjectSessions(auth.serverUrl, auth.accessToken, projectId, archived = true, limit = 100, cursor = cursor)
-                SessionPageAppend(page.sessions.map { it.toAgentSession(devices.associateBy(AgentDevice::id)) }, true, page.hasMore, page.nextCursor)
+                SessionPageAppend(page.sessions.withoutSubagents().map { it.toAgentSession(labels, devices.associateBy(AgentDevice::id)) }, true, page.hasMore, page.nextCursor)
             }.wrapNewSessionFailure("Could not load archived sessions.")
         }
     }
@@ -450,7 +431,7 @@ class SessionsController(
                 sessionsApi.listProjects(
                     serverUrl = auth.serverUrl,
                     authorizationToken = auth.accessToken,
-                ).projects.map(RemoteProject::toAgentProject)
+                ).projects.map(RemoteProject::toAgentProject).filter(AgentProject::isUserWorkspace)
             }.wrapNewSessionFailure("Could not load projects.")
         }
     }
@@ -482,7 +463,7 @@ class SessionsController(
                     cursor = nextCursor
                 } while (shouldContinue)
                 val devicesById = devices.associateBy { it.id }
-                sessions.distinctBy { it.id }.map { it.toAgentSession(devicesById) }
+                sessions.distinctBy { it.id }.withoutSubagents().map { it.toAgentSession(labels, devicesById) }
             }.wrapNewSessionFailure("Could not load project sessions.")
         }
     }
@@ -563,7 +544,7 @@ class SessionsController(
                     projectId = projectId,
                     archived = archived,
                     scope = scope,
-                ).map { it.toAgentSession(devicesById) }
+                ).withoutSubagents().map { it.toAgentSession(labels, devicesById) }
             }.wrapNewSessionFailure("Could not update project sessions.")
         }
     }
@@ -594,7 +575,7 @@ class SessionsController(
                     serverUrl = auth.serverUrl,
                     authorizationToken = auth.accessToken,
                     sessionId = sessionId,
-                ).session.toAgentSession(devices.associateBy { it.id })
+                ).session.toAgentSession(labels, devices.associateBy { it.id })
             }.wrapNewSessionFailure("Could not load this session.")
         }
     }
@@ -611,7 +592,7 @@ class SessionsController(
                     serverUrl = auth.serverUrl,
                     authorizationToken = auth.accessToken,
                     sessionId = sessionId,
-                ).session.toAgentSession(devices.associateBy { it.id })
+                ).session.toAgentSession(labels, devices.associateBy { it.id })
             }.wrapNewSessionFailure("Could not mark this session as read.")
         }
     }
@@ -659,7 +640,7 @@ class SessionsController(
                     deviceId = connectorId,
                     archived = archived,
                     scope = scope,
-                ).map { it.toAgentSession(devices.associateBy { device -> device.id }) }
+                ).withoutSubagents().map { it.toAgentSession(labels, devices.associateBy { device -> device.id }) }
             }.recoverCatching { error ->
                 if (error is CancellationException || error is ApiException) throw error
                 throw IllegalStateException(error.message ?: "Could not update sessions.", error)
@@ -689,7 +670,7 @@ class SessionsController(
                     title = title,
                     pinned = pinned,
                     archived = archived,
-                ).session.toAgentSession(devices.associateBy { it.id })
+                ).session.toAgentSession(labels, devices.associateBy { it.id })
             }.recoverCatching { error ->
                 if (error is CancellationException || error is ApiException) throw error
                 throw IllegalStateException(error.message ?: "Could not update this session.", error)
@@ -710,7 +691,7 @@ class SessionsController(
         val allSessions = remoteSessions
             .sortedWith(sessionComparator())
             .map { session ->
-                session.toAgentSession(devicesById)
+                session.toAgentSession(labels, devicesById)
             }
         val sessions = allSessions
             .filterNot { it.archived }.sortedWith(sessionListComparator())
@@ -762,7 +743,7 @@ class SessionsController(
                 val response = request(auth.serverUrl, auth.accessToken, normalized)
                 val devicesById = devices.associateBy { it.id }
                 SessionBatchUpdate(
-                    sessions = response.sessions.map { it.toAgentSession(devicesById) },
+                    sessions = response.sessions.withoutSubagents().map { it.toAgentSession(labels, devicesById) },
                     notFound = response.notFound,
                     serverTime = response.serverTime,
                 )
@@ -857,6 +838,9 @@ private fun Throwable.asCreateFailure(): Throwable {
 
 private const val MAX_CREATE_ATTACHMENTS = 10
 private const val MAX_CREATE_ATTACHMENT_BYTES = 25 * 1024 * 1024
+
+/** Subagents are read inside their parent conversation; they never belong to a session list. */
+internal fun List<RemoteSession>.withoutSubagents(): List<RemoteSession> = filterNot { it.kind == "subagent" }
 
 internal fun normalizeSessionIds(ids: List<String>): List<String> {
     return ids.distinct()

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="newflow_file_preview_empty_source">文件为空。</string>
+    <string name="new_session_first_task">首个任务（可选）</string>
+    <string name="new_session_first_task_hint">写下要交给 Agent 的第一件事</string>
+    <string name="new_session_model_and_permissions">模型与执行权限</string>
+    <string name="new_session_adjust">调整</string>
+</resources>

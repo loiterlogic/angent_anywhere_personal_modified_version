@@ -2,12 +2,12 @@ package com.agentsanywhere.app.ui.screens.sessiondetail
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -30,6 +30,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
@@ -64,8 +65,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import com.agentsanywhere.app.R
+import com.agentsanywhere.app.ui.designsystem.AAMotion
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
+import com.agentsanywhere.app.ui.designsystem.aaSpec
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
+import com.composables.icons.lucide.Camera
+import com.composables.icons.lucide.File
+import com.composables.icons.lucide.Image
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Mic
 import kotlinx.coroutines.delay
 
 @Composable
@@ -108,6 +117,7 @@ internal fun MessageComposer(
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
     onOpenCamera: () -> Unit,
+    onVoiceInput: () -> Unit = {},
     onRemoveAttachment: (PendingAttachment) -> Unit,
     onRetryAttachment: (PendingAttachment) -> Unit,
     onPreviewAttachment: (PendingAttachment) -> Unit,
@@ -119,18 +129,14 @@ internal fun MessageComposer(
     onSendWith: (MessageDelivery) -> Unit = {},
 ) {
     val colors = LocalAAColors.current
-    val surface = if (darkMode) colors.raisedSurface else Color(0xF2FFFFFF)
-    val border = if (darkMode) colors.border else Color(0xFFEFEDE9)
-    val muted = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF8A8984)
-    val input = if (inputEnabled) {
-        if (darkMode) Color(0xFFEDEDEF) else Color(0xFF252622)
-    } else {
-        muted
-    }
+    val surface = colors.raisedSurface
+    val border = colors.border
+    val muted = colors.faint
+    val input = if (inputEnabled) colors.inkSoft else muted
     var showAttachMenu by remember { mutableStateOf(false) }
     var keepAttachMenuMounted by remember { mutableStateOf(false) }
-    val menuOffset = with(LocalDensity.current) { IntOffset(14.dp.roundToPx(), (-34).dp.roundToPx()) }
-    val textFieldMaxHeight = if (attachments.isEmpty()) 92.dp else 40.dp
+    val menuOffset = with(LocalDensity.current) { IntOffset(16.dp.roundToPx(), (-34).dp.roundToPx()) }
+    val textFieldMaxHeight = if (attachments.isEmpty()) 96.dp else 40.dp
     LaunchedEffect(showAttachMenu) {
         if (showAttachMenu) {
             keepAttachMenuMounted = true
@@ -142,21 +148,15 @@ internal fun MessageComposer(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 14.dp, end = 14.dp, bottom = 24.dp),
+            .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 104.dp, max = 218.dp)
-                .shadow(
-                    elevation = if (colors.isDark) 0.dp else 2.dp,
-                    shape = RoundedCornerShape(20.dp),
-                    ambientColor = colors.appShadow,
-                    spotColor = colors.appShadow,
-                )
-                .clip(RoundedCornerShape(20.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(surface)
-                .border(1.dp, border, RoundedCornerShape(20.dp))
+                .border(1.dp, border, RoundedCornerShape(16.dp))
                 .padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -176,12 +176,7 @@ internal fun MessageComposer(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 28.dp, max = textFieldMaxHeight),
-                textStyle = TextStyle(
-                    color = input,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Medium,
-                    lineHeight = 21.sp,
-                ),
+                textStyle = AAText.bubble.copy(color = input),
                 cursorBrush = SolidColor(input),
                 maxLines = 4,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
@@ -194,9 +189,8 @@ internal fun MessageComposer(
                         if (draft.isEmpty()) {
                             Text(
                                 text = placeholder,
+                                style = AAText.bubble,
                                 color = muted,
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Medium,
                                 maxLines = 4,
                             )
                         }
@@ -215,6 +209,7 @@ internal fun MessageComposer(
                 interrupting = interrupting,
                 onOpenRuntimeSettings = onOpenRuntimeSettings,
                 onOpenAttachMenu = { if (attachmentsEnabled) showAttachMenu = true },
+                onVoiceInput = onVoiceInput,
                 onSend = onSend,
                 onInterrupt = onInterrupt,
                 alternativeDeliveries = alternativeDeliveries,
@@ -230,13 +225,13 @@ internal fun MessageComposer(
         ) {
             AnimatedVisibility(
                 visible = showAttachMenu,
-                enter = fadeIn(tween(90)) + scaleIn(
-                    animationSpec = tween(180, easing = FastOutSlowInEasing),
+                enter = fadeIn(animationSpec = aaSpec(AAMotion.fade())) + scaleIn(
+                    animationSpec = aaSpec(AAMotion.snappy()),
                     initialScale = 0.72f,
                     transformOrigin = TransformOrigin(0.06f, 0.96f),
                 ),
-                exit = fadeOut(tween(90)) + scaleOut(
-                    animationSpec = tween(130, easing = FastOutSlowInEasing),
+                exit = fadeOut(animationSpec = aaSpec(AAMotion.fade())) + scaleOut(
+                    animationSpec = aaSpec(AAMotion.snappy()),
                     targetScale = 0.9f,
                     transformOrigin = TransformOrigin(0.06f, 0.96f),
                 ),
@@ -351,15 +346,15 @@ private fun PendingFileAttachmentCard(
     onRemove: () -> Unit,
     onRetry: () -> Unit,
 ) {
-    val surface = if (darkMode) Color(0xFF27272A) else LocalAAColors.current.subtle
-    val text = if (darkMode) Color(0xFFF4F4F5) else Color(0xFF242522)
-    val muted = if (darkMode) Color(0xFFA1A1AA) else Color(0xFF7C7B76)
-    val iconRes = if (darkMode) R.drawable.ic_attachment_file_white else R.drawable.ic_attachment_file_black
+    val colors = LocalAAColors.current
+    val surface = colors.subtle
+    val text = colors.ink
+    val muted = colors.muted
     Box(
         modifier = Modifier
             .width(174.dp)
             .height(92.dp)
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(surface),
     ) {
         Row(
@@ -372,30 +367,29 @@ private fun PendingFileAttachmentCard(
             Box(
                 modifier = Modifier
                     .size(44.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                .background(if (darkMode) LocalAAColors.current.subtle else Color.White.copy(alpha = 0.86f)),
+                    .clip(RoundedCornerShape(12.dp))
+                .background(colors.raisedSurface.copy(alpha = 0.86f)),
                 contentAlignment = Alignment.Center,
             ) {
-                Image(
-                    painter = painterResource(iconRes),
+                androidx.compose.material3.Icon(
+                    imageVector = Lucide.File,
                     contentDescription = stringResource(R.string.session_attachment_file),
-                    modifier = Modifier.size(22.dp),
+                    tint = text,
+                    modifier = Modifier.size(20.dp),
                 )
             }
             Column(Modifier.weight(1f)) {
                 Text(
                     text = attachment.name,
                     color = text,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
-                    lineHeight = 15.sp,
                 )
                 Text(
                     text = formatBytes(attachment.size),
                     color = muted,
-                    fontSize = 10.sp,
+                    style = AAText.caption,
                     maxLines = 1,
                 )
             }
@@ -416,15 +410,16 @@ private fun AttachmentUploadOverlay(
     onRetry: () -> Unit,
     modifier: Modifier,
 ) {
+    val colors = LocalAAColors.current
     when (state) {
         AttachmentUploadState.Uploading -> Box(
             modifier = modifier.background(Color.Black.copy(alpha = 0.28f)),
             contentAlignment = Alignment.Center,
         ) {
             CircularProgressIndicator(
-                modifier = Modifier.size(38.dp),
-                color = Color.White,
-                strokeWidth = 5.dp,
+                modifier = Modifier.size(16.dp),
+                color = colors.ink,
+                strokeWidth = 2.dp,
             )
         }
         AttachmentUploadState.Uploaded -> Box(modifier = modifier) {
@@ -440,14 +435,14 @@ private fun AttachmentUploadOverlay(
         ) {
             Text(
                 text = stringResource(R.string.common_retry),
-                color = Color.White,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
+                color = colors.onRaisedSurface,
+                style = AAText.caption.copy(fontWeight = FontWeight.Bold),
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xCC27272A))
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.raisedSurface.copy(alpha = 0.8f))
                     .noRippleClickable(onClick = onRetry)
+                    .heightIn(min = 44.dp)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             )
             AttachmentRemoveButton(
@@ -465,9 +460,10 @@ private fun AttachmentRemoveButton(
     onRemove: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LocalAAColors.current
     Box(
         modifier = modifier
-            .size(36.dp)
+            .size(44.dp)
             .noRippleClickable(onClick = onRemove),
         contentAlignment = Alignment.TopEnd,
     ) {
@@ -475,10 +471,10 @@ private fun AttachmentRemoveButton(
             modifier = Modifier
                 .size(20.dp)
                 .clip(CircleShape)
-                .background(Color(0xFF5A5A5E)),
+                .background(colors.raisedSurface),
             contentAlignment = Alignment.Center,
         ) {
-            XGlyph(Color.White, sizeDp = 14)
+            XGlyph(colors.onRaisedSurface, sizeDp = 14)
         }
     }
 }
@@ -495,6 +491,7 @@ private fun ComposerActions(
     interrupting: Boolean,
     onOpenRuntimeSettings: () -> Unit,
     onOpenAttachMenu: () -> Unit,
+    onVoiceInput: () -> Unit,
     onSend: () -> Unit,
     onInterrupt: () -> Unit,
     alternativeDeliveries: List<MessageDelivery>,
@@ -521,30 +518,10 @@ private fun ComposerActions(
         else -> colors.faint
     }
 
-    val plusModifier = if (darkMode) {
-        Modifier.size(30.dp)
-    } else {
-        Modifier
-            .size(30.dp)
-            .clip(CircleShape)
-            .background(surface)
-            .border(1.dp, border, CircleShape)
-    }
-    val modelCapsuleModifier = if (darkMode) {
-        Modifier.height(28.dp)
-    } else {
-        Modifier
-            .height(28.dp)
-            .clip(CircleShape)
-            .background(surface)
-            .border(1.dp, border, CircleShape)
-            .padding(horizontal = 9.dp)
-    }
-
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(34.dp),
+            .height(44.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -553,33 +530,65 @@ private fun ComposerActions(
             horizontalArrangement = Arrangement.spacedBy(9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            // One structure for both themes: hairline capsule on a 44dp touch target.
             Box(
-                modifier = plusModifier.then(
-                    if (attachmentsEnabled) Modifier.noRippleClickable(onClick = onOpenAttachMenu) else Modifier,
-                ),
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(surface)
+                    .border(1.dp, border, CircleShape)
+                    .then(
+                        if (attachmentsEnabled) Modifier.noRippleClickable(onClick = onOpenAttachMenu) else Modifier,
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 PlusMiniGlyph(icon)
             }
-            Row(
-                modifier = modelCapsuleModifier
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(surface)
+                    .border(1.dp, border, CircleShape)
+                    .noRippleClickable(onClick = onVoiceInput),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Lucide.Mic,
+                    contentDescription = stringResource(R.string.composer_voice_input),
+                    tint = icon,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 44.dp)
                     .weight(1f, fill = false)
                     .noRippleClickable(onClick = onOpenRuntimeSettings),
-                verticalAlignment = Alignment.CenterVertically,
+                contentAlignment = Alignment.CenterStart,
             ) {
-                Text(
-                    text = "$modelCapsuleLabel · $effortCapsuleLabel",
-                    color = capsuleText,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    modifier = Modifier
+                        .height(36.dp)
+                        .clip(CircleShape)
+                        .background(surface)
+                        .border(1.dp, border, CircleShape)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "$modelCapsuleLabel · $effortCapsuleLabel",
+                        style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+                        color = capsuleText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(44.dp)
                 .clip(CircleShape)
                 .background(primaryActionSurface)
                 .then(
@@ -617,19 +626,31 @@ private fun ComposerActions(
                     }
                 }
             }
-            when {
-                primaryActionBusy -> CircularProgressIndicator(
-                    color = primaryActionIcon,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(17.dp),
-                )
-                showInterrupt -> Box(
-                    modifier = Modifier
-                        .size(10.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(primaryActionIcon),
-                )
-                else -> ArrowUpGlyph(primaryActionIcon)
+            androidx.compose.animation.AnimatedContent(
+                targetState = when {
+                    primaryActionBusy -> 2
+                    showInterrupt -> 1
+                    else -> 0
+                },
+                transitionSpec = {
+                    fadeIn(animationSpec = AAMotion.fade()) togetherWith fadeOut(animationSpec = AAMotion.fade())
+                },
+                label = "composer-primary-action",
+            ) { state ->
+                when (state) {
+                    2 -> CircularProgressIndicator(
+                        color = primaryActionIcon,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    1 -> Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(primaryActionIcon),
+                    )
+                    else -> ArrowUpGlyph(primaryActionIcon)
+                }
             }
         }
     }
@@ -637,11 +658,12 @@ private fun ComposerActions(
 
 @Composable
 private fun DeliveryMenuItem(title: Int, hint: Int, onClick: () -> Unit) {
+    val colors = LocalAAColors.current
     DropdownMenuItem(
         text = {
             Column {
-                Text(stringResource(title), fontSize = 14.sp)
-                Text(stringResource(hint), fontSize = 12.sp, color = Color(0xFF8A8984))
+                Text(stringResource(title), style = AAText.body, color = colors.ink)
+                Text(stringResource(hint), style = AAText.secondary, color = colors.muted)
             }
         },
         onClick = onClick,
@@ -655,42 +677,44 @@ private fun AttachmentSourceMenu(
     onPhoto: () -> Unit,
     onFile: () -> Unit,
 ) {
-    val surface = if (darkMode) Color(0xFF202023) else Color.White
-    val border = if (darkMode) Color(0xFF38383C) else Color(0xFFEFEDE9)
-    val shadow = if (darkMode) Color(0x80000000) else Color(0x1A000000)
-    val text = if (darkMode) Color(0xFFF4F4F5) else Color(0xFF2F302D)
-    val iconSurface = if (darkMode) Color(0xFF3A3A3D) else Color(0xFFF1F1EF)
-    val cameraIcon = if (darkMode) R.drawable.ic_attachment_camera_white else R.drawable.ic_attachment_camera_black
-    val photoIcon = if (darkMode) R.drawable.ic_attachment_photo_white else R.drawable.ic_attachment_photo_black
-    val fileIcon = if (darkMode) R.drawable.ic_attachment_file_white else R.drawable.ic_attachment_file_black
+    val colors = LocalAAColors.current
+    val surface = colors.raisedSurface
+    val border = colors.border
+    val text = colors.ink
+    val iconSurface = colors.subtle
+    val menuShape = RoundedCornerShape(16.dp)
     Column(
         modifier = Modifier
             .width(270.dp)
-            .height(190.dp)
-            .shadow(34.dp, RoundedCornerShape(24.dp), ambientColor = shadow, spotColor = shadow)
-            .clip(RoundedCornerShape(24.dp))
+            .shadow(
+                elevation = if (colors.isDark) 0.dp else 8.dp,
+                shape = menuShape,
+                ambientColor = colors.appShadow,
+                spotColor = colors.appShadow,
+            )
+            .clip(menuShape)
             .background(surface)
-            .border(1.dp, border, RoundedCornerShape(24.dp))
+            .border(1.dp, border, menuShape)
             .padding(horizontal = 18.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         AttachmentSourceRow(
             label = stringResource(R.string.session_attachment_camera),
-            iconRes = cameraIcon,
+            icon = Lucide.Camera,
             iconSurface = iconSurface,
             text = text,
             onClick = onCamera,
         )
         AttachmentSourceRow(
             label = stringResource(R.string.session_attachment_photos),
-            iconRes = photoIcon,
+            icon = Lucide.Image,
             iconSurface = iconSurface,
             text = text,
             onClick = onPhoto,
         )
         AttachmentSourceRow(
             label = stringResource(R.string.session_attachment_file),
-            iconRes = fileIcon,
+            icon = Lucide.File,
             iconSurface = iconSurface,
             text = text,
             onClick = onFile,
@@ -701,7 +725,7 @@ private fun AttachmentSourceMenu(
 @Composable
 private fun AttachmentSourceRow(
     label: String,
-    iconRes: Int,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
     iconSurface: Color,
     text: Color,
     onClick: () -> Unit,
@@ -721,17 +745,17 @@ private fun AttachmentSourceRow(
                 .background(iconSurface),
             contentAlignment = Alignment.Center,
         ) {
-            Image(
-                painter = painterResource(iconRes),
+            androidx.compose.material3.Icon(
+                imageVector = icon,
                 contentDescription = label,
-                modifier = Modifier.size(22.dp),
+                tint = text,
+                modifier = Modifier.size(20.dp),
             )
         }
         Text(
             text = label,
             color = text,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
+            style = AAText.readingCompact.copy(fontWeight = FontWeight.SemiBold),
             maxLines = 1,
         )
     }

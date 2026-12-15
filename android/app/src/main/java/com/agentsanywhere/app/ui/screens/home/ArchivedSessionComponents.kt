@@ -33,6 +33,12 @@ import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.model.AgentProject
 import com.agentsanywhere.app.model.AgentSession
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
+import com.agentsanywhere.app.ui.designsystem.AARadius
+import com.agentsanywhere.app.ui.designsystem.AASkeleton
+import com.agentsanywhere.app.ui.designsystem.AASpace
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.BackIconButton
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.composables.icons.lucide.*
@@ -50,7 +56,7 @@ internal fun ArchivedPageHeader(
 ) {
     val colors = LocalAAColors.current
     Row(
-        modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 18.dp).height(64.dp),
+        modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = AASpace.Header).heightIn(min = 54.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         BackIconButton(onClick = onBack)
@@ -58,14 +64,12 @@ internal fun ArchivedPageHeader(
             stringResource(R.string.profile_archived_sessions),
             modifier = Modifier.weight(1f).padding(horizontal = 12.dp).semantics { heading() },
             color = colors.ink,
-            fontSize = 17.sp,
-            lineHeight = 22.sp,
-            fontWeight = FontWeight.SemiBold,
+            style = AAText.pageTitle,
             textAlign = TextAlign.Center,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        Spacer(Modifier.width(40.dp))
+        Spacer(Modifier.width(AASpace.Touch))
     }
 }
 
@@ -91,9 +95,7 @@ internal fun ArchivedProjectHeader(
                 name,
                 modifier = Modifier.weight(1f).semantics { heading() },
                 color = colors.ink,
-                fontSize = 15.sp,
-                lineHeight = 20.sp,
-                fontWeight = FontWeight.SemiBold,
+                style = AAText.pageTitle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -111,8 +113,7 @@ internal fun ArchivedProjectHeader(
                 path,
                 modifier = Modifier.fillMaxWidth().padding(start = 28.dp, end = 12.dp),
                 color = archiveSecondaryInk(),
-                fontSize = 11.sp,
-                lineHeight = 16.sp,
+                style = AAText.caption,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -132,14 +133,14 @@ internal fun ArchivedSessionRow(
 ) {
     val colors = LocalAAColors.current
     val shape = RoundedCornerShape(
-        topStart = if (first) 18.dp else 0.dp,
-        topEnd = if (first) 18.dp else 0.dp,
-        bottomStart = if (last) 18.dp else 0.dp,
-        bottomEnd = if (last) 18.dp else 0.dp,
+        topStart = if (first) AARadius.Lg else 0.dp,
+        topEnd = if (first) AARadius.Lg else 0.dp,
+        bottomStart = if (last) AARadius.Lg else 0.dp,
+        bottomEnd = if (last) AARadius.Lg else 0.dp,
     )
     Column(
         Modifier.fillMaxWidth().clip(shape).background(colors.raisedSurface)
-            .then(if (colors.isDark) Modifier else Modifier.archivedGroupBorder(first, last, colors.border)),
+            .archivedGroupBorder(first, last, colors.border),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
@@ -147,10 +148,10 @@ internal fun ArchivedSessionRow(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(session.title, color = colors.ink, fontSize = 15.sp, lineHeight = 21.sp,
+                Text(session.title, color = colors.ink, style = AAText.pageTitle,
                     fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 Text(stringResource(R.string.archive_archived_at, archivedTime), color = archiveSecondaryInk(),
-                    fontSize = 11.sp, lineHeight = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    style = AAText.caption, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             ArchiveActionButton(
                 label = stringResource(R.string.archived_restore),
@@ -176,7 +177,7 @@ private fun Modifier.archivedGroupBorder(
 ): Modifier = drawWithCache {
     val width = 1.dp.toPx()
     val inset = width / 2f
-    val radius = 18.dp.toPx()
+    val radius = AARadius.Lg.toPx()
     val right = size.width - inset
     val bottom = size.height - inset
     val diameter = radius * 2f
@@ -218,34 +219,18 @@ internal fun ArchiveActionButton(
     icon: ImageVector? = null,
     description: String? = null,
 ) {
-    val colors = LocalAAColors.current
-    val surface = if (filled) colors.subtle else Color.Transparent
-    TextButton(
+    AAButton(
+        label = if (busy) busyLabel ?: stringResource(R.string.archived_restoring) else label,
         onClick = onClick,
-        enabled = enabled && !busy,
-        shape = RoundedCornerShape(12.dp),
-        border = if (filled && !colors.isDark) BorderStroke(1.dp, LocalAAColors.current.border) else null,
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-        modifier = modifier.heightIn(min = 44.dp).semantics {
+        modifier = modifier.semantics {
             if (description != null) contentDescription = description
         },
-        colors = ButtonDefaults.textButtonColors(
-            containerColor = surface,
-            contentColor = colors.inkSoft,
-            disabledContainerColor = surface,
-            disabledContentColor = if (busy) archiveSecondaryInk() else colors.inkSoft.copy(alpha = 0.4f),
-        ),
-    ) {
-        if (busy) {
-            CircularProgressIndicator(Modifier.size(15.dp), color = archiveSecondaryInk(), strokeWidth = 1.5.dp)
-            Spacer(Modifier.width(6.dp))
-        } else if (icon != null) {
-            Icon(icon, null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-        }
-        Text(if (busy) busyLabel ?: stringResource(R.string.archived_restoring) else label, fontSize = 12.sp,
-            fontWeight = FontWeight.Medium, maxLines = 1)
-    }
+        style = if (filled) AAButtonStyle.Secondary else AAButtonStyle.Ghost,
+        enabled = enabled && !busy,
+        loading = busy,
+        icon = icon,
+        height = 44.dp,
+    )
 }
 
 @Composable
@@ -271,20 +256,27 @@ internal fun ArchivedStatusPanel(
                 contentDescription = null,
                 modifier = Modifier.size(128.dp),
             )
+        } else if (loading) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(AASpace.Md),
+            ) {
+                repeat(3) {
+                    AASkeleton(modifier = Modifier.fillMaxWidth().height(56.dp))
+                }
+            }
         } else {
             Box(
                 modifier = Modifier.size(80.dp).clip(RoundedCornerShape(26.dp)).background(colors.raisedSurface),
                 contentAlignment = Alignment.Center,
             ) {
-                if (loading) CircularProgressIndicator(Modifier.size(26.dp), color = colors.inkSoft, strokeWidth = 2.dp)
-                else Icon(icon, null, tint = archiveSecondaryInk(), modifier = Modifier.size(32.dp))
+                Icon(icon, null, tint = archiveSecondaryInk(), modifier = Modifier.size(32.dp))
             }
         }
         Spacer(Modifier.height(24.dp))
-        Text(title, color = colors.inkSoft, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-            lineHeight = 23.sp, textAlign = TextAlign.Center)
+        Text(title, color = colors.inkSoft, style = AAText.cardTitle, textAlign = TextAlign.Center)
         if (description != null) Text(description, modifier = Modifier.padding(top = 10.dp).widthIn(max = 260.dp),
-            color = archiveSecondaryInk(), fontSize = 13.sp, lineHeight = 20.sp, textAlign = TextAlign.Center)
+            color = archiveSecondaryInk(), style = AAText.body, textAlign = TextAlign.Center)
         if (actionLabel != null) {
             Spacer(Modifier.height(24.dp))
             ArchiveActionButton(label = actionLabel, busy = actionLoading,
@@ -300,7 +292,7 @@ internal fun ArchivedListFooter(failed: Boolean, loading: Boolean, enabled: Bool
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (failed) Text(stringResource(R.string.archive_more_failed), color = archiveSecondaryInk(), fontSize = 13.sp)
+        if (failed) Text(stringResource(R.string.archive_more_failed), color = archiveSecondaryInk(), style = AAText.body)
         ArchiveActionButton(
             label = stringResource(if (failed) R.string.archived_retry else R.string.archived_load_more),
             busy = loading,

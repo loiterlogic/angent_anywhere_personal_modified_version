@@ -10,28 +10,19 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import com.agentsanywhere.app.MainActivity
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.api.RealtimeApi
-import com.agentsanywhere.app.api.RealtimeTransport
 import com.agentsanywhere.app.feature.auth.AuthSessionStore
+import com.agentsanywhere.app.feature.realtime.DashboardRealtimeController
 import com.agentsanywhere.app.feature.realtime.RealtimeClientIdStore
-import com.agentsanywhere.app.feature.realtime.channelListener
-import com.agentsanywhere.app.feature.realtime.reconnectDelayMillis
-import com.agentsanywhere.app.feature.notifications.toNotificationSession
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.WebSocket
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Keeps the dashboard stream open while the app is in the background, so session
@@ -55,15 +46,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 class SessionMonitorService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var connectionJob: Job? = null
-    private var reconnectSignal: Channel<Unit>? = null
     private var notifier: SessionNotifier? = null
     private var previousSnapshots: Map<String, SessionSnapshot> = emptyMap()
+    private var notificationChannelId: String = MONITOR_CHANNEL_ID
 
     override fun onCreate() {
         super.onCreate()
         notifier = SessionNotifier(this)
         notifier?.ensureChannel()
-        createChannel()
+        notificationChannelId = ensureChannel()
         startForegroundNotification()
     }
 
@@ -81,7 +72,6 @@ class SessionMonitorService : Service() {
 
     override fun onDestroy() {
         connectionJob?.cancel()
-        reconnectSignal?.close()
         scope.cancel()
         super.onDestroy()
     }
@@ -91,49 +81,26 @@ class SessionMonitorService : Service() {
     private fun startListening() {
         if (connectionJob?.isActive == true) return
         val store = AuthSessionStore(this)
-        val clientId = RealtimeClientIdStore(this).readOrCreate()
-        val transport: RealtimeTransport = RealtimeApi()
-        val signal = Channel<Unit>(Channel.CONFLATED)
-        reconnectSignal = signal
+        if (store.readServerUrl().isBlank() || store.readAccessToken().isBlank()) {
+            stopSelf()
+            return
+        }
+        previousSnapshots = emptyMap()
+        val controller = DashboardRealtimeController(
+            RealtimeApi(), store, RealtimeClientIdStore(this).readOrCreate(),
+        )
         connectionJob = scope.launch {
-            var attempt = 0
-            while (isActive) {
-                val serverUrl = store.readServerUrl()
-                val accessToken = store.readAccessToken()
-                if (serverUrl.isBlank() || accessToken.isBlank()) {
-                    // Signed out: nothing to watch, and staying alive would keep
-                    // an idle foreground notification on screen.
-                    stopSelf()
-                    return@launch
-                }
-                val incoming = Channel<String>(Channel.UNLIMITED)
-                var socket: WebSocket? = null
-                val opened = AtomicBoolean(false)
-                try {
-                    val ticket = transport.createDashboardTicket(serverUrl, accessToken, clientId)
-                    socket = transport.openWebSocket(
-                        transport.dashboardWebSocketUrl(serverUrl, ticket.ticket),
-                        channelListener(incoming) { opened.set(true) },
-                    )
-                    for (message in incoming) {
-                        val snapshot = transport.parseDashboardMessage(message) ?: continue
-                        attempt = 0
-                        handleSnapshot(snapshot.sessions.map { it.toNotificationSession() })
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    // A dropped socket is expected when the phone changes
-                    // network; the loop below reconnects with backoff.
-                } finally {
-                    socket?.cancel()
-                    incoming.close()
-                }
-                if (!isActive) break
-                if (opened.get()) attempt = 0 else attempt = (attempt + 1).coerceAtMost(30)
-                val requested = withTimeoutOrNull(reconnectDelayMillis(attempt)) { signal.receive() } != null
-                if (requested) attempt = 0
-            }
+            controller.start(
+                scope = this,
+                onSnapshot = { snapshot ->
+                    handleSnapshot(snapshot.sessions.filterNot { it.kind == "subagent" }.map { it.toNotificationSession() })
+                },
+                onSnapshotUnavailable = { previousSnapshots = emptyMap() },
+                onAccessDenied = { previousSnapshots = emptyMap() },
+            ).join()
+            // An account change retires this controller, even if the caller
+            // does not get a chance to explicitly stop the foreground service.
+            stopSelf()
         }
     }
 
@@ -151,20 +118,40 @@ class SessionMonitorService : Service() {
         notifications.forEach { notifier?.post(it) }
     }
 
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    /**
+     * Returns the channel used by the foreground-service notification.
+     *
+     * Android does not allow a foreground service without a notification, and
+     * it does not let an app create a blocked channel. The monitor therefore
+     * uses a dedicated, minimized channel instead of the real session
+     * notification channel. It is silent, has no timestamp and is not ongoing,
+     * so it can be swiped away on Android 13+. Users who want it gone for good
+     * can turn off this single channel in system settings; the service keeps
+     * running and the actual session notifications use a different channel.
+     */
+    private fun ensureChannel(): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return MONITOR_CHANNEL_ID
         val manager = getSystemService(NotificationManager::class.java)
-        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
-        manager.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.session_monitor_channel_name),
-                NotificationManager.IMPORTANCE_MIN,
-            ).apply {
-                description = getString(R.string.session_monitor_channel_description)
-                setShowBadge(false)
-            },
-        )
+        if (manager.getNotificationChannel(MONITOR_CHANNEL_ID) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    MONITOR_CHANNEL_ID,
+                    getString(R.string.session_monitor_channel_name),
+                    NotificationManager.IMPORTANCE_MIN,
+                ).apply {
+                    description = getString(R.string.session_monitor_channel_description)
+                    setShowBadge(false)
+                    setSound(null, null)
+                    enableVibration(false)
+                },
+            )
+        }
+        // Older builds used the `session_monitor` channel. Remove it so an
+        // importance the user (or an OEM) raised on the old channel does not
+        // linger; some Android 10/11 builds refuse deletion while a foreground
+        // service uses the channel, hence runCatching.
+        runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
+        return MONITOR_CHANNEL_ID
     }
 
     private fun startForegroundNotification() {
@@ -176,13 +163,18 @@ class SessionMonitorService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification: Notification = Notification.Builder(this, CHANNEL_ID)
+        val notification: Notification = Notification.Builder(this, notificationChannelId)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(getString(R.string.session_monitor_title))
             .setContentText(getString(R.string.session_monitor_text))
             .setContentIntent(open)
             .setCategory(Notification.CATEGORY_SERVICE)
-            .setOngoing(true)
+            .setVisibility(Notification.VISIBILITY_SECRET)
+            // Not ongoing: if the channel is visible on this device, the user
+            // can swipe it away instead of it being pinned forever.
+            .setOngoing(false)
+            .setAutoCancel(true)
+            .setShowWhen(false)
             .setOnlyAlertOnce(true)
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -211,7 +203,8 @@ class SessionMonitorService : Service() {
             openSessionId.set(sessionId)
         }
 
-        private const val CHANNEL_ID = "session_monitor"
+        private const val MONITOR_CHANNEL_ID = "session_monitor_v2"
+        private const val LEGACY_CHANNEL_ID = "session_monitor"
         private const val NOTIFICATION_ID = 2002
         private const val ACTION_STOP = "com.agentsanywhere.app.action.STOP_SESSION_MONITOR"
 
@@ -227,6 +220,23 @@ class SessionMonitorService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, SessionMonitorService::class.java))
+        }
+
+        /** Opens the system channel page where the monitor notification can be turned off. */
+        fun openNotificationSettings(context: Context) {
+            val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                putExtra(Settings.EXTRA_CHANNEL_ID, MONITOR_CHANNEL_ID)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(intent) }
+        }
+
+        fun isMonitorChannelBlocked(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+            val manager = context.getSystemService(NotificationManager::class.java)
+            val channel = manager.getNotificationChannel(MONITOR_CHANNEL_ID) ?: return false
+            return channel.importance == NotificationManager.IMPORTANCE_NONE
         }
     }
 }

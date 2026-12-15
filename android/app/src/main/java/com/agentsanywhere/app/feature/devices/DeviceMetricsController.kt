@@ -9,6 +9,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -41,9 +45,12 @@ class DeviceMetricsController(
 
     private var pollJob: Job? = null
     private var polledConnectorId: String? = null
+    private val requests = Mutex()
+    private var generation = 0L
 
-    /** Begins polling for [connectorId]; calling it again restarts the loop. */
+    /** Begins polling for [connectorId]; repeated starts keep the same loop. */
     fun start(scope: CoroutineScope, connectorId: String) {
+        if (pollJob?.isActive == true && polledConnectorId == connectorId) return
         stop()
         // A different device starts clean; the same one keeps its last sample while refreshing.
         state = if (polledConnectorId == connectorId) {
@@ -52,33 +59,44 @@ class DeviceMetricsController(
             DeviceMetricsState(loading = true)
         }
         polledConnectorId = connectorId
+        val current = generation
         pollJob = scope.launch {
             while (isActive) {
-                fetch(connectorId)
+                fetch(connectorId, current)
                 delay(pollIntervalMillis)
             }
         }
     }
 
     fun stop() {
+        generation++
         pollJob?.cancel()
         pollJob = null
+        if (state.loading) state = state.copy(loading = false)
     }
 
     /** Reads one sample now, e.g. when the page is opened again. */
     suspend fun refresh(connectorId: String) {
-        fetch(connectorId)
+        if (pollJob?.isActive == true || requests.isLocked) return
+        if (polledConnectorId != connectorId) {
+            polledConnectorId = connectorId
+            state = DeviceMetricsState()
+        }
+        fetch(connectorId, generation)
     }
 
-    private suspend fun fetch(connectorId: String) {
+    private suspend fun fetch(connectorId: String, current: Long) = requests.withLock {
+        if (current != generation) return@withLock
         state = state.copy(loading = true)
         val result = try {
-            operations.getDeviceMetrics(connectorId)
+            operations.getDeviceMetrics(connectorId).also { currentCoroutineContext().ensureActive() }
         } catch (error: CancellationException) {
+            if (current == generation) state = state.copy(loading = false)
             throw error
         } catch (error: Exception) {
             Result.failure(error)
         }
+        if (current != generation) return@withLock
         state = result.fold(
             onSuccess = { metrics ->
                 state.copy(

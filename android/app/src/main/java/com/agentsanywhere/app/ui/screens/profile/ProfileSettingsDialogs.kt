@@ -3,17 +3,13 @@ package com.agentsanywhere.app.ui.screens.profile
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -21,21 +17,22 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.agentsanywhere.app.R
+import com.agentsanywhere.app.ui.designsystem.AAButton
+import com.agentsanywhere.app.ui.designsystem.AAButtonStyle
+import com.agentsanywhere.app.ui.designsystem.AAConfirmDialog
+import com.agentsanywhere.app.ui.designsystem.AAText
+import com.agentsanywhere.app.ui.designsystem.AATextField
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
-import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import kotlinx.coroutines.launch
 
 @Composable
@@ -78,18 +75,15 @@ internal fun ChangePasswordDialog(
 
 @Composable
 internal fun ConfirmSignOutDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
-    ProfileDialog(title = stringResource(R.string.profile_sign_out_title), onDismiss = onDismiss) {
-        Text(
-            text = stringResource(R.string.profile_sign_out_body),
-            color = LocalAAColors.current.muted,
-            fontSize = 14.sp,
-            lineHeight = 19.sp,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            ProfileDialogButton(label = stringResource(R.string.common_cancel), modifier = Modifier.weight(1f), onClick = onDismiss)
-            ProfileDialogButton(label = stringResource(R.string.profile_sign_out), primary = true, modifier = Modifier.weight(1f), onClick = onConfirm)
-        }
-    }
+    AAConfirmDialog(
+        title = stringResource(R.string.profile_sign_out_title),
+        body = stringResource(R.string.profile_sign_out_body),
+        confirmLabel = stringResource(R.string.profile_sign_out),
+        dismissLabel = stringResource(R.string.common_cancel),
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+        danger = true,
+    )
 }
 
 @Composable
@@ -107,18 +101,16 @@ internal fun ProfileDialog(
             modifier = Modifier
                 .padding(horizontal = 22.dp)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(20.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(colors.dialogSurface)
-                .border(1.dp, colors.border, RoundedCornerShape(20.dp))
+                .border(1.dp, colors.border, RoundedCornerShape(16.dp))
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
                 text = title,
                 color = colors.ink,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold,
-                lineHeight = 24.sp,
+                style = AAText.pageTitle,
             )
             content()
         }
@@ -130,36 +122,18 @@ internal fun ProfileTextField(
     value: String,
     placeholder: String,
     password: Boolean = false,
+    keyboardType: KeyboardType = KeyboardType.Text,
     onValueChange: (String) -> Unit,
 ) {
-    val colors = LocalAAColors.current
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(50.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(colors.subtle)
-            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
-            .padding(horizontal = 14.dp),
-        contentAlignment = Alignment.CenterStart,
-    ) {
-        if (value.isEmpty()) {
-            Text(text = placeholder, color = colors.faint, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-        }
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            textStyle = TextStyle(color = colors.ink, fontSize = 15.sp, fontWeight = FontWeight.Medium),
-            visualTransformation = if (password) {
-                PasswordVisualTransformation()
-            } else {
-                androidx.compose.ui.text.input.VisualTransformation.None
-            },
-            cursorBrush = SolidColor(colors.ink),
-        )
-    }
+    AATextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = Modifier.fillMaxWidth(),
+        placeholder = placeholder,
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+    )
 }
 
 @Composable
@@ -167,8 +141,7 @@ internal fun ProfileDialogHint(text: String) {
     Text(
         text = text,
         color = LocalAAColors.current.errorText,
-        fontSize = 12.5.sp,
-        fontWeight = FontWeight.SemiBold,
+        style = AAText.caption,
     )
 }
 
@@ -182,26 +155,13 @@ internal fun ProfileDialogButton(
     loading: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val colors = LocalAAColors.current
-    val shape = RoundedCornerShape(14.dp)
-    val content = if (primary) colors.onPrimaryAction else colors.ink
-    Box(
-        modifier = modifier
-            .height(46.dp)
-            .clip(shape)
-            .background(
-                if (primary) {
-                    colors.primaryAction.copy(alpha = if (enabled) 1f else 0.42f)
-                } else {
-                    colors.secondaryActionSurface.copy(alpha = if (enabled) 1f else 0.42f)
-                },
-            )
-            .noRippleClickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (loading) CircularProgressIndicator(modifier = Modifier.size(14.dp), color = content, strokeWidth = 2.dp)
-            Text(text = label, color = content, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-        }
-    }
+    AAButton(
+        label = label,
+        onClick = onClick,
+        modifier = modifier,
+        style = if (primary) AAButtonStyle.Primary else AAButtonStyle.Secondary,
+        enabled = enabled,
+        loading = loading,
+        height = 46.dp,
+    )
 }

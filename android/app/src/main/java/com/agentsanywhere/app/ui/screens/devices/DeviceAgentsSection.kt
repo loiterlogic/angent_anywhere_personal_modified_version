@@ -1,10 +1,6 @@
 package com.agentsanywhere.app.ui.screens.devices
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,39 +8,31 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentsanywhere.app.R
 import com.agentsanywhere.app.ui.screens.common.RuntimeMaturityBadge
 import com.agentsanywhere.app.feature.devices.DeviceAgentsState
 import com.agentsanywhere.app.feature.devices.DeviceRuntime
 import com.agentsanywhere.app.feature.devices.DeviceRuntimeStatus
 import com.agentsanywhere.app.feature.devices.DeviceRuntimeType
+import com.agentsanywhere.app.ui.designsystem.AASwitch
+import com.agentsanywhere.app.ui.designsystem.AAText
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.agentsanywhere.app.ui.designsystem.runtimeErrorText
@@ -69,6 +57,7 @@ internal fun DeviceAgentsSection(
     onMore: (DeviceRuntime) -> Unit,
     onSetActive: (DeviceRuntime, Boolean) -> Unit,
 ) {
+    val colors = LocalAAColors.current
     val idle = !state.busy && !state.loading && !state.discovering
     SectionBlock(
         title = stringResource(R.string.device_detail_agents_section),
@@ -85,10 +74,8 @@ internal fun DeviceAgentsSection(
             !state.loaded && state.loadFailed -> {
                 Text(
                     text = state.loadErrorMessage ?: stringResource(R.string.device_runtime_load_failed),
-                    color = LocalAAColors.current.errorText,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    lineHeight = 17.sp,
+                    color = colors.errorText,
+                    style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
                     modifier = Modifier.padding(vertical = 8.dp),
                 )
                 SmallActionButton(
@@ -105,7 +92,7 @@ internal fun DeviceAgentsSection(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.ink, strokeWidth = 2.dp)
                     EmptyText(
                         stringResource(if (state.discovering) R.string.device_agents_discovering else R.string.device_runtime_loading),
                     )
@@ -151,8 +138,7 @@ private fun AvailableAgents(
     Text(
         text = stringResource(R.string.device_agents_available),
         color = LocalAAColors.current.muted,
-        fontSize = 12.5.sp,
-        fontWeight = FontWeight.Bold,
+        style = AAText.label,
         modifier = Modifier.padding(top = 14.dp, bottom = 2.dp),
     )
     if (addable.isEmpty()) {
@@ -210,8 +196,7 @@ private fun ConfiguredAgentRow(
                 Text(
                     text = runtime.labels.primary,
                     color = colors.ink,
-                    fontSize = 16.5.sp,
-                    fontWeight = FontWeight.Bold,
+                    style = AAText.pageTitle,
                     modifier = Modifier.weight(1f, fill = false),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -225,8 +210,7 @@ private fun ConfiguredAgentRow(
                     runtime.phaseMessage?.takeIf { runtime.status == DeviceRuntimeStatus.Starting || runtime.status == DeviceRuntimeStatus.Running },
                 ).joinToString(" · "),
                 color = if (runtime.status == DeviceRuntimeStatus.Error && !warning) colors.errorText else colors.muted,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
+                style = AAText.caption,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -234,8 +218,7 @@ private fun ConfiguredAgentRow(
                 Text(
                     text = it,
                     color = if (warning) colors.muted else colors.errorText,
-                    fontSize = 11.5.sp,
-                    lineHeight = 15.sp,
+                    style = AAText.caption,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -253,7 +236,7 @@ private fun ConfiguredAgentRow(
             )
             Box(
                 modifier = Modifier
-                    .size(32.dp)
+                    .size(44.dp)
                     .semantics { contentDescription = context.getString(R.string.device_agents_more_actions, runtime.labels.primary) }
                     .noRippleClickable(enabled = !pending && enabled, onClick = onMore),
                 contentAlignment = Alignment.Center,
@@ -262,7 +245,7 @@ private fun ConfiguredAgentRow(
                     imageVector = Lucide.Ellipsis,
                     contentDescription = null,
                     tint = colors.muted.copy(alpha = if (!pending && enabled) 1f else 0.5f),
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(20.dp),
                 )
             }
         }
@@ -291,8 +274,7 @@ private fun AddableAgentRow(
                 Text(
                     text = type.displayName,
                     color = colors.ink,
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.Bold,
+                    style = AAText.pageTitle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -301,8 +283,7 @@ private fun AddableAgentRow(
                     Text(
                         text = stringResource(R.string.device_agents_recommended),
                         color = colors.muted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        style = AAText.caption,
                         maxLines = 1,
                         modifier = Modifier
                             .clip(CircleShape)
@@ -315,8 +296,7 @@ private fun AddableAgentRow(
                 Text(
                     text = detail,
                     color = colors.muted,
-                    fontSize = 11.5.sp,
-                    lineHeight = 15.sp,
+                    style = AAText.caption,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -346,13 +326,11 @@ private fun AgentOfflineNotice() {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(Lucide.WifiOff, contentDescription = null, tint = colors.muted, modifier = Modifier.size(15.dp))
+        Icon(Lucide.WifiOff, contentDescription = null, tint = colors.muted, modifier = Modifier.size(16.dp))
         Text(
             text = stringResource(R.string.device_agents_offline),
             color = colors.muted,
-            fontSize = 12.5.sp,
-            fontWeight = FontWeight.Medium,
-            lineHeight = 17.sp,
+            style = AAText.secondary,
             modifier = Modifier.weight(1f),
         )
     }
@@ -368,14 +346,14 @@ private fun AgentDiscoverButton(
     val description = stringResource(if (discovering) R.string.device_agents_discovering else R.string.device_agents_discover)
     Box(
         modifier = Modifier
-            .size(34.dp)
+            .size(44.dp)
             .clip(CircleShape)
             .semantics { contentDescription = description }
             .noRippleClickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         if (discovering) {
-            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.muted, strokeWidth = 2.dp)
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.ink, strokeWidth = 2.dp)
         } else {
             Icon(
                 imageVector = Lucide.RefreshCw,
@@ -396,34 +374,24 @@ internal fun AgentPillButton(
     onClick: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val surface = when {
-        primary && colors.isDark -> Color(0xFFE4E4E7)
-        primary -> Color(0xFF181816)
-        colors.isDark -> colors.subtle
-        else -> Color(0xFFECECE9)
-    }
-    val content = when {
-        primary && colors.isDark -> Color(0xFF181816)
-        primary -> Color.White
-        else -> colors.ink
-    }
+    val surface = if (primary) colors.primaryAction else colors.secondaryActionSurface
+    val content = if (primary) colors.onPrimaryAction else colors.ink
     Box(
         modifier = Modifier
-            .height(32.dp)
+            .height(44.dp)
             .clip(CircleShape)
             .background(surface.copy(alpha = if (enabled || loading) 1f else 0.45f))
             .noRippleClickable(enabled = enabled && !loading, onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center,
     ) {
         if (loading) {
-            CircularProgressIndicator(modifier = Modifier.size(14.dp), color = content, strokeWidth = 1.6.dp)
+            CircularProgressIndicator(modifier = Modifier.size(16.dp), color = content, strokeWidth = 2.dp)
         } else {
             Text(
                 text = label,
                 color = content.copy(alpha = if (enabled) 1f else 0.6f),
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Bold,
+                style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
                 maxLines = 1,
             )
         }
@@ -433,12 +401,12 @@ internal fun AgentPillButton(
 @Composable
 private fun RuntimeStatusIndicator(runtime: DeviceRuntime, pending: Boolean) {
     val colors = LocalAAColors.current
-    Box(modifier = Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+    Box(modifier = Modifier.size(16.dp), contentAlignment = Alignment.Center) {
         if (pending) {
             CircularProgressIndicator(
-                modifier = Modifier.size(14.dp),
-                color = colors.muted,
-                strokeWidth = 1.5.dp,
+                modifier = Modifier.size(16.dp),
+                color = colors.ink,
+                strokeWidth = 2.dp,
             )
         } else {
             val color = when {
@@ -464,53 +432,11 @@ internal fun AgentSwitch(
     enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit,
 ) {
-    val colors = LocalAAColors.current
-    val animation = tween<Color>(durationMillis = 150)
-    val trackColor by animateColorAsState(
-        targetValue = if (checked) colors.runtimeSwitchCheckedTrack else colors.runtimeSwitchUncheckedTrack,
-        animationSpec = animation,
-        label = "runtime-switch-track",
+    AASwitch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        enabled = enabled,
     )
-    val borderColor by animateColorAsState(
-        targetValue = if (checked) colors.runtimeSwitchCheckedTrack else Color.Transparent,
-        animationSpec = animation,
-        label = "runtime-switch-border",
-    )
-    val thumbColor by animateColorAsState(
-        targetValue = if (checked) colors.runtimeSwitchCheckedThumb else colors.runtimeSwitchUncheckedThumb,
-        animationSpec = animation,
-        label = "runtime-switch-thumb",
-    )
-    val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 14.dp else 2.dp,
-        animationSpec = tween(durationMillis = 150),
-        label = "runtime-switch-thumb-offset",
-    )
-    val shape = RoundedCornerShape(16.dp)
-
-    Box(
-        modifier = Modifier
-            .size(width = 32.dp, height = 20.dp)
-            .alpha(if (enabled) 1f else 0.5f)
-            .clip(shape)
-            .background(trackColor)
-            .border(2.dp, borderColor, shape)
-            .toggleable(
-                value = checked,
-                enabled = enabled,
-                role = Role.Switch,
-                onValueChange = onCheckedChange,
-            ),
-    ) {
-        Box(
-            modifier = Modifier
-                .offset { IntOffset(thumbOffset.roundToPx(), 2.dp.roundToPx()) }
-                .size(16.dp)
-                .shadow(1.dp, CircleShape)
-                .clip(CircleShape)
-                .background(thumbColor),
-        )
-    }
 }
 
 @Composable
