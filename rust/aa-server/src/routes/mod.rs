@@ -18,6 +18,7 @@ pub mod planning;
 pub mod projects;
 pub mod queue;
 pub mod realtime;
+pub mod runtime_control;
 pub mod runtime_types;
 pub mod runtimes;
 pub mod sessions;

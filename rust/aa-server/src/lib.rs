@@ -385,6 +385,22 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::put(routes::runtimes::put_active),
         )
         .route(
+            "/api/v2/connectors/{connector_id}/runtimes/{runtime_id}/capabilities",
+            get(routes::runtime_control::capabilities),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/runtimes/{runtime_id}/catalogs/model",
+            get(routes::runtime_control::model_catalog),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/runtimes/{runtime_id}/catalogs/permission",
+            get(routes::runtime_control::permission_catalog),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/runtimes/{runtime_id}/commands",
+            get(routes::runtime_control::commands),
+        )
+        .route(
             "/api/v2/connectors/{connector_id}/runtime-types/discover",
             post(routes::runtime_types::discover_runtime_types),
         )

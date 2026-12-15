@@ -581,3 +581,32 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：Runtime 级目录子路由
   `/connectors/{connectorId}/runtimes/{runtime_id}/catalogs/{model,permission}` 尚未迁移，
   当前 410 中给出的替代路径在 Rust Server 侧还不存在。
+
+## Phase 3 切片：Runtime 能力 / 目录 / 命令与自动启动（2026-12-15）
+
+- 新增 `routes/runtime_control.rs`，注册：
+  - `GET /api/v2/connectors/{id}/runtimes/{runtime_id}/capabilities`：
+    转发 `runtime.capabilities`（无 limit，30s），回包必须有对象 `capabilitySet`，
+    否则 502 `invalid_runtime_capabilities`；响应 `{connectorId, capabilitySet, serverTime}`；
+  - `GET .../runtimes/{runtime_id}/catalogs/model` 与 `.../catalogs/permission`：
+    分别转发 `runtime.modelCatalog` / `runtime.permissionCatalog`（`limit=200`），
+    回包必须有对象 `catalog`，否则 502 `invalid_runtime_catalog`；响应
+    `{catalog, serverTime}`；
+  - `GET .../runtimes/{runtime_id}/commands`：转发 `runtime.commands`（`limit=100`），
+    回包必须有数组 `commands`，否则 502 `invalid_runtime_commands`；响应
+    `{commands, serverTime}`。
+- 四个路由共用 `ensure_active_running`，对齐 Python `DeviceRuntimeService`：归属/不存在→404
+  `runtime_not_found`；未激活→409 `runtime_not_started`；未配置→409
+  `runtime_not_configured`；Connector 离线→503 `connector_offline`；`running` 直接使用；
+  `starting` 且带合法 phase（code+message）→409 `runtime_starting`（retryable，不重发 start）；
+  其余状态调用 `runtime.start`（`{runtime,runtimeId,name,config,configRevision}`
+  ，90s），成功按回包 status/error/phase 落库（缺省 running），Remote 错误标记 `error`
+  并回 409 `runtime_conflict` 或 502 `runtime_upstream_error`，离线标记 `unknown` 并回 503。
+  `configRevision` 由 `updatedAt` 毫秒时间戳取 `[1, 2^53-1]`。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **35 passed**（新增真实 Connector WS 覆盖 capabilities/两份目录/commands 转发、
+  非法响应 502、未激活与未配置 409、stopped 自动 start 后转发、start 冲突落库 error 1 项）。
+
+- 仍未完成：运行时 config 的 JSON Schema 校验、敏感字段脱敏（`secretFields`/`schema` 输出）、
+  创建/改配置前的 `runtime.validateConfig` 往返；`runtime.stop` 的会话结算与
+  `PUT active=false` 停服链路；运行中 Runtime 的会话路由/`ensure_session_routable`。
