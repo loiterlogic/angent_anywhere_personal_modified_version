@@ -21,6 +21,10 @@ pub struct AppState {
     pub connectors: Arc<ConnectorRegistry>,
     pub setup_token: Arc<SetupToken>,
     pub version: &'static str,
+    /// Process start instant, reported by `/admin/service`.
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    /// Per-process instance identity (`AGENT_SERVER_INSTANCE_ID` or random).
+    pub instance_id: Arc<String>,
 }
 
 impl AppState {
@@ -40,6 +44,8 @@ impl AppState {
             connectors,
             setup_token: Arc::new(SetupToken::from_env()),
             version: env!("CARGO_PKG_VERSION"),
+            started_at: chrono::Utc::now(),
+            instance_id: Arc::new(instance_id_from_env()),
         }
     }
 
@@ -50,4 +56,11 @@ impl AppState {
 
 pub fn now() -> String {
     crate::time::utc_now()
+}
+
+fn instance_id_from_env() -> String {
+    std::env::var("AGENT_SERVER_INSTANCE_ID")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("srv_{}", crate::repo::accounts::random_salt()))
 }

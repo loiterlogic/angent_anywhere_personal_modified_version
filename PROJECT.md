@@ -152,7 +152,8 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   也已迁移；设备指标/电源/应用列表与启动转发（metrics、power 的 state/inhibit/display/profile、
   apps 列表与启动，按 Connector 错误码映射 404/409/422/501/502）同样已迁移；会话规划
   （`GET/POST /sessions/{id}/planning`、操作回执刷新、计划文档列表/单版本/markdown 下载与
-  实时 `session.capabilities` 动作能力校验，未含附件与 planning_creations）也已迁移。
+  实时 `session.capabilities` 动作能力校验，未含附件与 planning_creations）也已迁移；管理员
+  实例诊断 `GET /admin/service`（版本、schema、实例 ID、启动时间、uptime、入口来源）同样已迁移。
   OAuth、邮件发送接口（Resend）、用量报表/导入与 Connector 用量上报、分享附件下载、
   Runtime 能力校验/自动启动与 config 校验/脱敏子路由，以及队列的 Redis 跨进程租约与事件
   即时唤醒仍未迁移；本轮仍不能删 Python Server 或 Redis。

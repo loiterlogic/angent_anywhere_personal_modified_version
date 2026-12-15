@@ -14,7 +14,10 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, ApiError> {
+pub(crate) async fn require_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, ApiError> {
     let user_id = require_user(state, headers).await?;
     let user = crate::repo::auth::user_by_id(&state.pool, &user_id)
         .await?

@@ -18,7 +18,13 @@ pub struct ShareCreateRequest {
     pub item_ids: Vec<String>,
 }
 
-fn public_origin(headers: &HeaderMap, uri: &OriginalUri) -> String {
+/// Origin for links generated outside a handler: honours
+/// `AGENT_SERVER_PUBLIC_ORIGIN`, then forwarded/host headers.
+pub fn public_origin_for(headers: &HeaderMap) -> String {
+    public_origin_with_fallback(headers, "localhost")
+}
+
+fn public_origin_with_fallback(headers: &HeaderMap, fallback_host: &str) -> String {
     if let Ok(configured) = std::env::var("AGENT_SERVER_PUBLIC_ORIGIN") {
         let trimmed = configured.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
@@ -41,8 +47,12 @@ fn public_origin(headers: &HeaderMap, uri: &OriginalUri) -> String {
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_string)
         })
-        .unwrap_or_else(|| uri.0.host().unwrap_or("localhost").to_string());
+        .unwrap_or_else(|| fallback_host.to_string());
     format!("{scheme}://{host}")
+}
+
+fn public_origin(headers: &HeaderMap, uri: &OriginalUri) -> String {
+    public_origin_with_fallback(headers, uri.0.host().unwrap_or("localhost"))
 }
 
 pub async fn create(

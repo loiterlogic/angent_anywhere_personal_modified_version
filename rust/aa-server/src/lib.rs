@@ -44,6 +44,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v2/admin/settings",
             get(routes::admin::get_settings).patch(routes::admin::patch_settings),
         )
+        .route("/api/v2/admin/service", get(routes::health::admin_service))
         .route(
             "/api/v2/admin/users",
             get(routes::admin::list_users).post(routes::admin::create_user),

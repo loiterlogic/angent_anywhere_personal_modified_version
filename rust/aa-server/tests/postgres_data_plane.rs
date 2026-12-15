@@ -4829,3 +4829,65 @@ async fn session_planning_read_execute_replay_and_documents() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn admin_service_reports_runtime_and_schema() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let member_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/admin/service",
+        Some(&member_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "member: {body}");
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(&fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let admin_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/admin/service",
+        Some(&admin_token),
+        None,
+        &[("host", "aa.example.test"), ("x-forwarded-proto", "https")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "service: {body}");
+    assert_eq!(body["endpoint"], json!("https://aa.example.test"));
+    assert_eq!(body["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(body["database"], json!("PostgreSQL"));
+    // The fixture config carries a URL without a database name, so the
+    // sanitized path is null; with a real URL it is `host:port/dbname`.
+    assert!(body["databasePath"].is_null());
+    let schema = body["databaseSchemaVersion"].as_str().unwrap_or_default();
+    assert!(
+        !schema.is_empty() && schema != "unknown",
+        "schema: {schema}"
+    );
+    assert_eq!(body["coordination"], json!("memory"));
+    assert!(body["instanceId"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(body["startedAt"].is_string());
+    assert!(body["uptimeSeconds"]
+        .as_i64()
+        .is_some_and(|value| value >= 0));
+    assert!(body["serverTime"].is_string());
+    fixture.cleanup().await;
+}

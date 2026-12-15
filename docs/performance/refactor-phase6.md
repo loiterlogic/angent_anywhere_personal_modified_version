@@ -546,3 +546,22 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：规划附件（依赖本地文件存储，当前明确 422 拒绝）；`planning_creations`
   与 `runtime-workflows`（`/runtime-workflows/*`）的会话创建分支；`session.create-and-start`
   的 `planningIntent` 分支。
+
+## Phase 3 切片：实例诊断 `/admin/service`（2026-12-15）
+
+- `AppState` 增加进程启动时间 `started_at`（UTC）与 `instance_id`
+  （`AGENT_SERVER_INSTANCE_ID`，缺省 `srv_` + 随机 base64url），供诊断接口使用。
+- 新增 `GET /api/v2/admin/service`（仅管理员，403 `admin role required`）：返回
+  `endpoint`（`AGENT_SERVER_PUBLIC_ORIGIN` 优先，否则 forwarded/host）、`version`
+  （`CARGO_PKG_VERSION`）、`database`=PostgreSQL、`databasePath`（去掉凭据的
+  `host:port/db`，解析不到则为 null）、`databaseSchemaVersion`（Alembic 状态投影）、
+  `coordination`=memory（无 Redis）、`instanceId`、`startedAt`、`uptimeSeconds`、
+  `serverTime`。
+- 分享链接与诊断接口共用一个来源解析函数（`routes::shares::public_origin_for`），
+  管理员校验复用 `routes::admin::require_admin`。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **33 passed**（新增 member 403/admin 200、endpoint/版本/库版本/时区字段
+  断言 1 项；fixture 配置无库名时 `databasePath` 为 null）。
+
+- 仍未完成：`/admin/usage/report`、`/admin/usage/live` 与 `/usage/report|session|export`
+  用量报表族；`/admin/settings` 尚未返回完整的 OAuth/邮件配置写接口。
