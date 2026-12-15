@@ -250,6 +250,30 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   `lib/bundled-connector/`。配对/代理、跨平台预编译/CDN 清单、真实 DSH GUI 端到端与故障演练
   仍未完成。记录见 `docs/performance/refactor-phase6.md`。未部署生产服务。
 
+### 3.0 重构进展：运行时裁剪为 codex/dsh/agy/小浣熊（2026-12-15）
+
+用户只用 dsh / codex / agy（antigravity）/ 小浣熊，其余运行时整体删除（三端同步）：
+
+- **Connector**：删除 `runtimes/claude/`、`acp/profiles/{pi,hermes,opencode,codebuddy,mimo,minimax,commandcode,antigravity_desktop}/`、
+  `default_runtime_providers` 仅保留 Codex/Dsh/Antigravity/Raccoon、能力已知 runtime 集合同步收缩、
+  `anywhere-cli` 移除 `prepare-pi`；`goals/service.py` 删除 Claude 专属分支；不再声明
+  `claude-agent-sdk` 依赖。
+- **Server（Python）**：删除 `infra/runtimes/claude` SDK 驱动；`KNOWN_RUNTIME_TYPES` 与
+  `_PROTOCOL_1_RUNTIME_NAMES`/`LegacyRuntimeName` 收缩为 codex/acp/dsh（antigravity/raccoon 仍按
+  runtime-control 动态发现）；OAuth 第一方客户端删除 `agents-anywhere-desktop`，登录页只接受
+  plugin/mobile 授权链接。
+- **Android**：删除 Claude/Pi 运行时标签、图标、权限模式与配置字段、错误码资源；设备排序
+  改为 codex/dsh/antigravity/raccoon；`RuntimeErrorTextTest`/`DeviceRuntimeTypesTest` 改用保留 runtime。
+- **Rust `aa-server`**：legacy agents 目录 410 路由仅接受 codex/acp/dsh；测试同步。
+- **原型/契约/文档**：`src/` 原型运行时类型与种子数据同步；`contracts/runtime-errors` 删除
+  `pi_*` 与 `claude_resume_no_response` 并重新生成 Android 资源；删除 `docs/api/pi-native-history.md`、
+  `antigravity-bridge/`；README 三份同步运行时列表。`antigravity-desktop` 与 `claude` 不再受支持。
+- **验证**：Connector `uv run pytest -q` 1455 passed / 2 skipped；Android
+  `:app:testDebugUnitTest --offline` 306 passed；Server 定向测试 `test_runtime_identity.py`、
+  `test_session_runtime_identity.py`、`test_runtime_instance_routing.py`、`test_session_archiving.py`、
+  `test_connector_lifecycle.py`、`test_backend_mvp.py` 332 passed / 14 skipped，`test_auth.py -k oauth`
+  13 passed。未部署生产服务。
+
 ### 子智能体入口与运行时图标（2.7.1，仅 Android）
 
 - **子智能体入口从顶栏挪到主对话上方**：顶栏不再有「子智能体」图标按钮；进入一个对话后，
