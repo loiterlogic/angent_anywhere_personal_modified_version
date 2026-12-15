@@ -615,6 +615,8 @@ pub struct MessageCreateRequest {
     pub content: String,
     #[serde(default)]
     pub client_message_id: Option<String>,
+    #[serde(default)]
+    pub queue: Option<String>,
 }
 
 pub async fn runtime_message(
@@ -624,6 +626,68 @@ pub async fn runtime_message(
     Json(payload): Json<MessageCreateRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
+    if payload.content.is_empty() {
+        return Err(ApiError::unprocessable("content must not be empty"));
+    }
+    if !matches!(
+        payload.queue.as_deref(),
+        None | Some("never") | Some("auto") | Some("interrupt")
+    ) {
+        return Err(ApiError::unprocessable(
+            "queue must be auto, interrupt or never",
+        ));
+    }
+    let session = crate::repo::sessions::get_session(&state.pool, &user_id, &session_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    let busy = crate::repo::queue::is_busy_status(&session.status);
+    let queue_mode = payload.queue.as_deref();
+    if matches!(queue_mode, Some("auto") | Some("interrupt"))
+        && (busy || crate::repo::queue::has_items(&state.pool, &session_id).await?)
+    {
+        let at_head = queue_mode == Some("interrupt");
+        let client_message_id = payload
+            .client_message_id
+            .clone()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| format!("queue_{}", crate::repo::accounts::random_hex(16)));
+        let (item, queue, _created) = crate::repo::queue::enqueue(
+            &state.pool,
+            &session_id,
+            &user_id,
+            &client_message_id,
+            &payload.content,
+            at_head,
+        )
+        .await?;
+        return Ok(Json(json!({
+            "ok": true,
+            "result": {
+                "delivery": "queued",
+                "item": item,
+                "queuePosition": item["position"],
+                "queue": queue,
+            },
+            "error": null,
+        })));
+    }
+    if busy
+        && queue_mode != Some("never")
+        && !matches!(queue_mode, Some("auto") | Some("interrupt"))
+    {
+        return Err(ApiError::coded(
+            axum::http::StatusCode::CONFLICT,
+            "session_busy",
+            &format!("session is {}", session.status),
+        ));
+    }
+    if busy {
+        return Err(ApiError::coded(
+            axum::http::StatusCode::CONFLICT,
+            "session_busy",
+            &format!("session is {}", session.status),
+        ));
+    }
     let result = crate::repo::sessions::send_runtime_message(
         &state,
         &user_id,

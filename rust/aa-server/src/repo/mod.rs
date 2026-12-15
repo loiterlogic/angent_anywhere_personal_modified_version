@@ -7,6 +7,7 @@ pub mod events;
 pub mod idempotency;
 pub mod ingest;
 pub mod projects;
+pub mod queue;
 pub mod runtime_types;
 pub mod sessions;
 pub mod shares;

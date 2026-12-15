@@ -391,3 +391,29 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：未做会话能力（capability）前置校验、runtime 未运行时自动启动（ensure_active_running）、
   交互响应前补齐 notice 上下文的 `interaction_input_with_runtime_notice_context`，以及命令 `plan`
   的规划服务分支；`sync` 失败统一映射 502。
+
+## Phase 3 切片：会话消息队列（queue）控制面（2026-12-15）
+
+- 新增 `repo/queue.rs`：
+  - `read_queue`/`clear_queue`/`resume_queue`/`delete_item`/`retry_item`/`send_item_now`/
+    `reorder_queue`/`update_item`/`enqueue`/`has_items`；所有变更在单事务中锁
+    `session_queue_state` 行并递增 revision，返回完整队列快照（items 按 position 排序、1-based
+    `position`、`error`、`interruptRequested` 等字段与 Python `SessionQueueState` 一致）；
+  - `enqueue` 按 `(session_id, client_message_id)` 幂等、上限 20 条（`queue_full`）、
+    `head=true` 用发送中行之后的位置算法（含 `.5` 位置冲突时的重排分支，简化为整数步进）；
+  - 错误码：`queue_item_not_found` 404、`queue_item_sending` 409、`queue_order_mismatch` 422、
+    `queue_full` 409。
+- 新增 `routes/queue.rs` 并注册 `GET/DELETE .../runtime/queue`、
+  `POST .../queue/resume`、`PUT .../queue/order`、`DELETE/PATCH .../queue/{message_id}`、
+  `POST .../queue/{message_id}/retry`、`POST .../queue/{message_id}/send-now`。
+- `routes/sessions.rs` 的 `POST .../runtime/messages` 支持 `queue: auto|interrupt|never`：
+  会话处于 busy 状态或队列非空时，`auto` 尾部入队、`interrupt` 头部入队并标记
+  `interruptRequested`，返回 `{delivery:"queued", item, queuePosition, queue}`；无 queue 或
+  `never` 时 busy 返回 409 `session_busy`。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **27 passed**（新增队列路由全流程与 busy 时入队 2 项）。
+
+- 仍未完成：后台队列调度器（`MessageQueueDispatcher`：idle 时取队首 `queued`→`sending` 并调用
+  `session.send_message`、失败标记、stale sweep、Resume/interrupt 语义）尚未迁移，排队消息需由
+  Python Server 或后续 Rust 调度器发出；`update_item` 的附件只写占位元数据，未校验上传文件
+  归属；`reorder` 未处理发送中行与稠密位置的完整重排。

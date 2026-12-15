@@ -3209,3 +3209,269 @@ async fn session_runtime_commands_and_notices_forward() {
     server.abort();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn session_queue_routes_round_trip() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let session_id = fixture.session_id.clone();
+
+    let (first, _, created) = aa_server::repo::queue::enqueue(
+        &fixture.pool,
+        &session_id,
+        &fixture.user_id,
+        "cm-1",
+        "first queued message",
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(created, "first enqueue must create");
+    assert_eq!(first["position"], json!(1));
+    let (second, _, created) = aa_server::repo::queue::enqueue(
+        &fixture.pool,
+        &session_id,
+        &fixture.user_id,
+        "cm-2",
+        "second queued message",
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(created);
+    assert_eq!(second["position"], json!(2));
+    // Same clientMessageId is idempotent.
+    let (_, _, created) = aa_server::repo::queue::enqueue(
+        &fixture.pool,
+        &session_id,
+        &fixture.user_id,
+        "cm-2",
+        "ignored duplicate",
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(!created);
+    let first_id = first["messageId"].as_str().unwrap().to_string();
+    let second_id = second["messageId"].as_str().unwrap().to_string();
+
+    let (status, queue) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{session_id}/runtime/queue"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "read queue: {queue}");
+    assert_eq!(queue["items"].as_array().unwrap().len(), 2);
+    assert_eq!(queue["items"][0]["messageId"], json!(first_id));
+    assert!(queue["revision"].as_i64().unwrap() >= 1);
+
+    let (status, reordered) = send_json(
+        &router,
+        Method::PUT,
+        &format!("/api/v2/sessions/{session_id}/runtime/queue/order"),
+        Some(&user_token),
+        Some(json!({"messageIds": [second_id, first_id]})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reorder: {reordered}");
+    assert_eq!(reordered["items"][0]["messageId"], json!(second_id));
+    assert_eq!(reordered["items"][1]["messageId"], json!(first_id));
+
+    let (status, mismatched) = send_json(
+        &router,
+        Method::PUT,
+        &format!("/api/v2/sessions/{session_id}/runtime/queue/order"),
+        Some(&user_token),
+        Some(json!({"messageIds": [first_id]})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "order mismatch: {mismatched}"
+    );
+
+    let (status, updated) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v2/sessions/{session_id}/runtime/queue/{first_id}"),
+        Some(&user_token),
+        Some(json!({"content": "edited queued message"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update queue item: {updated}");
+    let edited = updated["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["messageId"] == json!(first_id))
+        .unwrap();
+    assert_eq!(edited["content"], json!("edited queued message"));
+
+    let (status, send_now) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{session_id}/runtime/queue/{first_id}/send-now"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "send-now: {send_now}");
+    assert_eq!(send_now["items"][0]["messageId"], json!(first_id));
+    assert_eq!(send_now["items"][0]["interruptRequested"], json!(true));
+
+    let (status, resumed) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{session_id}/runtime/queue/resume"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "resume: {resumed}");
+
+    let (status, deleted) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/v2/sessions/{session_id}/runtime/queue/{second_id}"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "delete item: {deleted}");
+    assert_eq!(deleted["items"].as_array().unwrap().len(), 1);
+
+    let (status, cleared) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/v2/sessions/{session_id}/runtime/queue"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clear queue: {cleared}");
+    assert_eq!(cleared["items"].as_array().unwrap().len(), 0);
+
+    let (status, missing) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/v2/sessions/{session_id}/runtime/queue/qmsg_missing"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "missing item: {missing}");
+
+    sqlx::query("DELETE FROM session_queue_state WHERE session_id = $1")
+        .bind(&session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn runtime_message_queues_when_session_busy() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    sqlx::query("UPDATE sessions SET status = 'running' WHERE id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    let (status, queued) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{}/runtime/messages", fixture.session_id),
+        Some(&user_token),
+        Some(json!({
+            "content": "queued while busy",
+            "clientMessageId": "cm-busy",
+            "queue": "auto",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "queue while busy: {queued}");
+    assert_eq!(queued["result"]["delivery"], json!("queued"));
+    assert_eq!(queued["result"]["queuePosition"], json!(1));
+    assert_eq!(
+        queued["result"]["item"]["content"],
+        json!("queued while busy")
+    );
+
+    let (status, rejected) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{}/runtime/messages", fixture.session_id),
+        Some(&user_token),
+        Some(json!({"content": "no queue mode"})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "busy without queue: {rejected}"
+    );
+
+    let (status, interrupt) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{}/runtime/messages", fixture.session_id),
+        Some(&user_token),
+        Some(json!({
+            "content": "urgent interrupt",
+            "queue": "interrupt",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "interrupt queue: {interrupt}");
+    assert_eq!(interrupt["result"]["queuePosition"], json!(1));
+    assert_eq!(
+        interrupt["result"]["item"]["interruptRequested"],
+        json!(true)
+    );
+
+    sqlx::query("DELETE FROM session_queued_messages WHERE session_id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM session_queue_state WHERE session_id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

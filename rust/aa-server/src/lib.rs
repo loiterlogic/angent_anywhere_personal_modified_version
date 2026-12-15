@@ -179,6 +179,30 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::sessions::sync_session),
         )
         .route(
+            "/api/v2/sessions/{session_id}/runtime/queue",
+            get(routes::queue::read).delete(routes::queue::clear),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/queue/resume",
+            post(routes::queue::resume),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/queue/order",
+            axum::routing::put(routes::queue::reorder),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/queue/{message_id}",
+            axum::routing::patch(routes::queue::update_item).delete(routes::queue::delete_item),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/queue/{message_id}/retry",
+            post(routes::queue::retry_item),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/queue/{message_id}/send-now",
+            post(routes::queue::send_now),
+        )
+        .route(
             "/api/v2/sessions/{session_id}/runtime/interrupt",
             post(routes::sessions::runtime_interrupt),
         )
