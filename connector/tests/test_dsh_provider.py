@@ -33,8 +33,9 @@ from connector.runtimes.dsh.runtime import DshRuntime
 from connector.runtimes.providers import default_runtime_providers
 
 
-def test_dsh_is_third_default_provider() -> None:
-    assert default_runtime_providers()[2].runtime == "dsh"
+def test_dsh_is_second_default_provider() -> None:
+    providers = [provider.runtime for provider in default_runtime_providers()]
+    assert providers == ["codex", "dsh", "antigravity", "raccoon"]
 
 
 def test_dsh_provider_identity_schema_and_validation(tmp_path: Path) -> None:

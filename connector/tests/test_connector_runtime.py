@@ -12,6 +12,10 @@ from typing import Any, Literal, Self
 
 import httpx
 import pytest
+from pydantic import BaseModel, ValidationError
+from websockets.exceptions import ConnectionClosedError
+from websockets.frames import Close
+
 from connector.core.config import ConnectorConfig
 from connector.local.terminal import TerminalBackend
 from connector.runtime_protocol import (
@@ -62,7 +66,6 @@ from connector.runtime_protocol import (
 )
 from connector.runtime_protocol.host import RuntimeHostClient
 from connector.runtimes import default_runtime_providers
-from connector.runtimes.claude.provider import ClaudeProvider
 from connector.runtimes.codex.provider import CodexProvider
 from connector.server.auth import ConnectorAuthenticationError
 from connector.server.capabilities import protocol_capabilities_from_runtime_types
@@ -83,9 +86,6 @@ from connector.server.runtime_sync import (
     _timeline_sync_notification,
     validation_error_summary,
 )
-from pydantic import BaseModel, ValidationError
-from websockets.exceptions import ConnectionClosedError
-from websockets.frames import Close
 
 
 def test_runtime_sync_validation_error_summary_is_bounded() -> None:
@@ -1134,7 +1134,7 @@ def test_connector_projects_inventory_capabilities_to_protocol_ids() -> None:
                     },
                 },
                 {
-                    "runtimeType": "claude",
+                    "runtimeType": "raccoon",
                     "available": True,
                     "configSchema": {"schema": {"type": "object"}},
                     "capabilities": {
@@ -1182,9 +1182,9 @@ def test_connector_projects_inventory_capabilities_to_protocol_ids() -> None:
         is True
     )
     assert by_runtime_and_id[("codex", "runtime.config")]["available"] is True
-    assert by_runtime_and_id[("claude", "catalog.model")]["supported"] is False
-    assert by_runtime_and_id[("claude", "catalog.model")]["available"] is False
-    assert by_runtime_and_id[("claude", "catalog.permission")]["available"] is True
+    assert by_runtime_and_id[("raccoon", "catalog.model")]["supported"] is False
+    assert by_runtime_and_id[("raccoon", "catalog.model")]["available"] is False
+    assert by_runtime_and_id[("raccoon", "catalog.permission")]["available"] is True
     assert by_runtime_and_id[("dsh", "session.send_message")]["available"] is True
     assert by_runtime_and_id[("dsh", "session.steer")]["available"] is True
     assert by_runtime_and_id[("dsh", "session.interrupt")]["available"] is True
@@ -1924,21 +1924,11 @@ def test_default_runtime_providers_use_new_protocol_providers() -> None:
 
     assert tuple(provider.runtime for provider in providers) == (
         "codex",
-        "claude",
         "dsh",
-        "pi",
-        "hermes",
-        "commandcode",
-        "opencode",
         "antigravity",
-        "antigravity-desktop",
-        "minimax",
-        "codebuddy",
-        "mimo",
         "raccoon",
     )
     assert isinstance(providers[0], CodexProvider)
-    assert isinstance(providers[1], ClaudeProvider)
     assert all(
         provider.__class__.__module__.startswith("connector.runtimes.")
         for provider in providers
@@ -3165,11 +3155,11 @@ async def _exercise_terminal_release_snapshot(tmp_path) -> None:
 
 async def _exercise_runtime_protocol_routing() -> None:
     codex = FakeAgentRuntime("codex")
-    claude = FakeAgentRuntime("claude")
+    raccoon = FakeAgentRuntime("raccoon")
     client = _client(
         providers=(
             FakeAgentProvider(codex, "codex"),
-            FakeAgentProvider(claude, "claude"),
+            FakeAgentProvider(raccoon, "raccoon"),
         )
     )
     client._rpc.set_connection(FakeWebSocket())  # type: ignore[arg-type]
@@ -3186,9 +3176,9 @@ async def _exercise_runtime_protocol_routing() -> None:
     await client.dispatch(
         "runtime.start",
         {
-            "runtime": "claude",
-            "runtimeId": "claude",
-            "name": "Claude",
+            "runtime": "raccoon",
+            "runtimeId": "raccoon",
+            "name": "Raccoon",
             "config": {},
             "configRevision": 1,
         },
@@ -3199,26 +3189,26 @@ async def _exercise_runtime_protocol_routing() -> None:
     )
     await client.dispatch(
         "session.send_message",
-        {"runtime": "claude", "sessionId": "s2", "content": "hi"},
+        {"runtime": "raccoon", "sessionId": "s2", "content": "hi"},
     )
     await client.dispatch(
         "session.steer",
-        {"runtime": "claude", "sessionId": "s2", "content": "focus"},
+        {"runtime": "raccoon", "sessionId": "s2", "content": "focus"},
     )
     await client.dispatch(
         "session.interrupt",
-        {"runtime": "claude", "sessionId": "s2", "reason": "user"},
+        {"runtime": "raccoon", "sessionId": "s2", "reason": "user"},
     )
 
     assert [c[0] for c in codex.calls] == ["turn.start"]
-    assert [c[0] for c in claude.calls] == [
+    assert [c[0] for c in raccoon.calls] == [
         "turn.start",
         "turn.steer",
         "session.interrupt",
     ]
     assert codex.calls[0][1]["sessionId"] == "s1"
-    assert claude.calls[0][1]["sessionId"] == "s2"
-    assert claude.calls[2][1]["reason"] == "user"
+    assert raccoon.calls[0][1]["sessionId"] == "s2"
+    assert raccoon.calls[2][1]["reason"] == "user"
 
 
 async def _exercise_agent_runtime_turn_rpc(tmp_path) -> None:
@@ -3379,10 +3369,10 @@ async def _exercise_unknown_runtime() -> None:
     try:
         await client.dispatch(
             "session.send_message",
-            {"runtime": "opencode", "sessionId": "s1", "content": "hi"},
+            {"runtime": "claude", "sessionId": "s1", "content": "hi"},
         )
     except RuntimeError as exc:
-        assert "opencode" in str(exc)
+        assert "claude" in str(exc)
     else:
         raise AssertionError("expected RuntimeError for unknown runtime")
 

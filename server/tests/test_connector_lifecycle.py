@@ -310,7 +310,7 @@ def test_runtime_pause_discards_queued_work_after_reconfiguration():
         pump.start()
         def enqueue(runtime, session):
             pump.enqueue_message({"method": "session.source.updated", "params": {"runtime": runtime, "sessionId": session}})
-        enqueue("claude", "other")
+        enqueue("raccoon", "other")
         await entered.wait()
         enqueue("codex", "old")
         await pump.set_runtime_ingress_enabled("codex", False)

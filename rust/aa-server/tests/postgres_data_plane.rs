@@ -5125,7 +5125,9 @@ async fn legacy_agent_catalog_routes_return_gone() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "unauthenticated: {body}");
-    for (runtime, catalog) in [("codex", "model-catalog"), ("claude", "permission-catalog")] {
+    for (runtime, catalog) in [("codex", "model-catalog"), ("dsh", "permission-catalog")] {
+        // `claude` and `opencode` were removed and now fail runtime validation.
+
         let (status, body) = send_json(
             &router,
             Method::GET,

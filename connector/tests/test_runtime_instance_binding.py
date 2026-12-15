@@ -385,7 +385,7 @@ def test_runtime_instance_host_falls_back_to_runtime_id_namespace() -> None:
     )
 
 
-@pytest.mark.parametrize("runtime_type", ["codex", "claude", "dsh"])
+@pytest.mark.parametrize("runtime_type", ["codex", "antigravity", "dsh"])
 def test_legacy_instance_preserves_pre_instance_session_ids(runtime_type: str) -> None:
     base = RecordingHost()
     host = RuntimeInstanceHost(
@@ -406,7 +406,7 @@ def test_legacy_instance_preserves_pre_instance_session_ids(runtime_type: str) -
     )
 
 
-@pytest.mark.parametrize("runtime_type", ["codex", "claude", "dsh"])
+@pytest.mark.parametrize("runtime_type", ["codex", "antigravity", "dsh"])
 def test_legacy_instance_preserves_sync_keys(runtime_type: str) -> None:
     key = f"{runtime_type}/history/cursor/session"
     host = RuntimeInstanceHost(

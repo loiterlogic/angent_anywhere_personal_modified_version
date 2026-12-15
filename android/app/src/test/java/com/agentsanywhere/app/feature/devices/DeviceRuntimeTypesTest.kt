@@ -53,11 +53,11 @@ class DeviceRuntimeTypesTest {
 
     @Test
     fun instancesOfAnUnreportedTypeStillHaveATypeToEdit() {
-        val inventory = DeviceAgentInventory("device", emptyList(), listOf(runtime("claude", type = "claude")))
+        val inventory = DeviceAgentInventory("device", emptyList(), listOf(runtime("raccoon", type = "raccoon")))
 
         val type = inventory.type(inventory.runtimes.single())
-        assertEquals("claude", type?.type)
-        assertEquals("Claude Code", type?.displayName)
+        assertEquals("raccoon", type?.type)
+        assertEquals("商汤小浣熊", type?.displayName)
         assertEquals(emptyList<String>(), inventory.addableTypes.map { it.type })
     }
 

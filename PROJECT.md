@@ -184,7 +184,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   协议、独立进程、崩溃隔离与指数退避重启；`aa-connector` / `anywhere-cli` CLI 提供
   `status`、`migrate-state`、`scan-usage`、`supervise`、`config`。
 - **Phase 4 缺口（未完成）**：认证 WebSocket 传输/心跳/重连/RPC 分发、本机文件/终端/指标/电源
-  操作、Codex/Claude/Antigravity 解析器与 zstd/tar、`anywhere-cli start/pair/configure/rpc/prepare-pi`
+  操作、Codex/DSH/Antigravity/小浣熊 解析器与 zstd/tar、`anywhere-cli start/pair/configure/rpc`
   兼容命令。
 - **验证**：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
   `cargo test --workspace -j 1`（一次性 PostgreSQL 17，`aa_rust_test`）共 **61 passed, 1 ignored**
@@ -425,7 +425,7 @@ JWT 到期（本机为 2026-12-31）后必须重开桌面端重新登录，AA �
 `agents-anywhere-2.4.0-ui-optimized-debug.apk`（16:02 打包）早于这些改动，dex 里没有
 `raccoon` 字符串。装 `android/app/build/outputs/apk/debug/app-debug.apk` 后，
 设备页「Agents 管理 → 添加」里才会出现「商汤小浣熊」。装完还需要**在该设备上添加一次
-raccoon 实例**（`device_runtimes` 目前只有 codex / dsh / antigravity-desktop 三条），
+raccoon 实例**（`device_runtimes` 目前只有 codex / dsh / antigravity 三条；`antigravity-desktop` 已删除），
 添加后它才会出现在新建会话的运行时候选里。
 
 **一个连带影响**：`UsageTool` 是闭集，Server 不认识 `raccoon` 时会返回 422，而
@@ -441,7 +441,9 @@ Connector 把整批当失败重试 —— **一条小浣熊记录会让同批的
 （`dsh-our-free-model` 那样伪造 UA 直连 `/api/web/llm/v2`）性质不同——那个已被实证
 触发 `[200109] 非官方客户端访问` 风控。
 
-### Antigravity 桌面桥接手机端增强（2026-12-09）
+### Antigravity 桌面桥接手机端增强（2026-12-09，2026-12-15 已删除）
+
+> 2026-12-15 按用户要求只保留 dsh/codex/agy/小浣熊，`antigravity-desktop` runtime、`antigravity-bridge/` 与相关 Android/Server 支持已整体删除；下文仅作历史记录。
 
 手机端可以直接操作本机正在运行的 Antigravity 桌面版（`antigravity-desktop` runtime），
 不需要安装 `agy` CLI：
@@ -459,9 +461,8 @@ Connector 把整批当失败重试 —— **一条小浣熊记录会让同批的
 - 仍然**不支持**远程中断和审批转发（官方 `agentapi` 没有这两个接口），模型也只能在
   新建会话时选择。
 
-相关源码恢复到 `antigravity-bridge/`，说明见
-[antigravity-bridge/README.md](antigravity-bridge/README.md)。Connector 的
-`antigravity`（官方 `agy acp`）和 `antigravity-desktop` 两个 profile 都声明了
+相关源码原在 `antigravity-bridge/`（现已随该 runtime 删除）。Connector 的
+`antigravity`（官方 `agy acp`）profile 声明了
 `catalog.model`，新的准备流程会把 ACP `session/new` 返回的模型目录传给手机。
 
 ### 用量与费用（2026-12-10，v2.4.0）

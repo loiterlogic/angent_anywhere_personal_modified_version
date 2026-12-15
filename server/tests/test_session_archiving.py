@@ -154,7 +154,7 @@ def archive_client(tmp_path):
         asyncio.run(client.app.state.store.close())
 
 
-@pytest.mark.parametrize("runtime", ["codex", "claude", "dsh"])
+@pytest.mark.parametrize("runtime", ["codex", "raccoon", "dsh"])
 @pytest.mark.parametrize("mode", ["meta", "event", "inventory"])
 def test_aa_unarchive_survives_sync_until_a_new_agent_archive(
     archive_client, runtime, mode
@@ -185,7 +185,7 @@ def test_aa_unarchive_survives_sync_until_a_new_agent_archive(
     assert api.session(session_id)["archivedAt"] == archived_at
 
 
-@pytest.mark.parametrize("runtime", ["codex", "claude", "dsh"])
+@pytest.mark.parametrize("runtime", ["codex", "raccoon", "dsh"])
 @pytest.mark.parametrize("state", ["unavailable", "deleted", "missing", "hidden"])
 def test_unavailable_agent_sessions_are_not_aa_archives(archive_client, runtime, state):
     api = archive_client
@@ -201,7 +201,7 @@ def test_project_unarchive_persists_for_synced_sessions_and_refreshes_counts(
 ):
     api = archive_client
     api.sync("codex_session", "codex", "archived")
-    api.sync("claude_session", "claude", "archived")
+    api.sync("raccoon_session", "raccoon", "archived")
     api.sync("other_project", "codex", "archived", cwd="/other")
     project_id = api.session("codex_session")["projectId"]
     response = api.client.post(
@@ -213,16 +213,16 @@ def test_project_unarchive_persists_for_synced_sessions_and_refreshes_counts(
     assert response.json()["affected"] == 2
     assert all(not session["archived"] for session in response.json()["sessions"])
     api.sync("codex_session", "codex", "archived", mode="inventory")
-    api.sync("claude_session", "claude", "archived", mode="meta")
+    api.sync("raccoon_session", "raccoon", "archived", mode="meta")
     assert api.listed_ids(archived=True) == {"other_project"}
-    assert api.listed_ids(archived=False) == {"codex_session", "claude_session"}
+    assert api.listed_ids(archived=False) == {"codex_session", "raccoon_session"}
     projects = api.client.get("/projects", headers=api.headers).json()["projects"]
     project = next(project for project in projects if project["id"] == project_id)
     assert project["activeSessionCount"] == 2
     assert project["sidebarSessionCounts"] == {"active": 2, "archived": 0}
 
 
-@pytest.mark.parametrize("runtime", ["codex", "claude", "dsh"])
+@pytest.mark.parametrize("runtime", ["codex", "raccoon", "dsh"])
 def test_source_disappearance_does_not_undo_aa_unarchive(archive_client, runtime):
     api = archive_client
     api.sync("session", runtime, "archived")

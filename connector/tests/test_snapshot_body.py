@@ -195,7 +195,7 @@ def test_single_page_and_order_less_snapshots_carry_no_range():
 def test_partial_snapshot_only_appends_and_trailing_notifications_ride_on_the_last_page():
     trailing = [{"method": "session.state.updated", "params": {"sessionId": "session", "status": "idle", "turnId": "kept"}}]
     items = [{"id": str(index), "orderSeq": index, "content": {"text": "x" * 300}} for index in range(10)]
-    with encode_snapshot("claude", "claude", "session", {"externalSessionId": "native"}, iter(items),
+    with encode_snapshot("raccoon", "raccoon", "session", {"externalSessionId": "native"}, iter(items),
                          complete=False, trailing=trailing) as snapshot:
         bodies = [json.loads(body) for body in page_bodies(snapshot, 1500)]
         whole = json.loads(page_bodies(snapshot, None)[0])
@@ -215,7 +215,7 @@ def test_partial_snapshot_only_appends_and_trailing_notifications_ride_on_the_la
 def test_trailing_notifications_count_against_the_page_size():
     trailing = [{"method": "notice.upsert", "params": {"text": "n" * 800}}]
     items = [{"id": str(index), "content": {"text": "x" * 300}} for index in range(6)]
-    with encode_snapshot("claude", "claude", "session", {"externalSessionId": "native"}, iter(items),
+    with encode_snapshot("raccoon", "raccoon", "session", {"externalSessionId": "native"}, iter(items),
                          trailing=trailing) as snapshot:
         bodies = page_bodies(snapshot, 1500)
     for body in bodies:

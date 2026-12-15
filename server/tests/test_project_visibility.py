@@ -404,7 +404,7 @@ def test_sessions_without_a_usable_workspace_are_still_imported(store):
         unprojected = await store.upsert_connector_session(
             connector_id="device",
             session_id="native-no-workspace",
-            runtime="antigravity-desktop",
+            runtime="antigravity",
             runtime_id="rti_bridge",
             external_session_id="conv-1",
             title="Greeting",
@@ -414,7 +414,7 @@ def test_sessions_without_a_usable_workspace_are_still_imported(store):
         state_only = await store.upsert_connector_session(
             connector_id="device",
             session_id="native-state-dir",
-            runtime="antigravity-desktop",
+            runtime="antigravity",
             runtime_id="rti_bridge",
             external_session_id="conv-2",
             title="Old bridge",
@@ -428,7 +428,7 @@ def test_sessions_without_a_usable_workspace_are_still_imported(store):
         adopted = await store.upsert_connector_session(
             connector_id="device",
             session_id="native-no-workspace",
-            runtime="antigravity-desktop",
+            runtime="antigravity",
             runtime_id="rti_bridge",
             external_session_id="conv-1",
             title="Greeting",

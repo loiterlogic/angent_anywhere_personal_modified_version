@@ -253,16 +253,6 @@ class GoalService:
                         "updatedAt": now(),
                     }
                 old = {"id": str(uuid4()), "createdAt": now()}
-            if (
-                self.runtime == "claude"
-                and same
-                and old.get("status") in {"blocked", "budgetLimited", "usageLimited"}
-                and native["status"] == "active"
-                and native.get("updatedAt") == old.get("updatedAt")
-                and not s.get("_pendingAction")
-            ):
-                native["status"] = old["status"]
-                native["lastReason"] = old.get("lastReason")
             s["goal"] = {
                 **old,
                 **native,
@@ -273,16 +263,6 @@ class GoalService:
                 or (old or {}).get("updatedAt")
                 or now(),
             }
-            if self.runtime == "claude" and same and s.get("_elapsedIncomplete"):
-                s["goal"].pop("timeUsedSeconds", None)
-            elif (
-                self.runtime == "claude"
-                and same
-                and native.get("timeUsedSeconds") is not None
-            ):
-                s["goal"]["timeUsedSeconds"] = native["timeUsedSeconds"] + s.get(
-                    "_elapsedCarry", 0
-                )
             if identity:
                 s["_nativeIdentity"] = identity
             if native["status"] in TERMINAL:
@@ -392,12 +372,6 @@ class GoalService:
             )
             or (a == "clear" and g is None)
         )
-        if (
-            a in {"set", "edit", "resume"}
-            and self.runtime == "claude"
-            and pending.get("beforeIdentity") == s.get("_nativeIdentity")
-        ):
-            applied = False
         rejection = getattr(self.port, "rejection", lambda sid: None)(s["sessionId"])
         if applied or rejection:
             result = {
@@ -478,11 +452,6 @@ class GoalService:
                 raise ValueError("goal_resume_unavailable")
             if a == "pause" and g["status"] != "active":
                 raise ValueError("goal_pause_unavailable")
-            if a in {"edit", "resume"} and self.runtime == "claude":
-                if (g or {}).get("timeUsedSeconds") is None:
-                    s["_elapsedIncomplete"] = True
-                else:
-                    s["_elapsedCarry"] = g["timeUsedSeconds"]
             if a in {"set", "edit", "resume"}:
                 s["_pauseIntent"] = False
             if a == "pause":

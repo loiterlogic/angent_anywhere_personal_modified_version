@@ -211,6 +211,6 @@ def test_definitions_cannot_take_launch_instructions_from_configuration():
 
 def test_registered_acp_definitions_are_valid():
     acp = [item for item in default_runtime_providers() if isinstance(item, AcpAgentProvider)]
-    assert {item.runtime_type for item in acp} >= {"pi", "hermes"}
+    assert {item.runtime_type for item in acp} >= {"antigravity", "raccoon"}
     for provider in acp:
         check_definition(provider.definition)

@@ -257,8 +257,9 @@ internal fun RemoteDeviceRuntime.toDeviceRuntime(): DeviceRuntime {
 internal val deviceRuntimeComparator = compareBy<DeviceRuntime> {
     when (it.type) {
         "codex" -> 0
-        "claude" -> 1
-        "dsh" -> 2
+        "dsh" -> 1
+        "antigravity" -> 2
+        "raccoon" -> 3
         else -> 99
     }
 }.thenBy { it.displayName.lowercase() }

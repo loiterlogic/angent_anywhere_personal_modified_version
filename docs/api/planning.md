@@ -28,7 +28,7 @@ Web、Desktop、Android 和 iOS 使用相同的规划规则，Codex、Claude Cod
 - Connector `planning/domain`：会话规划聚合、模式、草稿、不可变版本、审阅身份与正文哈希；仅依赖标准库。
 - Connector `planning/application`：模式切换、任务提交、审阅、原生校准、操作去重与部分成功处理；依赖声明的原生和存储端口。
 - Connector `planning/infrastructure`：每个 Runtime 实例的 SQLite 操作日志、正文 outbox，以及既有回合启动能力的复用。
-- `runtimes/{codex,claude,dsh}/planning.py`：原生防腐层，将 SDK、IPC、Bridge 控制和事件转换为统一事实；不另建 Agent loop。
+- `runtimes/{codex,dsh}/planning.py`：原生防腐层，将 SDK、IPC、Bridge 控制和事件转换为统一事实；不另建 Agent loop。
 - Server `core/planning` 定义 wire models；`services/planning` 经端口编排；`infra/repositories/planning.py` 保存 PostgreSQL 历史；`api/session_planning.py` 负责鉴权和 HTTP 映射。
 - 四端消费相同契约与能力，不按 provider 名称选择审批规则。协议 schema 由 Server models 导出，Web/Desktop 类型由 schema 生成。
 

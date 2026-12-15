@@ -73,7 +73,7 @@ def test_session_requests_reject_mismatched_legacy_identity() -> None:
             connectorId="conn_1",
             projectId="proj_1",
             runtime="codex",
-            runtimeId="claude",
+            runtimeId="raccoon",
         )
 
 
@@ -108,7 +108,7 @@ def test_session_views_and_states_emit_dual_identity() -> None:
     ("field", "value"),
     [
         ("sessionId", "sess_other"),
-        ("runtime", "claude"),
+        ("runtime", "raccoon"),
         ("runtimeId", "rti_other"),
     ],
 )

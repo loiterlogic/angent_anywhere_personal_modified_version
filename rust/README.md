@@ -89,8 +89,8 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
 
 - 认证 WebSocket 传输、重连/心跳、RPC 方法分发、同步队列上传协议。
 - 文件/终端/指标/电源/应用本机操作与 PTY。
-- Codex / Claude / Antigravity 解析器与 zstd/tar 归档读取。
-- `anywhere-cli start/pair/configure/rpc/prepare-pi` 兼容命令。
+- Codex / DSH / Antigravity / 小浣熊 解析器与 zstd/tar 归档读取。
+- `anywhere-cli start/pair/configure/rpc` 兼容命令。
 - Phase 6 插件侧已切换为启动 Rust 二进制（stdio 控制），二进制清单校验/下载/原子安装/回滚
   已接入；但 Rust 运行时适配器（DSH/Codex/Claude/Antigravity）与 session/local RPC 尚未迁移，
   `runtime.discover` 目前返回空列表，因此 DSH 会话同步仍不可用，不能删除 Python Connector。

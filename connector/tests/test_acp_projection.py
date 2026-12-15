@@ -15,7 +15,7 @@ def thought(text, *, message_id=None, verified=False):
 
 
 def test_thought_chunks_project_as_reasoning_system_items_and_finish_cleanly():
-    projection = Projection("session", "epoch", runtime_type="pi")
+    projection = Projection("session", "epoch", runtime_type="antigravity")
 
     first = projection.apply(thought("considering ", message_id="thought-1", verified=True))
     second = projection.apply(thought("the answer", message_id="thought-1", verified=True))
@@ -47,14 +47,14 @@ def test_thought_chunks_project_as_reasoning_system_items_and_finish_cleanly():
 
 
 def test_empty_thought_text_does_not_create_an_item():
-    projection = Projection("session", "epoch", runtime_type="hermes")
+    projection = Projection("session", "epoch", runtime_type="raccoon")
 
     assert projection.apply(thought("")) is None
     assert projection.items == {}
 
 
-def test_first_verified_pi_thought_keeps_the_legacy_identity():
-    projection = Projection("session", "epoch", runtime_type="pi")
+def test_first_verified_thought_keeps_the_legacy_identity():
+    projection = Projection("session", "epoch", runtime_type="antigravity")
 
     item = projection.apply(thought("reasoning", message_id="thought-1", verified=True))
 
@@ -64,7 +64,7 @@ def test_first_verified_pi_thought_keeps_the_legacy_identity():
 
 
 def test_thought_boundary_marks_the_reasoning_item_done():
-    projection = Projection("session", "epoch", runtime_type="pi")
+    projection = Projection("session", "epoch", runtime_type="antigravity")
 
     item = projection.apply(
         {
@@ -77,7 +77,7 @@ def test_thought_boundary_marks_the_reasoning_item_done():
 
 
 def test_repeated_verified_thought_id_after_assistant_text_starts_a_new_item():
-    projection = Projection("session", "epoch", runtime_type="pi")
+    projection = Projection("session", "epoch", runtime_type="antigravity")
 
     first = projection.apply(thought("first", message_id="thought-1", verified=True))
     projection.apply(
@@ -96,7 +96,7 @@ def test_repeated_verified_thought_id_after_assistant_text_starts_a_new_item():
 
 
 def test_native_update_between_thought_deltas_keeps_the_active_thought_identity():
-    projection = Projection("session", "epoch", runtime_type="pi")
+    projection = Projection("session", "epoch", runtime_type="antigravity")
 
     first = projection.apply(thought("first", message_id="thought-1", verified=True))
     projection.apply(
@@ -124,7 +124,7 @@ def test_native_update_between_thought_deltas_keeps_the_active_thought_identity(
 
 
 def test_unverified_message_ids_still_split_thought_runs():
-    projection = Projection("session", "epoch", runtime_type="hermes")
+    projection = Projection("session", "epoch", runtime_type="raccoon")
 
     first = projection.apply(thought("a", message_id="untrusted-1"))
     first_delta = projection.apply(thought("b", message_id="untrusted-1"))
@@ -139,7 +139,7 @@ def test_unverified_message_ids_still_split_thought_runs():
 
 
 def test_unverified_thought_keys_stay_on_epoch_and_message_index():
-    projection = Projection("session", "epoch", runtime_type="hermes")
+    projection = Projection("session", "epoch", runtime_type="raccoon")
 
     item = projection.apply(thought("a", message_id="untrusted-1"))
 
@@ -151,7 +151,7 @@ def test_unverified_thought_keys_stay_on_epoch_and_message_index():
 
 
 def test_missing_message_id_keeps_the_existing_fallback_grouping():
-    projection = Projection("session", "epoch", runtime_type="hermes")
+    projection = Projection("session", "epoch", runtime_type="raccoon")
 
     first = projection.apply(thought("a"))
     second = projection.apply(thought("b"))
@@ -161,7 +161,7 @@ def test_missing_message_id_keeps_the_existing_fallback_grouping():
 
 
 def test_assistant_text_projection_keeps_its_existing_shape():
-    projection = Projection("session", "epoch", runtime_type="pi")
+    projection = Projection("session", "epoch", runtime_type="antigravity")
 
     item = projection.apply(
         {
@@ -182,7 +182,7 @@ def test_assistant_text_projection_keeps_its_existing_shape():
 
 
 def test_attachment_only_user_message_is_still_projected():
-    projection = Projection("session", "epoch", runtime_type="pi")
+    projection = Projection("session", "epoch", runtime_type="antigravity")
 
     item = projection.apply(
         {
@@ -207,7 +207,7 @@ def test_attachment_only_user_message_is_still_projected():
 
 
 def test_empty_assistant_chunk_with_boundary_still_ends_the_message():
-    projection = Projection("session", "epoch", runtime_type="pi")
+    projection = Projection("session", "epoch", runtime_type="antigravity")
 
     item = projection.apply(
         {
@@ -234,10 +234,10 @@ def test_replay_reproduces_live_keys_regardless_of_earlier_messages():
         second = thought("two", message_id="X", verified=True)
         return first, answer, second
 
-    live = Projection("session", "epoch", runtime_type="pi")
+    live = Projection("session", "epoch", runtime_type="antigravity")
     live_items = [live.apply(update) for update in sequence()]
 
-    replayed = Projection("session", "epoch", runtime_type="pi")
+    replayed = Projection("session", "epoch", runtime_type="antigravity")
     replayed.apply(
         {
             "sessionUpdate": "agent_message_chunk",
@@ -254,7 +254,7 @@ def test_replay_reproduces_live_keys_regardless_of_earlier_messages():
 
 
 def test_recovered_projection_continues_instead_of_reappending():
-    live = Projection("session", "e1", runtime_type="pi")
+    live = Projection("session", "e1", runtime_type="antigravity")
     first = live.apply(thought("first", message_id="Y", verified=True))
     live.apply(
         {
@@ -269,7 +269,7 @@ def test_recovered_projection_continues_instead_of_reappending():
     # Recover starts a new projection on a new epoch and only restores items.
     # Both segments come back, so the next one must continue past them rather
     # than landing on an existing segment and appending to finished text.
-    recovered = Projection("session", "e2", runtime_type="pi")
+    recovered = Projection("session", "e2", runtime_type="antigravity")
     recovered.items.update({first["id"]: first, second["id"]: second})
     third = recovered.apply(thought("third", message_id="Y", verified=True))
 
@@ -280,7 +280,7 @@ def test_recovered_projection_continues_instead_of_reappending():
 
 
 def test_tool_call_with_agent_call_metadata_projects_as_agent_call():
-    projection = Projection("session", "epoch", runtime_type="antigravity-desktop")
+    projection = Projection("session", "epoch", runtime_type="antigravity")
 
     item = projection.apply({
         "sessionUpdate": "tool_call",

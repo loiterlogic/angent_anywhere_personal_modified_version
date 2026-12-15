@@ -31,7 +31,6 @@ fun runtimeErrorRes(code: String?): Int? = when (code) {
     "attachments_too_large" -> R.string.runtime_error_attachments_too_large
     "attachments_unsupported" -> R.string.runtime_error_attachments_unsupported
     "capability_unavailable" -> R.string.runtime_error_capability_unavailable
-    "claude_resume_no_response" -> R.string.runtime_error_claude_resume_no_response
     "command_unavailable" -> R.string.runtime_error_command_unavailable
     "configuration_changed" -> R.string.runtime_error_configuration_changed
     "configuration_conflict" -> R.string.runtime_error_configuration_conflict
@@ -75,47 +74,6 @@ fun runtimeErrorRes(code: String?): Int? = when (code) {
     "outcome_unknown" -> R.string.runtime_error_outcome_unknown
     "owner_changed" -> R.string.runtime_error_owner_changed
     "permission_denied" -> R.string.runtime_error_permission_denied
-    "pi_adapter_cache_corrupt" -> R.string.runtime_error_pi_adapter_cache_corrupt
-    "pi_adapter_dependencies_missing" -> R.string.runtime_error_pi_adapter_dependencies_missing
-    "pi_adapter_incompatible" -> R.string.runtime_error_pi_adapter_incompatible
-    "pi_adapter_integrity_failed" -> R.string.runtime_error_pi_adapter_integrity_failed
-    "pi_adapter_patch_failed" -> R.string.runtime_error_pi_adapter_patch_failed
-    "pi_authentication_required" -> R.string.runtime_error_pi_authentication_required
-    "pi_cli_exit_required" -> R.string.runtime_error_pi_cli_exit_required
-    "pi_cli_missing" -> R.string.runtime_error_pi_cli_missing
-    "pi_continue_required" -> R.string.runtime_error_pi_continue_required
-    "pi_dependency_resolution_failed" -> R.string.runtime_error_pi_dependency_resolution_failed
-    "pi_environment_failed" -> R.string.runtime_error_pi_environment_failed
-    "pi_execution_source_changed" -> R.string.runtime_error_pi_execution_source_changed
-    "pi_history_incomplete" -> R.string.runtime_error_pi_history_incomplete
-    "pi_history_invalid" -> R.string.runtime_error_pi_history_invalid
-    "pi_history_migration_required" -> R.string.runtime_error_pi_history_migration_required
-    "pi_history_outside_source" -> R.string.runtime_error_pi_history_outside_source
-    "pi_history_too_large" -> R.string.runtime_error_pi_history_too_large
-    "pi_history_unreadable" -> R.string.runtime_error_pi_history_unreadable
-    "pi_installation_ambiguous" -> R.string.runtime_error_pi_installation_ambiguous
-    "pi_installation_unsupported" -> R.string.runtime_error_pi_installation_unsupported
-    "pi_model_unavailable" -> R.string.runtime_error_pi_model_unavailable
-    "pi_models_required" -> R.string.runtime_error_pi_models_required
-    "pi_models_unavailable" -> R.string.runtime_error_pi_models_unavailable
-    "pi_node_incompatible" -> R.string.runtime_error_pi_node_incompatible
-    "pi_permissions_failed" -> R.string.runtime_error_pi_permissions_failed
-    "pi_permissions_unavailable" -> R.string.runtime_error_pi_permissions_unavailable
-    "pi_recovery_interrupted" -> R.string.runtime_error_pi_recovery_interrupted
-    "pi_resume_failed" -> R.string.runtime_error_pi_resume_failed
-    "pi_scan_failed" -> R.string.runtime_error_pi_scan_failed
-    "pi_sdk_incompatible" -> R.string.runtime_error_pi_sdk_incompatible
-    "pi_session_already_running" -> R.string.runtime_error_pi_session_already_running
-    "pi_source_ambiguous" -> R.string.runtime_error_pi_source_ambiguous
-    "pi_source_busy" -> R.string.runtime_error_pi_source_busy
-    "pi_source_changed" -> R.string.runtime_error_pi_source_changed
-    "pi_source_conflict" -> R.string.runtime_error_pi_source_conflict
-    "pi_source_identity_changed" -> R.string.runtime_error_pi_source_identity_changed
-    "pi_source_mismatch" -> R.string.runtime_error_pi_source_mismatch
-    "pi_source_missing" -> R.string.runtime_error_pi_source_missing
-    "pi_source_unreadable" -> R.string.runtime_error_pi_source_unreadable
-    "pi_workspace_missing" -> R.string.runtime_error_pi_workspace_missing
-    "pi_writer_unavailable" -> R.string.runtime_error_pi_writer_unavailable
     "plan_review_expired" -> R.string.runtime_error_plan_review_expired
     "planning_unavailable" -> R.string.runtime_error_planning_unavailable
     "preparation_consumed" -> R.string.runtime_error_preparation_consumed

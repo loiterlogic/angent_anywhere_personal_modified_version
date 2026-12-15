@@ -372,12 +372,6 @@ internal enum class RuntimePermissionTranslation {
     RequestApproval,
     AutoReview,
     FullAccess,
-    ClaudeDefault,
-    ClaudeAcceptEdits,
-    ClaudePlan,
-    ClaudeAuto,
-    ClaudeDontAsk,
-    ClaudeBypassPermissions,
     DshReadOnly,
     DshWorkspaceWrite,
     DshFullAccess,
@@ -407,19 +401,7 @@ internal fun runtimePermissionTranslation(
         "request_approval" -> RuntimePermissionTranslation.RequestApproval
         "auto_review" -> RuntimePermissionTranslation.AutoReview
         "full_access" -> RuntimePermissionTranslation.FullAccess
-        else -> if (runtime.orEmpty().trim().lowercase().contains("claude")) {
-            when (normalizedId) {
-                "default" -> RuntimePermissionTranslation.ClaudeDefault
-                "acceptedits" -> RuntimePermissionTranslation.ClaudeAcceptEdits
-                "plan" -> RuntimePermissionTranslation.ClaudePlan
-                "auto" -> RuntimePermissionTranslation.ClaudeAuto
-                "dontask" -> RuntimePermissionTranslation.ClaudeDontAsk
-                "bypasspermissions" -> RuntimePermissionTranslation.ClaudeBypassPermissions
-                else -> null
-            }
-        } else {
-            null
-        }
+        else -> null
     }
 }
 
@@ -432,13 +414,6 @@ private fun permissionTranslationByLabelKey(labelKey: String?): RuntimePermissio
         "dashboard.new.permissionModes.requestApproval.label" -> RuntimePermissionTranslation.RequestApproval
         "dashboard.new.permissionModes.autoReview.label" -> RuntimePermissionTranslation.AutoReview
         "dashboard.new.permissionModes.fullAccess.label" -> RuntimePermissionTranslation.FullAccess
-        "dashboard.new.permissionModes.claude.default.label" -> RuntimePermissionTranslation.ClaudeDefault
-        "dashboard.new.permissionModes.claude.acceptEdits.label" -> RuntimePermissionTranslation.ClaudeAcceptEdits
-        "dashboard.new.permissionModes.claude.plan.label" -> RuntimePermissionTranslation.ClaudePlan
-        "dashboard.new.permissionModes.claude.auto.label" -> RuntimePermissionTranslation.ClaudeAuto
-        "dashboard.new.permissionModes.claude.dontAsk.label" -> RuntimePermissionTranslation.ClaudeDontAsk
-        "dashboard.new.permissionModes.claude.bypassPermissions.label" ->
-            RuntimePermissionTranslation.ClaudeBypassPermissions
         else -> null
     }
 

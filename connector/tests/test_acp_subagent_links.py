@@ -48,13 +48,13 @@ async def _flush():
 
 
 class _App:
-    runtime_type = "antigravity-desktop"
+    runtime_type = "antigravity"
 
     def __init__(self, tmp_path, page):
         self.store = Store(tmp_path / "state.sqlite")
         self.service = SessionService(
             self.store,
-            AgentProfile("antigravity_desktop", "Antigravity"),
+            AgentProfile("antigravity", "Antigravity"),
             LaunchDefinition(sys.executable, ("-c", "pass"), "fixture"),
             AgentClient,
             Projection,
@@ -81,7 +81,7 @@ def _binding(agent_session_id: str) -> dict:
     """A stored binding as an older Connector wrote it: no parent link yet."""
     return {
         "session_id": "bound-1",
-        "profile_id": "antigravity_desktop",
+        "profile_id": "antigravity",
         "release_id": "fixture",
         "workspace": {"registered_path": "/repo"},
         "owner_generation": "o",
@@ -96,7 +96,7 @@ def _binding(agent_session_id: str) -> dict:
 def _runtime(app):
     runtime = AcpRuntime.__new__(AcpRuntime)
     runtime.app = app
-    runtime.config = SimpleNamespace(runtime="antigravity-desktop", runtime_id="rt-1")
+    runtime.config = SimpleNamespace(runtime="antigravity", runtime_id="rt-1")
     runtime.profile = SimpleNamespace(native_inventory=True)
     runtime.sync = SimpleNamespace(flush=_flush)
     runtime._native_digests = {}

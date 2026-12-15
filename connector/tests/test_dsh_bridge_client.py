@@ -230,7 +230,7 @@ def test_initialize_sends_identity_and_accepts_a_compatible_bridge() -> None:
 @pytest.mark.parametrize(
     ("response", "message"),
     [
-        ({"identity": {"runtime": "claude", "protocolVersion": "2.0"}}, "invalid identity"),
+        ({"identity": {"runtime": "codex", "protocolVersion": "2.0"}}, "invalid identity"),
         ({"identity": {"protocolVersion": "2.0"}}, "invalid identity"),
         ({"identity": "dsh"}, "invalid identity"),
         ({}, "invalid identity"),

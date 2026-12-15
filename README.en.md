@@ -7,8 +7,8 @@ keeping only what this setup actually uses:
 - **Server** (`server/`): runs on one VM and serves the API, realtime channels,
   session storage, and the DSH plugin login page.
 - **Connector** (`connector/`): runs on the work machine, started by the DSH
-  plugin (or the CLI), and exposes local Codex / Claude Code / DSH sessions to
-  the Server.
+  plugin (or the CLI), and exposes local Codex / DSH / Antigravity (agy) /
+  Raccoon sessions to the Server.
 - **Android** (`android/`): the mobile client used day to day.
 - **DSH plugin login page**: served same-origin by the Server
   (`server/agent_server/web/index.html`). It only handles account login and the

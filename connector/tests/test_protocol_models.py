@@ -130,7 +130,7 @@ def test_connector_notice_allows_runtime_responding_status() -> None:
         noticeId="notice_responding",
         type="interaction",
         sessionId="sess_1",
-        source=ProtocolNoticeSource(runtime="claude", component="claude"),
+        source=ProtocolNoticeSource(runtime="raccoon", component="raccoon"),
         title="Approval response in progress",
         interactionType="approval",
         status="responding",

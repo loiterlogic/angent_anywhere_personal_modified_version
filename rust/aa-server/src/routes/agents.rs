@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde_json::{json, Value};
 
-const RUNTIMES: [&str; 5] = ["codex", "claude", "opencode", "acp", "dsh"];
+const RUNTIMES: [&str; 3] = ["codex", "acp", "dsh"];
 
 fn removed(runtime: &str, catalog: &str) -> ApiError {
     ApiError::new(

@@ -95,8 +95,6 @@
     <string name="runtime_config_add_effort">Add effort</string>
 
     <string name="runtime_config_field_agent_cli_path">Agent executable path (optional)</string>
-    <string name="runtime_config_field_claude_executable_path">Claude executable path (optional)</string>
-    <string name="runtime_config_field_claude_executable_path_description">Optional. Fill this only when Claude Code is not available on the default PATH.</string>
     <string name="runtime_config_field_codex_executable_path">Codex executable path (optional)</string>
     <string name="runtime_config_field_codex_executable_path_description">Optional. When set, this executable is always used and Use System Codex is ignored. Leave it empty to use automatic binary selection.</string>
     <string name="runtime_config_field_codex_home">Codex data directory</string>

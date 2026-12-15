@@ -4,7 +4,6 @@
 
 ## 数据来源
 
-- **Antigravity Desktop**：`antigravity-bridge` 的 `list_sessions` 在 `_meta.aa` 里给出 `parentSessionId` 与 `sourceState.reason = "subagent"`。Connector 的 ACP 原生清单把它们转成 `session.meta.upsert` 的 `metadata.subagent = true` 与 `metadata.parentSession = <父原生 id>`。
 - **DSH**：插件同步流对父会话发布的子智能体会话带同样的 metadata（只读快照）。
 - Adapter / Connector 不需要为旧行做额外迁移：每次原生清单重建时都会带 metadata，Server 按 `(connectorId, runtimeId, externalSessionId)` 匹配并更新已有行。
 

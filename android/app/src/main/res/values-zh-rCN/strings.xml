@@ -587,18 +587,6 @@
     <string name="runtime_permission_desc_ask">编辑外部文件或访问互联网前都会先询问。</string>
     <string name="runtime_permission_desc_auto">只有检测到可能不安全的操作时才会询问。</string>
     <string name="runtime_permission_desc_full_access">可不受限制地访问互联网和您电脑上的任何文件</string>
-    <string name="runtime_permission_claude_default">询问权限</string>
-    <string name="runtime_permission_desc_claude_default">使用 Claude Code 默认的高风险工具确认方式。</string>
-    <string name="runtime_permission_claude_accept_edits">接受编辑</string>
-    <string name="runtime_permission_desc_claude_accept_edits">自动接受文件编辑；其他高风险工具仍会询问。</string>
-    <string name="runtime_permission_claude_plan">计划模式</string>
-    <string name="runtime_permission_desc_claude_plan">允许规划，但不执行写入或命令。</string>
-    <string name="runtime_permission_claude_auto">自动模式</string>
-    <string name="runtime_permission_desc_claude_auto">使用 Claude Code 的自动分类器判断高风险操作。</string>
-    <string name="runtime_permission_claude_dont_ask">不询问</string>
-    <string name="runtime_permission_desc_claude_dont_ask">拒绝未获批准的工具，不再弹出权限确认。</string>
-    <string name="runtime_permission_claude_bypass_permissions">完全访问权限</string>
-    <string name="runtime_permission_desc_claude_bypass_permissions">跳过权限确认，允许不受限制地使用工具。</string>
     <string name="runtime_effort_low">低</string>
     <string name="runtime_effort_medium">中</string>
     <string name="runtime_effort_high">高</string>
@@ -768,7 +756,6 @@
     <string name="session_approval_title_codex_command">Codex 请求执行命令</string>
     <string name="session_approval_title_codex_file_change">Codex 请求修改文件</string>
     <string name="session_approval_title_codex_permissions">Codex 请求额外权限</string>
-    <string name="session_approval_title_claude_tool">Claude 请求使用工具</string>
     <string name="session_workspace_image_tap_to_load">点击加载图片</string>
 
     <string name="agent_reminder_title">添加 Agent 后开始使用</string>

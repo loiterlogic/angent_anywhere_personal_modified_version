@@ -376,7 +376,7 @@ def test_runtime_instance_spec_is_a_frozen_identity_and_name_value() -> None:
     with pytest.raises(FrozenInstanceError):
         _set_attribute(spec, "runtime_id", "rti_changed")
     with pytest.raises(FrozenInstanceError):
-        _set_attribute(spec, "runtime_type", "claude")
+        _set_attribute(spec, "runtime_type", "raccoon")
 
 
 def test_max_config_revision_remains_available_for_rpc_validation() -> None:
@@ -409,7 +409,7 @@ def test_runtime_instance_spec_accepts_legacy_and_opaque_ids(
 @pytest.mark.parametrize(
     "runtime_id",
     [
-        "claude",
+        "unknown",
         "rti_",
         "rti_bad/path",
         "rti_bad\\path",
@@ -565,8 +565,8 @@ def test_runtime_scope_carries_instance_and_provider_identity() -> None:
 @pytest.mark.parametrize(
     "factory",
     [
-        lambda: RuntimeInstanceSpec("claude", "codex", "Primary"),
-        lambda: RuntimeScope("claude", "codex"),
+        lambda: RuntimeInstanceSpec("raccoon", "codex", "Primary"),
+        lambda: RuntimeScope("raccoon", "codex"),
         lambda: RuntimeInstanceSpec("rti_primary", "Codex", "Primary"),
         lambda: RuntimeScope("rti_primary", "Codex"),
     ],
@@ -579,9 +579,9 @@ def test_spec_and_scope_share_runtime_identity_validation(
 
 
 def test_legacy_runtime_scope_maps_provider_key_to_same_id_instance() -> None:
-    scope = legacy_runtime_scope("claude")
+    scope = legacy_runtime_scope("codex")
 
-    assert scope == RuntimeScope(runtime_id="claude", runtime_type="claude")
+    assert scope == RuntimeScope(runtime_id="codex", runtime_type="codex")
     assert scope.is_legacy is True
 
 

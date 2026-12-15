@@ -205,7 +205,7 @@ class _Provider(RuntimeProvider):
 def _handler() -> tuple[RuntimeRpcHandler, RuntimeSupervisor]:
     host = _Host()
     supervisor = RuntimeSupervisor(
-        providers=(_Provider("codex"), _Provider("claude")),
+        providers=(_Provider("codex"), _Provider("raccoon")),
         host=host,
     )
     return RuntimeRpcHandler(supervisor, host), supervisor
@@ -313,7 +313,7 @@ async def _test_runtime_control_v2_lifecycle_and_scoped_rpc_use_type_and_instanc
     with pytest.raises(RuntimeInvalidRequestError, match="belongs to type"):
         await handler.dispatch(
             "runtime.capabilities",
-            {"runtime": "claude", "runtimeId": "rti_codex_work_01"},
+            {"runtime": "raccoon", "runtimeId": "rti_codex_work_01"},
         )
 
     stopped = await handler.dispatch(
@@ -466,5 +466,5 @@ async def _test_runtime_control_v2_rejects_invalid_lifecycle_contracts() -> None
     with pytest.raises(RuntimeInvalidRequestError, match="belongs to type"):
         await handler.dispatch(
             "runtime.stop",
-            {"runtime": "claude", "runtimeId": "rti_codex_work_01"},
+            {"runtime": "raccoon", "runtimeId": "rti_codex_work_01"},
         )

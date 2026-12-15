@@ -588,18 +588,6 @@
     <string name="runtime_permission_desc_ask">Always ask to edit external files and use the internet</string>
     <string name="runtime_permission_desc_auto">Only ask for actions detected as potentially unsafe</string>
     <string name="runtime_permission_desc_full_access">Allow unrestricted internet access and access to any file on this computer.</string>
-    <string name="runtime_permission_claude_default">Ask permissions</string>
-    <string name="runtime_permission_desc_claude_default">Use Claude Code\'s default prompts for risky tools.</string>
-    <string name="runtime_permission_claude_accept_edits">Accept edits</string>
-    <string name="runtime_permission_desc_claude_accept_edits">Automatically accept file edits; still ask for other risky tools.</string>
-    <string name="runtime_permission_claude_plan">Plan mode</string>
-    <string name="runtime_permission_desc_claude_plan">Allow planning without executing writes or commands.</string>
-    <string name="runtime_permission_claude_auto">Auto mode</string>
-    <string name="runtime_permission_desc_claude_auto">Use Claude Code\'s automatic classifier for risky actions.</string>
-    <string name="runtime_permission_claude_dont_ask">Don\'t ask</string>
-    <string name="runtime_permission_desc_claude_dont_ask">Deny unapproved tools instead of asking for permission.</string>
-    <string name="runtime_permission_claude_bypass_permissions">Bypass permissions</string>
-    <string name="runtime_permission_desc_claude_bypass_permissions">Skip permission prompts and allow unrestricted tool use.</string>
     <string name="runtime_effort_low">Low</string>
     <string name="runtime_effort_medium">Medium</string>
     <string name="runtime_effort_high">High</string>
@@ -769,7 +757,6 @@
     <string name="session_approval_title_codex_command">Codex wants to run a command</string>
     <string name="session_approval_title_codex_file_change">Codex wants to edit files</string>
     <string name="session_approval_title_codex_permissions">Codex requests additional permissions</string>
-    <string name="session_approval_title_claude_tool">Claude wants to use a tool</string>
     <string name="session_workspace_image_tap_to_load">Tap to load image</string>
 
     <string name="agent_reminder_title">Add an Agent to get started</string>

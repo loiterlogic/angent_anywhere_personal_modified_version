@@ -101,7 +101,7 @@ def test_runtime_instance_id_accepts_legacy_and_opaque_forms(
     "runtime_id",
     [
         "",
-        "claude",
+        "antigravity",
         "rti_",
         "rti_bad/path",
         "rti_bad\\path",
@@ -162,7 +162,7 @@ def test_runtime_identity_and_scope_are_validated_and_immutable() -> None:
 
 def test_identity_value_objects_reject_mismatched_legacy_ids() -> None:
     with pytest.raises(RuntimeIdentityError):
-        RuntimeIdentity.create(runtime_type="codex", runtime_id="claude")
+        RuntimeIdentity.create(runtime_type="codex", runtime_id="raccoon")
 
     with pytest.raises(RuntimeIdentityError):
         RuntimeScope.create(runtime_type="dsh", runtime_id="codex")

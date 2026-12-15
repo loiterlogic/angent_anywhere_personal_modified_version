@@ -296,7 +296,7 @@ def test_notice_notification_rejects_runtime_instance_rebinding() -> None:
 @pytest.mark.parametrize(
     ("runtime", "catalog_type", "items_key"),
     [
-        ("claude", "model", "models"),
+        ("raccoon", "model", "models"),
         ("dsh", "permission", "permissions"),
     ],
 )

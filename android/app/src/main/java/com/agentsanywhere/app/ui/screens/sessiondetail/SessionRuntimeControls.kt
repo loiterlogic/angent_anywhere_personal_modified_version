@@ -673,7 +673,6 @@ internal fun localizedNoticeTitle(notice: RuntimeNotice): String {
             "file_change" -> return stringResource(R.string.session_approval_title_codex_file_change)
             "permissions" -> return stringResource(R.string.session_approval_title_codex_permissions)
         }
-        if (notice.noticeId.startsWith("notice_claude_approval_")) return stringResource(R.string.session_approval_title_claude_tool)
     }
     return notice.title
 }

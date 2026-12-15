@@ -4,10 +4,9 @@ from typing import Any
 
 KNOWN_RUNTIME_CAPABILITY_IDS = {
     "codex",
-    "claude",
     "dsh",
-    "opencode",
-    "acp",
+    "antigravity",
+    "raccoon",
 }
 
 _RUNTIME_CAPABILITY_MAP: tuple[tuple[str, str], ...] = (
