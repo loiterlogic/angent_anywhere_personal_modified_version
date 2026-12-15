@@ -112,7 +112,6 @@
   var API = "/api/v2";
   var CLIENTS = {
     "agents-anywhere-mobile": { kind: "mobile", redirect: "agents-anywhere://oauth/callback", requireState: false },
-    "agents-anywhere-desktop": { kind: "desktop", redirect: "agents-anywhere-desktop://oauth/callback", requireState: false },
     "agents-anywhere-dsh-plugin": { kind: "plugin", redirect: null, requireState: true }
   };
   var PBKDF2_ITERATIONS = 120000;
@@ -197,7 +196,7 @@
     if (route === "onboarding") {
       return { route: route, params: null };
     }
-    if (route !== "plugin-oauth" && route !== "mobile-oauth" && route !== "desktop-oauth") {
+    if (route !== "plugin-oauth" && route !== "mobile-oauth") {
       return { route: route, params: null };
     }
     var p = {

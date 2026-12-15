@@ -30,12 +30,6 @@ MOBILE_OAUTH_CLIENT = FirstPartyOAuthClient(
     redirect_uri="agents-anywhere://oauth/callback",
 )
 
-DESKTOP_OAUTH_CLIENT = FirstPartyOAuthClient(
-    client_id="agents-anywhere-desktop",
-    name="Agents Anywhere Desktop",
-    redirect_uri="agents-anywhere-desktop://oauth/callback",
-)
-
 DSH_PLUGIN_OAUTH_CLIENT = FirstPartyOAuthClient(
     client_id="agents-anywhere-dsh-plugin",
     name="Agents Anywhere DSH Plugin",
@@ -44,7 +38,7 @@ DSH_PLUGIN_OAUTH_CLIENT = FirstPartyOAuthClient(
 
 FIRST_PARTY_OAUTH_CLIENTS = {
     client.client_id: client
-    for client in (MOBILE_OAUTH_CLIENT, DESKTOP_OAUTH_CLIENT, DSH_PLUGIN_OAUTH_CLIENT)
+    for client in (MOBILE_OAUTH_CLIENT, DSH_PLUGIN_OAUTH_CLIENT)
 }
 
 

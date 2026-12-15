@@ -103,7 +103,7 @@ Web 控制台已删除，**唯一保留的网页**是 `server/agent_server/web/i
 - 插件打开 `http://<server>/#/plugin-oauth?...`（PKCE + loopback 回调
   `http://127.0.0.1:<端口>/oauth/callback`）。
 - 页面处理：服务器初始化（首个管理员）、邮箱密码登录、OAuth 授权确认/取消。
-- 也兼容 `#/mobile-oauth` / `#/desktop-oauth` 的旧授权链接；其它路径只显示一句提示。
+- 只接受 `#/plugin-oauth` / `#/mobile-oauth` 授权链接；`#/desktop-oauth` 与其它路径只显示一句提示（桌面端及该 OAuth 客户端已删除）。
 - 没有会话界面、没有侧边栏、没有构建步骤；改它就是改一个 HTML 文件。
 - 登录后插件会回调本机端口拿 token，然后自己启动 Connector。**不需要 Web 端在线。**
 

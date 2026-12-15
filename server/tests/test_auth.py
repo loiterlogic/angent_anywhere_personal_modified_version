@@ -880,14 +880,9 @@ def test_first_party_oauth_authorize_json_returns_app_callback(tmp_path):
     params = parse_qs(redirected.query)
     assert redirected.scheme == "agents-anywhere"
     assert params["state"] == ["mobile-state"]
-    assert params["code"]
 
-
-def test_desktop_oauth_authorization_code_pkce_round_trip(tmp_path):
-    client = make_client(tmp_path)
-    token = admin_token(client)
-    verifier = "desktop-test-verifier-value"
-    auth = client.get(
+    # The desktop client was removed; its old redirect is now unknown.
+    removed = client.get(
         "/oauth/authorize",
         headers=bearer(token),
         params={
@@ -901,24 +896,9 @@ def test_desktop_oauth_authorization_code_pkce_round_trip(tmp_path):
         },
         follow_redirects=False,
     )
-    assert auth.status_code in (302, 307), auth.text
-    redirected = urlparse(auth.headers["location"])
-    params = parse_qs(redirected.query)
-    assert redirected.scheme == "agents-anywhere-desktop"
-    assert params["state"] == ["desktop-state"]
+    assert removed.status_code == 404, removed.text
+    assert params["code"]
 
-    exchanged = client.post(
-        "/oauth/token",
-        data={
-            "grant_type": "authorization_code",
-            "code": params["code"][0],
-            "client_id": "agents-anywhere-desktop",
-            "redirect_uri": "agents-anywhere-desktop://oauth/callback",
-            "code_verifier": verifier,
-        },
-    )
-    assert exchanged.status_code == 200, exchanged.text
-    assert exchanged.json()["access_token"]
 
 
 def test_oauth_authorize_rejects_unregistered_redirects(tmp_path):
