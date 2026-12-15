@@ -13,6 +13,13 @@
 - 口径：按 `(HTTP 方法, 路径)` 比较；Rust 用 `get(...)` 注册的 WebSocket 视为覆盖 Python 的
   `websocket` 路由。未执行任何构建或测试。
 
+> 2026-12-15 晚更新：本文正文仍是 `9082a9f` 基线时的盘点。此后已提交的迁移切片
+> （`0c21e6a` 之后的用量上报/报表、会话 Runtime 状态/目录/选择、runtime-workflows 会话动作、会话创建、
+> OAuth 授权码流程等）不在下方“缺失”表内；以 `git log` 最新代码为准重新运行脚本核对。按最新代码
+> 重算：Python 201 方法/路由、Rust 121、仍缺 85（主要剩终端/Shell 19、文件与附件 17、
+> runtime-workflows 部分 5、OAuth userinfo + 邮件/外部 IdP 4、用量报表/导入 4、静态登录页与
+> Redis 收尾）。其中用量报表三路由与 OAuth userinfo 由正在进行的切片覆盖，提交后会进一步减少。
+
 ## 1. 盘点结果
 
 | 项目 | 数量 |
