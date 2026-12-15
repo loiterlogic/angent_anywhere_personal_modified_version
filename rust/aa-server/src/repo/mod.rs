@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod auth;
+pub mod capabilities;
 pub mod connector_rpc;
 pub mod connectors;
 pub mod dashboard;
@@ -7,6 +8,7 @@ pub mod events;
 pub mod goals;
 pub mod idempotency;
 pub mod ingest;
+pub mod planning;
 pub mod projects;
 pub mod queue;
 pub mod runtime_types;

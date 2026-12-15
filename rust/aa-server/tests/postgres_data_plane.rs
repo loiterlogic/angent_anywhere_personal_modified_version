@@ -4322,3 +4322,510 @@ async fn connector_device_metrics_power_and_apps_forward() {
     server.abort();
     fixture.cleanup().await;
 }
+
+async fn answer_capabilities(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    enabled: &[&str],
+) {
+    use futures_util::SinkExt;
+    let request = next_json(socket).await;
+    assert_eq!(request["method"], json!("session.capabilities"));
+    let capabilities: Vec<Value> = enabled
+        .iter()
+        .map(|id| {
+            json!({
+                "capabilityId": id,
+                "scope": "session",
+                "runtime": "codex",
+                "runtimeId": "codex",
+                "sessionId": "any",
+                "supported": true,
+                "available": true,
+                "allowed": true
+            })
+        })
+        .collect();
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"capabilitySet": {"revision": 1, "capabilities": capabilities}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn session_planning_read_execute_replay_and_documents() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    // GET planning: live snapshot with a proposal document.
+    let markdown = "# Plan\n\n- step one\n";
+    let content_hash = format!(
+        "sha256:{}",
+        aa_server::repo::auth::sha256_hex(markdown.as_bytes())
+    );
+    let get_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::GET,
+                &format!("/api/v2/sessions/{session_id}/planning"),
+                Some(&token),
+                None,
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.planning.get"));
+    assert_eq!(request["params"]["controlAllowed"], json!(true));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+            "result": {
+                "effectiveMode": "plan", "freshness": "fresh", "revision": 2,
+                "epoch": "epoch-1",
+                "capabilities": {"supported": true, "actions": ["submit_task", "exit_plan"],
+                                 "contentStreaming": "native_delta"},
+                "proposal": {
+                    "planId": "plan-1", "revision": 1, "contentHash": content_hash,
+                    "title": "Plan", "markdown": markdown, "contentState": "ready"
+                }
+            }})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = get_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "planning read: {body}");
+    assert_eq!(body["sessionId"], json!(fixture.session_id));
+    assert_eq!(body["effectiveMode"], json!("plan"));
+    assert_eq!(body["proposal"]["planId"], json!("plan-1"));
+    assert_eq!(body["proposals"][0]["planId"], json!("plan-1"));
+    let stored: String =
+        sqlx::query_scalar("SELECT payload FROM session_planning WHERE session_id = $1")
+            .bind(&fixture.session_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert!(!stored.contains("proposals"), "projection: {stored}");
+
+    // Offline fallback keeps the saved snapshot with stale freshness.
+    let offline_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::GET,
+                &format!("/api/v2/sessions/{session_id}/planning"),
+                Some(&token),
+                None,
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": false,
+                   "error": {"code": "unsupported_method", "message": "no planning"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = offline_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "stale: {body}");
+    assert_eq!(body["freshness"], json!("stale"));
+    assert_eq!(body["capabilities"]["supported"], json!(false));
+    assert_eq!(body["proposals"].as_array().map(Vec::len), Some(1));
+
+    // Plan document reads and markdown download.
+    let plans_path = format!("/api/v2/sessions/{}/plans", fixture.session_id);
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        &plans_path,
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "plans: {body}");
+    assert_eq!(body.as_array().map(Vec::len), Some(1));
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        &format!("{plans_path}/plan-1/1"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "plan: {body}");
+    assert_eq!(body["title"], json!("Plan"));
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        &format!("{plans_path}/plan-1/2"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "missing plan: {body}");
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!("{plans_path}/plan-1/1/markdown"))
+        .header("authorization", format!("Bearer {user_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-disposition")
+            .and_then(|value| value.to_str().ok()),
+        Some("attachment; filename=\"PLAN.md\"")
+    );
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(std::str::from_utf8(&bytes).unwrap(), markdown);
+
+    // Execute: capability checks, forwarded request, receipt, idempotent replay.
+    let execute_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/planning"),
+                Some(&token),
+                Some(json!({
+                    "command": "submit_task",
+                    "operationId": "op-plan-1",
+                    "content": "implement the plan",
+                    "expectedRevision": 2,
+                    "epoch": "epoch-1"
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &["session.planning"]).await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.planning.execute"));
+    assert_eq!(
+        request["params"]["request"]["operationId"],
+        json!("op-plan-1")
+    );
+    assert_eq!(
+        request["params"]["request"]["command"],
+        json!("submit_task")
+    );
+    assert_eq!(request["params"]["request"]["attachments"], json!([]));
+    assert_eq!(request["params"]["controlAllowed"], json!(true));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"operationId": "op-plan-1", "outcome": "applied", "ok": true,
+                              "message": "plan entered"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = execute_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "execute: {body}");
+    assert_eq!(body["outcome"], json!("applied"));
+    assert_eq!(body["operationId"], json!("op-plan-1"));
+
+    // Same operation + same request replays the stored receipt without RPC.
+    let replay_path = format!("/api/v2/sessions/{}/planning", fixture.session_id);
+    let replay_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = replay_path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({
+                    "command": "submit_task",
+                    "operationId": "op-plan-1",
+                    "content": "implement the plan",
+                    "expectedRevision": 2,
+                    "epoch": "epoch-1"
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &["session.planning"]).await;
+    let (status, body) = replay_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "replay: {body}");
+    assert_eq!(body["outcome"], json!("applied"));
+    // Same operation + different request is rejected.
+    let identity_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = replay_path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({
+                    "command": "submit_task",
+                    "operationId": "op-plan-1",
+                    "content": "different plan",
+                    "expectedRevision": 2,
+                    "epoch": "epoch-1"
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &["session.planning"]).await;
+    let (status, body) = identity_task.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "identity: {body}");
+
+    // Missing capability is a 409 and never reaches planning.execute.
+    let denied_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = replay_path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({
+                    "command": "submit_task",
+                    "operationId": "op-plan-2",
+                    "content": "implement the plan"
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &[]).await;
+    let (status, body) = denied_task.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "denied: {body}");
+    assert_eq!(
+        body["detail"],
+        json!("session capability is unavailable: session.planning")
+    );
+
+    // Validation failures do not touch the Connector.
+    for bad in [
+        json!({"command": "submit_task", "operationId": "op-plan-3"}),
+        json!({"command": "approve_and_execute", "operationId": "op-plan-3"}),
+        json!({"command": "enter_plan", "operationId": "", "extra": true}),
+        json!({"command": "submit_task", "operationId": "op-plan-3",
+               "content": "x", "attachments": [{"fileId": "file_1", "contentBase64": "eA=="}]}),
+    ] {
+        let (status, body) = send_json(
+            &router,
+            Method::POST,
+            &replay_path,
+            Some(&user_token),
+            Some(bad),
+            &[],
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid planning request: {body}"
+        );
+    }
+
+    // RPC failure records an unknown outcome; the operation route can refresh it.
+    let unknown_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = replay_path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({
+                    "command": "exit_plan",
+                    "operationId": "op-plan-4",
+                    "expectedRevision": 2,
+                    "epoch": "epoch-1"
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &["session.planning"]).await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.planning.execute"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": false,
+                   "error": {"code": "runtime_error", "message": "native failure"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = unknown_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "unknown: {body}");
+    assert_eq!(body["outcome"], json!("unknown"));
+    assert_eq!(body["code"], json!("command_outcome_unknown"));
+    assert_eq!(body["execution"], json!("unknown"));
+
+    let operation_path = format!(
+        "/api/v2/sessions/{}/planning/operations/op-plan-4",
+        fixture.session_id
+    );
+    let refresh_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = operation_path.clone();
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.planning.operation"));
+    assert_eq!(request["params"]["operationId"], json!("op-plan-4"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"operation": {"operationId": "op-plan-4",
+                                            "outcome": "rejected", "ok": false,
+                                            "code": "planning_unavailable"}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = refresh_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "refresh: {body}");
+    assert_eq!(body["outcome"], json!("rejected"));
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        &operation_path,
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "stored receipt: {body}");
+    assert_eq!(body["outcome"], json!("rejected"));
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        &format!(
+            "/api/v2/sessions/{}/planning/operations/missing",
+            fixture.session_id
+        ),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "missing op: {body}");
+
+    let _ = socket.close(None).await;
+    server.abort();
+    sqlx::query("DELETE FROM planning_operations WHERE session_id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM plan_documents WHERE session_id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM session_planning WHERE session_id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

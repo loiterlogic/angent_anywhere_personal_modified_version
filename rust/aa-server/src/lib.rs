@@ -168,6 +168,26 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::sessions::runtime_capabilities),
         )
         .route(
+            "/api/v2/sessions/{session_id}/planning",
+            get(routes::planning::read).post(routes::planning::execute),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/planning/operations/{operation_id}",
+            get(routes::planning::operation),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/plans",
+            get(routes::planning::plans),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/plans/{plan_id}/{revision}",
+            get(routes::planning::plan),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/plans/{plan_id}/{revision}/markdown",
+            get(routes::planning::plan_markdown),
+        )
+        .route(
             "/api/v2/sessions/{session_id}/ws",
             get(routes::sessions::session_ws),
         )

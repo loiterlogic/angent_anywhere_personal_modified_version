@@ -13,6 +13,7 @@ pub mod device_tools;
 pub mod goals;
 pub mod health;
 pub mod pairing;
+pub mod planning;
 pub mod projects;
 pub mod queue;
 pub mod realtime;

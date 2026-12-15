@@ -511,3 +511,38 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：Runtime 能力校验/自动启动与 config 校验/脱敏子路由、OAuth、Resend 邮件、规划、
   用量报表与 Connector 用量上报、分享附件下载以及队列的 Redis 租约/即时唤醒（详见本文件前文
   各切片与 `docs/performance/phase3-remaining-checklist.md`）。
+
+## Phase 3 切片：会话规划（planning）（2026-12-15）
+
+- 新增 `repo/capabilities.rs`：按 Python `_require_session_action_capability` 语义读取实时
+  `session.capabilities`（离线→409 `connector_offline`、超时→504
+  `runtime_capabilities_timeout`、其它 Remote 错误→502 原 code），能力需同时
+  supported/available/allowed，否则 409 `session capability is unavailable: {id}`。
+- 新增 `repo/planning.rs`（`PlanningService`/`PlanningRepository` 的迁移）与
+  `routes/planning.rs`，注册：
+  - `GET /api/v2/sessions/{id}/planning`：在线调 `session.planning.get`（10s），校验状态键与
+    枚举后保存 `session_planning` 快照并保持 `plan_documents` 修订不可变（同
+    planId/revision 不同 contentHash → 409「An immutable plan revision cannot change」），
+    epoch 相同且 revision 回退时不覆盖；离线/失败回退保存的快照并标 `freshness=stale`、
+    `capabilities.supported=false`；归档会话清空 actions；响应总是附带 `proposals`；
+  - `POST /api/v2/sessions/{id}/planning`：字段白名单与长度校验（审批类命令必须绑定
+    reviewId/planId/planRevision/sha256 contentHash/epoch；submit_task 必须非空；
+    request_revision 必须带 feedback；非 submit_task 不接受附件；附件内联
+    contentBase64 拒绝）；归档 409；能力校验 `session.planning`（审阅命令再加
+    `session.plan_review`）；在会话行锁下插入 `planning_operations(reserved,unknown)`，
+    重放同 operationId+同指纹返回既有回执、异指纹 409「同一操作身份不能用于不同请求。」；
+    调 `session.planning.execute`（30s），operationId 不匹配或 RPC 失败记录
+    `outcome=unknown, code=command_outcome_unknown, execution=unknown` 并保存回执；
+  - `GET .../planning/operations/{operation_id}`：查回执；`unknown` 且 Connector 在线时调
+    `session.planning.operation` 刷新并保存（operationId 匹配且 outcome 非 unknown）；
+  - `GET .../plans`、`GET .../plans/{plan_id}/{revision}`（404「plan not found」）、
+    `GET .../plans/{plan_id}/{revision}/markdown`（`text/markdown` +
+    `Content-Disposition: attachment; filename="PLAN.md"`）。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **32 passed**（新增真实 Connector WS 覆盖 live/stale 读取、计划文档与
+  markdown 下载、能力校验拒绝、submit_task 转发/回执/同请求重放/异请求冲突、未知结果刷新
+  1 项）。
+
+- 仍未完成：规划附件（依赖本地文件存储，当前明确 422 拒绝）；`planning_creations`
+  与 `runtime-workflows`（`/runtime-workflows/*`）的会话创建分支；`session.create-and-start`
+  的 `planningIntent` 分支。
