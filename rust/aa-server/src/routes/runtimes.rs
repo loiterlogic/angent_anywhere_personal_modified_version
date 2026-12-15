@@ -160,9 +160,9 @@ pub async fn put_active(
     Json(payload): Json<RuntimeActivePutRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
+    let runtime =
+        runtime_types::get_runtime(&state.pool, &user_id, &connector_id, &runtime_id).await?;
     if payload.active {
-        let runtime =
-            runtime_types::get_runtime(&state.pool, &user_id, &connector_id, &runtime_id).await?;
         if runtime.get("config").is_none_or(Value::is_null) {
             return Err(ApiError::conflict(
                 "runtime must be configured before activation",
@@ -171,16 +171,32 @@ pub async fn put_active(
         if !state.connectors.is_online(&connector_id).await {
             return Err(ApiError::conflict("connector is offline"));
         }
-    }
-    Ok(Json(
-        runtime_types::set_runtime_active(
-            &state.pool,
+        // Activation is the explicit start signal, mirroring Python
+        // `set_active`: persist the flag, then start through runtime.start.
+        runtime_types::set_runtime_active(&state.pool, &user_id, &connector_id, &runtime_id, true)
+            .await?;
+        let started = crate::routes::runtime_control::start_runtime(
+            &state,
             &user_id,
             &connector_id,
             &runtime_id,
-            payload.active,
+            &runtime,
         )
-        .await?,
+        .await?;
+        return Ok(Json(started));
+    }
+    runtime_types::set_runtime_active(&state.pool, &user_id, &connector_id, &runtime_id, false)
+        .await?;
+    crate::routes::runtime_control::stop_runtime(
+        &state,
+        &connector_id,
+        &runtime_id,
+        &runtime,
+        true,
+    )
+    .await?;
+    Ok(Json(
+        runtime_types::get_runtime(&state.pool, &user_id, &connector_id, &runtime_id).await?,
     ))
 }
 
@@ -190,6 +206,49 @@ pub async fn delete_config(
     Path((connector_id, runtime_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
+    let runtime =
+        runtime_types::get_runtime(&state.pool, &user_id, &connector_id, &runtime_id).await?;
+    let active = runtime.get("active").and_then(Value::as_bool) == Some(true);
+    let status = runtime
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let live = active || ["starting", "running", "stopping", "error", "unknown"].contains(&status);
+    if live {
+        if !state.connectors.is_online(&connector_id).await {
+            return Err(ApiError::coded(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "connector_offline",
+                "connector must be online before deleting a running runtime",
+            ));
+        }
+        runtime_types::set_runtime_active(&state.pool, &user_id, &connector_id, &runtime_id, false)
+            .await?;
+        crate::routes::runtime_control::stop_runtime(
+            &state,
+            &connector_id,
+            &runtime_id,
+            &runtime,
+            false,
+        )
+        .await?;
+        // Re-read after the stop so the settled status gates the deletion.
+        let runtime =
+            runtime_types::get_runtime(&state.pool, &user_id, &connector_id, &runtime_id).await?;
+        let status = runtime
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if runtime.get("active").and_then(Value::as_bool) == Some(true)
+            || ["starting", "running", "stopping", "unknown"].contains(&status)
+        {
+            return Err(ApiError::coded(
+                axum::http::StatusCode::CONFLICT,
+                "runtime_conflict",
+                "runtime changed while deleting configuration; retry deletion",
+            ));
+        }
+    }
     Ok(Json(
         runtime_types::clear_runtime_config(&state.pool, &user_id, &connector_id, &runtime_id)
             .await?,

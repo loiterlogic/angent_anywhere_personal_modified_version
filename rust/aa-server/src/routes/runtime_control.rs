@@ -14,12 +14,13 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde_json::{json, Value};
+use sqlx::Row;
 use std::time::Duration;
 
 const RUNTIME_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_JAVASCRIPT_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
-fn coded(status: StatusCode, code: &str, message: &str) -> ApiError {
+pub(crate) fn coded(status: StatusCode, code: &str, message: &str) -> ApiError {
     ApiError::coded(status, code, message)
 }
 
@@ -58,7 +59,7 @@ fn phase_payload(phase: &Value) -> Option<Value> {
     Some(phase.clone())
 }
 
-async fn update_status(
+pub(crate) async fn update_status(
     state: &AppState,
     connector_id: &str,
     runtime_id: &str,
@@ -83,7 +84,7 @@ async fn update_status(
 }
 
 /// Mark a stopped/errored instance running via `runtime.start`.
-async fn start_runtime(
+pub(crate) async fn start_runtime(
     state: &AppState,
     user_id: &str,
     connector_id: &str,
@@ -160,6 +161,111 @@ async fn start_runtime(
                 None,
             )
             .await?;
+            Err(offline())
+        }
+    }
+}
+
+/// Mark running sessions of one runtime idle and drop their active runs,
+/// mirroring `_settle_runtime_sessions`.
+pub(crate) async fn settle_runtime_sessions(
+    state: &AppState,
+    connector_id: &str,
+    runtime_id: &str,
+) -> Result<Vec<String>, ApiError> {
+    let rows = sqlx::query(
+        "SELECT s.id, s.updated_seq, c.user_id FROM sessions s \
+         JOIN connectors c ON c.id = s.connector_id \
+         WHERE s.connector_id = $1 AND s.runtime_id = $2 AND s.status IN \
+         ('waiting','pending','running','stopping','waiting_approval','error','blocked') \
+         ORDER BY s.id",
+    )
+    .bind(connector_id)
+    .bind(runtime_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let session_ids: Vec<String> = rows.iter().map(|row| row.get::<String, _>("id")).collect();
+    if session_ids.is_empty() {
+        return Ok(session_ids);
+    }
+    let now = crate::time::utc_now();
+    let mut tx = state.pool.begin().await?;
+    for session_id in &session_ids {
+        sqlx::query("DELETE FROM session_active_runs WHERE session_id = $1")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE sessions SET status = 'idle', updated_at = $2 WHERE id = $1")
+            .bind(session_id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    for row in &rows {
+        state.publish(crate::hub::HubEvent::SessionCommitted {
+            user_id: row.get::<String, _>("user_id"),
+            session_id: row.get::<String, _>("id"),
+            seq: row.get::<i64, _>("updated_seq"),
+            item_ids: Vec::new(),
+        });
+    }
+    Ok(session_ids)
+}
+
+/// Stop one runtime through `runtime.stop`; `allow_offline` mirrors Python's
+/// "a disconnected connector cannot confirm the stop" branch.
+pub(crate) async fn stop_runtime(
+    state: &AppState,
+    connector_id: &str,
+    runtime_id: &str,
+    runtime: &Value,
+    allow_offline: bool,
+) -> Result<(), ApiError> {
+    let status = runtime
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if status == "stopped" {
+        settle_runtime_sessions(state, connector_id, runtime_id).await?;
+        return Ok(());
+    }
+    if status == "stopping" {
+        update_status(state, connector_id, runtime_id, "stopping", None, None).await?;
+    }
+    if !state.connectors.is_online(connector_id).await {
+        if allow_offline {
+            update_status(state, connector_id, runtime_id, "unknown", None, None).await?;
+            return Ok(());
+        }
+        return Err(offline());
+    }
+    update_status(state, connector_id, runtime_id, "stopping", None, None).await?;
+    let params = json!({
+        "runtime": runtime.get("runtimeType").cloned().unwrap_or(Value::Null),
+        "runtimeId": runtime_id,
+    });
+    match state
+        .connectors
+        .send_request(connector_id, "runtime.stop", params, RUNTIME_RPC_TIMEOUT)
+        .await
+    {
+        Ok(_) => {
+            settle_runtime_sessions(state, connector_id, runtime_id).await?;
+            update_status(state, connector_id, runtime_id, "stopped", None, None).await?;
+            Ok(())
+        }
+        Err(crate::repo::connector_rpc::ConnectorRpcError::Remote { code, message }) => {
+            let error = json!({"code": code, "message": message});
+            update_status(state, connector_id, runtime_id, "error", Some(&error), None).await?;
+            Err(coded(
+                StatusCode::BAD_GATEWAY,
+                "runtime_upstream_error",
+                &message,
+            ))
+        }
+        Err(_) => {
+            update_status(state, connector_id, runtime_id, "unknown", None, None).await?;
             Err(offline())
         }
     }

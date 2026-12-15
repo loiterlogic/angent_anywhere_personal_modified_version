@@ -5307,3 +5307,306 @@ async fn runtime_control_capabilities_catalogs_commands_and_auto_start() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn runtime_activation_starts_stops_and_settles_sessions() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let descriptor = json!({
+        "runtimeType": "codex",
+        "displayName": "Codex",
+        "description": null,
+        "available": true,
+        "reason": null,
+        "recommended": false,
+        "recommendationRank": null,
+        "implementationType": "local",
+        "configSchema": null,
+        "capabilities": {},
+        "metadata": {},
+        "instancePolicy": "single",
+        "maxInstances": 1
+    });
+    aa_server::repo::runtime_types::replace_connector_runtime_types(
+        &fixture.pool,
+        &fixture.connector_id,
+        &[descriptor],
+    )
+    .await
+    .unwrap();
+    let now = aa_server::time::utc_now();
+    sqlx::query(
+        "INSERT INTO device_runtimes (connector_id, runtime_id, runtime_type, name, \
+         name_key, config_json, active, status, created_at, updated_at) \
+         VALUES ($1, 'codex', 'codex', 'Codex', 'codex', '{\"model\":\"gpt-5\"}', 0, 'stopped', $2, $2)",
+    )
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    // A running session on that runtime; stop must settle it back to idle.
+    sqlx::query("UPDATE sessions SET runtime_id = 'codex', status = 'running' WHERE id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO session_active_runs (session_id, runtime, status, started_at, updated_at, runtime_id) \
+         VALUES ($1, 'codex', 'running', $2, $2, 'codex')",
+    )
+    .bind(&fixture.session_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let active_path = format!(
+        "/api/v2/connectors/{}/runtimes/codex/active",
+        fixture.connector_id
+    );
+
+    // active=true starts the runtime.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = active_path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(json!({"active": true})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.start"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"status": "running"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "activate: {body}");
+    assert_eq!(body["active"], json!(true));
+    assert_eq!(body["status"], json!("running"));
+
+    // active=false stops it and settles the running session to idle.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = active_path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(json!({"active": false})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.stop"));
+    assert_eq!(request["params"]["runtime"], json!("codex"));
+    assert_eq!(request["params"]["runtimeId"], json!("codex"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true, "result": {}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "deactivate: {body}");
+    assert_eq!(body["active"], json!(false));
+    assert_eq!(body["status"], json!("stopped"));
+    let session_status: String = sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
+        .bind(&fixture.session_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(session_status, "idle");
+    let runs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM session_active_runs WHERE session_id = $1")
+            .bind(&fixture.session_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(runs, 0);
+
+    // Stopping an already stopped instance is idempotent and sends no RPC.
+    let (status, body) = send_json(
+        &router,
+        Method::PUT,
+        &active_path,
+        Some(&user_token),
+        Some(json!({"active": false})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "idempotent stop: {body}");
+    assert_eq!(body["status"], json!("stopped"));
+
+    // A stop failure marks the instance errored and returns runtime_upstream_error.
+    sqlx::query(
+        "UPDATE device_runtimes SET active = 1, status = 'running' WHERE connector_id = $1",
+    )
+    .bind(&fixture.connector_id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = active_path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(json!({"active": false})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.stop"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": false,
+                   "error": {"code": "runtime_error", "message": "stop failed"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "stop failure: {body}");
+    assert_eq!(body["detail"]["code"], json!("runtime_upstream_error"));
+    let row: (String, i32) =
+        sqlx::query_as("SELECT status, active FROM device_runtimes WHERE connector_id = $1")
+            .bind(&fixture.connector_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("error".to_string(), 0));
+
+    // Online requirement for deleting a live instance.
+    sqlx::query(
+        "UPDATE device_runtimes SET active = 1, status = 'running' WHERE connector_id = $1",
+    )
+    .bind(&fixture.connector_id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let _ = socket.close(None).await;
+    for _ in 0..50 {
+        if !fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (status, body) = send_json(
+        &router,
+        Method::DELETE,
+        &format!(
+            "/api/v2/connectors/{}/runtimes/codex/config",
+            fixture.connector_id
+        ),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "offline delete: {body}"
+    );
+    assert_eq!(body["detail"]["code"], json!("connector_offline"));
+
+    server.abort();
+    sqlx::query("DELETE FROM session_active_runs WHERE session_id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM device_runtimes WHERE connector_id = $1")
+        .bind(&fixture.connector_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

@@ -610,3 +610,30 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：运行时 config 的 JSON Schema 校验、敏感字段脱敏（`secretFields`/`schema` 输出）、
   创建/改配置前的 `runtime.validateConfig` 往返；`runtime.stop` 的会话结算与
   `PUT active=false` 停服链路；运行中 Runtime 的会话路由/`ensure_session_routable`。
+
+## Phase 3 切片：Runtime 启停与会话结算（2026-12-15）
+
+- `routes/runtime_control.rs` 新增 `settle_runtime_sessions` 与 `stop_runtime`：
+  - 结算：将该 runtime 下处于 waiting/pending/running/stopping/waiting_approval/error/blocked
+    的会话在单事务内清空 `session_active_runs` 并改回 `idle`，提交后按会话 owner 与当前
+    `updated_seq` 发布 `HubEvent::SessionCommitted`（Dashboard 会重取页面）；
+  - 停服：`stopped` 直接结算；否则先标记 `stopping` 并调用 `runtime.stop`
+    （`{runtime,runtimeId}`，90s）；成功结算并标记 `stopped`；Remote 错误落库 `error` 并回
+    502 `runtime_upstream_error`；离线时 `allow_offline=true` 标 `unknown` 且成功返回，
+    `allow_offline=false` 回 503 `connector_offline`。
+- `PUT .../runtimes/{id}/active` 对齐 Python `set_active`：`active=true` 先落库 active 再走
+  `runtime.start`（失败按返回映射 409/502/503）；`active=false` 先落库 active=false 再停服
+  （允许离线，状态落为 unknown）。
+- `DELETE .../runtimes/{id}/config`：实例 active 或处于 running/starting/stopping/error/unknown
+  时先要求 Connector 在线，再取消 active 并 `runtime.stop`（不允许离线，否则 503「connector
+  must be online before deleting a running runtime」），停服成功后重新读取，若仍 active 或
+  处于 starting/running/stopping/unknown 则 409 `runtime_conflict`；之后再执行原有的删除与
+  retire 流程。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **36 passed**（新增真实 Connector WS 覆盖 active=true→runtime.start、
+  active=false→runtime.stop 且 running 会话恢复 idle、活动运行记录清空、重复 stop 幂等、
+  stop 失败落 error 且 active=0、离线删除运行中实例 503 共 1 项；既有 runtimes CRUD 测试仍通过）。
+
+- 仍未完成：停服时对 `session_active_runs` 之外的 per-session 缓存清理（Rust 侧无 runtime
+  state cache）；停服期间对队列调度器/通知订阅者的显式唤醒；`runtime.validateConfig` 与 config
+  的 schema/secret 处理（下一片）。
