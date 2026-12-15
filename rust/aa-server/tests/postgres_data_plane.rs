@@ -2355,3 +2355,117 @@ async fn tasks_create_patch_link_delete_round_trip() {
     .await;
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn session_runtime_message_forwards_to_connector_websocket() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    assert_eq!(discover["method"], json!("runtime.discover"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "response",
+                "id": discover["id"],
+                "ok": true,
+                "result": {"runtimeTypes": [], "features": []}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Wait until the connection is registered and ready before sending.
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let router = aa_server::build_router(fixture.state.clone());
+    let send_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/runtime/messages"),
+                Some(&token),
+                Some(json!({"content": "hello runtime", "clientMessageId": "c-1"})),
+                &[],
+            )
+            .await
+        }
+    });
+
+    let outbound = next_json(&mut socket).await;
+    assert_eq!(outbound["type"], json!("request"));
+    assert_eq!(outbound["method"], json!("session.send_message"));
+    assert_eq!(outbound["params"]["content"], json!("hello runtime"));
+    assert_eq!(outbound["params"]["clientMessageId"], json!("c-1"));
+    assert_eq!(outbound["params"]["sessionId"], json!(fixture.session_id));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "response",
+                "id": outbound["id"],
+                "ok": true,
+                "result": {"accepted": true}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let (status, body) = send_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "send message: {body}");
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(body["result"]["accepted"], json!(true));
+
+    let _ = socket.close(None).await;
+    server.abort();
+    fixture.cleanup().await;
+}

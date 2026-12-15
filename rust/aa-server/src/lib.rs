@@ -133,6 +133,18 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v2/sessions/{session_id}/ws",
             get(routes::sessions::session_ws),
         )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/messages",
+            post(routes::sessions::runtime_message),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/steer",
+            post(routes::sessions::runtime_steer),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/interrupt",
+            post(routes::sessions::runtime_interrupt),
+        )
         .route("/api/v2/dashboard/ws", get(routes::realtime::dashboard_ws))
         .route("/api/v2/pairing/start", post(routes::pairing::start))
         .route("/api/v2/pairing/claim", post(routes::pairing::claim))

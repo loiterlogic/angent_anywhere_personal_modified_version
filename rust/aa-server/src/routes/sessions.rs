@@ -604,3 +604,62 @@ fn publish_session_changes(
         });
     }
 }
+
+// ---------------------------------------------------------------------------
+// Runtime send / steer / interrupt
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageCreateRequest {
+    pub content: String,
+    #[serde(default)]
+    pub client_message_id: Option<String>,
+}
+
+pub async fn runtime_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(payload): Json<MessageCreateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let result = crate::repo::sessions::send_runtime_message(
+        &state,
+        &user_id,
+        &session_id,
+        &payload.content,
+        payload.client_message_id.as_deref(),
+    )
+    .await?;
+    Ok(Json(json!({"ok": true, "result": result, "error": null})))
+}
+
+pub async fn runtime_steer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(payload): Json<MessageCreateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let result = crate::repo::sessions::steer_runtime_session(
+        &state,
+        &user_id,
+        &session_id,
+        &payload.content,
+        payload.client_message_id.as_deref(),
+    )
+    .await?;
+    Ok(Json(json!({"ok": true, "result": result, "error": null})))
+}
+
+pub async fn runtime_interrupt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let result =
+        crate::repo::sessions::interrupt_runtime_session(&state, &user_id, &session_id).await?;
+    Ok(Json(json!({"ok": true, "result": result, "error": null})))
+}

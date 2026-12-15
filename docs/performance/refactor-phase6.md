@@ -278,3 +278,21 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 
 - 仍未完成：未提供 `unlink` 路由（Python 只有内部 `unlink_task_session`）；任务变更不发布
   Dashboard 事件；任务与项目的 `DELETE` 清理依赖外键级联，未测试并发删除。
+
+## Phase 3 切片：会话 Runtime 消息/打断/Steer 转发（2026-12-15）
+
+- `repo/sessions.rs` 新增 `send_runtime_message` / `steer_runtime_session` /
+  `interrupt_runtime_session`：校验会话归属、归档态与 Connector 在线；steer 额外要求会话处于
+  `running`/`waiting_approval`；按协议拼装 `sessionId/runtime/runtimeId/content/cwd/
+  externalSessionId/clientMessageId/attachments` 参数，经 Connector WebSocket registry 以 30s
+  超时调用 `session.send_message` / `session.steer` / `session.interrupt`，提交后唤醒会话订阅。
+  错误映射：离线 409、超时 504、Connector 错误 502。
+- `routes/sessions.rs` 新增 `POST /api/v2/sessions/{id}/runtime/{messages,steer,interrupt}`，
+  返回 `{ok, result, error}`。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **20 passed**（新增真实 Connector WS 收到 `session.send_message` 并回包的
+  端到端测试 1 项）。
+
+- 仍未完成：未做 `active_runs` 占位/清理、运行能力校验、队列（auto/interrupt）与附件参数；
+  `session.send_message` 以 Connector 的 `{ok:false}` 结果时当前直接透传为 200/`ok:true`，
+  未像 Python 那样提升为 409；`steer` 的 runtime 状态来自会话缓存而非实时读取，可能滞后。

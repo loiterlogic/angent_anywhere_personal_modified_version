@@ -6,7 +6,7 @@ use crate::models::{session_from_row, timeline_item_from_payload, SessionRow, Se
 use aa_contract::TimelineItem;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 
@@ -544,6 +544,178 @@ pub async fn bulk_mark_read(
         .filter_map(|id| by_id.get(id.as_str()).map(|session| (*session).clone()))
         .collect();
     Ok((ordered_views, not_found))
+}
+
+// ---------------------------------------------------------------------------
+// Runtime message / interrupt / steer forwarding
+// ---------------------------------------------------------------------------
+
+/// Build the connector RPC params shared by session.send_message/session.steer.
+fn runtime_params(
+    session: &SessionView,
+    content: Option<&str>,
+    client_message_id: Option<&str>,
+) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert("sessionId".to_string(), json!(session.id));
+    params.insert("runtime".to_string(), json!(session.runtime));
+    params.insert("runtimeId".to_string(), json!(session.runtime_id));
+    if let Some(content) = content {
+        params.insert("content".to_string(), json!(content));
+    }
+    if let Some(cwd) = session.cwd.as_deref() {
+        params.insert("cwd".to_string(), json!(cwd));
+    }
+    if let Some(external) = session.external_session_id.as_deref() {
+        params.insert("externalSessionId".to_string(), json!(external));
+    }
+    if let Some(client_message_id) = client_message_id.filter(|value| !value.is_empty()) {
+        params.insert("clientMessageId".to_string(), json!(client_message_id));
+    }
+    Value::Object(params)
+}
+
+fn runtime_rpc_response(
+    session: &SessionView,
+    method: &str,
+    params: Value,
+    result: Result<Value, ApiError>,
+) -> Result<Value, ApiError> {
+    let _ = (session, method, params);
+    result
+}
+
+fn session_conflict(message: impl Into<String>) -> ApiError {
+    ApiError::coded(
+        axum::http::StatusCode::CONFLICT,
+        "session_conflict",
+        &message.into(),
+    )
+}
+
+/// Forward one runtime command after the ownership, archive and online checks.
+async fn session_rpc(
+    state: &crate::state::AppState,
+    user_id: &str,
+    session_id: &str,
+    method: &str,
+    content: Option<&str>,
+    client_message_id: Option<&str>,
+    require_running: bool,
+) -> Result<Value, ApiError> {
+    let session = get_session(&state.pool, user_id, session_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    if session.archived {
+        return Err(session_conflict("session is archived"));
+    }
+    if !state.connectors.is_online(&session.connector_id).await {
+        return Err(session_conflict("connector is offline"));
+    }
+    if require_running && !matches!(session.status.as_str(), "running" | "waiting_approval") {
+        return Err(session_conflict("session is not running"));
+    }
+    let mut params = runtime_params(&session, content, client_message_id);
+    if let Some(object) = params.as_object_mut() {
+        // The Connector protocol accepts optional attachments; this slice has
+        // no attachment store yet, so the list is explicitly empty.
+        if content.is_some() {
+            object.insert("attachments".to_string(), json!([]));
+            object.insert("timelineAttachments".to_string(), json!([]));
+        }
+    }
+    let result = state
+        .connectors
+        .send_request(
+            &session.connector_id,
+            method,
+            params.clone(),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::repo::connector_rpc::ConnectorRpcError::Offline => {
+                session_conflict("connector is offline")
+            }
+            crate::repo::connector_rpc::ConnectorRpcError::Timeout => ApiError::coded(
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                "connector_timeout",
+                "connector RPC timed out",
+            ),
+            other => ApiError::coded(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "runtime_operation_failed",
+                &other.to_string(),
+            ),
+        })?;
+    state.publish(crate::hub::HubEvent::SessionCommitted {
+        user_id: user_id.to_string(),
+        session_id: session_id.to_string(),
+        seq: session.updated_seq,
+        item_ids: Vec::new(),
+    });
+    runtime_rpc_response(&session, method, params, Ok(result))
+}
+
+pub async fn send_runtime_message(
+    state: &crate::state::AppState,
+    user_id: &str,
+    session_id: &str,
+    content: &str,
+    client_message_id: Option<&str>,
+) -> Result<Value, ApiError> {
+    if content.is_empty() {
+        return Err(ApiError::unprocessable("content must not be empty"));
+    }
+    session_rpc(
+        state,
+        user_id,
+        session_id,
+        "session.send_message",
+        Some(content),
+        client_message_id,
+        false,
+    )
+    .await
+}
+
+pub async fn steer_runtime_session(
+    state: &crate::state::AppState,
+    user_id: &str,
+    session_id: &str,
+    content: &str,
+    client_message_id: Option<&str>,
+) -> Result<Value, ApiError> {
+    if content.is_empty() {
+        return Err(ApiError::unprocessable("content must not be empty"));
+    }
+    session_rpc(
+        state,
+        user_id,
+        session_id,
+        "session.steer",
+        Some(content),
+        client_message_id,
+        true,
+    )
+    .await
+}
+
+pub async fn interrupt_runtime_session(
+    state: &crate::state::AppState,
+    user_id: &str,
+    session_id: &str,
+) -> Result<Value, ApiError> {
+    session_rpc(
+        state,
+        user_id,
+        session_id,
+        "session.interrupt",
+        None,
+        None,
+        false,
+    )
+    .await
 }
 
 #[cfg(test)]
