@@ -181,6 +181,14 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::patch(routes::projects::update).delete(routes::projects::delete),
         )
         .route(
+            "/api/v2/projects/{project_id}/sessions",
+            get(routes::projects::list_sessions),
+        )
+        .route(
+            "/api/v2/projects/{project_id}/sessions/archive-all",
+            post(routes::projects::archive_sessions),
+        )
+        .route(
             "/api/v2/connectors",
             get(routes::connectors::list).post(routes::connectors::create),
         )
@@ -202,6 +210,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v2/connectors/{connector_id}/device-settings",
             get(routes::connectors::get_device_settings)
                 .patch(routes::connectors::patch_device_settings),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/sessions/archive-all",
+            post(routes::connectors::archive_all_sessions),
         )
         .route(
             "/api/v2/connectors/{connector_id}/runtime-types",

@@ -3,6 +3,7 @@
 use crate::error::ApiError;
 use crate::models::ConnectorView;
 use crate::repo::connectors::{self, DeviceSettings};
+use crate::routes::projects::ArchiveAllRequest;
 use crate::routes::require_user;
 use crate::state::AppState;
 use axum::extract::{Path, State};
@@ -242,4 +243,36 @@ async fn deliver_settings(state: &AppState, connector_id: &str, settings: &Devic
         Ok(value) => value.get("applied").and_then(Value::as_bool) == Some(true),
         Err(_) => false,
     }
+}
+
+pub async fn archive_all_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(connector_id): Path<String>,
+    Json(payload): Json<ArchiveAllRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let (sessions, _) = crate::repo::sessions::archive_scope(
+        &state.pool,
+        &user_id,
+        "connector",
+        &connector_id,
+        payload.archived,
+        &payload.scope,
+    )
+    .await?;
+    for session in &sessions {
+        state.publish(crate::hub::HubEvent::SessionCommitted {
+            user_id: user_id.clone(),
+            session_id: session.id.clone(),
+            seq: session.updated_seq,
+            item_ids: Vec::new(),
+        });
+    }
+    let affected = sessions.len();
+    Ok(Json(json!({
+        "sessions": sessions,
+        "affected": affected,
+        "serverTime": crate::time::utc_now(),
+    })))
 }

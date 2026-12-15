@@ -105,3 +105,81 @@ pub async fn delete(
 
 #[allow(dead_code)]
 fn _unused(_: StatusCode) {}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectSessionsQuery {
+    #[serde(default)]
+    pub archived: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+pub async fn list_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<ProjectSessionsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    crate::repo::projects::get_project(&state.pool, &user_id, &project_id).await?;
+    let (sessions, has_more, next_cursor) = crate::repo::sessions::list_sessions_page(
+        &state.pool,
+        &user_id,
+        query.archived.unwrap_or(false),
+        query.limit.unwrap_or(100),
+        query.cursor.as_deref(),
+        Some(&project_id),
+    )
+    .await?;
+    Ok(Json(json!({
+        "sessions": sessions,
+        "hasMore": has_more,
+        "nextCursor": next_cursor,
+        "serverTime": crate::time::utc_now(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ArchiveAllRequest {
+    pub archived: bool,
+    #[serde(default = "default_scope")]
+    pub scope: String,
+}
+
+fn default_scope() -> String {
+    "active".to_string()
+}
+
+pub async fn archive_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+    Json(payload): Json<ArchiveAllRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let (sessions, _) = crate::repo::sessions::archive_scope(
+        &state.pool,
+        &user_id,
+        "project",
+        &project_id,
+        payload.archived,
+        &payload.scope,
+    )
+    .await?;
+    for session in &sessions {
+        state.publish(crate::hub::HubEvent::SessionCommitted {
+            user_id: user_id.clone(),
+            session_id: session.id.clone(),
+            seq: session.updated_seq,
+            item_ids: Vec::new(),
+        });
+    }
+    let affected = sessions.len();
+    Ok(Json(json!({
+        "sessions": sessions,
+        "affected": affected,
+        "serverTime": crate::time::utc_now(),
+    })))
+}

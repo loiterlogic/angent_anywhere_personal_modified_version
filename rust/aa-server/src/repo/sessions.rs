@@ -100,6 +100,17 @@ pub async fn list_sessions(
     limit: i64,
     cursor: Option<&str>,
 ) -> Result<(Vec<SessionView>, bool, Option<String>), ApiError> {
+    list_sessions_page(pool, user_id, archived, limit, cursor, None).await
+}
+
+pub async fn list_sessions_page(
+    pool: &PgPool,
+    user_id: &str,
+    archived: bool,
+    limit: i64,
+    cursor: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<(Vec<SessionView>, bool, Option<String>), ApiError> {
     let limit = limit.clamp(1, 100);
     let parsed_cursor = match cursor {
         Some(value) => Some(decode_session_cursor(value)?),
@@ -111,6 +122,10 @@ pub async fn list_sessions(
     builder.push(" AND s.archived = ");
     builder.push_bind(if archived { 1 } else { 0 });
     builder.push(" AND s.kind <> 'subagent'");
+    if let Some(project_id) = project_id {
+        builder.push(" AND s.project_id = ");
+        builder.push_bind(project_id.to_string());
+    }
     if let Some(cursor) = &parsed_cursor {
         builder.push(" AND (s.pinned < ");
         builder.push_bind(cursor.pinned);
@@ -544,6 +559,83 @@ pub async fn bulk_mark_read(
         .filter_map(|id| by_id.get(id.as_str()).map(|session| (*session).clone()))
         .collect();
     Ok((ordered_views, not_found))
+}
+
+/// Manual archive all sessions matching a project/connector scope.
+/// Returns affected session views in no particular order.
+pub async fn archive_scope(
+    pool: &PgPool,
+    user_id: &str,
+    owner_column: &str,
+    owner_id: &str,
+    archived: bool,
+    scope: &str,
+) -> Result<(Vec<SessionView>, String), ApiError> {
+    let scope_filter = match scope {
+        "active" => Some(" AND s.archived = 0"),
+        "archived" => Some(" AND s.archived = 1"),
+        "all" => None,
+        other => return Err(ApiError::unprocessable(format!("invalid scope: {other}"))),
+    };
+    let owner_filter = match owner_column {
+        "project" => "s.project_id = $1",
+        "connector" => "s.connector_id = $1 AND s.kind <> 'subagent'",
+        _ => return Err(ApiError::internal("unsupported archive scope")),
+    };
+    let ownership_sql = if owner_column == "project" {
+        "SELECT id FROM projects WHERE id = $1 AND user_id = $2 LIMIT 1"
+    } else {
+        "SELECT id FROM connectors WHERE id = $1 AND user_id = $2 AND revoked = 0 LIMIT 1"
+    };
+    let mut tx = pool.begin().await?;
+    let owned: Option<String> = sqlx::query_scalar(ownership_sql)
+        .bind(owner_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if owned.is_none() {
+        let label = if owner_column == "project" {
+            "project"
+        } else {
+            "connector"
+        };
+        return Err(ApiError::not_found(format!("{label} not found")));
+    }
+    let mut target_sql = format!("SELECT s.id FROM sessions s WHERE {owner_filter}");
+    if let Some(filter) = scope_filter {
+        target_sql.push_str(filter);
+    }
+    let target_ids: Vec<String> = sqlx::query_scalar(&target_sql)
+        .bind(owner_id)
+        .fetch_all(&mut *tx)
+        .await?;
+    let now = crate::time::utc_now();
+    if !target_ids.is_empty() {
+        sqlx::query(
+            "UPDATE sessions SET archived = $2, archived_at = $3, dsh_archive_legacy = 0, \
+             updated_at = $4 WHERE id = ANY($1)",
+        )
+        .bind(&target_ids)
+        .bind(i32::from(archived))
+        .bind(archived.then_some(now.as_str()))
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if archived && owner_column == "project" {
+        sqlx::query("UPDATE projects SET manually_created = FALSE, updated_at = $2 WHERE id = $1")
+            .bind(owner_id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    let label = if archived { "archived" } else { "unarchived" };
+    if target_ids.is_empty() {
+        return Ok((Vec::new(), label.to_string()));
+    }
+    let sessions = list_sessions_by_ids(pool, user_id, &target_ids).await?;
+    Ok((sessions, label.to_string()))
 }
 
 // ---------------------------------------------------------------------------

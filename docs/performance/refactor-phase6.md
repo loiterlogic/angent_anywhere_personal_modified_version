@@ -316,3 +316,20 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：配置 JSON Schema 校验、secret 脱敏/合并、`active` 变更时向 Connector 发
   runtime.start/stop 与 `active_runs` 栅栏未迁移；`sample`/`capabilities`/`catalogs`/`commands`
   子路由、runtime 实例事件发布和 `maxInstances` 并发限制未迁移。
+
+## Phase 3 切片：项目/设备会话分页与归档全部（2026-12-15）
+
+- `repo/sessions.rs` 新增 `list_sessions_page(..., project_id)`（复用现有游标分页，追加
+  `project_id` 过滤）与 `archive_scope`（按 project/connector 与 scope=active|archived|all 批量
+  归档/取消归档，校验归属；归档项目会话时把项目 `manually_created` 置 false；取消归档清
+  `archived_at`）。
+- `routes/projects.rs` 新增 `GET /api/v2/projects/{id}/sessions`（游标分页）与
+  `POST .../sessions/archive-all`；`routes/connectors.rs` 新增
+  `POST /api/v2/connectors/{id}/sessions/archive-all`；变更后发布 Hub
+  `SessionCommitted` 唤醒订阅者。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **22 passed**（新增项目会话分页/项目归档/设备取消归档/非法 scope 1 项）。
+
+- 仍未完成：分页结果未加入 Connector 在线状态与 runtime state 缓存字段；项目归档未校验
+  session 权限外的 capability；`archive-all` 没有 Python 侧的 project 会话按 scope 过滤后
+  的完整 `sessionIds` 返回顺序保证（当前按 `list_sessions_by_ids` 无序返回）。

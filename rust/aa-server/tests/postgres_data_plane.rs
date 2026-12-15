@@ -2624,3 +2624,127 @@ async fn runtime_instances_crud_round_trip() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn project_sessions_pagination_and_archive_all() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let (status, project) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/projects",
+        Some(&user_token),
+        Some(json!({
+            "name": "Archive Project",
+            "connectorId": fixture.connector_id,
+            "workspacePath": "/tmp/archive-workspace",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create project: {project}");
+    let project_id = project["project"]["id"].as_str().unwrap().to_string();
+    sqlx::query("UPDATE sessions SET project_id = $2 WHERE id = $1")
+        .bind(&fixture.session_id)
+        .bind(&project_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+    let (status, listed) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/projects/{project_id}/sessions?limit=1"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "project sessions: {listed}");
+    assert_eq!(listed["sessions"][0]["id"], json!(fixture.session_id));
+    assert_eq!(listed["hasMore"], json!(false));
+
+    let (status, archived) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/projects/{project_id}/sessions/archive-all"),
+        Some(&user_token),
+        Some(json!({"archived": true, "scope": "active"})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "archive project sessions: {archived}"
+    );
+    assert_eq!(archived["affected"], json!(1));
+    assert_eq!(archived["sessions"][0]["archived"], json!(true));
+
+    let (status, active_list) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/projects/{project_id}/sessions?archived=false"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(active_list["sessions"].as_array().unwrap().len(), 0);
+
+    let (status, unarchived) = send_json(
+        &router,
+        Method::POST,
+        &format!(
+            "/api/v2/connectors/{}/sessions/archive-all",
+            fixture.connector_id
+        ),
+        Some(&user_token),
+        Some(json!({"archived": false, "scope": "archived"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "connector unarchive: {unarchived}");
+    assert_eq!(unarchived["affected"], json!(1));
+    assert_eq!(unarchived["sessions"][0]["archived"], json!(false));
+
+    let (status, invalid) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/projects/{project_id}/sessions/archive-all"),
+        Some(&user_token),
+        Some(json!({"archived": true, "scope": "bogus"})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid scope: {invalid}"
+    );
+
+    sqlx::query("UPDATE sessions SET project_id = NULL WHERE id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let _ = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/v2/projects/{project_id}"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    fixture.cleanup().await;
+}
