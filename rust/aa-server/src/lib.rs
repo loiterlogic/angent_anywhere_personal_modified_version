@@ -134,6 +134,14 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::sessions::session_ws),
         )
         .route(
+            "/api/v2/sessions/{session_id}/shares",
+            post(routes::shares::create),
+        )
+        .route(
+            "/api/v2/public/shares/{share_id}",
+            get(routes::shares::public_get),
+        )
+        .route(
             "/api/v2/sessions/{session_id}/runtime/messages",
             post(routes::sessions::runtime_message),
         )

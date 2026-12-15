@@ -16,6 +16,7 @@ pub mod realtime;
 pub mod runtime_types;
 pub mod runtimes;
 pub mod sessions;
+pub mod shares;
 pub mod tasks;
 
 pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {

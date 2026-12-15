@@ -333,3 +333,20 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：分页结果未加入 Connector 在线状态与 runtime state 缓存字段；项目归档未校验
   session 权限外的 capability；`archive-all` 没有 Python 侧的 project 会话按 scope 过滤后
   的完整 `sessionIds` 返回顺序保证（当前按 `list_sessions_by_ids` 无序返回）。
+
+## Phase 3 切片：会话分享（shares）创建与公开读取（2026-12-15）
+
+- 新增 `repo/shares.rs` 与 `routes/shares.rs`：
+  - `POST /api/v2/sessions/{id}/shares`：校验 scope（session/message）、itemIds（≤100、不重复、
+    message 必填且 session 必须为空）、会话归属；message 分享只允许 assistant 的 message 条目，
+    缺失条目 404，无内容 422；生成含会话头与选中条目的快照，并收集 `file_*` 附件白名单，
+    写入 `session_shares`（`shr_<hex>`，201，返回 sharePath/shareUrl）；
+  - `GET /api/v2/public/shares/{share_id}`：公开读取快照（shareId/scope/session/items/
+    createdAt/serverTime），缺失 404。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **23 passed**（新增 message/session 分享创建、公开读取、非 assistant 拒绝、
+  缺失分享 404 1 项）。
+
+- 仍未完成：`GET /api/v2/public/shares/{share_id}/attachments/{file_id}` 未迁移（依赖附件存储/
+  Connector 读取与 Range 支持）；分享未做删除/撤销；`shareUrl` 沿用 `AGENT_SERVER_PUBLIC_ORIGIN`
+  或请求 Host 推导。

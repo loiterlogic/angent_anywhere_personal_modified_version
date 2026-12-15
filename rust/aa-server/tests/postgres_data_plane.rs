@@ -2748,3 +2748,138 @@ async fn project_sessions_pagination_and_archive_all() {
     .await;
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn session_shares_create_and_public_read() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let notifications = vec![
+        timeline_sync(
+            &fixture.session_id,
+            vec![timeline_item(
+                &fixture.session_id,
+                "share-user",
+                1,
+                "user",
+                "question",
+                "sha256:su",
+            )],
+            false,
+        ),
+        timeline_sync(
+            &fixture.session_id,
+            vec![timeline_item(
+                &fixture.session_id,
+                "share-assistant",
+                2,
+                "assistant",
+                "answer",
+                "sha256:sa",
+            )],
+            false,
+        ),
+    ];
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &notifications,
+    )
+    .await
+    .unwrap();
+
+    let (status, created) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{}/shares", fixture.session_id),
+        Some(&user_token),
+        Some(json!({"scope": "message", "itemIds": ["share-assistant"]})),
+        &[("host", "example.test")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create share: {created}");
+    let share_id = created["shareId"].as_str().unwrap().to_string();
+    assert_eq!(created["sharePath"], json!(format!("/share/{share_id}")));
+    assert_eq!(created["scope"], json!("message"));
+
+    let (status, public) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/public/shares/{share_id}"),
+        None,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "public share: {public}");
+    assert_eq!(public["shareId"], json!(share_id));
+    assert_eq!(public["session"]["id"], json!(fixture.session_id));
+    assert_eq!(public["items"].as_array().unwrap().len(), 1);
+    assert_eq!(public["items"][0]["id"], json!("share-assistant"));
+    assert_eq!(public["items"][0]["content"]["text"], json!("answer"));
+
+    let (status, rejected) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{}/shares", fixture.session_id),
+        Some(&user_token),
+        Some(json!({"scope": "message", "itemIds": ["share-user"]})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "user message share: {rejected}"
+    );
+
+    let (status, full) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{}/shares", fixture.session_id),
+        Some(&user_token),
+        Some(json!({"scope": "session"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "session share: {full}");
+    let full_id = full["shareId"].as_str().unwrap().to_string();
+    let (status, full_public) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/public/shares/{full_id}"),
+        None,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(full_public["items"].as_array().unwrap().len(), 2);
+
+    let (status, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/public/shares/shr_missing",
+        None,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    sqlx::query("DELETE FROM session_shares WHERE session_id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}
