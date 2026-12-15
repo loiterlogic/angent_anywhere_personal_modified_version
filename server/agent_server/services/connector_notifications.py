@@ -320,6 +320,7 @@ class SessionNotificationHandler:
         external_session_id = params.get("externalSessionId")
         runtime, runtime_id = runtime_identity_from_params(params)
         source_observation = _session_meta_source_observation(params, runtime)
+        kind, parent_external_session_id = _session_meta_subagent_link(params)
         previous_session: SessionView | None = None
         try:
             if isinstance(external_session_id, str):
@@ -348,6 +349,8 @@ class SessionNotificationHandler:
                 last_activity_at=params.get("lastActivityAt"),
                 mark_read_on_change=True,
                 source_state=None,
+                kind=kind,
+                parent_external_session_id=parent_external_session_id,
             )
             if source_observation is not None:
                 session = await self._store.update_session_source_state(
@@ -374,6 +377,8 @@ class SessionNotificationHandler:
                     source_observed_at=params.get("sourceObservedAt"),
                     last_activity_at=params.get("lastActivityAt"),
                     source_state=None,
+                    kind=kind,
+                    parent_external_session_id=parent_external_session_id,
                 )
             except MissingWorkspaceError:
                 return IngestEffect()
@@ -790,17 +795,16 @@ class SessionTurnEndedNotificationHandler:
                     mark_read_on_change=False,
                     **source_event,
                 )
-        if session.takeover:
-            # Only platform-driven sessions count as usage; a turn started from
-            # the local CLI in an imported session is not platform activity.
-            await self._usage.record(
-                turn_ended_event(
-                    session,
-                    outcome=outcome,
-                    turn_id=turn_id,
-                    started_at=await self._usage.last_message_sent_at(session.id),
-                )
+        # Every session is driven by the platform, so every turn end counts as
+        # platform usage.
+        await self._usage.record(
+            turn_ended_event(
+                session,
+                outcome=outcome,
+                turn_id=turn_id,
+                started_at=await self._usage.last_message_sent_at(session.id),
             )
+        )
         return IngestEffect(
             session_id=session.id,
             session_changed=True,
@@ -1364,6 +1368,31 @@ def _session_meta_should_archive(params: dict[str, Any]) -> bool:
         ("localState", "local_state"),
     )
     return local_state in {"archived", "deleted", "unresumable"}
+
+
+def _session_meta_subagent_link(
+    params: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """Return the session kind and parent native id one meta upsert establishes.
+
+    A connector re-announces an already bound row to supply a link it could not
+    report earlier, so an absent key leaves the stored link alone and an
+    unusable value is ignored instead of failing the sync.
+    """
+    metadata = (
+        params.get("metadata") if isinstance(params.get("metadata"), dict) else {}
+    )
+    source_state = params.get("sourceState")
+    reason = (
+        source_state.get("reason") if isinstance(source_state, dict) else None
+    )
+    kind = (
+        "subagent"
+        if metadata.get("subagent") is True or reason == "subagent"
+        else None
+    )
+    parent = metadata.get("parentSession")
+    return kind, parent if isinstance(parent, str) and parent else None
 
 
 def _validated_session_source_observation(params: dict[str, Any]) -> dict[str, Any]:

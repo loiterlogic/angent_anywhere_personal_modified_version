@@ -12,9 +12,9 @@ from pydantic import (
     model_validator,
 )
 
-from agent_server.core.planning.models import PlanningCreationIntent
-from agent_server.core.goal.models import GoalCreationIntent
 from agent_server.core.email_settings import EmailSettingsUpdate, EmailSettingsView
+from agent_server.core.goal.models import GoalCreationIntent
+from agent_server.core.planning.models import PlanningCreationIntent
 from agent_server.core.runtime_identity import (
     RuntimeIdentity,
     RuntimeIdentityError,
@@ -203,6 +203,71 @@ class ProjectListResponse(BaseModel):
 class ProjectDeleteResponse(BaseModel):
     projectId: str
     detachedSessions: int
+    serverTime: str
+
+
+class TaskView(BaseModel):
+    id: str
+    userId: str
+    connectorId: str
+    projectId: str
+    projectName: str = ""
+    deviceName: str = ""
+    runtime: str
+    runtimeId: str
+    title: str
+    prompt: str
+    priority: Literal["normal", "high"] = "normal"
+    state: Literal["open", "done", "archived"] = "open"
+    sessionIds: list[str] = Field(default_factory=list)
+    createdAt: str
+    updatedAt: str
+
+
+class TaskCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    connectorId: str = Field(min_length=1)
+    projectId: str = Field(min_length=1)
+    runtime: str = Field(min_length=1, max_length=100)
+    runtimeId: str | None = Field(default=None, min_length=1, max_length=100)
+    title: str = Field(min_length=1, max_length=200)
+    prompt: str = Field(min_length=1, max_length=20000)
+    priority: Literal["normal", "high"] = "normal"
+
+
+class TaskPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    priority: Literal["normal", "high"] | None = None
+    state: Literal["open", "done", "archived"] | None = None
+
+    @model_validator(mode="after")
+    def _require_change(self) -> TaskPatchRequest:
+        if self.title is None and self.priority is None and self.state is None:
+            raise ValueError("at least one task field is required")
+        return self
+
+
+class TaskLinkSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    sessionId: str = Field(min_length=1)
+
+
+class TaskResponse(BaseModel):
+    task: TaskView
+    serverTime: str
+
+
+class TaskListResponse(BaseModel):
+    tasks: list[TaskView]
+    serverTime: str
+
+
+class TaskDeleteResponse(BaseModel):
+    taskId: str
     serverTime: str
 
 
@@ -848,10 +913,13 @@ class SessionView(BaseModel):
     runtimeName: str | None = None
     runtimeTypeDisplayName: str | None = None
     externalSessionId: str | None = None
+    # A subagent conversation is never listed on its own; clients reach it
+    # through its parent. ``parentSessionId`` is the parent's AA session id.
+    kind: Literal["chat", "subagent"] = "chat"
+    parentSessionId: str | None = None
     title: str | None = None
     cwd: str | None = None
     status: SessionStatus
-    takeover: bool
     pinned: bool = False
     pinnedAt: str | None = None
     archived: bool = False
@@ -992,6 +1060,11 @@ class ProjectSessionListResponse(BaseModel):
 
 class SessionResponse(BaseModel):
     session: SessionView
+    serverTime: str
+
+
+class SubagentListResponse(BaseModel):
+    subagents: list[SessionView]
     serverTime: str
 
 
@@ -1452,10 +1525,6 @@ class TerminalListResponse(BaseModel):
 class TerminalResponse(BaseModel):
     terminal: TerminalView
     serverTime: str
-
-
-class TakeoverResponse(BaseModel):
-    session: SessionView
 
 
 class RpcError(BaseModel):

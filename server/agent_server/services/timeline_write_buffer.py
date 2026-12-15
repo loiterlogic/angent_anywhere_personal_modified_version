@@ -480,6 +480,10 @@ class TimelineWriteBuffer:
 
         return sorted(await self._dirty_sessions())
 
+    @property
+    def committed_history_needs_fence(self) -> bool:
+        return not self._sequences.distributed
+
     @asynccontextmanager
     async def session_fence(self, session_id: str) -> AsyncIterator[None]:
         """Flush and exclude another accepted item for one stable operation."""

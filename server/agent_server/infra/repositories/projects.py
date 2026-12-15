@@ -9,6 +9,7 @@ from sqlalchemy import case
 
 from agent_server.infra.repositories.store_support import *
 from agent_server.infra.db.engine import read_connection
+from agent_server.infra.db.schema import SESSION_KIND_SUBAGENT
 
 
 class MissingWorkspaceError(ValueError):
@@ -136,10 +137,14 @@ def _project_from_row(row: Any) -> ProjectView:
 
 def _project_view_query() -> Any:
     aa_archived = sessions_t.c.archived == 1
+    # A subagent conversation is reached through its parent, so it is in no
+    # project session page and counts toward no project total.
+    is_subagent = sessions_t.c.kind == SESSION_KIND_SUBAGENT
     # Match project session pagination and the sidebar's separate pinned section.
     visible_session = and_(
         sessions_t.c.id.is_not(None),
         connectors_t.c.revoked == 0,
+        ~is_subagent,
     )
     sidebar_active_count = func.sum(
         case(
@@ -153,7 +158,7 @@ def _project_view_query() -> Any:
     active_count = func.sum(
         case(
             (
-                and_(sessions_t.c.id.is_not(None), ~aa_archived),
+                and_(sessions_t.c.id.is_not(None), ~aa_archived, ~is_subagent),
                 1,
             ),
             else_=0,

@@ -283,6 +283,14 @@ def test_v2_0_database_upgrades_through_current_revision(fresh_database_url) -> 
         ("v2_53", "v2_54"),
         ("v2_54", "v2_55"),
         ("v2_55", "v2_56"),
+        ("v2_56", "v2_57"),
+        ("v2_57", "v2_58"),
+        ("v2_58", "v2_59"),
+        ("v2_59", "v2_60"),
+        ("v2_60", "v2_61"),
+        ("v2_61", "v2_62"),
+        ("v2_62", "v2_63"),
+        ("v2_63", "v2_64"),
     ],
 )
 def test_every_adjacent_schema_upgrade(tmp_path,
@@ -1023,9 +1031,9 @@ def test_unversioned_runtime_schema_is_classified_by_actual_columns(tmp_path,
     )
 
 
-def test_current_schema_version_is_v2_56() -> None:
-    assert CURRENT_SCHEMA_REVISION == "v2_56"
-    assert CURRENT_SCHEMA_VERSION == "2.56"
+def test_current_schema_version_is_v2_64() -> None:
+    assert CURRENT_SCHEMA_REVISION == "v2_64"
+    assert CURRENT_SCHEMA_VERSION == "2.64"
 
 
 def test_v2_49_tracks_inventory_scans_without_rewriting_sessions(
@@ -1350,8 +1358,10 @@ def test_v2_42_replaces_dashboard_tables_with_usage_events(fresh_database_url) -
     finally:
         engine.dispose()
 
-    upgrade_database(db_url=url)
-    upgrade_database(db_url=url)
+    # Stop at v2_42: the round trip below must not cross v2_52/v2_58, whose
+    # downgrades are intentionally irreversible (v2_58 dropped the channel
+    # tables and never recreates them).
+    upgrade_database(db_url=url, revision="v2_42")
 
     engine = create_engine(_sync_url(url))
     try:

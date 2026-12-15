@@ -58,10 +58,11 @@ class SessionView(_ProtocolSnapshotExtensionModel):
     connectorStatus: ConnectorStatus
     runtime: RuntimeName
     externalSessionId: str | None = None
+    kind: Literal["chat", "subagent"] = "chat"
+    parentSessionId: str | None = None
     title: str | None = None
     cwd: str | None = None
     status: SessionStatus
-    takeover: bool
     pinned: bool = False
     pinnedAt: str | None = None
     archived: bool = False
@@ -224,6 +225,14 @@ class ProtocolTimelineResponse(ProtocolWireModel):
 
 from agent_server.core.goal.models import GoalState, GoalRequest, GoalResponse
 from agent_server.core.message_queue import SessionQueueState
+
+
+class ProtocolSessionHistorySnapshotResponse(ProtocolWireModel):
+    mode: Literal["history"]
+    session: SessionView
+    timeline: ProtocolTimelineSnapshot
+    eventCursor: str = Field(pattern=r"^seq:(0|[1-9][0-9]*)$")
+    serverTime: str
 
 
 class ProtocolSessionSnapshotResponse(ProtocolWireModel):

@@ -1050,7 +1050,7 @@ async def test_redis_loss_then_durable_writer_skips_the_lost_lease(tmp_path) -> 
             revision_lease_size=4,
         )
 
-        durable = await store.set_takeover(session.id, True)
+        durable = await store.set_session_status(session.id, "running")
         after_durable = await second_buffer.accept(
             session_id=session.id,
             item=timeline_input(
@@ -1097,7 +1097,7 @@ async def test_durable_writer_floors_redis_head_inside_session_fence(tmp_path) -
             ),
         )
         async with buffer.session_fence(session.id):
-            durable = await store.set_takeover(session.id, True)
+            durable = await store.set_session_status(session.id, "running")
 
         after_durable = await buffer.accept(
             session_id=session.id,
@@ -1196,7 +1196,7 @@ async def test_stale_durable_writer_is_ordered_before_replacement_lease(
     async def run_old_writer() -> None:
         nonlocal old_writer_error
         try:
-            await first_store.set_takeover(session.id, True)
+            await first_store.set_session_status(session.id, "running")
         except BaseException as exc:  # noqa: BLE001 - assert stale-owner failure
             old_writer_error = exc
         finally:
@@ -1243,7 +1243,6 @@ async def test_stale_durable_writer_is_ordered_before_replacement_lease(
         replacement = await asyncio.wait_for(replacement_task, timeout=1)
 
         assert old_writer_error is not None
-        assert durable.takeover is True
         assert durable.updatedSeq == 5
         assert replacement.item.updatedSeq == durable.updatedSeq + 1
         assert [int(payload["nextSeq"]) for payload in published[-2:]] == [
@@ -1334,14 +1333,12 @@ async def test_durable_writer_rejects_revision_past_protocol_limit(tmp_path) -> 
                     seq=PROTOCOL_MAX_REVISION,
                     seq_allocated_high=PROTOCOL_MAX_REVISION,
                     updated_seq=PROTOCOL_MAX_REVISION,
-                    takeover=0,
                 )
             )
 
         with pytest.raises(OverflowError, match="protocol limit"):
-            await store.set_takeover(session.id, True)
+            await store.set_session_status(session.id, "running")
 
-        assert (await store.get_session(session.id)).takeover is False
         assert await store.get_session_seq(session.id) == PROTOCOL_MAX_REVISION
     finally:
         await buffer.close()
@@ -1715,7 +1712,7 @@ async def test_low_frequency_writer_publishes_before_next_timeline_revision(
                 revision=1,
             ),
         )
-        durable = await store.set_takeover(session.id, True)
+        durable = await store.set_session_status(session.id, "running")
         second = await buffer.accept(
             session_id=session.id,
             item=timeline_input(
@@ -1731,7 +1728,7 @@ async def test_low_frequency_writer_publishes_before_next_timeline_revision(
             durable.updatedSeq,
             second.item.updatedSeq,
         ]
-        assert payloads[1]["session"]["takeover"] is True
+        assert payloads[1]["session"]["status"] == "running"
         assert second.item.updatedSeq == durable.updatedSeq + 1
     finally:
         await buffer.close()

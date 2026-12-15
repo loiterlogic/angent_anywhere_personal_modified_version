@@ -85,7 +85,6 @@ def test_session_views_and_states_emit_dual_identity() -> None:
         runtime="codex",
         runtimeId="rti_work",
         status="idle",
-        takeover=True,
         updatedSeq=1,
     )
     state = SessionRuntimeState(

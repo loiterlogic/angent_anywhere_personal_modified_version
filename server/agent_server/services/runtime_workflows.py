@@ -205,12 +205,6 @@ class RuntimeWorkflowService:
         self, session_id: str, method: str, values: dict[str, Any], *, user_id: str
     ) -> dict[str, Any]:
         session = await self.store.get_session(session_id, user_id=user_id)
-        if (
-            method not in {"session.tree", "session.configuration.get"}
-            and not (method == "session.agent.operate" and values.get("operation") in {"authentication.status", "resources.get", "queue.get"})
-            and not session.takeover
-        ):
-            raise WorkflowError("takeover_required", "请先授权工作台控制此会话。")
         row = {
             "user_id": user_id,
             "connector_id": session.connectorId,
@@ -350,7 +344,6 @@ class RuntimeWorkflowService:
                     selections=request["selections"],
                     model_selection_id=request["selections"].get("model"),
                     permission_selection_id=request["selections"].get("permission"),
-                    takeover=True,
                 )
                 method = "session.creation.begin"
                 params = {

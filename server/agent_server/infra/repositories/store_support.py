@@ -46,6 +46,8 @@ from agent_server.infra.db import (
     session_inventory_scans as session_inventory_scans_t,
     sessions as sessions_t,
     session_shares as session_shares_t,
+    task_sessions as task_sessions_t,
+    tasks as tasks_t,
     timeline_items as timeline_items_t,
     usage_events as usage_events_t,
     usage_inventory_snapshots as usage_inventory_snapshots_t,

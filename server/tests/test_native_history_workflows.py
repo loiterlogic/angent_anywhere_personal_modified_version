@@ -79,12 +79,5 @@ def test_recovery_status_query_keeps_authorization_and_routes_same_operation():
         assert result["phase"] == "running"
         assert calls[-1][1]["operationId"] == "stable"
         assert calls[-1][1]["cliExited"] is True
-        session.takeover = False
-        count = len(calls)
-        with pytest.raises(WorkflowError, match="授权"):
-            await service.session_action(
-                "session", "session.recover", body, user_id="account"
-            )
-        assert len(calls) == count
 
     asyncio.run(run())

@@ -6,12 +6,16 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import case, func, select, text, update
+from sqlalchemy import case, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from agent_server.core.models import SessionView, TimelineItem, TimelineItemIn
 from agent_server.core.protocol import PROTOCOL_MAX_REVISION
+from agent_server.core.session_titles import (
+    TITLE_SOURCE_USER,
+    title_from_user_timeline_item,
+)
 from agent_server.core.timeline import (
     TIMELINE_ORDER_SEQ_MAX,
     TimelineBatchWriteResult,
@@ -34,6 +38,54 @@ from agent_server.infra.repositories.store_support import session_revision_fence
 # How long a timeline writer waits for the session lock or rows another
 # transaction holds before failing instead of keeping its connection.
 TIMELINE_LOCK_TIMEOUT = "30s"
+
+
+def _blank_session_title_condition() -> Any:
+    """Match the same whitespace rule as ``core.session_titles.has_title``."""
+
+    return or_(
+        sessions_t.c.title.is_(None),
+        func.regexp_replace(sessions_t.c.title, r"\s", "", "g") == "",
+    )
+
+
+async def _project_title_from_timeline_items(
+    conn: AsyncConnection,
+    session_id: str,
+    items: list[Any],
+) -> None:
+    """Write the first user-message title in the same transaction as its item.
+
+    Read paths no longer need to inspect timeline history to label a session,
+    and a session marked as having no title can never be updated by a read.
+    """
+
+    title = None
+    for item in sorted(
+        items,
+        key=lambda value: (
+            value.orderSeq,
+            getattr(value, "updatedSeq", 0),
+            value.id,
+        ),
+    ):
+        title = title_from_user_timeline_item(item)
+        if title:
+            break
+    if not title:
+        return
+    await conn.execute(
+        update(sessions_t)
+        .where(
+            sessions_t.c.id == session_id,
+            _blank_session_title_condition(),
+            or_(
+                sessions_t.c.title_source.is_(None),
+                sessions_t.c.title_source != TITLE_SOURCE_USER,
+            ),
+        )
+        .values(title=title, title_source=None)
+    )
 
 
 class TimelineRepositoryMixin:
@@ -181,6 +233,10 @@ class TimelineRepositoryMixin:
                 source_observed_at=source_observed_at,
             )
             await self.timeline.upsert_many(conn, changed_items)
+            if changed_items:
+                await _project_title_from_timeline_items(
+                    conn, session_id, changed_items
+                )
             accepted_watermark = max(
                 [int(row.seq)]
                 + [item.updatedSeq for item in incoming_by_id.values()]
@@ -343,6 +399,7 @@ class TimelineRepositoryMixin:
                 )
                 changed_items.append(normalized)
             await self.timeline.upsert_many(conn, changed_items)
+            await _project_title_from_timeline_items(conn, session_id, changed_items)
         return TimelineBatchWriteResult(
             items=tuple(changed_items),
             changed=True,
@@ -412,6 +469,7 @@ class TimelineRepositoryMixin:
                 session_id,
                 set(current_by_id) - set(incoming_by_id),
             )
+            await _project_title_from_timeline_items(conn, session_id, normalized)
         return TimelineBatchWriteResult(
             items=tuple(normalized),
             changed=True,
@@ -509,6 +567,7 @@ class TimelineRepositoryMixin:
                     )
                 )
             await self.timeline.upsert_many(conn, changed_items)
+            await _project_title_from_timeline_items(conn, session_id, changed_items)
             await self.timeline.delete_items(conn, session_id, removed)
         return TimelineBatchWriteResult(
             items=tuple(changed_items),
@@ -562,6 +621,7 @@ class TimelineRepositoryMixin:
                     revision=next_timeline_item_revision(item, existing),
                 )
                 await self.timeline.upsert_one(conn, result)
+                await _project_title_from_timeline_items(conn, session_id, [result])
         return TimelineItemWriteResult(item=result, changed=not unchanged)
 
     async def list_timeline_since(

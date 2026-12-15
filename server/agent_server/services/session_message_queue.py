@@ -230,8 +230,6 @@ class MessageQueueService:
             session = await self._store.get_session(session_id, user_id=user_id)
         except KeyError:
             raise QueueItemNotFoundError("session not found") from None
-        if control and not session.takeover:
-            raise MessageQueueError("session is read-only until takeover is enabled")
         return session
 
 
@@ -389,8 +387,6 @@ class MessageQueueDispatcher:
         if getattr(session, "archived", False):
             queue = await self._store.clear_session_queue(session_id)
             await publish_queue_state(self._store, self._broker, session_id, queue)
-            return
-        if not session.takeover:
             return
         if self._is_online is not None and not await self._is_online(session.connectorId):
             return

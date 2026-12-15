@@ -32,7 +32,6 @@ def _setup(tmp_path, *, status: str = "running"):
     fake_rpc.runtime_states[session_id] = _running(session_id, status)
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     return client, fake_rpc, session_id, headers
 
 
@@ -304,16 +303,6 @@ def test_queue_capability_and_snapshot(tmp_path):
     assert queue_capability["allowed"] is True
     # The runtime cannot start a turn while one runs; the queue still can.
     assert capabilities["session.send_message"]["available"] is False
-
-
-def test_read_only_session_cannot_queue(tmp_path):
-    client, _, session_id, headers = _setup(tmp_path)
-    client.delete(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
-
-    response = _send(client, session_id, headers, "nope")
-
-    assert response.status_code == 409
-    assert _queue(client, session_id, headers)["items"] == []
 
 
 def test_archived_session_drops_its_queue_on_dispatch(tmp_path):

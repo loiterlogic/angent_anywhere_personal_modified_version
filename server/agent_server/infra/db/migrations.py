@@ -19,10 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from agent_server.infra.db.engine import resolve_db_url
+from agent_server.infra.db.schema import metadata
 
 BASELINE_V2_REVISION = "v2_0"
-CURRENT_SCHEMA_REVISION = "v2_58"
-CURRENT_SCHEMA_VERSION = "2.58"
+CURRENT_SCHEMA_REVISION = "v2_64"
+CURRENT_SCHEMA_VERSION = "2.64"
 POSTGRES_MIGRATION_LOCK_ID = 0x414147454E545332
 DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS = 120.0
 
@@ -243,6 +244,21 @@ def _classify_sync(connection) -> UnversionedDatabase:
         inspector,
         "dashboard_user_daily_facts",
     )
+    model_usage_columns = _column_names(inspector, "model_usage_records")
+    # The current layout is recognizable on its own: it has every table and
+    # column the current models declare, so a database created from today's
+    # metadata is stamped at head. Deriving this from the metadata means a new
+    # migration never has to be added to a feature list here. Extra tables and
+    # columns (alembic_version, columns a later revision dropped) are tolerated.
+    declared = {
+        table.name: {column.name for column in table.columns}
+        for table in metadata.tables.values()
+    }
+    if all(
+        name in tables and columns <= _column_names(inspector, name)
+        for name, columns in declared.items()
+    ):
+        return UnversionedDatabase("v2", CURRENT_SCHEMA_REVISION)
     if {
         "connectors",
         "sessions",
@@ -589,6 +605,30 @@ def _classify_sync(connection) -> UnversionedDatabase:
                 }.issubset(tables):
                     return UnversionedDatabase("unknown")
                 revision = "v2_56"
+            # v2_59 adds the model usage ledger; v2_60 the exchange-rate table;
+            # v2_61 task cards; v2_62 per-fact reasoning effort; v2_63 subagent rows.
+            if "model_usage_records" in tables:
+                if revision != "v2_56":
+                    return UnversionedDatabase("unknown")
+                revision = "v2_59"
+            if "model_usage_rates" in tables:
+                if revision != "v2_59":
+                    return UnversionedDatabase("unknown")
+                revision = "v2_60"
+            if "tasks" in tables or "task_sessions" in tables:
+                if revision != "v2_60" or not {"tasks", "task_sessions"}.issubset(tables):
+                    return UnversionedDatabase("unknown")
+                revision = "v2_61"
+            if "effort" in model_usage_columns:
+                if revision != "v2_61":
+                    return UnversionedDatabase("unknown")
+                revision = "v2_62"
+            if "kind" in session_columns and "parent_external_session_id" in session_columns:
+                if revision != "v2_62":
+                    return UnversionedDatabase("unknown")
+                revision = "v2_63"
+            elif revision == "v2_62":
+                return UnversionedDatabase("unknown")
             return UnversionedDatabase("v2", revision)
         if "approvals" in tables:
             if {"presence_instance_id", "presence_connection_id"}.issubset(

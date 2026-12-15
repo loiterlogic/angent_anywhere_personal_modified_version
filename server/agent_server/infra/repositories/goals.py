@@ -126,7 +126,7 @@ class GoalRepositoryMixin:
                 )
             ):
                 raise ValueError("goal_binding_changed")
-            if bound["archived"] or not bound["takeover"]:
+            if bound["archived"]:
                 raise ValueError("goal_control_not_allowed")
             key = and_(
                 goal_operations.c.session_id == session_id,

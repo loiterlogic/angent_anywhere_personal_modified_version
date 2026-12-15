@@ -184,12 +184,19 @@ async def publish_connector_session_capabilities(
             if active.get(connector_id) is not token:
                 return
             async with store.session_revision_fence(listed.id):
-                # The list predates this fence. Takeover, runtime instance and
+                # The list predates this fence. Runtime instance and
                 # ownership can change before the batch reaches a session, and
                 # projecting the listed row would push stale permissions.
+                projection_reader = getattr(
+                    store, "get_session_capability_projection", None
+                )
                 try:
-                    session = await store.get_session(listed.id)
-                    next_seq = await store.get_session_seq(listed.id)
+                    if callable(projection_reader):
+                        session, next_seq, current_stamp = await projection_reader(listed.id)
+                    else:
+                        session = await store.get_session(listed.id)
+                        next_seq = await store.get_session_seq(listed.id)
+                        current_stamp = await store.get_protocol_capabilities_stamp(connector_id)
                 except KeyError:
                     continue
                 if session.connectorId != connector_id:
@@ -198,7 +205,6 @@ async def publish_connector_session_capabilities(
                 # Other server processes can publish newer facts while this
                 # batch waits for a session fence. Check only the small stamp;
                 # deserialize and index again only when the stored set changes.
-                current_stamp = await store.get_protocol_capabilities_stamp(connector_id)
                 if index is None or current_stamp != stamp:
                     index = SessionCapabilityIndex(ProtocolCapabilitySet.model_validate(
                         await store.get_protocol_capabilities(connector_id)
@@ -329,21 +335,19 @@ def server_queue_capability(
     """``session.queue`` follows whether the runtime can take messages at all.
 
     A running turn makes ``session.send_message`` unavailable; that is exactly
-    when the queue is useful, so only support, presence and takeover count.
+    when the queue is useful, so only support and presence count.
     """
     supported = send_message is not None and send_message.supported
     online = session.connectorStatus == "online"
     archived = bool(getattr(session, "archived", False))
     available = supported and online and not archived
-    allowed = bool(session.takeover)
+    allowed = available
     if not supported:
         reason = "runtime_capability_unsupported"
     elif not online:
         reason = "connector_offline"
     elif archived:
         reason = "session_archived"
-    elif not allowed:
-        reason = "session_not_taken_over"
     else:
         reason = None
     return ProtocolCapability(
@@ -380,14 +384,13 @@ def platform_scoped_session_capability(
     )
     runtime_allowed = source_capability.allowed if source_capability is not None else True
     available = supported and runtime_available and online
-    allowed = runtime_allowed and (session.takeover or capability_id in {SESSION_EXECUTION_POSITION_READ, SESSION_CONFIGURATION_READ})
+    allowed = runtime_allowed or capability_id in {SESSION_EXECUTION_POSITION_READ, SESSION_CONFIGURATION_READ}
     unavailable_reason = platform_unavailable_reason(
         source_capability,
         supported,
         available,
         allowed,
         online,
-        session.takeover,
     )
     return ProtocolCapability(
         capabilityId=capability_id,
@@ -422,14 +425,11 @@ def platform_unavailable_reason(
     available: bool,
     allowed: bool,
     online: bool,
-    takeover: bool,
 ) -> str | None:
     if not supported:
         return "runtime_capability_unsupported"
     if not online:
         return "connector_offline"
-    if not takeover and not allowed:
-        return "session_not_taken_over"
     if available and allowed:
         return None
     if capability is not None and capability.unavailableReason:

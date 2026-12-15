@@ -35,8 +35,9 @@ def test_static_routes_reject_escape(static_client, path, method):
     assert "private-value" not in response.text
 
 
-def test_static_routes_keep_export_fallbacks(static_client):
+def test_static_routes_serve_real_files_and_reject_unknown(static_client):
     assert static_client.get("/").text == "home"
     assert static_client.get("/page").text == "page"
     assert static_client.get("/page.html").text == "page"
-    assert static_client.get("/unknown").text == "home"
+    # The Web console is gone: an unknown path is a 404, never the home page.
+    assert static_client.get("/unknown").status_code == 404

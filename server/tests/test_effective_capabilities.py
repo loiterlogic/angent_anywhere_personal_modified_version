@@ -5,6 +5,9 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from test_backend_mvp import _create_extra_session, create_connector_and_session, make_client
+from test_session_inventory import _statements_from_this_thread
+
 from agent_server.core.capabilities import (
     SESSION_INTERRUPT,
     SESSION_SEND_MESSAGE,
@@ -60,7 +63,7 @@ def test_capability_is_usable_fails_closed_when_missing() -> None:
 
 
 def test_native_recovery_capability_survives_effective_projection():
-    session = _session(takeover=False)
+    session = _session()
     facts = ProtocolCapabilitySet(revision=4, capabilities=[ProtocolCapability(
         capabilityId="session.recover", scope="session", runtime=session.runtime, sessionId=session.id,
         metadata={"nativeHistory": True, "sourceRevision": "sha256:fixture"},
@@ -68,13 +71,14 @@ def test_native_recovery_capability_survives_effective_projection():
     result = derive_session_effective_capabilities(session=session, runtime_capabilities=facts)
     recovery = find_capability(result, "session.recover")
     assert recovery is not None and recovery.supported and recovery.available
-    assert not recovery.allowed
-    assert recovery.unavailableReason == "session_not_taken_over"
+    # Every session is controllable, so the runtime's own facts decide.
+    assert recovery.allowed
+    assert recovery.unavailableReason is None
     assert recovery.metadata["nativeHistory"] is True
 
 
-def test_effective_capabilities_apply_session_takeover_to_allowed() -> None:
-    session = _session(takeover=False)
+def test_effective_capabilities_follow_the_runtime_facts() -> None:
+    session = _session()
     runtime_capabilities = ProtocolCapabilitySet(
         revision=2,
         capabilities=[
@@ -102,14 +106,14 @@ def test_effective_capabilities_apply_session_takeover_to_allowed() -> None:
     interrupt = find_capability(effective, SESSION_INTERRUPT)
     assert send is not None
     assert send.available is True
-    assert send.allowed is False
-    assert send.unavailableReason == "session_not_taken_over"
+    assert send.allowed is True
+    assert send.unavailableReason is None
     assert interrupt is not None
-    assert interrupt.allowed is False
+    assert interrupt.allowed is True
 
 
 def test_effective_capabilities_use_runtime_session_fact_not_session_status() -> None:
-    session = _session(takeover=True)
+    session = _session()
     session = session.model_copy(update={"status": "idle"})
     runtime_capabilities = ProtocolCapabilitySet(
         revision=4,
@@ -147,7 +151,7 @@ def test_effective_capabilities_use_runtime_session_fact_not_session_status() ->
 
 
 def test_effective_capabilities_prefer_the_exact_runtime_instance() -> None:
-    session = _session(takeover=True).model_copy(
+    session = _session().model_copy(
         update={"runtimeId": "rti_work"}
     )
     runtime_capabilities = ProtocolCapabilitySet(
@@ -214,14 +218,14 @@ def test_unknown_runtime_capability_is_preserved_but_not_promoted() -> None:
     }
 
     effective = derive_session_effective_capabilities(
-        session=_session(takeover=True),
+        session=_session(),
         runtime_capabilities=runtime_capabilities,
     )
     assert find_capability(effective, unknown_capability_id) is None
 
 
 def test_presence_change_publishes_reprojected_session_capabilities() -> None:
-    session = _session(takeover=True)
+    session = _session()
 
     class Repository:
         @asynccontextmanager
@@ -312,7 +316,7 @@ def test_effective_capabilities_preserve_attachment_mime_policy() -> None:
         capabilityId="runtime.attachment", runtime="codex", scope="runtime",
         metadata={"allowedMimeTypes": ["image/png"]},
     )])
-    result = derive_session_effective_capabilities(session=_session(takeover=True), runtime_capabilities=source)
+    result = derive_session_effective_capabilities(session=_session(), runtime_capabilities=source)
     attachment = find_capability(result, "runtime.attachment")
     assert attachment is not None
     assert attachment.metadata == {"allowedMimeTypes": ["image/png"]}
@@ -328,12 +332,12 @@ def test_batch_refreshes_equal_revision_replacement_from_another_publisher():
 
             async def list_sessions_for_connector(self, connector_id):
                 return [
-                    _session(takeover=True).model_copy(update={"id": f"session-{i}"})
+                    _session().model_copy(update={"id": f"session-{i}"})
                     for i in range(3)
                 ]
 
             async def get_session(self, session_id):
-                return _session(takeover=True).model_copy(update={"id": session_id})
+                return _session().model_copy(update={"id": session_id})
 
             @asynccontextmanager
             async def session_revision_fence(self, session_id):
@@ -394,14 +398,13 @@ def test_batch_refreshes_equal_revision_replacement_from_another_publisher():
     asyncio.run(exercise())
 
 
-def _session(*, takeover: bool) -> SessionView:
+def _session() -> SessionView:
     return SessionView(
         id="session-1",
         connectorId="connector-1",
         connectorStatus="online",
         runtime="codex",
         status="idle",
-        takeover=takeover,
         updatedSeq=1,
     )
 
@@ -416,11 +419,11 @@ def test_capability_batch_reads_once_and_newer_batch_supersedes_old_work():
             pause = True
 
             async def list_sessions_for_connector(self, connector_id):
-                return [_session(takeover=True).model_copy(update={"id": f"session-{i}"})
+                return [_session().model_copy(update={"id": f"session-{i}"})
                         for i in range(3)]
 
             async def get_session(self, session_id):
-                return _session(takeover=True).model_copy(update={"id": session_id})
+                return _session().model_copy(update={"id": session_id})
 
             async def get_protocol_capabilities(self, connector_id, *, user_id=None):
                 self.reads += 1
@@ -513,7 +516,7 @@ class _OnlinePresence:
         return True
 
 
-class _RecordingPublisher:
+class _QueryCountPublisher:
     def __init__(self) -> None:
         self.sent: list[tuple[str, dict]] = []
 
@@ -526,18 +529,18 @@ def _published_send(payload: dict) -> dict:
                 if cap["capabilityId"] == SESSION_SEND_MESSAGE)
 
 
-def test_batch_projects_takeover_enabled_after_the_listing():
+def test_batch_projects_a_session_changed_after_the_listing():
     async def exercise():
-        repository = _BatchRepository([_session(takeover=False).model_copy(update={"updatedSeq": 5})])
-        publisher = _RecordingPublisher()
+        repository = _BatchRepository([_session().model_copy(update={"updatedSeq": 5})])
+        publisher = _QueryCountPublisher()
 
         class Fence:
             @asynccontextmanager
             async def __call__(self, session_id):
-                # The user enabled takeover after the batch listed sessions;
+                # The session started a turn after the batch listed sessions;
                 # that write committed before the batch reached this fence.
                 repository.rows[session_id] = repository.rows[session_id].model_copy(
-                    update={"takeover": True, "updatedSeq": 6},
+                    update={"status": "running", "updatedSeq": 6},
                 )
                 yield
 
@@ -546,10 +549,10 @@ def test_batch_projects_takeover_enabled_after_the_listing():
             repository, _OnlinePresence(), publisher, "connector-1",
         )
 
-        assert repository.listed[0].takeover is False
+        assert repository.listed[0].status == "idle"
         [(_, payload)] = publisher.sent
         assert payload["nextSeq"] == 6
-        assert payload["session"]["takeover"] is True
+        assert payload["session"]["status"] == "running"
         assert payload["session"]["updatedSeq"] == 6
         send = _published_send(payload)
         assert send["allowed"] is True
@@ -561,11 +564,11 @@ def test_batch_projects_takeover_enabled_after_the_listing():
 def test_batch_skips_sessions_removed_or_moved_after_the_listing():
     async def exercise():
         sessions = [
-            _session(takeover=True).model_copy(update={"id": f"session-{i}"})
+            _session().model_copy(update={"id": f"session-{i}"})
             for i in range(3)
         ]
         repository = _BatchRepository(sessions)
-        publisher = _RecordingPublisher()
+        publisher = _QueryCountPublisher()
 
         original_list = repository.list_sessions_for_connector
 
@@ -585,3 +588,36 @@ def test_batch_skips_sessions_removed_or_moved_after_the_listing():
         assert [session_id for session_id, _ in publisher.sent] == ["session-2"]
 
     asyncio.run(exercise())
+
+class _CapabilityBatchPresence:
+    async def is_online(self, connector_id: str) -> bool:
+        return True
+
+
+class _CapabilityBatchPublisher:
+    def __init__(self) -> None:
+        self.payloads: list[tuple[str, dict]] = []
+
+    async def publish(self, session_id: str, payload: dict) -> None:
+        self.payloads.append((session_id, payload))
+
+
+def test_capability_batch_uses_one_projection_query_per_session(tmp_path):
+    with make_client(tmp_path) as client:
+        connector_id, _, _first_id, headers = create_connector_and_session(client)
+        for index in range(39):
+            _create_extra_session(
+                client, headers, connector_id, f"capability-{index}", title=f"Capability {index}"
+            )
+        store = client.app.state.store
+        publisher = _CapabilityBatchPublisher()
+        with _statements_from_this_thread(store.engine) as statements:
+            asyncio.run(
+                publish_connector_session_capabilities(
+                    store, _CapabilityBatchPresence(), publisher, connector_id
+                )
+            )
+        assert len(publisher.payloads) == 40
+        # 1 inventory + 2 fence sequence checks + 1 merged projection per
+        # session + capability snapshot reads (123 observed for 40 sessions).
+        assert len(statements) <= 130

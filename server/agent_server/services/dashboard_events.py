@@ -26,6 +26,9 @@ async def publish_dashboard_changed(
             return
     if user_id is None:
         return
-    _ = reason
-    payload = {"type": "dashboard.changed", "serverTime": utc_now()}
+    payload: dict[str, object] = {"type": "dashboard.changed", "serverTime": utc_now()}
+    # The durable buffered timeline transaction touches just this session's
+    # Dashboard projection. Do not infer precision from an ID on other events.
+    if reason == "timeline.persisted" and session_id is not None and connector_id is None:
+        payload["timelineSessionIds"] = [session_id]
     await broker.publish_dashboard(user_id, payload)

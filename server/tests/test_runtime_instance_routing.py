@@ -168,7 +168,6 @@ def test_timeline_notification_rejects_connector_or_runtime_rebinding() -> None:
         runtime="codex",
         runtimeId="rti_work",
         status="idle",
-        takeover=False,
         updatedSeq=1,
     )
 
@@ -214,7 +213,6 @@ def test_notice_notification_uses_nested_runtime_instance_identity() -> None:
         runtime="codex",
         runtimeId="rti_work",
         status="idle",
-        takeover=False,
         updatedSeq=1,
     )
 
@@ -261,7 +259,6 @@ def test_notice_notification_rejects_runtime_instance_rebinding() -> None:
         runtime="codex",
         runtimeId="rti_work",
         status="idle",
-        takeover=False,
         updatedSeq=1,
     )
 
@@ -315,7 +312,6 @@ def test_legacy_runtime_catalog_uses_catalog_runtime_as_compatibility_identity(
         runtime=runtime,  # type: ignore[arg-type]
         runtimeId=runtime,
         status="idle",
-        takeover=False,
         updatedSeq=1,
     )
 

@@ -5,7 +5,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import event
+from sqlalchemy import event, select
 from test_backend_mvp import (
     _create_extra_session,
     create_connector_and_session,
@@ -14,6 +14,7 @@ from test_backend_mvp import (
 )
 
 from agent_server.core.models import TimelineItemIn
+from agent_server.infra.db.schema import sessions as sessions_t
 
 
 @contextmanager
@@ -275,6 +276,96 @@ def test_inventory_derives_untitled_session_titles_in_constant_queries(tmp_path)
         # only, one transaction that stores the derived title.
         assert first_count <= 6
         assert second_count <= 3
+
+
+def test_empty_title_marker_skips_repeated_lookup_and_write_projection_clears_it(tmp_path):
+    """Absent first messages are remembered; a later user message labels the session."""
+    with make_client(tmp_path) as client:
+        connector_id, _, first_id, headers = create_connector_and_session(client)
+        store = client.app.state.store
+
+        async def run():
+            project_id = (await store.get_session(first_id)).projectId
+            session = await store.create_session(
+                connector_id=connector_id,
+                project_id=project_id,
+                runtime="codex",
+                external_session_id="empty-title-marker",
+                title=None,
+                cwd="/repo",
+            )
+            await store.list_session_inventory(
+                user_id=client.get("/auth/me", headers=headers).json()["userId"]
+            )
+            async with store._engine.connect() as conn:
+                source = (
+                    await conn.execute(
+                        select(sessions_t.c.title_source).where(sessions_t.c.id == session.id)
+                    )
+                ).scalar_one()
+            assert source == "empty"
+
+            message = _timeline_item(
+                session.id, "first-user-message", order_seq=1, item_time="2026-01-01T00:00:00Z"
+            ).model_copy(
+                update={
+                    "role": "user",
+                    "content": {"text": "  Fix   the build\nnow  ", "format": "markdown"},
+                }
+            )
+            await store.sync_timeline_items(session_id=session.id, items=[message])
+            refreshed = await store.get_session(session.id)
+            assert refreshed.title == "Fix the build now"
+
+            async with store._engine.connect() as conn:
+                source = (
+                    await conn.execute(
+                        select(sessions_t.c.title_source).where(sessions_t.c.id == session.id)
+                    )
+                ).scalar_one()
+            assert source is None
+
+            inventory = await store.list_session_inventory(
+                user_id=client.get("/auth/me", headers=headers).json()["userId"]
+            )
+            assert {row.id: row.title for row in inventory}[session.id] == "Fix the build now"
+
+        asyncio.run(run())
+
+
+def test_whitespace_title_is_replaced_by_first_user_message_projection(tmp_path):
+    with make_client(tmp_path) as client:
+        connector_id, _, first_id, _headers = create_connector_and_session(client)
+        store = client.app.state.store
+
+        async def run():
+            project_id = (await store.get_session(first_id)).projectId
+            session = await store.create_session(
+                connector_id=connector_id,
+                project_id=project_id,
+                runtime="codex",
+                external_session_id="whitespace-title",
+                title="   \t ",
+                cwd="/repo",
+            )
+            async with store._engine.begin() as conn:
+                await conn.execute(
+                    sessions_t.update()
+                    .where(sessions_t.c.id == session.id)
+                    .values(title="  \t ", title_source=None)
+                )
+            message = _timeline_item(
+                session.id, "first-user-message", order_seq=1, item_time="2026-01-01T00:00:00Z"
+            ).model_copy(
+                update={
+                    "role": "user",
+                    "content": {"text": "Recover the blank title", "format": "markdown"},
+                }
+            )
+            await store.sync_timeline_items(session_id=session.id, items=[message])
+            assert (await store.get_session(session.id)).title == "Recover the blank title"
+
+        asyncio.run(run())
 
 
 _COMPUTED_LATEST = """

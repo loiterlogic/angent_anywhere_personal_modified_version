@@ -6,7 +6,7 @@ import time
 from collections import deque
 from collections.abc import Mapping
 from contextlib import AsyncExitStack
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from fastapi import (
     APIRouter,
@@ -58,7 +58,7 @@ from agent_server.core.models import (
     SessionSelectionPatchResponse,
     SessionSteerRequest,
     SessionView,
-    TakeoverResponse,
+    SubagentListResponse,
 )
 from agent_server.core.protocol import (
     ProtocolCapabilitiesResponse,
@@ -66,6 +66,7 @@ from agent_server.core.protocol import (
     ProtocolEventRecoveryResponse,
     ProtocolModelCatalogResponse,
     ProtocolPermissionCatalogResponse,
+    ProtocolSessionHistorySnapshotResponse,
     ProtocolSessionSnapshotResponse,
     ProtocolTimelineResponse,
     ProtocolTimelineSnapshot,
@@ -478,6 +479,31 @@ async def list_session_inventory(
     }
 
 
+@router.get("/{session_id}/subagents", response_model=SubagentListResponse)
+async def list_session_subagents(
+    session_id: str,
+    user_id: Annotated[str, Depends(current_user_id)],
+    db: Annotated[Store, Depends(get_store)],
+    manager: Annotated[ConnectorRpcManager, Depends(get_rpc)],
+    runtime_state_cache: Annotated[
+        SessionRuntimeStateCache, Depends(get_session_runtime_state_cache)
+    ],
+) -> SubagentListResponse:
+    """List the subagent conversations one session owns, oldest first."""
+    try:
+        sessions = await db.list_subagent_sessions(session_id, user_id=user_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="session not found") from None
+    return SubagentListResponse(
+        subagents=await project_session_meta_for_dashboard(
+            manager,
+            runtime_state_cache,
+            sessions,
+        ),
+        serverTime=utc_now(),
+    )
+
+
 @router.get("/{session_id}/meta", response_model=SessionResponse)
 async def get_session_meta(
     session_id: str,
@@ -887,7 +913,10 @@ async def session_timeline(
 # - new: GET /sessions/{session_id}/runtime/state for live runtime state
 
 
-@router.get("/{session_id}/snapshot", response_model=ProtocolSessionSnapshotResponse)
+@router.get(
+    "/{session_id}/snapshot",
+    response_model=ProtocolSessionSnapshotResponse | ProtocolSessionHistorySnapshotResponse,
+)
 async def session_snapshot(
     session_id: str,
     background_tasks: BackgroundTasks,
@@ -904,7 +933,33 @@ async def session_snapshot(
         get_timeline_write_buffer
     ),
     usage_recorder: UsageRecorder = Depends(get_usage_recorder),
-) -> ProtocolSessionSnapshotResponse:
+    mode: Literal["history"] | None = Query(None),
+) -> ProtocolSessionSnapshotResponse | ProtocolSessionHistorySnapshotResponse:
+    if mode == "history":
+        try:
+            if timeline_write_buffer.committed_history_needs_fence:
+                # Local revision allocation can reserve a cursor before its
+                # row is flushed. Authorize before touching that write buffer.
+                if await db.get_session_user_id(session_id) != user_id:
+                    raise KeyError(session_id)
+                async with timeline_write_buffer.session_fence(session_id):
+                    session, items, has_more, next_seq = await db.read_session_history_snapshot(
+                        session_id, user_id=user_id, limit=limit,
+                    )
+            else:
+                session, items, has_more, next_seq = await db.read_session_history_snapshot(
+                    session_id, user_id=user_id, limit=limit,
+                )
+        except KeyError:
+            raise HTTPException(status_code=404, detail="session not found") from None
+        return ProtocolSessionHistorySnapshotResponse(
+            mode="history",
+            session=session.model_dump(mode="json"),
+            timeline=ProtocolTimelineSnapshot(items=items, nextSeq=next_seq, hasMore=has_more),
+            eventCursor=event_cursor(next_seq),
+            serverTime=utc_now(),
+        )
+
     snapshot_started_at = time.monotonic()
 
     def log_snapshot_stage(stage: str, stage_started_at: float) -> None:
@@ -1152,75 +1207,6 @@ async def session_ws(
         )
     finally:
         await broker.unregister(session_id, queue)
-
-
-@router.post("/{session_id}/takeover", response_model=TakeoverResponse)
-async def enable_takeover(
-    session_id: str,
-    user_id: str = Depends(current_user_id),
-    db: Store = Depends(get_store),
-    manager: ConnectorRpcManager = Depends(get_rpc),
-    broker: TimelineBroker = Depends(get_timeline_broker),
-    runtime_state_cache: SessionRuntimeStateCache = Depends(
-        get_session_runtime_state_cache
-    ),
-    timeline_write_buffer: TimelineWriteBuffer = Depends(
-        get_timeline_write_buffer
-    ),
-    wake_queue=Depends(get_message_queue_wake),
-) -> TakeoverResponse:
-    try:
-        await db.get_session(session_id, user_id=user_id)
-        async with timeline_write_buffer.session_fence(session_id):
-            session = await db.set_takeover(session_id, True)
-        await _publish_session_protocol_update(
-            db,
-            broker,
-            manager,
-            runtime_state_cache,
-            session_id,
-        )
-        # Messages that waited while the session was read-only may go now.
-        # (Direct calls without dependency injection leave the default unset.)
-        if callable(wake_queue):
-            wake_queue(session_id)
-        return TakeoverResponse(
-            session=await with_effective_session_connector_status(manager, session)
-        )
-    except KeyError:
-        raise HTTPException(status_code=404, detail="session not found") from None
-
-
-@router.delete("/{session_id}/takeover", response_model=TakeoverResponse)
-async def disable_takeover(
-    session_id: str,
-    user_id: str = Depends(current_user_id),
-    db: Store = Depends(get_store),
-    manager: ConnectorRpcManager = Depends(get_rpc),
-    broker: TimelineBroker = Depends(get_timeline_broker),
-    runtime_state_cache: SessionRuntimeStateCache = Depends(
-        get_session_runtime_state_cache
-    ),
-    timeline_write_buffer: TimelineWriteBuffer = Depends(
-        get_timeline_write_buffer
-    ),
-) -> TakeoverResponse:
-    try:
-        await db.get_session(session_id, user_id=user_id)
-        async with timeline_write_buffer.session_fence(session_id):
-            session = await db.set_takeover(session_id, False)
-        await _publish_session_protocol_update(
-            db,
-            broker,
-            manager,
-            runtime_state_cache,
-            session_id,
-        )
-        return TakeoverResponse(
-            session=await with_effective_session_connector_status(manager, session)
-        )
-    except KeyError:
-        raise HTTPException(status_code=404, detail="session not found") from None
 
 
 # Removed migration route:

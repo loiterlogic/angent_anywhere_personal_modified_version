@@ -23,6 +23,11 @@ from sqlalchemy import (
 
 metadata = MetaData()
 
+# ``sessions.kind`` values. A subagent conversation is reached through the
+# parent session it names, never from a session list of its own.
+SESSION_KIND_CHAT = "chat"
+SESSION_KIND_SUBAGENT = "subagent"
+
 
 def _legacy_runtime_id_default(context: Any) -> str:
     runtime = context.get_current_parameters().get("runtime")
@@ -416,11 +421,15 @@ sessions = Table(
     Column("model_selection_id", Text),
     Column("permission_selection_id", Text),
     Column("external_session_id", Text),
+    # A subagent conversation is reachable only through its parent, never from
+    # a session list. ``parent_external_session_id`` is the parent's native id
+    # on the same connector and runtime instance.
+    Column("kind", Text, nullable=False, server_default="chat"),
+    Column("parent_external_session_id", Text),
     Column("title", Text),
     Column("title_source", Text),
     Column("cwd", Text),
     Column("status", Text, nullable=False),
-    Column("takeover", Integer, nullable=False),
     Column("pinned", Integer, nullable=False, server_default="0"),
     Column("pinned_at", Text),
     Column("archived", Integer, nullable=False, server_default="0"),
@@ -472,6 +481,15 @@ sessions = Table(
         "archived",
         "pinned",
         "sort_at",
+    ),
+    # Resolving a subagent's parent, and every lookup of a native session id,
+    # is one seek here instead of a scan over the connector's sessions.
+    Index(
+        "idx_sessions_connector_runtime_external",
+        "connector_id",
+        "runtime_id",
+        "external_session_id",
+        postgresql_where=text("external_session_id IS NOT NULL"),
     ),
 )
 
@@ -738,3 +756,22 @@ session_goals, session_goal_state, goal_operations, goal_event_outbox = (
 from agent_server.infra.db.message_queue_schema import define_message_queue_tables
 
 session_queued_messages, session_queue_state = define_message_queue_tables(metadata)
+
+from agent_server.infra.db.task_schema import define_task_tables
+
+tasks, task_sessions = define_task_tables(metadata)
+
+from agent_server.infra.db.model_usage_schema import (
+    define_model_usage_rate_table,
+    define_model_usage_tables,
+)
+
+model_usage_rates = define_model_usage_rate_table(metadata)
+
+(
+    model_usage_prices,
+    model_usage_records,
+    model_usage_groups,
+    model_usage_channels,
+    model_usage_display,
+) = define_model_usage_tables(metadata)

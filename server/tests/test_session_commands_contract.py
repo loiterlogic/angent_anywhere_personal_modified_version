@@ -26,7 +26,6 @@ def command_client(tmp_path, outcome=_DEFAULT_OUTCOME):
 
     rpc = Rpc()
     client.app.state.rpc = rpc
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     return client, f"/sessions/{session_id}/runtime/commands", headers, rpc
 
 

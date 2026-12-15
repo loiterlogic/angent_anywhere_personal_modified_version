@@ -307,7 +307,6 @@ class SessionRunService:
             title=payload.title,
             cwd=payload.cwd,
             selections=selections,
-            takeover=True,
         )
         if payload.planningIntent is not None:
             await self._store.save_planning_creation(payload.connectorId, runtime_id, payload.planningIntent.operationId, {"sessionId": session.id})
@@ -619,8 +618,6 @@ class SessionRunService:
 
         if session.archived:
             raise SessionRunConflictError(_session_source_error_detail(session))
-        if not session.takeover:
-            raise SessionRunConflictError("session is read-only until takeover is enabled")
         if not await self._manager.is_online(session.connectorId):
             raise SessionRunConflictError("connector is offline")
         return await self._send_message_admitted(session, payload, user_id=user_id)
@@ -818,8 +815,6 @@ class SessionRunService:
             ) from None
         if session.archived:
             raise QueueDispatchFailure("session_archived", "The session was archived.")
-        if not session.takeover:
-            raise QueueNotReadyError("session is read-only until takeover is enabled")
         if not await self._manager.is_online(session.connectorId):
             raise QueueNotReadyError("connector is offline")
         payload = MessageCreateRequest(
@@ -936,8 +931,6 @@ class SessionRunService:
             session = await self._store.get_session(session_id, user_id=user_id)
         except KeyError:
             raise SessionRunNotFoundError("session not found") from None
-        if not session.takeover:
-            raise SessionRunConflictError("session is read-only until takeover is enabled")
         if not await self._manager.is_online(session.connectorId):
             raise SessionRunConflictError("connector is offline")
         for selection_type, capability_id in (
@@ -997,10 +990,6 @@ class SessionRunService:
             session = await self._store.get_session(session_id, user_id=user_id)
         except KeyError:
             raise SessionRunNotFoundError("session not found") from None
-        if not session.takeover:
-            raise SessionRunConflictError(
-                "session is read-only until takeover is enabled"
-            )
         if not await self._manager.is_online(session.connectorId):
             raise SessionRunConflictError("connector is offline")
         await self._ensure_session_runtime_running(session, user_id=user_id)
@@ -1293,7 +1282,7 @@ class SessionRunService:
         *,
         user_id: str,
     ) -> RpcResponsePayload:
-        return await self._interrupt_session(session_id, user_id=user_id, require_takeover=True)
+        return await self._interrupt_session(session_id, user_id=user_id)
 
     async def interrupt_session_internal(
         self,
@@ -1301,27 +1290,23 @@ class SessionRunService:
         *,
         user_id: str,
     ) -> RpcResponsePayload:
-        return await self._interrupt_session(session_id, user_id=user_id, require_takeover=False)
+        return await self._interrupt_session(session_id, user_id=user_id)
 
     async def _interrupt_session(
         self,
         session_id: str,
         *,
         user_id: str,
-        require_takeover: bool,
     ) -> RpcResponsePayload:
         try:
             session = await self._store.get_session(session_id, user_id=user_id)
         except KeyError:
             raise SessionRunNotFoundError("session not found") from None
-        if require_takeover and not session.takeover:
-            raise SessionRunConflictError("session is read-only until takeover is enabled")
-        if require_takeover:
-            await self._require_session_capability(
-                session,
-                SESSION_INTERRUPT,
-                user_id=user_id,
-            )
+        await self._require_session_capability(
+            session,
+            SESSION_INTERRUPT,
+            user_id=user_id,
+        )
         await self._ensure_session_runtime_running(session, user_id=user_id)
         params: dict[str, Any] = {
             "sessionId": session_id,

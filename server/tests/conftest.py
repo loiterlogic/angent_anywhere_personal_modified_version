@@ -31,6 +31,8 @@ os.environ.setdefault("AGENT_SERVER_PASSWORD_ITERATIONS", "1000")
 os.environ.setdefault("AGENT_SERVER_EVENT_WORKERS", "0")
 # Tests run one app from many short-lived event loops; see engine.build_engine.
 os.environ.setdefault("AGENT_SERVER_DB_NULL_POOL", "1")
+# A background report warmer would race every test; the store method is tested directly instead.
+os.environ.setdefault("AGENT_SERVER_USAGE_REPORT_WARM_SECONDS", "0")
 
 _TEST_DB_ENV = "AGENT_SERVER_TEST_DB_URL"
 _PG_PREFIX = "postgresql"

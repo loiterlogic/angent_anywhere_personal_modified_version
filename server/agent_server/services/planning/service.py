@@ -24,7 +24,7 @@ class PlanningService:
             "runtime": session.runtime,
             "runtimeId": session.runtimeId,
             "externalSessionId": session.externalSessionId,
-            "controlAllowed": session.takeover and not session.archived,
+            "controlAllowed": not session.archived,
         }
 
     async def read(self, session: SessionView) -> PlanningState:
@@ -58,7 +58,7 @@ class PlanningService:
             )
             state = PlanningState.model_validate(saved)
         else:
-            if not session.takeover or session.archived:
+            if session.archived:
                 state.capabilities = state.capabilities.model_copy(
                     update={"actions": [], "reason": "请先接管有效会话。"}
                 )

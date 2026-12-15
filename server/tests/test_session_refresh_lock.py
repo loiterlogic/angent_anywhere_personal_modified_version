@@ -35,7 +35,6 @@ async def test_session_refresh_allows_dsh_source_callback(
         title="DSH lock regression",
         cwd="/repo",
     )
-    await store.set_takeover(session.id, operation == "disable")
     coordinator = RedisCoordinator()
     broker = TimelineBroker(coordinator)
     buffer = TimelineWriteBuffer(store, broker, coordinator)
@@ -93,31 +92,14 @@ async def test_session_refresh_allows_dsh_source_callback(
 
     connector_rpc = DshConnector()
     try:
-        if operation == "refresh":
-            await sessions._publish_session_protocol_update(
-                store, broker, connector_rpc, cache, session.id,
-            )
-        else:
-            handler = (
-                sessions.enable_takeover if operation == "enable"
-                else sessions.disable_takeover
-            )
-            response = await handler(
-                session_id=session.id,
-                user_id="user_1",
-                db=store,
-                broker=broker,
-                manager=connector_rpc,
-                runtime_state_cache=cache,
-                timeline_write_buffer=buffer,
-            )
-            assert response.session.takeover is (operation == "enable")
+        await sessions._publish_session_protocol_update(
+            store, broker, connector_rpc, cache, session.id,
+        )
 
         assert rpc_methods == ["session.state", "session.capabilities"]
         latest = await store.get_session(session.id)
         expected_status = "idle" if event_during_query else "running"
         assert latest.status == expected_status
-        assert published[-1]["session"]["takeover"] is (operation == "enable")
         assert published[-1]["runtimeState"]["status"] == expected_status
         assert published[-1]["nextSeq"] == latest.updatedSeq
         sequences = [payload["nextSeq"] for payload in published]
@@ -126,7 +108,7 @@ async def test_session_refresh_allows_dsh_source_callback(
             item for item in published[-1]["capabilitySet"]["capabilities"]
             if item["capabilityId"] == "session.send_message"
         )
-        assert capability["allowed"] is (operation == "enable")
+        assert capability["allowed"] is True
     finally:
         await buffer.close()
         await store.close()

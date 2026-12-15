@@ -144,7 +144,6 @@ class _SessionStateRepository:
             connectorStatus="online",
             runtime="codex",
             status=status,
-            takeover=True,
             updatedSeq=1,
         )
         self.active_run = active_run

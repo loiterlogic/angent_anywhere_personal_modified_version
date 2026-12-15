@@ -21,6 +21,12 @@ from loguru import logger
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 
+from agent_server.core.dashboard_updates import (
+    FULL_DASHBOARD_HINT,
+    dashboard_hint,
+    dashboard_session_ids,
+    merge_dashboard_hints,
+)
 from agent_server.infra.event_preparation import EventPreparationPool
 from agent_server.infra.redis_coordinator import RedisCoordinator
 from agent_server.infra.shared_message import SharedMessage
@@ -51,6 +57,12 @@ def timeline_envelope_message(
     )
 
 
+class DashboardQueue(asyncio.Queue[SharedMessage]):
+    # Incremented on every broad delivery, including recovery from overflow.
+    # A builder can compare this without consuming or replacing any queued hint.
+    full_epoch: int = 0
+
+
 class TimelineBroker:
     def __init__(
         self,
@@ -65,15 +77,13 @@ class TimelineBroker:
     ) -> None:
         self._coordinator = coordinator or RedisCoordinator()
         self._subs: dict[str, set[asyncio.Queue[SharedMessage]]] = {}
-        self._dashboard_subs: dict[str, set[asyncio.Queue[SharedMessage]]] = {}
-        self._dashboard_pending: dict[str, dict] = {}
+        self._dashboard_subs: dict[str, set[DashboardQueue]] = {}
+        self._dashboard_pending: dict[str, str] = {}
+        self._dashboard_initial: dict[str, SharedMessage] = {}
         self._dashboard_tasks: dict[str, asyncio.Task[None]] = {}
         self._dashboard_debounce_seconds = dashboard_debounce_seconds
-        # Local delivery throttle. Every delivered invalidation makes each
-        # subscribed socket of the user read the complete session inventory,
-        # so deliveries per user are spaced by at least this interval. The
-        # first change after a quiet period is delivered at once; changes
-        # inside the interval collapse into one trailing delivery.
+        # Local delivery throttle: changes in the interval form a single
+        # trailing delivery without dropping precise session IDs.
         self._dashboard_min_interval_seconds = dashboard_min_interval_seconds
         self._dashboard_delivered_at: dict[str, float] = {}
         self._dashboard_throttled: dict[str, str] = {}
@@ -151,6 +161,7 @@ class TimelineBroker:
         self._listener_task = None
         self._dashboard_tasks.clear()
         self._dashboard_pending.clear()
+        self._dashboard_initial.clear()
         self._dashboard_throttle_tasks.clear()
         self._dashboard_throttled.clear()
         self._dashboard_delivered_at.clear()
@@ -209,15 +220,8 @@ class TimelineBroker:
         return len(self._subs.get(session_id, ()))
 
     async def publish_dashboard(self, user_id: str, payload: dict) -> None:
+        message = dashboard_hint(payload)
         if self._dashboard_debounce_seconds <= 0:
-            message = json.dumps(
-                {
-                    **payload,
-                    "type": "dashboard.changed",
-                },
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
             if self._coordinator.distributed:
                 await self._coordinator.client.publish(
                     self._coordinator.channel("dashboard", user_id),
@@ -227,10 +231,10 @@ class TimelineBroker:
             await self._deliver_dashboard(user_id, message)
             return
         async with self._lock:
-            self._dashboard_pending[user_id] = {
-                **payload,
-                "type": "dashboard.changed",
-            }
+            pending = self._dashboard_pending.get(user_id)
+            self._dashboard_pending[user_id] = (
+                message if pending is None else merge_dashboard_hints(pending, message)
+            )
             if user_id not in self._dashboard_tasks:
                 self._dashboard_tasks[user_id] = asyncio.create_task(
                     self._flush_dashboard_later(user_id)
@@ -239,11 +243,10 @@ class TimelineBroker:
     async def _flush_dashboard_later(self, user_id: str) -> None:
         await asyncio.sleep(self._dashboard_debounce_seconds)
         async with self._lock:
-            payload = self._dashboard_pending.pop(user_id, None)
+            message = self._dashboard_pending.pop(user_id, None)
             self._dashboard_tasks.pop(user_id, None)
-        if payload is None:
+        if message is None:
             return
-        message = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         if self._coordinator.distributed:
             await self._coordinator.client.publish(
                 self._coordinator.channel("dashboard", user_id),
@@ -257,7 +260,9 @@ class TimelineBroker:
 
         interval = self._dashboard_min_interval_seconds
         if interval <= 0:
-            await self._fan_out(self._dashboard_subs, user_id, message)
+            async with self._lock:
+                queues = list(self._dashboard_subs.get(user_id, ()))
+            self._fan_out_dashboard(queues, message)
             return
         loop = asyncio.get_running_loop()
         async with self._lock:
@@ -265,18 +270,28 @@ class TimelineBroker:
             if not queues:
                 return
             if user_id in self._dashboard_throttle_tasks:
-                self._dashboard_throttled[user_id] = message
+                # Do not wait for the trailing send to invalidate a projection
+                # that is already reading potentially revoked inventory.
+                if dashboard_session_ids(message) is None:
+                    for queue in queues:
+                        queue.full_epoch += 1
+                self._dashboard_throttled[user_id] = merge_dashboard_hints(
+                    self._dashboard_throttled[user_id], message,
+                )
                 return
             now = loop.time()
             last = self._dashboard_delivered_at.get(user_id)
             if last is not None and now - last < interval:
+                if dashboard_session_ids(message) is None:
+                    for queue in queues:
+                        queue.full_epoch += 1
                 self._dashboard_throttled[user_id] = message
                 self._dashboard_throttle_tasks[user_id] = asyncio.create_task(
                     self._deliver_dashboard_later(user_id, last + interval - now)
                 )
                 return
             self._dashboard_delivered_at[user_id] = now
-        self._fan_out_queues(queues, message)
+        self._fan_out_dashboard(queues, message)
 
     async def _deliver_dashboard_later(self, user_id: str, delay: float) -> None:
         await asyncio.sleep(delay)
@@ -289,7 +304,7 @@ class TimelineBroker:
             if message is None or not queues:
                 return
             self._dashboard_delivered_at[user_id] = asyncio.get_running_loop().time()
-        self._fan_out_queues(queues, message)
+        self._fan_out_dashboard(queues, message)
 
     async def _listen(self) -> None:
         delay = 1.0
@@ -362,14 +377,43 @@ class TimelineBroker:
                 except asyncio.QueueFull:
                     pass
 
+    def _fan_out_dashboard(self, queues: list[DashboardQueue], raw: str) -> None:
+        message = SharedMessage(raw, self._preparation_tasks)
+        recovery = SharedMessage(FULL_DASHBOARD_HINT, self._preparation_tasks)
+        broad = dashboard_session_ids(raw) is None
+        for queue in queues:
+            if queue.full():
+                # Dropping just the head silently loses an unrelated session ID.
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.full_epoch += 1
+                queue.put_nowait(recovery)
+            else:
+                if broad:
+                    queue.full_epoch += 1
+                queue.put_nowait(message)
+
+    async def prepare_dashboard_initial(self, user_id: str, build):
+        # Cohort closes before any DB read. A later connection never joins a
+        # build that might already have observed pre-registration state.
+        if user_id not in self._dashboard_initial:
+            self._dashboard_initial[user_id] = SharedMessage("", self._preparation_tasks)
+        pending = self._dashboard_initial[user_id]
+
+        async def build_for_cohort():
+            self._dashboard_initial.pop(user_id, None)
+            return await build()
+
+        return await pending.prepared(build_for_cohort)
+
     @staticmethod
     def _as_text(value: object) -> str:
         if isinstance(value, bytes):
             return value.decode("utf-8")
         return str(value)
 
-    async def register_dashboard(self, user_id: str) -> asyncio.Queue[SharedMessage]:
-        queue: asyncio.Queue[SharedMessage] = asyncio.Queue(maxsize=256)
+    async def register_dashboard(self, user_id: str) -> DashboardQueue:
+        queue = DashboardQueue(maxsize=256)
         async with self._lock:
             self._dashboard_subs.setdefault(user_id, set()).add(queue)
         return queue

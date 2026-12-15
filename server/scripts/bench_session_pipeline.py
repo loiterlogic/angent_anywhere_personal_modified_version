@@ -144,6 +144,7 @@ class CapabilityStore:
             )
             for i in range(200)
         ]
+        self.sessions_by_id = {session.id: session for session in self.sessions}
         self.raw = json.dumps(
             {
                 "revision": 9,
@@ -166,6 +167,9 @@ class CapabilityStore:
     async def get_protocol_capabilities(self, _connector, *, user_id=None):
         self.reads += 1
         return json.loads(self.raw)
+
+    async def get_session(self, session_id, *, user_id=None):
+        return self.sessions_by_id[session_id]
 
     async def get_session_seq(self, _session):
         return 9
@@ -196,12 +200,14 @@ async def capabilities():
     store, publisher = CapabilityStore(), Publisher()
     await publish_connector_session_capabilities(store, Presence(), publisher, "bench")
     assert len(publisher.sent) == 200
+    expected_ids = {*_INHERITED_RUNTIME_CAPABILITY_IDS, "session.queue"}
     assert all(
-        len(value["capabilitySet"]["capabilities"]) == 10 for _, value in publisher.sent
+        {item["capabilityId"] for item in value["capabilitySet"]["capabilities"]} == expected_ids
+        for _, value in publisher.sent
     )
     return {
-        "sessions": 200,
-        "capability_records": 2000,
+        "sessions": len(store.sessions),
+        "capability_records": len(store.sessions) * len(_INHERITED_RUNTIME_CAPABILITY_IDS),
         "capability_reads": store.reads,
         "stamp_reads": store.stamp_reads,
         "scope": "actual publication service, in-memory ports",
@@ -255,15 +261,16 @@ async def fanout():
 async def single_session_capabilities():
     store = CapabilityStore()
     source = ProtocolCapabilitySet.model_validate_json(store.raw)
+    expected_ids = {*_INHERITED_RUNTIME_CAPABILITY_IDS, "session.queue"}
     for session in store.sessions:
         result = derive_session_effective_capabilities(
             session=session,
             runtime_capabilities=source,
         )
-        assert len(result.capabilities) == 10
+        assert {item.capabilityId for item in result.capabilities} == expected_ids
     return {
-        "projections": 200,
-        "capability_records": 2000,
+        "projections": len(store.sessions),
+        "capability_records": len(store.sessions) * len(_INHERITED_RUNTIME_CAPABILITY_IDS),
         "scope": "single-session projection API",
     }
 

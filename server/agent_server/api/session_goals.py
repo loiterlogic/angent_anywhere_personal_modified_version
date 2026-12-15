@@ -46,7 +46,7 @@ async def execute_goal(
         raise HTTPException(409, str(error)) from error
     except KeyError:
         raise HTTPException(404, "attachment not found") from None
-    if session.archived or not session.takeover:
+    if session.archived:
         raise HTTPException(409, "goal_control_not_allowed")
     await _require_session_action_capability(
         db, rpc, session, "session.goal", user_id=user_id

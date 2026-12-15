@@ -653,7 +653,6 @@ def test_session_create_and_start_preallocates_session_and_passes_selections(tmp
     body = response.json()
     session = body["session"]
     response_attachment = body["attachments"][0]
-    assert session["takeover"] is True
     assert session["externalSessionId"] == "thr_create_and_start"
     create_requests = [
         request for request in fake_rpc.requests if request[0] == "session.create"
@@ -2154,6 +2153,36 @@ def test_dashboard_ws_pushes_snapshot_after_dashboard_change(tmp_path):
         assert session_id in [session["id"] for session in pushed["sessions"]]
 
 
+def test_dashboard_delta_after_connector_timeline_persists(tmp_path):
+    with make_client(tmp_path) as client:
+        connector_id, token, session_id, headers = create_connector_and_session(client)
+        other_id = _create_extra_session(client, headers, connector_id, "delta-other", title="Other")
+        ticket = dashboard_ws_ticket(client, headers)
+        with client.websocket_connect(f"/dashboard/ws?ticket={ticket}&mode=delta-v1") as ws:
+            full = ws.receive_json()
+            assert full["type"] == "dashboard.snapshot" and full["revision"] == 1
+            assert {row["id"] for row in full["sessions"]} == {session_id, other_id}
+            result = client.post(
+                "/connector/ingest",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"notifications": [{"method": "timeline.itemUpsert", "params": {
+                    "sessionId": session_id, "item": {
+                        "id": "tl_dashboard_delta", "sessionId": session_id,
+                        "type": "message", "status": "done", "role": "assistant",
+                        "content": {"text": "committed update"},
+                        "source": {"runtime": "codex", "sessionId": "thr_1", "itemId": "message-delta"},
+                        "orderSeq": 1, "revision": 1, "contentHash": "sha256:dashboard-delta",
+                    },
+                }}]},
+            )
+            assert result.status_code == 200, result.text
+            update = ws.receive_json()
+            assert update["type"] == "dashboard.delta" and update["revision"] == 2
+            assert [row["id"] for row in update["sessionsUpsert"]] == [session_id]
+            assert update["sessionsUpsert"][0]["lastItemOrderSeq"] == 1
+            assert update["sessionIdsRemoved"] == []
+
+
 def test_connector_ingest_skips_dashboard_for_unchanged_session_batch(tmp_path):
     client = make_client(tmp_path)
     _connector_id, access_token, session_id, headers = create_connector_and_session(client)
@@ -2418,7 +2447,6 @@ def test_session_runtime_command_list_reads_full_runtime_commands(tmp_path):
     connector_id, _access_token, session_id, headers = create_connector_and_session(client)
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.get(
         f"/sessions/{session_id}/runtime/commands",
@@ -2447,7 +2475,6 @@ def test_session_command_execute_calls_runtime(tmp_path):
     connector_id, _access_token, session_id, headers = create_connector_and_session(client)
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/commands",
@@ -2482,7 +2509,6 @@ def test_session_runtime_command_execute_calls_runtime(tmp_path):
     connector_id, _access_token, session_id, headers = create_connector_and_session(client)
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/commands",
@@ -2564,7 +2590,6 @@ def test_session_command_returns_runtime_rpc_error(tmp_path):
     _connector_id, _access_token, session_id, headers = create_connector_and_session(client)
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     fake_rpc.fail = True  # type: ignore[attr-defined]
 
     response = client.post(
@@ -2917,7 +2942,9 @@ def test_server_serves_next_static_export(tmp_path, monkeypatch):
 
     assert "<main>en home</main>" in client.get("/").text
     assert "<main>preview</main>" in client.get("/en/preview").text
-    assert "<main>preview</main>" in client.get("/preview").text
+    # No locale or SPA fallback: an unknown path is a 404, not the nearest page.
+    assert client.get("/preview").status_code == 404
+    assert client.get("/unknown").status_code == 404
     assert client.get("/_next/static/app.js").text == "console.log('ok')"
     assert client.get("/brand/aa-logo-dark-mode.png").content == b"brand"
     assert client.get("/favicon-dark-mode.png").content == b"favicon"
@@ -3052,6 +3079,13 @@ def test_session_snapshot_and_timeline_default_to_latest_hundred_items(tmp_path)
     assert snapshot_timeline["items"][0]["id"] == "tl_2"
     assert snapshot_timeline["items"][-1]["id"] == "tl_101"
     assert snapshot_timeline["hasMore"] is True
+
+    history = client.get(f"/sessions/{session_id}/snapshot?mode=history", headers=headers)
+    assert history.status_code == 200, history.text
+    assert history.json()["timeline"] == snapshot_timeline
+    assert history.json()["eventCursor"] == snapshot.json()["eventCursor"]
+    assert "effectiveCapabilities" not in history.json()
+    assert "notices" not in history.json()
 
 
 def test_session_state_update_drives_runtime_status_independently_from_timeline(
@@ -4143,14 +4177,13 @@ def test_sessions_sort_at_ignores_sync_observed_timestamp(tmp_path):
         assert listed[1]["sortAt"] == "2027-05-20T11:00:00Z"
 
 
-def test_takeover_gates_remote_message_and_rpc(tmp_path):
+def test_remote_message_and_rpc_work_for_every_session(tmp_path):
     client = make_client(tmp_path)
     _, access_token, session_id, headers = create_connector_and_session(client)
 
     read_only_response = client.post(f"/sessions/{session_id}/runtime/messages", headers=headers, json={"content": "hi"})
     assert read_only_response.status_code == 409
 
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     with client.websocket_connect(
         "/connector/ws",
@@ -4165,8 +4198,7 @@ def test_takeover_gates_remote_message_and_rpc(tmp_path):
         )
         online_state = session_view_for_assertions(client, session_id, headers)
         assert online_state["session"]["connectorStatus"] == "online"
-        assert online_state["session"]["takeover"] is True
-
+    
 
 def test_rpc_manager_sends_request_and_matches_response():
     asyncio.run(_exercise_rpc_manager())
@@ -4703,15 +4735,13 @@ def test_session_snapshot_includes_effective_capabilities(tmp_path):
     }
     assert idle_caps["session.send_message"]["available"] is True
     assert idle_caps["session.interrupt"]["available"] is False
-    assert idle_caps["session.interrupt"]["unavailableReason"] == "session_not_taken_over"
+    assert idle_caps["session.interrupt"]["unavailableReason"] == "session_not_interruptible"
     assert idle_caps["session.steer"]["available"] is False
     assert idle_caps["catalog.model"]["available"] is True
     assert idle_body["catalogs"]["model"]["models"][0]["reasoningItems"][0]["selectionId"] == model_selection_id
     assert idle_body["catalogs"]["permission"]["permissions"][0]["selectionId"] == permission_selection_id
     assert idle_body["eventCursor"].startswith("seq:")
 
-    takeover = client.post(f"/sessions/{session_id}/takeover", headers=headers)
-    assert takeover.status_code == 200, takeover.text
     ticket = ws_ticket(client, session_id, headers)
     fake_rpc.runtime_states[session_id] = {
         "sessionId": session_id,
@@ -4892,7 +4922,9 @@ def test_running_tool_item_keeps_session_interruptible(tmp_path):
     }
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
+    # Reading the snapshot once projects the live runtime state, as opening the
+    # session in the App does.
+    assert client.get(f"/sessions/{session_id}/snapshot", headers=headers).status_code == 200
 
     capability_set = {
         "revision": 4,
@@ -4975,7 +5007,6 @@ def test_send_message_rejects_model_selection_id(tmp_path):
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/messages",
@@ -5019,7 +5050,6 @@ def test_patch_session_selections_routes_to_runtime_and_reads_live_state(tmp_pat
             },
         )
     )
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.patch(
         f"/sessions/{session_id}/runtime/selections",
@@ -5094,7 +5124,6 @@ def test_patch_session_selections_does_not_persist_runtime_rejection(tmp_path):
     fake_rpc = RejectingSelectionRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.patch(
         f"/sessions/{session_id}/runtime/selections",
@@ -5142,7 +5171,6 @@ def test_patch_session_selections_rejects_connector_identity_mismatch(tmp_path):
 
     client.app.state.rpc = MismatchedSelectionRpc()
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.patch(
         f"/sessions/{session_id}/runtime/selections",
@@ -5159,7 +5187,6 @@ def test_send_message_rejects_legacy_model_fields(tmp_path):
     connector_id, _, session_id, headers = create_connector_and_session(client)
     client.app.state.rpc = FakeLocalRpc()
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/messages",
@@ -5181,7 +5208,6 @@ def test_send_message_forwards_client_message_id_to_connector(tmp_path):
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/messages",
@@ -5212,7 +5238,6 @@ def test_send_message_and_display_use_live_capabilities_when_cache_disagrees(
 
     rpc = LiveRpc()
     client.app.state.rpc = rpc
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     async def stale_capabilities(*_args, **_kwargs):
         return {"revision": 1, "capabilities": [{
@@ -5240,7 +5265,6 @@ def test_failed_live_capability_read_is_retryable_without_dispatching_message(tm
     _, _, session_id, headers = create_connector_and_session(client)
     rpc = FakeLocalRpc()
     client.app.state.rpc = rpc
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     rpc.timeout_session_methods = {"session.capabilities"}
     response = client.post(f"/sessions/{session_id}/runtime/messages", headers=headers,
                            json={"content": "retry", "clientMessageId": "retry"})
@@ -5267,7 +5291,6 @@ def test_send_message_starts_new_turn_from_error_state(tmp_path):
     }
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/messages",
@@ -5294,7 +5317,6 @@ def test_send_message_rejects_running_state(tmp_path):
     }
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/messages",
@@ -5316,7 +5338,6 @@ def test_stored_execution_error_notice_does_not_override_runtime_send_capability
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     notice = asyncio.run(
         upsert_execution_error_interaction(
             client.app.state.store,
@@ -5348,7 +5369,6 @@ def test_send_message_forwards_uploaded_attachment_metadata_to_connector(tmp_pat
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     data = b"attachment body\n"
 
     upload_response = client.post(
@@ -5398,7 +5418,6 @@ def test_ingest_preserves_runtime_owned_user_message_identity_and_attachments(tm
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     data = b"attachment body\n"
 
     upload_response = client.post(
@@ -5486,7 +5505,6 @@ def test_send_message_omits_unspecified_overrides(tmp_path):
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/messages",
@@ -5506,7 +5524,6 @@ def test_send_message_records_active_run(tmp_path):
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/messages",
@@ -5529,7 +5546,6 @@ def test_send_message_rejects_persisted_runtime_archived_session(tmp_path):
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     asyncio.run(
         client.app.state.store.update_session_source_state(
             session_id,
@@ -5590,7 +5606,6 @@ def test_send_message_persists_runtime_source_failure_and_clears_run(tmp_path):
     fake_rpc = ArchivedSessionRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/messages",
@@ -5611,7 +5626,7 @@ def test_send_message_persists_runtime_source_failure_and_clears_run(tmp_path):
 
 def _create_claude_session(client, connector_id, headers, fake_rpc):
     """Insert a Claude session bound to the existing connector and mark
-    it ready for turn.start (online + takeover)."""
+    it ready for turn.start (online)."""
     store = client.app.state.store
 
     async def _seed() -> str:
@@ -5641,7 +5656,6 @@ def _create_claude_session(client, connector_id, headers, fake_rpc):
         "catalog.permission",
         "runtime.attachment",
     )
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     return session_id
 
 
@@ -5651,7 +5665,6 @@ def test_send_message_carries_runtime_for_codex_session(tmp_path):
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/messages",
@@ -5708,7 +5721,6 @@ def test_steer_routes_running_codex_session_without_turn_id(tmp_path):
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
     seed_runtime_capabilities(client.app, connector_id, "codex", "session.steer")
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     fake_rpc.runtime_states[session_id] = {
         "sessionId": session_id,
         "runtime": "codex",
@@ -5751,7 +5763,6 @@ def test_running_dsh_steer_is_routed_by_capability(tmp_path):
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
     seed_runtime_capabilities(client.app, connector_id, "dsh", "session.steer")
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     fake_rpc.runtime_states[session_id] = {
         "sessionId": session_id,
         "runtime": "dsh",
@@ -5812,7 +5823,6 @@ def test_steer_rejects_idle_session_and_turn_overrides(tmp_path):
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
     seed_runtime_capabilities(client.app, connector_id, "codex", "session.steer")
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     idle_response = client.post(
         f"/sessions/{session_id}/runtime/steer",
@@ -5850,7 +5860,6 @@ def test_interrupt_not_found_result_clears_stale_active_run(tmp_path):
         )
 
     asyncio.run(seed())
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(f"/sessions/{session_id}/runtime/interrupt", headers=headers)
 
@@ -5866,7 +5875,6 @@ def test_interrupt_cancels_blocking_interactions(tmp_path):
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     ingest_pending_command_approval(client, access_token, session_id)
     notice_id = interaction_notice_id(client, session_id, headers, "approval")
     before_seq = asyncio.run(client.app.state.store.get_session_seq(session_id))
@@ -6215,7 +6223,6 @@ def test_timeline_sync_does_not_infer_user_identity_from_active_run(tmp_path):
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     client.post(
         f"/sessions/{session_id}/runtime/messages",
         headers=headers,
@@ -6851,7 +6858,6 @@ def test_interaction_respond_carries_runtime(tmp_path):
     ingest_pending_command_approval(client, access_token, session_id)
     fake_rpc = FakeApprovalRpc()
     client.app.state.rpc = fake_rpc
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     notice_id = interaction_notice_id(client, session_id, headers, "approval")
 
     response = client.post(
@@ -6878,7 +6884,6 @@ def test_runtime_notice_respond_carries_runtime(tmp_path):
     ingest_pending_command_approval(client, access_token, session_id)
     fake_rpc = FakeApprovalRpc()
     client.app.state.rpc = fake_rpc
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     notice_id = interaction_notice_id(client, session_id, headers, "approval")
 
     list_response = client.get(f"/sessions/{session_id}/runtime/notices", headers=headers)
@@ -6907,7 +6912,6 @@ def test_runtime_notice_respond_returns_not_found_rpc_payload(tmp_path):
     client = make_client(tmp_path)
     _connector_id, _access_token, session_id, headers = create_connector_and_session(client)
     client.app.state.rpc = FakeApprovalRpc(gone=True)
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     response = client.post(
         f"/sessions/{session_id}/runtime/notices/notice_missing/respond",
@@ -7091,7 +7095,6 @@ def test_connector_can_upsert_discovered_codex_session(tmp_path):
 def test_discovered_codex_session_reuses_existing_external_session(tmp_path):
     client = make_client(tmp_path)
     connector_id, access_token, session_id, headers = create_connector_and_session(client)
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
 
     updated = client.post(
         "/connector/ingest",
@@ -7153,7 +7156,6 @@ def test_discovered_codex_session_reuses_existing_external_session(tmp_path):
     listed = client.get("/sessions", headers=headers).json()["sessions"]
     matching = [session for session in listed if session["externalSessionId"] == "thr_shared"]
     assert [session["id"] for session in matching] == [session_id]
-    assert matching[0]["takeover"] is True
     state = wait_for_item_update(client, session_id, headers, 0)
     assert state["items"][0]["content"]["text"] == "synced to canonical"
     duplicate_state = client.get("/sessions/sess_codex_duplicate/snapshot", headers=headers)
@@ -8893,39 +8895,6 @@ def test_session_ws_projects_timeline_and_notice_events(tmp_path):
         assert capabilities["session.send_message"]["allowed"] is False
 
 
-def test_session_ws_updates_effective_capabilities_after_takeover(tmp_path):
-    client = make_client(tmp_path)
-    _, _, session_id, headers = create_connector_and_session(client)
-    ticket = ws_ticket(client, session_id, headers)
-
-    with client.websocket_connect(f"/sessions/{session_id}/ws?ticket={ticket}") as ws:
-        assert ws.receive_json()["type"] == "session.subscribed"
-        response = client.post(f"/sessions/{session_id}/takeover", headers=headers)
-        assert response.status_code == 200, response.text
-
-        received = [ws.receive_json() for _ in range(3)]
-        assert [event["sequence"] for event in received] == sorted(
-            event["sequence"] for event in received
-        )
-        assert {event["type"] for event in received} == {
-            "runtime.capability.updated",
-            "runtime.state.updated",
-            "session.meta.updated",
-        }
-        with pytest.raises(TimeoutError):
-            ws.portal.call(_receive_ws_test_message, ws, 0.1)
-        event = next(
-            item
-            for item in received
-            if item["type"] == "runtime.capability.updated"
-        )
-        capabilities = {
-            capability["capabilityId"]: capability
-            for capability in event["payload"]["capabilitySet"]["capabilities"]
-        }
-        assert capabilities["session.send_message"]["allowed"] is True
-
-
 def test_session_ws_suppresses_repeated_capability_semantics_across_sequences(tmp_path):
     client = make_client(tmp_path)
     _, _, session_id, headers = create_connector_and_session(client)
@@ -9033,8 +9002,6 @@ def test_session_ws_only_pushes_real_capability_change_across_session_updates(
     )
     connector_headers = {"Authorization": f"Bearer {access_token}"}
 
-    takeover = client.post(f"/sessions/{session_id}/takeover", headers=headers)
-    assert takeover.status_code == 200, takeover.text
     initial_capability = client.post(
         "/connector/ingest",
         headers=connector_headers,
@@ -9218,8 +9185,9 @@ def test_session_ws_preserves_same_sequence_presence_a_b_a_transition(tmp_path):
         },
     )
     assert seeded.status_code == 200, seeded.text
-    takeover = client.post(f"/sessions/{session_id}/takeover", headers=headers)
-    assert takeover.status_code == 200, takeover.text
+    # Event ids are derived from the session sequence. A durable write before
+    # the socket opens keeps this test's projections distinct from the seeded one.
+    asyncio.run(client.app.state.store.set_session_status(session_id, "running"))
     ticket = ws_ticket(client, session_id, headers)
 
     class Presence:
@@ -9233,10 +9201,19 @@ def test_session_ws_preserves_same_sequence_presence_a_b_a_transition(tmp_path):
 
     with client.websocket_connect(f"/sessions/{session_id}/ws?ticket={ticket}") as ws:
         assert ws.receive_json()["type"] == "session.subscribed"
+        # Events published before the socket opened are replayed on subscribe;
+        # the transition below is about what each new publish sends.
+        while True:
+            try:
+                ws.portal.call(_receive_ws_test_message, ws, 0.5)
+            except TimeoutError:
+                break
         observed_statuses: list[str] = []
         observed_available: list[bool] = []
         observed_sequences: list[int] = []
-        for online in (True, False, True):
+        # Start away from the state the seeded ingest already projected: the
+        # socket drops a capability event whose fingerprint repeats.
+        for online in (False, True, False):
             presence.online = online
             ws.portal.call(
                 publish_connector_session_capabilities,
@@ -9245,12 +9222,19 @@ def test_session_ws_preserves_same_sequence_presence_a_b_a_transition(tmp_path):
                 client.app.state.timeline_broker,
                 connector_id,
             )
-            events = [ws.receive_json() for _ in range(2)]
-            assert {event["type"] for event in events} == {
+            events: list[dict[str, Any]] = []
+            while {event["type"] for event in events} != {
                 "session.meta.updated",
                 "runtime.capability.updated",
-            }, events
-            observed_sequences.extend(event["sequence"] for event in events)
+            }:
+                assert len(events) < 6, events
+                events.append(ws.receive_json())
+            observed_sequences.extend(
+                event["sequence"]
+                for event in events
+                if event["type"] != "keepalive"
+                and event["sequence"] != 0
+            )
             session_event = next(
                 event for event in events if event["type"] == "session.meta.updated"
             )
@@ -9271,8 +9255,8 @@ def test_session_ws_preserves_same_sequence_presence_a_b_a_transition(tmp_path):
             )
             observed_available.append(send_capability["available"])
 
-        assert observed_statuses == ["online", "offline", "online"]
-        assert observed_available == [True, False, True]
+        assert observed_statuses == ["offline", "online", "offline"]
+        assert observed_available == [False, True, False]
         assert len(set(observed_sequences)) == 1
 
 
@@ -9283,16 +9267,22 @@ def test_session_ws_preserves_rpc_presence_disconnect_and_reconnect_at_same_sequ
     connector_id, _access_token, session_id, headers = create_connector_and_session(
         client
     )
-    takeover = client.post(f"/sessions/{session_id}/takeover", headers=headers)
-    assert takeover.status_code == 200, takeover.text
+    # Event ids are derived from the session sequence; a durable write before
+    # the socket opens keeps this test's projections distinct from the presence
+    # event the connector registration emits.
+    asyncio.run(client.app.state.store.set_session_status(session_id, "running"))
     ticket = ws_ticket(client, session_id, headers)
 
     def receive_presence_projection(ws, expected_status: str) -> list[int]:
-        events = [ws.receive_json() for _ in range(2)]
-        assert {event["type"] for event in events} == {
+        # A presence change can add an event of its own; read until this
+        # publish's projection pair has arrived.
+        events: list[dict[str, Any]] = []
+        while {event["type"] for event in events} != {
             "session.meta.updated",
             "runtime.capability.updated",
-        }, events
+        }:
+            assert len(events) < 6, events
+            events.append(ws.receive_json())
         session_event = next(
             event for event in events if event["type"] == "session.meta.updated"
         )
@@ -9313,7 +9303,11 @@ def test_session_ws_preserves_rpc_presence_disconnect_and_reconnect_at_same_sequ
             if capability["capabilityId"] == "session.send_message"
         )
         assert send_capability["available"] is (expected_status == "online")
-        return [event["sequence"] for event in events]
+        return [
+            event["sequence"]
+            for event in events
+            if event["type"] != "keepalive" and event["sequence"] != 0
+        ]
 
     with client.websocket_connect(f"/sessions/{session_id}/ws?ticket={ticket}") as ws:
         subscribed = ws.receive_json()
@@ -10736,7 +10730,7 @@ def test_failed_turn_creates_blocking_execution_error_interaction(tmp_path):
     assert notice["context"]["error"]["code"] == "runtime_process_exited"
 
 
-def test_connector_fs_read_does_not_require_takeover(tmp_path):
+def test_connector_fs_read_needs_no_session_control(tmp_path):
     client = make_client(tmp_path)
     connector_id, _, _session_id, headers = create_connector_and_session(client)
     fake_rpc = FakeLocalRpc()
@@ -10870,7 +10864,6 @@ def test_fs_and_shell_rpc_forward_validated_workspace_params(tmp_path):
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    assert client.post(f"/sessions/{session_id}/takeover", headers=headers).status_code == 200
 
     write_response = client.post(
         f"/connectors/{connector_id}/fs/write?root=/repo",
@@ -10958,7 +10951,6 @@ def test_fs_and_shell_rpc_forward_windows_workspace_params(tmp_path):
             cwd=r"C:\Users\admin",
         )
     )
-    assert client.post(f"/sessions/{session.id}/takeover", headers=headers).status_code == 200
 
     list_response = client.post(
         f"/connectors/{connector_id}/fs/list?root=C%3A%5CUsers%5Cadmin",
@@ -11160,7 +11152,6 @@ def test_shell_task_wait_timeout_abandons_and_cancels(tmp_path):
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     start_response = client.post(
         f"/connectors/{connector_id}/shell/tasks?root=/repo",
         headers=headers,
@@ -11236,8 +11227,7 @@ def test_client_uploads_attachment_and_connector_downloads_by_session(tmp_path):
     )
     assert user_token_open_response.status_code == 200
     assert user_token_open_response.content == data
-    # An unknown suffix must not fall back to serving the blob; the bundled web
-    # build answers unknown paths with its SPA shell instead of a 404.
+    # An unknown suffix is a 404; the login page never stands in for a missing file.
     unknown_suffix = client.get(f"{upload_body['openUrl']}-token", headers=headers)
     assert unknown_suffix.status_code == 404
 

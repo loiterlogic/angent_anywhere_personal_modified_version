@@ -401,6 +401,10 @@ class ConnectorNotificationRepository(
 
     async def upsert_connector_session(self, **values: Any) -> SessionView: ...
 
+    async def list_subagent_sessions(
+        self, session_id: str, *, user_id: str
+    ) -> list[SessionView]: ...
+
 
 class DeviceRuntimeRepository(
     DashboardEventRepository,
@@ -602,6 +606,10 @@ class SessionRunRepository(
     ) -> SessionView: ...
 
     async def upsert_connector_session(self, **values: Any) -> SessionView: ...
+
+    async def list_subagent_sessions(
+        self, session_id: str, *, user_id: str
+    ) -> list[SessionView]: ...
 
 
 class OAuthRepository(Protocol):

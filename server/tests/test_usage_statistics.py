@@ -76,7 +76,6 @@ def _take_over_session(client, connector_id: str, session_id: str, headers: dict
     fake_rpc = FakeLocalRpc()
     client.app.state.rpc = fake_rpc
     asyncio.run(client.app.state.store.set_connector_status(connector_id, "online"))
-    client.post(f"/sessions/{session_id}/takeover", headers=headers).raise_for_status()
     return fake_rpc
 
 
@@ -234,7 +233,7 @@ def test_connector_notifications_record_quality_events(tmp_path):
     assert len(errors) == 1 and errors[0]["dedupe_key"] == "rterr:rt_error_1"
 
 
-def test_turn_end_in_read_only_session_is_not_usage(tmp_path):
+def test_turn_end_in_any_session_is_usage(tmp_path):
     client = make_client(tmp_path)
     _, access_token, session_id, _ = create_connector_and_session(client)
 
@@ -245,7 +244,9 @@ def test_turn_end_in_read_only_session_is_not_usage(tmp_path):
         {"sessionId": session_id, "runtime": "codex", "outcome": "completed"},
     )
 
-    assert _events(client, event_type=EVENT_TURN_ENDED) == []
+    events = _events(client, event_type=EVENT_TURN_ENDED)
+    assert len(events) == 1
+    assert events[0]["session_id"] == session_id
 
 
 def test_duplicate_dedupe_keys_are_stored_once(tmp_path):
@@ -390,7 +391,6 @@ def test_usage_recorder_counts_session_views_once_per_window():
         runtime="codex",
         runtimeId="rti_work",
         status="idle",
-        takeover=False,
         updatedSeq=1,
     )
 

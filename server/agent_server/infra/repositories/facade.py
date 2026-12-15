@@ -12,6 +12,9 @@ from agent_server.infra.repositories.device_runtimes import DeviceRuntimeReposit
 from agent_server.infra.repositories.instance_settings_facade import (
     InstanceSettingsRepositoryMixin,
 )
+from agent_server.infra.repositories.model_usage_report import (
+    ModelUsageReportRepositoryMixin,
+)
 from agent_server.infra.repositories.oauth import OAuthRepositoryMixin
 from agent_server.infra.repositories.projects import ProjectRepositoryMixin
 from agent_server.infra.repositories.protocol_catalogs import (
@@ -34,6 +37,7 @@ from agent_server.infra.repositories.planning import PlanningRepositoryMixin
 from agent_server.infra.repositories.runtime_workflows import (
     RuntimeWorkflowRepositoryMixin,
 )
+from agent_server.infra.repositories.tasks import TaskRepositoryMixin
 
 
 class Store(
@@ -54,6 +58,8 @@ class Store(
     ActiveRunRepositoryMixin,
     TimelineRepositoryMixin,
     UsageRepositoryMixin,
+    ModelUsageReportRepositoryMixin,
+    TaskRepositoryMixin,
 ):
     def __init__(
         self,
@@ -70,6 +76,7 @@ class Store(
         self.instance_settings = InstanceSettingsRepository(engine)
         self.active_runs = ActiveRunRepository(engine)
         self.attachments = AttachmentService(self, self.files)
+        self._init_usage_reports()
 
         self._timeline_locks: dict[str, asyncio.Lock] = {}
         self._timeline_locks_guard = asyncio.Lock()
@@ -173,4 +180,5 @@ class Store(
             self._timeline_lock_used.pop(session_id, None)
 
     async def close(self) -> None:
+        await self._close_usage_reports()
         await self._engine.dispose()

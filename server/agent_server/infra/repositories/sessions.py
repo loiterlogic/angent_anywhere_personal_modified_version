@@ -6,29 +6,33 @@ from collections.abc import Sequence
 
 from sqlalchemy import func
 
-from sqlalchemy import Text, case, literal
+from sqlalchemy import Text, case, literal, or_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from pydantic import BaseModel
 
-from agent_server.infra.db.schema import session_source_change_seq
+from agent_server.infra.db import connector_protocol_capabilities as connector_protocol_capabilities_t
+from agent_server.infra.db.schema import (
+    SESSION_KIND_CHAT,
+    SESSION_KIND_SUBAGENT,
+    session_source_change_seq,
+)
 from agent_server.infra.repositories.store_support import *
 from agent_server.infra.repositories.projects import (
     MissingWorkspaceError,
     _clean_workspace_path,
 )
-from agent_server.core.models import ConnectorSessionResolution
+from agent_server.core.models import ConnectorSessionResolution, TimelineItem
+from agent_server.core.session_titles import (
+    TITLE_SOURCE_CONNECTOR,
+    TITLE_SOURCE_EMPTY,
+    TITLE_SOURCE_USER,
+)
 from agent_server.infra.db.engine import closing_connection, read_connection
 
 
 SESSION_CURSOR_VERSION = 1
 _SESSION_INVENTORY_UPDATE_CHUNK_SIZE = 4_000
 _SESSION_INVENTORY_MISSING_REASON = "not returned by complete inventory"
-
-# Title provenance. A title a user typed must survive every later connector sync,
-# because runtimes keep re-announcing the title of their own thread file.
-TITLE_SOURCE_CONNECTOR = "connector"
-TITLE_SOURCE_USER = "user"
-
 
 def _normalized_source_availability(value: Any) -> str:
     if value == "visible":
@@ -62,7 +66,13 @@ def _source_archive_update(
     *,
     archived: bool | int,
     observed_at: str,
+    kind: str | None = None,
 ) -> dict[str, Any]:
+    # A subagent conversation is never archived: it is reachable only through
+    # its parent, so ``kind`` is the only criterion and no source observation
+    # may flip its archive flag.
+    if kind == SESSION_KIND_SUBAGENT:
+        return {}
     # Import a newly observed archive once. Repeated observations must not undo
     # a later unarchive in AA. Missing/unavailable observations do not establish
     # a new archive transition, and source recovery must not unarchive AA.
@@ -132,6 +142,19 @@ def _normalize_session_origin(value: str | None) -> str:
     return "platform" if value == "platform" else "connector_import"
 
 
+_SESSION_KINDS = frozenset({SESSION_KIND_CHAT, SESSION_KIND_SUBAGENT})
+
+
+def _normalize_session_kind(value: str | None) -> str | None:
+    """Return a known session kind, or None when the caller sent nothing."""
+    return value if value in _SESSION_KINDS else None
+
+
+def _listed_sessions() -> Any:
+    """A session list never shows a subagent conversation on its own."""
+    return sessions_t.c.kind != SESSION_KIND_SUBAGENT
+
+
 def _selection_map(
     model_selection_id: str | None,
     permission_selection_id: str | None,
@@ -194,6 +217,43 @@ def _has_title(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _blank_title_condition() -> Any:
+    """Match ``_has_title``: NULL, empty, or whitespace-only titles are empty."""
+
+    return or_(
+        sessions_t.c.title.is_(None),
+        func.regexp_replace(sessions_t.c.title, r"\s", "", "g") == "",
+    )
+
+
+def _title_source_is_empty(value: Any) -> bool:
+    return value == TITLE_SOURCE_EMPTY
+
+
+def _parent_session_lookup() -> Any:
+    """Resolve one row's parent session by the parent's native identity.
+
+    A subagent names its parent with the parent's native session id on the
+    same connector and runtime instance; the parent row holds the AA id.
+    ``idx_sessions_connector_runtime_external`` makes this a single seek, and
+    a row without a parent finds nothing in that partial index.
+    """
+    parent = sessions_t.alias("parent_session")
+    return (
+        select(parent.c.id.label("parent_session_id"))
+        .where(
+            parent.c.connector_id == sessions_t.c.connector_id,
+            parent.c.runtime_id == sessions_t.c.runtime_id,
+            parent.c.external_session_id == sessions_t.c.parent_external_session_id,
+            parent.c.external_session_id.is_not(None),
+        )
+        .order_by(parent.c.created_at.asc())
+        .limit(1)
+        .correlate(sessions_t)
+        .lateral("parent_session")
+    )
+
+
 def _session_view_query() -> Any:
     """Select session rows with the columns ``_session_from_row`` reads.
 
@@ -201,28 +261,33 @@ def _session_view_query() -> Any:
     session by every timeline write, so listing sessions does not touch
     ``timeline_items``.
     """
-
-    return select(
-        sessions_t,
-        connectors_t.c.status.label("connector_status"),
-        device_runtimes_t.c.name.label("runtime_name"),
-        connector_runtime_types_t.c.display_name.label("runtime_type_display_name"),
-        _session_sort_at().label("session_sort_at"),
-    ).select_from(
-        sessions_t.join(
-            connectors_t,
-            connectors_t.c.id == sessions_t.c.connector_id,
+    parent = _parent_session_lookup()
+    return (
+        select(
+            sessions_t,
+            connectors_t.c.status.label("connector_status"),
+            device_runtimes_t.c.name.label("runtime_name"),
+            connector_runtime_types_t.c.display_name.label("runtime_type_display_name"),
+            _session_sort_at().label("session_sort_at"),
         )
-        .outerjoin(
-            device_runtimes_t,
-            (device_runtimes_t.c.connector_id == sessions_t.c.connector_id)
-            & (device_runtimes_t.c.runtime_id == sessions_t.c.runtime_id),
+        .select_from(
+            sessions_t.join(
+                connectors_t,
+                connectors_t.c.id == sessions_t.c.connector_id,
+            )
+            .outerjoin(
+                device_runtimes_t,
+                (device_runtimes_t.c.connector_id == sessions_t.c.connector_id)
+                & (device_runtimes_t.c.runtime_id == sessions_t.c.runtime_id),
+            )
+            .outerjoin(
+                connector_runtime_types_t,
+                (connector_runtime_types_t.c.connector_id == sessions_t.c.connector_id)
+                & (connector_runtime_types_t.c.runtime_type == sessions_t.c.runtime),
+            )
+            .outerjoin(parent, literal(True))
         )
-        .outerjoin(
-            connector_runtime_types_t,
-            (connector_runtime_types_t.c.connector_id == sessions_t.c.connector_id)
-            & (connector_runtime_types_t.c.runtime_type == sessions_t.c.runtime),
-        )
+        .add_columns(parent.c.parent_session_id)
     )
 
 
@@ -250,7 +315,6 @@ class SessionRepositoryMixin:
         model_selection_id: str | None = None,
         permission_selection_id: str | None = None,
         selections: dict[str, str | None] | None = None,
-        takeover: bool = True,
         session_id: str | None = None,
     ) -> SessionView:
         identity = _runtime_identity(runtime, runtime_id)
@@ -318,7 +382,6 @@ class SessionRepositoryMixin:
                     title=_client_session_title(title),
                     cwd=cwd,
                     status="idle",
-                    takeover=int(takeover),
                     sort_at=now,
                     seq=0,
                     seq_allocated_high=0,
@@ -362,6 +425,8 @@ class SessionRepositoryMixin:
         permission_selection_id: str | None = None,
         origin: str = "connector_import",
         source_state: str | None = None,
+        kind: str | None = None,
+        parent_external_session_id: str | None = None,
     ) -> SessionView:
         identity = _runtime_identity(runtime, runtime_id)
         canonical_session_id = session_id
@@ -380,10 +445,7 @@ class SessionRepositoryMixin:
                             sessions_t.c.runtime_id == str(identity.runtime_id),
                             sessions_t.c.external_session_id == external_session_id,
                         )
-                        .order_by(
-                            sessions_t.c.takeover.desc(),
-                            sessions_t.c.created_at.asc(),
-                        )
+                        .order_by(sessions_t.c.created_at.asc())
                         .limit(1)
                     )
                 ).first()
@@ -405,6 +467,8 @@ class SessionRepositoryMixin:
             permission_selection_id=permission_selection_id,
             origin=origin,
             source_state=source_state,
+            kind=kind,
+            parent_external_session_id=parent_external_session_id,
         )
 
     @session_revision_fenced
@@ -426,12 +490,15 @@ class SessionRepositoryMixin:
         permission_selection_id: str | None = None,
         origin: str = "connector_import",
         source_state: str | None = None,
+        kind: str | None = None,
+        parent_external_session_id: str | None = None,
     ) -> SessionView:
         identity = _runtime_identity(runtime, runtime_id)
         runtime = str(identity.runtime_type)
         runtime_id = str(identity.runtime_id)
         has_model_selection_id = model_selection_id is not None
         has_permission_selection_id = permission_selection_id is not None
+        kind = _normalize_session_kind(kind)
         now = utc_now()
         normalized_origin = _normalize_session_origin(origin)
         async with closing_connection(self._engine, write=True) as conn:
@@ -475,11 +542,12 @@ class SessionRepositoryMixin:
                         model_selection_id=model_selection_id,
                         permission_selection_id=permission_selection_id,
                         external_session_id=external_session_id,
+                        kind=kind or SESSION_KIND_CHAT,
+                        parent_external_session_id=parent_external_session_id,
                         title=title,
                         title_source=TITLE_SOURCE_CONNECTOR if title is not None else None,
                         cwd=normalized_cwd,
                         status=status or "idle",
-                        takeover=0,
                         last_synced_at=last_synced_at,
                         source_observed_at=source_observed_at,
                         last_activity_at=last_activity_at,
@@ -492,7 +560,11 @@ class SessionRepositoryMixin:
                         created_at=now,
                         updated_at=now,
                         **_source_archive_update(
-                            None, source_state, archived=False, observed_at=now
+                            None,
+                            source_state,
+                            archived=False,
+                            observed_at=now,
+                            kind=kind or SESSION_KIND_CHAT,
                         ),
                     )
                 )
@@ -504,6 +576,8 @@ class SessionRepositoryMixin:
                             sessions_t.c.runtime,
                             sessions_t.c.runtime_id,
                             sessions_t.c.external_session_id,
+                            sessions_t.c.kind,
+                            sessions_t.c.parent_external_session_id,
                             sessions_t.c.title,
                             sessions_t.c.title_source,
                             sessions_t.c.cwd,
@@ -553,6 +627,12 @@ class SessionRepositoryMixin:
                     values["source_observed_at"] = source_observed_at
                 if last_activity_at is not None:
                     values["last_activity_at"] = last_activity_at
+                # A connector re-announces an already bound row to supply the
+                # subagent link it could not report when the row was created.
+                if kind is not None:
+                    values["kind"] = kind
+                if parent_external_session_id is not None:
+                    values["parent_external_session_id"] = parent_external_session_id
                 if has_model_selection_id:
                     values["model_selection_id"] = model_selection_id
                 if has_permission_selection_id:
@@ -567,12 +647,15 @@ class SessionRepositoryMixin:
                             source_state,
                             archived=current.archived,
                             observed_at=now,
+                            kind=current.kind,
                         )
                     )
                 semantic_changed = any(
                     field in values and values[field] != getattr(current, field)
                     for field in (
                         "external_session_id",
+                        "kind",
+                        "parent_external_session_id",
                         "title",
                         "cwd",
                         "project_id",
@@ -606,7 +689,6 @@ class SessionRepositoryMixin:
             explicit_query = select(
                 sessions_t.c.id,
                 sessions_t.c.origin,
-                sessions_t.c.takeover,
             ).where(
                 sessions_t.c.id == session_id,
                 sessions_t.c.connector_id == connector_id,
@@ -617,9 +699,7 @@ class SessionRepositoryMixin:
                     sessions_t.c.runtime_id == str(identity.runtime_id),
                 )
             explicit = (await conn.execute(explicit_query)).first()
-            if explicit is not None and (
-                explicit.takeover == 1 or explicit.origin == "platform"
-            ):
+            if explicit is not None and explicit.origin == "platform":
                 return str(explicit.id)
             if external_session_id:
                 external_query = select(sessions_t.c.id).where(
@@ -634,7 +714,7 @@ class SessionRepositoryMixin:
                 row = (
                     await conn.execute(
                         external_query
-                        .order_by(sessions_t.c.takeover.desc(), sessions_t.c.created_at.asc())
+                        .order_by(sessions_t.c.created_at.asc())
                         .limit(1)
                     )
                 ).first()
@@ -660,7 +740,7 @@ class SessionRepositoryMixin:
 
         The streaming ingest path used to make three separate pooled round trips
         for this (runtime identity, canonical session, enabled check). The
-        policy is unchanged: a platform or taken-over explicit row wins, then an
+        policy is unchanged: a platform explicit row wins, then an
         external-session match, otherwise the explicit row.
         """
 
@@ -672,7 +752,6 @@ class SessionRepositoryMixin:
                         sessions_t.c.runtime,
                         sessions_t.c.runtime_id,
                         sessions_t.c.origin,
-                        sessions_t.c.takeover,
                     ).where(
                         sessions_t.c.id == session_id,
                         sessions_t.c.connector_id == connector_id,
@@ -692,9 +771,7 @@ class SessionRepositoryMixin:
                 str(explicit.runtime) == resolved_runtime
                 and str(explicit.runtime_id) == resolved_runtime_id
             )
-            if explicit_matches and (
-                explicit.takeover == 1 or explicit.origin == "platform"
-            ):
+            if explicit_matches and explicit.origin == "platform":
                 return ConnectorSessionResolution(
                     sessionId=str(explicit.id),
                     runtime=resolved_runtime,
@@ -710,10 +787,7 @@ class SessionRepositoryMixin:
                 )
                 row = (
                     await conn.execute(
-                        external_query.order_by(
-                            sessions_t.c.takeover.desc(),
-                            sessions_t.c.created_at.asc(),
-                        ).limit(1)
+                        external_query.order_by(sessions_t.c.created_at.asc()).limit(1)
                     )
                 ).first()
                 if row is not None:
@@ -756,7 +830,11 @@ class SessionRepositoryMixin:
         """Return the owned session metadata used to group the entire workspace."""
         query = (
             _session_view_query()
-            .where(connectors_t.c.revoked == 0, connectors_t.c.user_id == user_id)
+            .where(
+                connectors_t.c.revoked == 0,
+                connectors_t.c.user_id == user_id,
+                _listed_sessions(),
+            )
             .order_by(
                 sessions_t.c.pinned.desc(),
                 _session_sort_at().desc(),
@@ -764,6 +842,22 @@ class SessionRepositoryMixin:
                 sessions_t.c.updated_seq.desc(),
                 sessions_t.c.id.desc(),
             )
+        )
+        async with read_connection(self._engine) as conn:
+            rows = (await conn.execute(query)).mappings().all()
+        return await self._sessions_from_rows(rows)
+
+    async def list_dashboard_sessions_by_ids(
+        self, *, user_id: str, session_ids: frozenset[str],
+    ) -> list[SessionView]:
+        """Read only invalidated rows, using the same visibility and projection as inventory."""
+        if not session_ids:
+            return []
+        query = _session_view_query().where(
+            sessions_t.c.id.in_(sorted(session_ids)),
+            connectors_t.c.revoked == 0,
+            connectors_t.c.user_id == user_id,
+            _listed_sessions(),
         )
         async with read_connection(self._engine) as conn:
             rows = (await conn.execute(query)).mappings().all()
@@ -785,6 +879,7 @@ class SessionRepositoryMixin:
             .where(
                 connectors_t.c.revoked == 0,
                 sessions_t.c.archived == int(archived),
+                _listed_sessions(),
             )
             .order_by(
                 sessions_t.c.pinned.desc(),
@@ -834,6 +929,76 @@ class SessionRepositoryMixin:
         has_more = len(rows) > limit
         next_cursor = _encode_session_cursor(page_rows[-1]) if has_more and page_rows else None
         return sessions, has_more, next_cursor
+
+    async def list_subagent_session_ids(
+        self, *, user_id: str, session_ids: frozenset[str],
+    ) -> frozenset[str]:
+        """Return the requested ids that are owned subagent rows.
+
+        A Dashboard hint can name a subagent session, which no list shows. The
+        caller uses this to tell such an id from one that was revoked or
+        deleted, which needs an authoritative replacement instead of a delta.
+        """
+        if not session_ids:
+            return frozenset()
+        query = (
+            select(sessions_t.c.id)
+            .join(connectors_t, connectors_t.c.id == sessions_t.c.connector_id)
+            .where(
+                sessions_t.c.id.in_(sorted(session_ids)),
+                sessions_t.c.kind == SESSION_KIND_SUBAGENT,
+                connectors_t.c.revoked == 0,
+                connectors_t.c.user_id == user_id,
+            )
+        )
+        async with read_connection(self._engine) as conn:
+            rows = (await conn.execute(query)).all()
+        return frozenset(str(row.id) for row in rows)
+
+    async def list_subagent_sessions(
+        self, session_id: str, *, user_id: str
+    ) -> list[SessionView]:
+        """Return the subagent conversations one session owns, oldest first.
+
+        A session that does not exist or belongs to another account raises
+        KeyError, so a caller cannot tell the two apart from the outside.
+        """
+        async with read_connection(self._engine) as conn:
+            parent = (
+                await conn.execute(
+                    select(
+                        sessions_t.c.connector_id,
+                        sessions_t.c.runtime_id,
+                        sessions_t.c.external_session_id,
+                    )
+                    .join(connectors_t, connectors_t.c.id == sessions_t.c.connector_id)
+                    .where(
+                        sessions_t.c.id == session_id,
+                        connectors_t.c.revoked == 0,
+                        connectors_t.c.user_id == user_id,
+                    )
+                )
+            ).first()
+            if parent is None:
+                raise KeyError(session_id)
+            if parent.external_session_id is None:
+                return []
+            rows = (
+                await conn.execute(
+                    _session_view_query()
+                    .where(
+                        sessions_t.c.connector_id == parent.connector_id,
+                        sessions_t.c.runtime_id == parent.runtime_id,
+                        sessions_t.c.kind == SESSION_KIND_SUBAGENT,
+                        sessions_t.c.parent_external_session_id
+                        == parent.external_session_id,
+                        connectors_t.c.revoked == 0,
+                        connectors_t.c.user_id == user_id,
+                    )
+                    .order_by(sessions_t.c.created_at.asc(), sessions_t.c.id.asc())
+                )
+            ).mappings().all()
+        return await self._sessions_from_rows(rows)
 
     async def list_sessions(
         self,
@@ -1093,6 +1258,7 @@ class SessionRepositoryMixin:
                             sessions_t.c.source_changed_seq,
                             sessions_t.c.archived,
                             sessions_t.c.dsh_archive_legacy,
+                            sessions_t.c.kind,
                         )
                         .where(sessions_t.c.id == session_id)
                         .with_for_update()
@@ -1115,6 +1281,7 @@ class SessionRepositoryMixin:
                         source_state,
                         archived=row.archived,
                         observed_at=entry.get("observed_at") or now,
+                        kind=row.kind,
                     )
                 )
                 changed = row.source_state != source_state
@@ -1230,6 +1397,7 @@ class SessionRepositoryMixin:
                         sessions_t.c.source_state_reason,
                         sessions_t.c.source_observation_origin,
                         sessions_t.c.runtime,
+                        sessions_t.c.kind,
                         sessions_t.c.archived,
                         sessions_t.c.dsh_archive_legacy,
                     ).where(sessions_t.c.id == session_id)
@@ -1260,6 +1428,7 @@ class SessionRepositoryMixin:
                         availability,
                         archived=row.archived,
                         observed_at=effective_observed_at,
+                        kind=row.kind,
                     )
                 )
                 await conn.execute(
@@ -1345,6 +1514,48 @@ class SessionRepositoryMixin:
         return await self._session_from_row(row)
 
 
+    async def read_session_history_snapshot(
+        self, session_id: str, *, user_id: str, limit: int,
+    ) -> tuple[SessionView, list[TimelineItem], bool, int]:
+        """Read authorized, committed history and its cursor in one SQL snapshot."""
+        latest = (
+            select(
+                timeline_items_t.c.payload_json,
+                timeline_items_t.c.order_seq,
+                timeline_items_t.c.updated_seq,
+                timeline_items_t.c.id,
+            )
+            .where(timeline_items_t.c.session_id == sessions_t.c.id)
+            .order_by(
+                timeline_items_t.c.order_seq.desc(),
+                timeline_items_t.c.updated_seq.desc(),
+                timeline_items_t.c.id.desc(),
+            )
+            .limit(limit + 1)
+            .correlate(sessions_t)
+            .lateral("latest_history")
+        )
+        query = (
+            _session_view_query()
+            .where(sessions_t.c.id == session_id, connectors_t.c.revoked == 0,
+                   connectors_t.c.user_id == user_id)
+            .outerjoin(latest, literal(True))
+            .add_columns(latest.c.payload_json.label("history_payload"))
+            .order_by(latest.c.order_seq.desc(), latest.c.updated_seq.desc(), latest.c.id.desc())
+        )
+        async with read_connection(self._engine) as conn:
+            rows = (await conn.execute(query)).mappings().all()
+        if not rows:
+            raise KeyError(session_id)
+        summary = rows[0]
+        # Supplying an empty map skips the legacy title write on read.
+        session = await self._session_from_row(summary, derived_titles={})
+        items = [
+            TimelineItem.model_validate_json(row["history_payload"])
+            for row in reversed(rows[:limit]) if row["history_payload"] is not None
+        ]
+        return session, items, len(rows) > limit, int(summary["seq"] or 0)
+
     async def get_session_runtime_state(
         self,
         session_id: str,
@@ -1416,6 +1627,50 @@ class SessionRepositoryMixin:
         return row is not None
 
 
+    async def get_session_capability_projection(
+        self, session_id: str
+    ) -> tuple[SessionView, int, tuple[int, str] | None]:
+        """Read the session, sequence and capability stamp in one SQL statement.
+
+        Capability publication runs this inside its session revision fence.
+        Merging the three point lookups keeps cross-process freshness checks
+        while removing two round trips per session.
+        """
+
+        stamp_revision = (
+            select(connector_protocol_capabilities_t.c.revision)
+            .where(connector_protocol_capabilities_t.c.connector_id == sessions_t.c.connector_id)
+            .limit(1)
+            .scalar_subquery()
+        )
+        stamp_updated_at = (
+            select(connector_protocol_capabilities_t.c.updated_at)
+            .where(connector_protocol_capabilities_t.c.connector_id == sessions_t.c.connector_id)
+            .limit(1)
+            .scalar_subquery()
+        )
+        query = (
+            _session_view_query()
+            .add_columns(
+                stamp_revision.label("capability_stamp_revision"),
+                stamp_updated_at.label("capability_stamp_updated_at"),
+            )
+            .where(sessions_t.c.id == session_id, connectors_t.c.revoked == 0)
+        )
+        async with read_connection(self._engine) as conn:
+            row = (await conn.execute(query)).mappings().first()
+        if row is None:
+            raise KeyError(session_id)
+        session = await self._session_from_row(row)
+        raw_revision = row.get("capability_stamp_revision")
+        stamp = (
+            None
+            if raw_revision is None
+            else (int(raw_revision), str(row.get("capability_stamp_updated_at") or ""))
+        )
+        return session, int(row.get("seq") or 0), stamp
+
+
     async def get_session_seq(self, session_id: str) -> int:
         async with read_connection(self._engine) as conn:
             row = (
@@ -1427,15 +1682,6 @@ class SessionRepositoryMixin:
             raise KeyError(session_id)
         return int(row.seq)
 
-
-    @session_revision_fenced
-    async def set_takeover(self, session_id: str, takeover: bool) -> SessionView:
-        async with closing_connection(self._engine, write=True) as conn:
-            await self._bump_session(conn, session_id)
-            await conn.execute(
-                update(sessions_t).where(sessions_t.c.id == session_id).values(takeover=int(takeover))
-            )
-        return await self.get_session(session_id)
 
     # User-driven metadata mutations skip _bump_session so the row does not
     # flip back to unread the moment the user touches it themselves.
@@ -1470,7 +1716,11 @@ class SessionRepositoryMixin:
         *,
         user_id: str | None = None,
     ) -> SessionView:
-        await self.get_session(session_id, user_id=user_id)
+        session = await self.get_session(session_id, user_id=user_id)
+        if session.kind == SESSION_KIND_SUBAGENT:
+            # A subagent conversation is never listed, so a manual archive
+            # reports it the way a session that is not listed is reported.
+            raise KeyError(session_id)
         now = utc_now()
         async with closing_connection(self._engine, write=True) as conn:
             await conn.execute(
@@ -1504,6 +1754,7 @@ class SessionRepositoryMixin:
             .join(connectors_t, connectors_t.c.id == sessions_t.c.connector_id)
             .where(
                 sessions_t.c.id.in_(ordered),
+                sessions_t.c.kind != SESSION_KIND_SUBAGENT,
                 connectors_t.c.revoked == 0,
             )
         )
@@ -1571,6 +1822,7 @@ class SessionRepositoryMixin:
         now = utc_now()
         target_query = select(sessions_t.c.id).where(
             sessions_t.c.connector_id == connector_id,
+            sessions_t.c.kind != SESSION_KIND_SUBAGENT,
         )
         if scope_filter is not None:
             target_query = target_query.where(scope_filter)
@@ -1661,6 +1913,7 @@ class SessionRepositoryMixin:
             .join(connectors_t, connectors_t.c.id == sessions_t.c.connector_id)
             .where(
                 sessions_t.c.id.in_(ordered),
+                sessions_t.c.kind != SESSION_KIND_SUBAGENT,
                 connectors_t.c.revoked == 0,
             )
         )
@@ -1708,6 +1961,7 @@ class SessionRepositoryMixin:
             .join(connectors_t, connectors_t.c.id == sessions_t.c.connector_id)
             .where(
                 sessions_t.c.id.in_(ordered),
+                sessions_t.c.kind != SESSION_KIND_SUBAGENT,
                 connectors_t.c.revoked == 0,
             )
         )
@@ -1781,12 +2035,19 @@ class SessionRepositoryMixin:
         last_activity_at: str | None = None,
         mark_read_on_change: bool = False,
         source_state: str | None = None,
+        kind: str | None = None,
+        parent_external_session_id: str | None = None,
     ) -> SessionView:
         values: dict[str, Any] = {}
+        kind = _normalize_session_kind(kind)
         if status is not None:
             values["status"] = status
         if external_session_id is not None:
             values["external_session_id"] = external_session_id
+        if kind is not None:
+            values["kind"] = kind
+        if parent_external_session_id is not None:
+            values["parent_external_session_id"] = parent_external_session_id
         if last_synced_at is not None:
             values["last_synced_at"] = last_synced_at
         if source_observed_at is not None:
@@ -1813,6 +2074,8 @@ class SessionRepositoryMixin:
                         sessions_t.c.runtime,
                         sessions_t.c.archived,
                         sessions_t.c.dsh_archive_legacy,
+                        sessions_t.c.kind,
+                        sessions_t.c.parent_external_session_id,
                     ).where(sessions_t.c.id == session_id)
                 )
             ).first()
@@ -1843,6 +2106,7 @@ class SessionRepositoryMixin:
                         source_state,
                         archived=row.archived,
                         observed_at=values["source_state_at"],
+                        kind=row.kind,
                     )
                 )
             semantic_fields = {
@@ -1851,6 +2115,8 @@ class SessionRepositoryMixin:
                 "cwd",
                 "project_id",
                 "external_session_id",
+                "kind",
+                "parent_external_session_id",
                 "source_state",
                 "archived",
                 "dsh_archive_legacy",
@@ -1897,19 +2163,24 @@ class SessionRepositoryMixin:
                 sessions_t.update()
                 .where(
                     sessions_t.c.id == session_id,
-                    sessions_t.c.title.is_(None) | (sessions_t.c.title == ""),
+                    _blank_title_condition(),
+                    or_(
+                        sessions_t.c.title_source.is_(None),
+                        sessions_t.c.title_source != TITLE_SOURCE_USER,
+                    ),
                 )
-                .values(title=title)
+                .values(title=title, title_source=None)
             )
 
 
     async def _derive_titles_from_first_user_messages(
         self, session_ids: list[str]
     ) -> dict[str, str]:
-        """Derive and lock in titles for many untitled sessions in two round trips.
+        """Derive titles for many untitled sessions in bounded round trips.
 
-        A list read used to issue one query per untitled session, so sessions
-        that never received a user message re-ran that query on every read.
+        Sessions with no user message are marked with the internal
+        ``TITLE_SOURCE_EMPTY`` sentinel so later list reads skip the lookup.
+        The write-side timeline projection clears it when a message arrives.
         """
 
         first_user_message = (
@@ -1924,7 +2195,11 @@ class SessionRepositoryMixin:
             .scalar_subquery()
         )
         query = select(sessions_t.c.id, first_user_message.label("payload_json")).where(
-            sessions_t.c.id.in_(session_ids)
+            sessions_t.c.id.in_(session_ids),
+            or_(
+                sessions_t.c.title_source.is_(None),
+                sessions_t.c.title_source != TITLE_SOURCE_EMPTY,
+            ),
         )
         async with read_connection(self._engine) as conn:
             rows = (await conn.execute(query)).all()
@@ -1939,21 +2214,59 @@ class SessionRepositoryMixin:
             title = _truncate_title(text) if text else None
             if title:
                 derived[str(session_id)] = title
-        if derived:
+        unresolved = [session_id for session_id in session_ids if session_id not in derived]
+        if derived or unresolved:
             async with self._engine.begin() as conn:
                 for session_id, title in derived.items():
                     await conn.execute(
                         sessions_t.update()
                         .where(
                             sessions_t.c.id == session_id,
-                            sessions_t.c.title.is_(None) | (sessions_t.c.title == ""),
+                            _blank_title_condition(),
+                            or_(
+                                sessions_t.c.title_source.is_(None),
+                                sessions_t.c.title_source != TITLE_SOURCE_USER,
+                            ),
                         )
-                        .values(title=title)
+                        .values(title=title, title_source=None)
+                    )
+                if unresolved:
+                    await conn.execute(
+                        sessions_t.update()
+                        .where(
+                            sessions_t.c.id.in_(unresolved),
+                            _blank_title_condition(),
+                            or_(
+                                sessions_t.c.title_source.is_(None),
+                                sessions_t.c.title_source != TITLE_SOURCE_USER,
+                            ),
+                        )
+                        .values(title_source=TITLE_SOURCE_EMPTY)
                     )
         return derived
 
+    async def _mark_title_empty(self, session_id: str) -> None:
+        async with closing_connection(self._engine, write=True) as conn:
+            await conn.execute(
+                sessions_t.update()
+                .where(
+                    sessions_t.c.id == session_id,
+                    _blank_title_condition(),
+                    or_(
+                        sessions_t.c.title_source.is_(None),
+                        sessions_t.c.title_source != TITLE_SOURCE_USER,
+                    ),
+                )
+                .values(title_source=TITLE_SOURCE_EMPTY)
+            )
+
     async def _sessions_from_rows(self, rows: Sequence[Any]) -> list[SessionView]:
-        untitled = [str(row["id"]) for row in rows if not _has_title(row["title"])]
+        untitled = [
+            str(row["id"])
+            for row in rows
+            if not _has_title(row["title"])
+            and not _title_source_is_empty(row.get("title_source"))
+        ]
         derived = (
             await self._derive_titles_from_first_user_messages(untitled)
             if untitled
@@ -1977,11 +2290,13 @@ class SessionRepositoryMixin:
         if not _has_title(title):
             if derived_titles is not None:
                 title = derived_titles.get(str(session_id), title)
-            else:
+            elif not _title_source_is_empty(row.get("title_source")):
                 derived = await self._derive_title_from_first_user_message(session_id)
                 if derived:
                     title = derived
                     await self._lock_in_derived_title(session_id, derived)
+                else:
+                    await self._mark_title_empty(session_id)
         has_latest = row.get("latest_item_order_seq") is not None
         last_item_at = row.get("latest_item_at") if has_latest else None
         sort_at = row.get("session_sort_at") or last_item_at or row["last_activity_at"] or row["created_at"]
@@ -2000,10 +2315,11 @@ class SessionRepositoryMixin:
             runtimeName=row.get("runtime_name"),
             runtimeTypeDisplayName=row.get("runtime_type_display_name"),
             externalSessionId=row["external_session_id"],
+            kind=row["kind"] or SESSION_KIND_CHAT,
+            parentSessionId=row.get("parent_session_id"),
             title=title,
             cwd=row["cwd"],
             status=row["status"],
-            takeover=bool(row["takeover"]),
             pinned=bool(row["pinned"]),
             pinnedAt=row["pinned_at"],
             archived=aa_archived,

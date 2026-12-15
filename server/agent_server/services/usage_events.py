@@ -43,7 +43,7 @@ DEFAULT_USER_ACTIVE_INTERVAL_SECONDS = 300.0
 # a double-mounted view) is still the same read.
 DEFAULT_SESSION_VIEW_INTERVAL_SECONDS = 60.0
 # A turn longer than this is almost certainly measured against a stale
-# message (for example a takeover session driven locally in between).
+# message (for example a session driven locally in between).
 MAX_TURN_DURATION_MS = 6 * 60 * 60 * 1000
 _MAX_TRACKED_USERS = 50_000
 _MAX_TRACKED_SESSIONS = 10_000

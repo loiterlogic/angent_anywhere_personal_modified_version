@@ -10,6 +10,7 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
@@ -33,6 +34,8 @@ from agent_server.api import (
     connectors,
     dashboard_stream,
     error_handlers,
+    model_usage,
+    model_usage_reports,
     oauth,
     pairing,
     projects,
@@ -45,6 +48,7 @@ from agent_server.api import (
     sessions_fs,
     sessions_terminal,
     shares,
+    tasks,
 )
 from agent_server.core.api_namespace import API_V2_PREFIX
 from agent_server.core.process_settings import ProcessSettings
@@ -77,6 +81,8 @@ from agent_server.services.shell_tasks import ShellTaskManager
 from agent_server.services.timeline_write_buffer import TimelineWriteBuffer
 from agent_server.services.usage_events import UsageRecorder
 from agent_server.services.usage_maintenance import UsageMaintenanceLoop
+from agent_server.services.usage_rates import UsageRateLoop
+from agent_server.services.usage_report_warmer import UsageReportWarmer
 from agent_server.services.workspace import WorkspaceServiceError
 
 CONNECTOR_PRESENCE_SWEEP_SECONDS = 5
@@ -130,8 +136,10 @@ def create_app(
         presence_task: asyncio.Task[None] | None = None
         deletion_task: asyncio.Task[None] | None = None
         usage_task: asyncio.Task[None] | None = None
+        rate_task: asyncio.Task[None] | None = None
         goal_task: asyncio.Task[None] | None = None
         trim_task: asyncio.Task[None] | None = None
+        usage_report_warmer: UsageReportWarmer | None = None
         try:
             logger.info(
                 "server concurrency pid={} workers={} event_workers={}",
@@ -151,6 +159,17 @@ def create_app(
             presence_task = asyncio.create_task(_connector_presence_watchdog(app))
             deletion_task = asyncio.create_task(app.state.connector_deletion_recovery.run())
             usage_task = asyncio.create_task(app.state.usage_maintenance.run())
+            rate_task = asyncio.create_task(app.state.usage_rates.run())
+            warm_seconds = int(
+                os.environ.get("AGENT_SERVER_USAGE_REPORT_WARM_SECONDS", "240")
+            )
+            if warm_seconds > 0:
+                # Every usage upload invalidates the report cache, so rebuild the
+                # default reports in the background instead of on the next open.
+                usage_report_warmer = UsageReportWarmer(
+                    app.state.store, interval_seconds=warm_seconds
+                )
+                usage_report_warmer.start()
             from agent_server.services.goal.outbox import run_goal_outbox
 
             goal_task = asyncio.create_task(
@@ -169,6 +188,8 @@ def create_app(
                 await SetupTokenService(app.state.setup_token, app.state.redis).snapshot()
             yield
         finally:
+            if usage_report_warmer is not None:
+                await usage_report_warmer.stop()
             if trim_task is not None:
                 trim_task.cancel()
                 await asyncio.gather(trim_task, return_exceptions=True)
@@ -181,6 +202,9 @@ def create_app(
             if usage_task is not None:
                 usage_task.cancel()
                 await asyncio.gather(usage_task, return_exceptions=True)
+            if rate_task is not None:
+                rate_task.cancel()
+                await asyncio.gather(rate_task, return_exceptions=True)
             if deletion_task is not None:
                 deletion_task.cancel()
                 await asyncio.gather(deletion_task, return_exceptions=True)
@@ -216,7 +240,7 @@ def create_app(
                                 finally:
                                     await app.state.store.close()
 
-    app = FastAPI(title="Agent Server", version="2.2.0", lifespan=lifespan)
+    app = FastAPI(title="Agent Server", version="2.7.0", lifespan=lifespan)
     app.add_exception_handler(
         ConnectorServiceError,
         error_handlers.connector_service_error_handler,
@@ -236,6 +260,8 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    # Reports and snapshots cross a high-latency link; JSON compresses by 5-10x.
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     if migrate_database:
         upgrade_database()
     app.state.store = Store()
@@ -336,6 +362,7 @@ def create_app(
         app.state.redis,
         retention_days=int(os.environ.get("AGENT_SERVER_USAGE_RETENTION_DAYS", "400")),
     )
+    app.state.usage_rates = UsageRateLoop(app.state.store, app.state.redis)
     app.state.ws_tickets = ClientWsTicketManager(app.state.redis)
     app.state.setup_token = SetupToken()
     app.state.started_at_iso = utc_now()
@@ -408,6 +435,8 @@ def create_app(
     app.include_router(announcements.router, prefix=API_V2_PREFIX)
     app.include_router(announcements.admin_router, prefix=API_V2_PREFIX)
     app.include_router(admin_usage.router, prefix=API_V2_PREFIX)
+    app.include_router(model_usage.router, prefix=API_V2_PREFIX)
+    app.include_router(model_usage_reports.router, prefix=API_V2_PREFIX)
     app.include_router(dashboard_stream.router, prefix=API_V2_PREFIX)
     app.include_router(service.router, prefix=API_V2_PREFIX)
     app.include_router(shares.router, prefix=API_V2_PREFIX)
@@ -426,6 +455,7 @@ def create_app(
     app.include_router(agents.router, prefix=API_V2_PREFIX)
     app.include_router(pairing.router, prefix=API_V2_PREFIX)
     app.include_router(projects.router, prefix=API_V2_PREFIX)
+    app.include_router(tasks.router, prefix=API_V2_PREFIX)
     app.include_router(sessions.router, prefix=API_V2_PREFIX)
     app.include_router(session_planning.router, prefix=API_V2_PREFIX)
     app.include_router(session_queue.router, prefix=API_V2_PREFIX)
@@ -498,9 +528,31 @@ def create_app(
         def web_index() -> FileResponse:
             return _static_index()
 
-        @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
-        def web_static(path: str) -> FileResponse:
-            return _static_index(path)
+        @app.api_route(
+            "/{path:path}",
+            methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            include_in_schema=False,
+        )
+        def web_static(path: str, request: Request) -> FileResponse:
+            # The Web console is gone; the login page is the only page. An
+            # unknown path is a 404 for every method, never the login page and
+            # never a 405: a removed endpoint must look removed.
+            if request.method not in {"GET", "HEAD"}:
+                raise HTTPException(status_code=404, detail="not found")
+            relative = path.strip("/")
+            if relative in {"", "index.html", "login"}:
+                return _static_index()
+            if ".." in relative.replace("\\", "/").split("/"):
+                raise HTTPException(status_code=404, detail="not found")
+            candidate = static_path / relative
+            if candidate.is_dir() and (candidate / "index.html").is_file():
+                return _static_file(candidate / "index.html")
+            if candidate.is_file():
+                return _static_file(candidate)
+            html_candidate = static_path / f"{relative}.html"
+            if html_candidate.is_file():
+                return _static_file(html_candidate)
+            raise HTTPException(status_code=404, detail="not found")
 
     return app
 

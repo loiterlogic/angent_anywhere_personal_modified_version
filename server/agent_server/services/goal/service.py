@@ -16,7 +16,7 @@ class GoalService:
             "runtime": s.runtime,
             "runtimeId": s.runtimeId,
             "externalSessionId": s.externalSessionId,
-            "controlAllowed": s.takeover and not s.archived,
+            "controlAllowed": not s.archived,
         }
 
     async def read(self, s: SessionView):
@@ -62,7 +62,7 @@ class GoalService:
         value.pendingOperationId = await self.repository.pending_goal_operation(s.id)
         if value.pendingOperationId:
             value.capabilities.actions = []
-        if not s.takeover or s.archived:
+        if s.archived:
             value.capabilities.actions = []
         return value
 
