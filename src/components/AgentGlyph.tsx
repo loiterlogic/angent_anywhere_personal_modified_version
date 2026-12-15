@@ -31,7 +31,7 @@ export function RuntimeBadgeIcon({
 
   const renderVector = () => {
     switch (runtime) {
-      case 'antigravity-desktop':
+      case 'antigravity':
         return (
           <svg
             width={iconPx}
@@ -77,8 +77,7 @@ export function RuntimeBadgeIcon({
               opacity="0.55"
             />
           </svg>
-        );
-      case 'claude':
+        );      case 'raccoon':
         return (
           <svg
             width={iconPx}
@@ -87,12 +86,9 @@ export function RuntimeBadgeIcon({
             fill="none"
             className="text-[var(--aa-ink-soft)]"
           >
-            <path
-              d="M10 3.5V16.5M3.5 10H16.5M5.4 5.4L14.6 14.6M14.6 5.4L5.4 14.6"
-              stroke="currentColor"
-              strokeWidth="1.5"
-              strokeLinecap="round"
-            />
+            <circle cx="10" cy="11" r="5.2" stroke="currentColor" strokeWidth="1.5" />
+            <circle cx="7.6" cy="5.4" r="2" fill="currentColor" />
+            <circle cx="12.4" cy="5.4" r="2" fill="currentColor" />
           </svg>
         );
       case 'dsh':
@@ -203,12 +199,12 @@ export function SessionStatusLabel({ status }: { status: SessionStatus }) {
 
 export function runtimeDisplayName(runtime: RuntimeType): string {
   switch (runtime) {
-    case 'antigravity-desktop':
+    case 'antigravity':
       return 'Antigravity';
     case 'codex':
       return 'Codex';
-    case 'claude':
-      return 'Claude Code';
+    case 'raccoon':
+      return '商汤小浣熊';
     case 'dsh':
       return 'DSH';
   }

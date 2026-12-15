@@ -1,6 +1,6 @@
 export type AppearanceMode = 'light' | 'dark' | 'system';
 
-export type RuntimeType = 'antigravity-desktop' | 'codex' | 'claude' | 'dsh';
+export type RuntimeType = 'antigravity' | 'codex' | 'dsh' | 'raccoon';
 
 export type SessionStatus = 'idle' | 'running' | 'waiting_approval' | 'unread' | 'error';
 

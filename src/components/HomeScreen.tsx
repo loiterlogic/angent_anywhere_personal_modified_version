@@ -702,9 +702,9 @@ export function HomeScreen({
           {(
             [
               { id: null, label: '全部 Agent' },
-              { id: 'antigravity-desktop', label: 'Antigravity' },
+              { id: 'antigravity', label: 'Antigravity' },
               { id: 'codex', label: 'Codex' },
-              { id: 'claude', label: 'Claude Code' },
+              { id: 'raccoon', label: '商汤小浣熊' },
               { id: 'dsh', label: 'DSH' },
             ] as Array<{ id: RuntimeType | null; label: string }>
           ).map((opt) => {
