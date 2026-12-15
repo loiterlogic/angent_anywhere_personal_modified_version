@@ -167,7 +167,9 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   （`runtime/state` 实时 `session.state` 与落库、`runtime/capabilities` 实时查询、
   `runtime/catalogs/model|permission` 与 `runtime/selections` 能力校验/转发）也已迁移；
   OAuth 元数据 `/.well-known/oauth-authorization-server` 与已移除的
-  `GET /connectors/{id}/protocol/capabilities` 410 占位也已迁移。
+  `GET /connectors/{id}/protocol/capabilities` 410 占位也已迁移；`/runtime-workflows` 的
+  会话动作（configuration 读写、tree、position、close、agent.operate 能力映射、recover）
+  也已迁移（preparations/creations 工作流仍缺）。
   OAuth、邮件发送接口（Resend）、用量报表/导入与 Connector 用量上报、分享附件下载、
   Runtime 能力校验/自动启动与 config 校验/脱敏子路由，以及队列的 Redis 跨进程租约与事件
   即时唤醒仍未迁移；本轮仍不能删 Python Server 或 Redis。

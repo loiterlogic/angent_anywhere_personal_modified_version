@@ -754,3 +754,39 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：OAuth 授权码全流程（`/oauth/authorize` GET/POST、`/oauth/token`、
   `/oauth/userinfo`、PKCE 与第一方客户端注册表）、`/auth/oauth/start|callback|finalize`、
   `POST /auth/email-code` 与 Resend 发送。
+
+## Phase 3 切片：runtime-workflows 会话动作（2026-12-15）
+
+- 新增 `repo/workflows.rs` 与 `routes/runtime_workflows.rs`，注册 6 条会话侧路由（7 个方法）：
+  - `GET/POST /api/v2/runtime-workflows/sessions/{id}/configuration`：分别转发
+    `session.configuration.get`（需 `session.configuration.read`）与
+    `session.configuration.update`（需 `session.configuration.update`；体校验
+    expectedRevision 0..2^53-1、operationId 1–160、values ≤128 且仅字符串/布尔）；
+  - `GET .../sessions/{id}/tree`：`limit=500` + 可选 `cursor`，需
+    `session.execution_position.read`；
+  - `POST .../sessions/{id}/position`：校验 fileEntriesDigest/sourceEpoch/positionRevision/leafId
+    后转发 `session.position.select`，需 `session.execution_position.select`；
+  - `POST .../sessions/{id}/close`：校验 ownerGeneration/closeOperationId，需 `session.close`；
+  - `POST .../sessions/{id}/operations`（202）：operationId/expectedGeneration/values 校验，
+    按 operation 名映射能力（authentication.status→session.authentication.read、
+    resources.get→session.resources.read、resources.reload→session.resources.update、
+    queue.get→session.queue.read、queue.clear→session.queue.update、
+    message.follow_up→session.follow_up、session.rename→session.rename、
+    session.fork→session.fork、directories.add→session.directories.update、
+    tools.set→session.tools.update），转发 `session.agent.operate`；
+  - `POST .../sessions/{id}/recover`（202）：校验 operationId/expectedGeneration/cliExited/
+    sourceRevision，需 `session.recover`。
+- 公共语义对齐 Python：会话不存在 → 404「操作不存在。」；先确认 runtime 实例存在（否则
+  404 `runtime_not_found`），再实时读 `session.capabilities` 并检查 supported/allowed
+  （`session.close`/`session.recover` 允许 available=false），不满足 → 409
+  `capability_unavailable`「该会话当前不能执行此操作。」；动作 RPC 以 `runtime/runtimeId/sessionId`
+  + 校验后的字段转发（20s），非对象回包 → 502 `invalid_runtime_response`；Connector
+  离线/超时/Remote 错误 → 503 `{code,message,queryBeforeRetry:true}`。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **41 passed**（新增真实 Connector WS 覆盖 configuration 读写、能力缺失 409、
+  tree/position/close(available=false 仍放行)/agent.operate 能力映射/ recover 202 与 503
+  `queryBeforeRetry`、422 校验与 404 会话 1 项）。
+
+- 仍未完成：`POST /runtime-workflows/preparations`、`/creations`（workflow 预约、附件与
+  planningIntent/goalIntent 分支）、`GET /runtime-workflows/{kind}/{identifier}`、
+  `/{kind}/{identifier}/responses|cancel` 与 `runtime_workflows` 表。

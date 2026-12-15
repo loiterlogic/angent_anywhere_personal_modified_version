@@ -6850,3 +6850,423 @@ async fn oauth_metadata_and_removed_protocol_capabilities_route() {
     assert_eq!(status, StatusCode::NOT_FOUND, "missing: {body}");
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn runtime_workflow_session_actions_check_capabilities_and_forward() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let now = aa_server::time::utc_now();
+    let descriptor = json!({
+        "runtimeType": "codex",
+        "displayName": "Codex",
+        "description": null,
+        "available": true,
+        "reason": null,
+        "recommended": false,
+        "recommendationRank": null,
+        "implementationType": "local",
+        "configSchema": null,
+        "capabilities": {},
+        "metadata": {},
+        "instancePolicy": "single",
+        "maxInstances": 1
+    });
+    aa_server::repo::runtime_types::replace_connector_runtime_types(
+        &fixture.pool,
+        &fixture.connector_id,
+        &[descriptor],
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO device_runtimes (connector_id, runtime_id, runtime_type, name, \
+         name_key, config_json, active, status, created_at, updated_at) \
+         VALUES ($1, 'codex', 'codex', 'Codex', 'codex', '{}', 1, 'running', $2, $2)",
+    )
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let base = format!("/api/v2/runtime-workflows/sessions/{}", fixture.session_id);
+
+    // GET configuration: capability check then session.configuration.get.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/configuration");
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.capabilities"));
+    assert_eq!(request["params"]["sessionId"], json!(fixture.session_id));
+    assert_eq!(request["params"]["runtime"], json!("codex"));
+    assert_eq!(request["params"]["runtimeId"], json!("codex"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+            "result": {"capabilitySet": {"revision": 1, "capabilities": [
+                {"capabilityId": "session.configuration.read", "supported": true,
+                 "available": true, "allowed": true}
+            ]}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.configuration.get"));
+    assert_eq!(request["params"]["sessionId"], json!(fixture.session_id));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"revision": 3, "values": {"model": "gpt-5"}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "configuration: {body}");
+    assert_eq!(body["revision"], json!(3));
+    assert_eq!(body["values"]["model"], json!("gpt-5"));
+
+    // POST configuration: operationId/expectedRevision forwarded.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/configuration");
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({
+                    "expectedRevision": 3,
+                    "operationId": "op-config-1",
+                    "values": {"model": "gpt-5.1", "fast": true}
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &["session.configuration.update"]).await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.configuration.update"));
+    assert_eq!(request["params"]["operationId"], json!("op-config-1"));
+    assert_eq!(request["params"]["expectedRevision"], json!(3));
+    assert_eq!(request["params"]["values"]["fast"], json!(true));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"revision": 4, "values": {"model": "gpt-5.1"}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "update config: {body}");
+    assert_eq!(body["revision"], json!(4));
+
+    // Missing capability: 409 capability_unavailable, no action RPC.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/tree?cursor=c2");
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    answer_capabilities(&mut socket, &[]).await;
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "denied: {body}");
+    assert_eq!(body["detail"]["code"], json!("capability_unavailable"));
+
+    // tree with cursor forwards limit 500 + cursor.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/tree?cursor=c2");
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    answer_capabilities(&mut socket, &["session.execution_position.read"]).await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.tree"));
+    assert_eq!(request["params"]["limit"], json!(500));
+    assert_eq!(request["params"]["cursor"], json!("c2"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"items": [], "nextCursor": null}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "tree: {body}");
+    assert_eq!(body["items"], json!([]));
+
+    // position select forwards validated payload.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/position");
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({
+                    "fileEntriesDigest": "digest-1",
+                    "sourceEpoch": "epoch-2",
+                    "positionRevision": 7,
+                    "leafId": "leaf-3"
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &["session.execution_position.select"]).await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.position.select"));
+    assert_eq!(request["params"]["positionRevision"], json!(7));
+    assert_eq!(request["params"]["leafId"], json!("leaf-3"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"ok": true}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "position: {body}");
+
+    // agent operation maps its operation name to the required capability.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/operations");
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({
+                    "operation": "resources.reload",
+                    "operationId": "op-agent-1",
+                    "expectedGeneration": "gen-1"
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &["session.resources.update"]).await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.agent.operate"));
+    assert_eq!(request["params"]["operation"], json!("resources.reload"));
+    assert_eq!(request["params"]["values"], json!({}));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"ok": true}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "agent operation: {body}");
+
+    // close allows unavailable capability but requires supported+allowed.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/close");
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({"ownerGeneration": "gen-1", "closeOperationId": "op-close-1"})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.capabilities"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+            "result": {"capabilitySet": {"revision": 1, "capabilities": [
+                {"capabilityId": "session.close", "supported": true,
+                 "available": false, "allowed": true}
+            ]}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.close"));
+    assert_eq!(request["params"]["closeOperationId"], json!("op-close-1"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"ok": true}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "close: {body}");
+
+    // recover is a 202 and a connector failure is 503 queryBeforeRetry.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/recover");
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({
+                    "operationId": "op-recover-1",
+                    "expectedGeneration": "gen-1",
+                    "cliExited": true
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &["session.recover"]).await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.recover"));
+    assert_eq!(request["params"]["cliExited"], json!(true));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": false,
+                   "error": {"code": "runtime_error", "message": "recover failed"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "recover: {body}");
+    assert_eq!(body["detail"]["queryBeforeRetry"], json!(true));
+
+    // Validation failures never reach the Connector.
+    for (path, payload) in [
+        (format!("{base}/close"), json!({"ownerGeneration": "gen-1"})),
+        (
+            format!("{base}/operations"),
+            json!({"operation": "unknown", "operationId": "x", "expectedGeneration": "g"}),
+        ),
+        (
+            format!("{base}/position"),
+            json!({"fileEntriesDigest": "d", "sourceEpoch": "e", "positionRevision": -1}),
+        ),
+        (
+            format!("{base}/recover"),
+            json!({"operationId": "x", "expectedGeneration": "g", "cliExited": "yes"}),
+        ),
+    ] {
+        let (status, body) = send_json(
+            &router,
+            Method::POST,
+            &path,
+            Some(&user_token),
+            Some(payload),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "invalid: {body}");
+    }
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/runtime-workflows/sessions/sess_missing/tree",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "missing session: {body}");
+
+    let _ = socket.close(None).await;
+    server.abort();
+    sqlx::query("DELETE FROM device_runtimes WHERE connector_id = $1")
+        .bind(&fixture.connector_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

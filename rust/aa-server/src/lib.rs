@@ -189,6 +189,31 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::patch(routes::sessions::patch_runtime_selections),
         )
         .route(
+            "/api/v2/runtime-workflows/sessions/{session_id}/configuration",
+            get(routes::runtime_workflows::get_configuration)
+                .post(routes::runtime_workflows::update_configuration),
+        )
+        .route(
+            "/api/v2/runtime-workflows/sessions/{session_id}/tree",
+            get(routes::runtime_workflows::session_tree),
+        )
+        .route(
+            "/api/v2/runtime-workflows/sessions/{session_id}/position",
+            post(routes::runtime_workflows::select_position),
+        )
+        .route(
+            "/api/v2/runtime-workflows/sessions/{session_id}/close",
+            post(routes::runtime_workflows::close_session),
+        )
+        .route(
+            "/api/v2/runtime-workflows/sessions/{session_id}/operations",
+            post(routes::runtime_workflows::agent_operation),
+        )
+        .route(
+            "/api/v2/runtime-workflows/sessions/{session_id}/recover",
+            post(routes::runtime_workflows::recover_session),
+        )
+        .route(
             "/api/v2/sessions/{session_id}/planning",
             get(routes::planning::read).post(routes::planning::execute),
         )

@@ -21,6 +21,7 @@ pub mod queue;
 pub mod realtime;
 pub mod runtime_control;
 pub mod runtime_types;
+pub mod runtime_workflows;
 pub mod runtimes;
 pub mod sessions;
 pub mod shares;
