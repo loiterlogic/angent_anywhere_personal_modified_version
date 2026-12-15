@@ -142,6 +142,42 @@ pub async fn ingest_notifications(
                     .map_err(ApiError::from)?;
                 accepted += 1;
             }
+            "connector.preferencesUpdated" => {
+                match crate::repo::connectors::update_preferences(
+                    pool,
+                    connector_id,
+                    notification.params.clone(),
+                )
+                .await
+                {
+                    Ok(()) => accepted += 1,
+                    Err(error) => rejected.push(rejection(
+                        index,
+                        "connector.preferencesUpdated",
+                        "preferences_update_failed",
+                        &error.to_string(),
+                        true,
+                    )),
+                }
+            }
+            "protocol.capabilitiesUpdated" => {
+                match crate::repo::connectors::update_protocol_capabilities(
+                    pool,
+                    connector_id,
+                    &notification.params,
+                )
+                .await
+                {
+                    Ok(_) => accepted += 1,
+                    Err(error) => rejected.push(rejection(
+                        index,
+                        "protocol.capabilitiesUpdated",
+                        "capabilities_update_failed",
+                        &error.to_string(),
+                        false,
+                    )),
+                }
+            }
             "runtime.statusChanged" => {
                 match apply_runtime_status(pool, connector_id, &notification.params).await {
                     Ok(()) => accepted += 1,

@@ -2106,3 +2106,108 @@ async fn pairing_start_claim_poll_round_trip() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn connector_preferences_and_protocol_capabilities_ingest() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let notification: Notification = serde_json::from_value(json!({
+        "method": "connector.preferencesUpdated",
+        "params": {
+            "permissionMode": "bypassPermissions",
+            "model": "claude-opus-4-7",
+            "readAt": "2026-05-27T10:00:00Z"
+        }
+    }))
+    .unwrap();
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[notification],
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.accepted, 1);
+    let stored = aa_server::repo::connectors::get_preferences(
+        &fixture.pool,
+        &fixture.user_id,
+        &fixture.connector_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored["permissionMode"], json!("bypassPermissions"));
+
+    let revision = 1_785_489_256_422_611_i64;
+    let capability: Notification = serde_json::from_value(json!({
+        "method": "protocol.capabilitiesUpdated",
+        "params": {
+            "revision": revision,
+            "capabilities": [{
+                "capabilityId": "session.interrupt",
+                "scope": "runtime",
+                "runtime": "codex",
+                "version": "1",
+                "supported": true,
+                "available": true,
+                "allowed": true
+            }]
+        }
+    }))
+    .unwrap();
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[capability],
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.accepted, 1);
+
+    let stale: Notification = serde_json::from_value(json!({
+        "method": "protocol.capabilitiesUpdated",
+        "params": {
+            "revision": revision - 1,
+            "capabilities": [{"capabilityId": "session.steer", "scope": "runtime", "runtime": "codex"}]
+        }
+    }))
+    .unwrap();
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[stale],
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.accepted, 1);
+    let row = sqlx::query(
+        "SELECT revision, capabilities_json FROM connector_protocol_capabilities \
+         WHERE connector_id = $1",
+    )
+    .bind(&fixture.connector_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<i64, _>("revision"), revision);
+    let capabilities: Value =
+        serde_json::from_str(row.get::<String, _>("capabilities_json").as_str()).unwrap();
+    assert_eq!(
+        capabilities["capabilities"][0]["capabilityId"],
+        json!("session.interrupt")
+    );
+
+    sqlx::query("DELETE FROM connector_protocol_capabilities WHERE connector_id = $1")
+        .bind(&fixture.connector_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

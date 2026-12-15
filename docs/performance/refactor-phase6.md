@@ -249,3 +249,18 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 
 - 仍未完成：没有 Redis 锁/跨进程协调；claim 中的新建 Connector + 配对状态写入不是同一个
   数据库事务（与 Python 实现一致）；配对码历史清理未做。
+
+## Phase 3 切片：Connector 通知扩展（2026-12-15）
+
+- `repo/ingest.rs` 新增两种通知处理：
+  - `connector.preferencesUpdated`：把 params 作为 JSON 对象写入
+    `connectors.user_preferences`（与 Python 的 `update_connector_preferences` 一致）；
+  - `protocol.capabilitiesUpdated`：校验 `revision` 为非负整数，写入
+    `connector_protocol_capabilities`，仅当新 revision 不小于已存 revision 时覆盖（旧 revision
+    返回 accepted 但不覆盖，与 Python 的 `update_protocol_capabilities` 一致）。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **18 passed**（新增偏好 + capabilities 合并/旧版本忽略 1 项）。
+
+- 仍未完成：`runtime.capability.updated`（runtime 级能力合并）、`session.inventory.begin`、
+  `notice.upsert`、`approval.requested` 等通知仍返回 `not_implemented_v3`；接入这些需要先迁移
+  对应的 Runtime Control 数据表与 RPC 入口。

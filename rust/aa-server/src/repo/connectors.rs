@@ -493,3 +493,74 @@ pub async fn poll_pairing(pool: &PgPool, pairing_id: &str) -> Result<Value, ApiE
         "expiresAt": expires_at,
     }))
 }
+
+/// Persist the preferences a Connector reports through ingest.
+pub async fn update_preferences(
+    pool: &PgPool,
+    connector_id: &str,
+    preferences: Value,
+) -> Result<(), ApiError> {
+    if !preferences.is_object() {
+        return Err(ApiError::unprocessable("preferences must be an object"));
+    }
+    let now = crate::time::utc_now();
+    sqlx::query(
+        "UPDATE connectors SET user_preferences = $2, updated_at = $3 \
+         WHERE id = $1 AND revoked = 0",
+    )
+    .bind(connector_id)
+    .bind(serde_json::to_string(&preferences).unwrap_or_else(|_| "{}".to_string()))
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Persist a protocol capability set unless an equal/higher revision is stored.
+/// Returns whether the write was accepted (false for a stale revision).
+pub async fn update_protocol_capabilities(
+    pool: &PgPool,
+    connector_id: &str,
+    capability_set: &Value,
+) -> Result<bool, ApiError> {
+    let revision = capability_set
+        .get("revision")
+        .and_then(Value::as_i64)
+        .filter(|value| *value >= 0)
+        .ok_or_else(|| {
+            ApiError::unprocessable("capability_set.revision must be a non-negative integer")
+        })?;
+    let mut tx = pool.begin().await?;
+    let exists: Option<String> =
+        sqlx::query_scalar("SELECT id FROM connectors WHERE id = $1 AND revoked = 0 LIMIT 1")
+            .bind(connector_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if exists.is_none() {
+        return Err(ApiError::not_found("connector not found"));
+    }
+    let current: Option<i64> = sqlx::query_scalar(
+        "SELECT revision FROM connector_protocol_capabilities WHERE connector_id = $1",
+    )
+    .bind(connector_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if current.is_some_and(|value| value > revision) {
+        return Ok(false);
+    }
+    let now = crate::time::utc_now();
+    sqlx::query(
+        "INSERT INTO connector_protocol_capabilities (connector_id, revision, \
+         capabilities_json, updated_at) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (connector_id) DO UPDATE SET revision = EXCLUDED.revision, \
+         capabilities_json = EXCLUDED.capabilities_json, updated_at = EXCLUDED.updated_at",
+    )
+    .bind(connector_id)
+    .bind(revision)
+    .bind(serde_json::to_string(capability_set).unwrap_or_else(|_| "{}".to_string()))
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}

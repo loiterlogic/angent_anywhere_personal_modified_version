@@ -142,9 +142,10 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   了 setup token、注册/注册门控、资料/头像/邮箱绑定、改密与 Android 扫码登录全流程；项目
   （projects）的列表/创建（同工作区自动复用、重名 409）/改名/置顶/删除与会话元信息改名/
   置顶/归档、批量归档/取消归档/已读与管理接口（实例设置、用户列表/创建/更新/删除、最后
-  一个管理员保护、邮箱验证码校验）、公告与设备配对（start/claim/poll）也已迁移；OAuth、
-  邮件发送接口（Resend）、队列/目标/规划/任务、项目会话分页/归档、分享、用量报表及
-  Python+Redis 退场仍在 Python 控制面，本轮仍不能删 Python Server 或 Redis。
+  一个管理员保护、邮箱验证码校验）、公告、设备配对（start/claim/poll）与 Connector 偏好/
+  协议能力通知入库也已迁移；OAuth、邮件发送接口（Resend）、队列/目标/规划/任务、项目会话
+  分页/归档、分享、用量报表、Runtime Control 通知及 Python+Redis 退场仍在 Python 控制面，
+  本轮仍不能删 Python Server 或 Redis。
 - **Phase 4 `aa-connector` 本地核心切片**（`rust/aa-connector`）：SQLite WAL `state.db` 与事务
   检查点；旧四文件（settings/account/bindings/connector.json 及 connector-state/kv）先备份后
   单事务导入、坏 JSON 不改库；持久发件箱支持幂等键、字节预算背压、租约过期回收与
