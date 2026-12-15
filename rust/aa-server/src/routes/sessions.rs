@@ -207,7 +207,13 @@ pub async fn snapshot(
     Ok(Json(json!({
         "goalState": null,
         "session": session,
-        "state": null,
+        "state": crate::repo::session_runtime::snapshot_state(
+            &state,
+            &user_id,
+            &session_id,
+        )
+        .await
+        .unwrap_or(Value::Null),
         "timeline": timeline,
         "approvals": [],
         "notices": [],
@@ -749,7 +755,7 @@ pub async fn runtime_state(
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
     Ok(Json(
-        crate::repo::sessions::runtime_state(&state.pool, &user_id, &session_id).await?,
+        crate::repo::session_runtime::runtime_state(&state, &user_id, &session_id).await?,
     ))
 }
 
@@ -760,7 +766,7 @@ pub async fn runtime_capabilities(
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
     Ok(Json(
-        crate::repo::sessions::runtime_capabilities(&state.pool, &user_id, &session_id).await?,
+        crate::repo::session_runtime::capabilities(&state, &user_id, &session_id).await?,
     ))
 }
 
@@ -1022,4 +1028,43 @@ pub async fn sync_session(
     )
     .await?;
     Ok(Json(json!({"ok": true, "result": result, "error": null})))
+}
+
+/// `GET /api/v2/sessions/{id}/runtime/catalogs/model`
+pub async fn runtime_model_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    Ok(Json(
+        crate::repo::session_runtime::model_catalog(&state, &user_id, &session_id).await?,
+    ))
+}
+
+/// `GET /api/v2/sessions/{id}/runtime/catalogs/permission`
+pub async fn runtime_permission_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    Ok(Json(
+        crate::repo::session_runtime::permission_catalog(&state, &user_id, &session_id).await?,
+    ))
+}
+
+/// `PATCH /api/v2/sessions/{id}/runtime/selections`
+pub async fn patch_runtime_selections(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let selections = crate::repo::session_runtime::validate_selections(&payload)?;
+    Ok(Json(
+        crate::repo::session_runtime::update_selections(&state, &user_id, &session_id, &selections)
+            .await?,
+    ))
 }

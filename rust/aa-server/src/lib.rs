@@ -177,6 +177,18 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::sessions::runtime_capabilities),
         )
         .route(
+            "/api/v2/sessions/{session_id}/runtime/catalogs/model",
+            get(routes::sessions::runtime_model_catalog),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/catalogs/permission",
+            get(routes::sessions::runtime_permission_catalog),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/selections",
+            axum::routing::patch(routes::sessions::patch_runtime_selections),
+        )
+        .route(
             "/api/v2/sessions/{session_id}/planning",
             get(routes::planning::read).post(routes::planning::execute),
         )

@@ -3162,8 +3162,10 @@ async fn session_subagents_and_runtime_reads() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "runtime state: {state}");
-    assert_eq!(state["sessionId"], json!(fixture.session_id));
-    assert_eq!(state["runtimeId"], json!("codex"));
+    assert_eq!(state["state"]["sessionId"], json!(fixture.session_id));
+    assert_eq!(state["state"]["runtimeId"], json!("codex"));
+    assert_eq!(state["state"]["status"], json!("idle"));
+    assert!(state["serverTime"].is_string());
 
     let (status, caps) = send_json(
         &router,
@@ -3177,8 +3179,9 @@ async fn session_subagents_and_runtime_reads() {
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "runtime capabilities: {caps}");
-    assert_eq!(caps["capabilitySet"]["revision"], json!(0));
+    // Live capability facts require the Connector; offline is a 409.
+    assert_eq!(status, StatusCode::CONFLICT, "runtime capabilities: {caps}");
+    assert_eq!(caps["detail"]["code"], json!("connector_offline"));
 
     let (status, _) = send_json(
         &router,
@@ -6423,5 +6426,360 @@ async fn connector_usage_ingest_prices_and_deduplicates() {
         .execute(&fixture.pool)
         .await
         .unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn session_runtime_state_catalogs_and_selections() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let base = format!("/api/v2/sessions/{}", fixture.session_id);
+
+    // Live runtime state.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/runtime/state");
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.state"));
+    assert_eq!(request["params"]["sessionId"], json!(fixture.session_id));
+    assert_eq!(request["params"]["runtime"], json!("codex"));
+    assert_eq!(request["params"]["runtimeId"], json!("codex"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"state": {"status": "running",
+                                        "selections": {"model": "gpt-5"},
+                                        "metadata": {"k": "v"}}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "runtime state: {body}");
+    assert_eq!(body["state"]["status"], json!("running"));
+    assert_eq!(body["state"]["selections"]["model"], json!("gpt-5"));
+    assert_eq!(body["state"]["metadata"]["k"], json!("v"));
+    assert_eq!(body["state"]["sessionId"], json!(fixture.session_id));
+    assert!(body["serverTime"].is_string());
+    let persisted: String = sqlx::query_scalar("SELECT status FROM sessions WHERE id = $1")
+        .bind(&fixture.session_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(persisted, "running");
+
+    // Runtime state whose binding differs is rejected.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/runtime/state");
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"state": {"sessionId": "sess_other", "status": "idle"}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "binding: {body}");
+    assert!(body["detail"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("sessionId")));
+
+    // Live capabilities.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/runtime/capabilities");
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.capabilities"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+            "result": {"capabilitySet": {"revision": 2, "capabilities": [
+                {"capabilityId": "catalog.model", "runtime": "codex",
+                 "scope": "runtime", "supported": true, "available": true,
+                 "allowed": true}
+            ]}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "capabilities: {body}");
+    assert_eq!(body["connectorId"], json!(fixture.connector_id));
+    assert_eq!(body["capabilitySet"]["revision"], json!(2));
+
+    // Runtime catalogs use the session binding + limit.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/runtime/catalogs/model");
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.modelCatalog"));
+    assert_eq!(request["params"]["sessionId"], json!(fixture.session_id));
+    assert_eq!(request["params"]["limit"], json!(200));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"catalog": {"runtime": "codex", "revision": 1,
+                                          "models": [{"selectionId": "sel_model"}]}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "model catalog: {body}");
+    assert_eq!(
+        body["catalog"]["models"][0]["selectionId"],
+        json!("sel_model")
+    );
+
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/runtime/catalogs/permission");
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.permissionCatalog"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"catalog": {"runtime": "codex", "revision": 2,
+                                          "permissions": [{"selectionId": "sel_permission"}]}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "permission catalog: {body}");
+    assert_eq!(
+        body["catalog"]["permissions"][0]["selectionId"],
+        json!("sel_permission")
+    );
+
+    // Bad catalogs are rejected.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{base}/runtime/catalogs/model");
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true, "result": {}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "invalid catalog: {body}");
+    assert_eq!(body["detail"]["code"], json!("invalid_runtime_catalog"));
+
+    // PATCH selections: capability checks then session.selections.update.
+    let selections_path = format!("{base}/runtime/selections");
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = selections_path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::PATCH,
+                &path,
+                Some(&token),
+                Some(json!({"selections": {"model": "sel_model_live"}})),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &["catalog.model"]).await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.selections.update"));
+    assert_eq!(request["params"]["sessionId"], json!(fixture.session_id));
+    assert_eq!(
+        request["params"]["selections"]["model"],
+        json!("sel_model_live")
+    );
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"ok": true,
+                              "state": {"status": "idle",
+                                        "selections": {"model": "sel_model_live"}}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "selections: {body}");
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(
+        body["state"]["selections"]["model"],
+        json!("sel_model_live")
+    );
+
+    // Runtime rejection of a selection is a 502 and is not persisted.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = selections_path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::PATCH,
+                &path,
+                Some(&token),
+                Some(json!({"selections": {"permission": "sel_missing"}})),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &["catalog.permission"]).await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.selections.update"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"ok": false, "code": "codex_invalid_selection",
+                              "message": "unknown Codex model selection"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::BAD_GATEWAY,
+        "rejected selection: {body}"
+    );
+    assert_eq!(
+        body["detail"]["message"],
+        json!("unknown Codex model selection")
+    );
+
+    // Missing capability is rejected before any update RPC.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = selections_path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::PATCH,
+                &path,
+                Some(&token),
+                Some(json!({"selections": {"model": "sel_model_live"}})),
+                &[],
+            )
+            .await
+        }
+    });
+    answer_capabilities(&mut socket, &[]).await;
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "denied: {body}");
+    assert_eq!(
+        body["detail"],
+        json!("session capability is unavailable: catalog.model")
+    );
+
+    // Validation failures never reach the Connector.
+    for broken in [
+        json!({}),
+        json!({"selections": {}}),
+        json!({"selections": {"model": "x"}, "extra": 1}),
+        json!({"selections": {"model": 1}}),
+    ] {
+        let (status, body) = send_json(
+            &router,
+            Method::PATCH,
+            &selections_path,
+            Some(&user_token),
+            Some(broken),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "invalid: {body}");
+    }
+
+    let _ = socket.close(None).await;
+    server.abort();
     fixture.cleanup().await;
 }

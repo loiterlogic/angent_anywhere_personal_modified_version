@@ -702,3 +702,36 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
   `/usage/import/{format}`、`/admin/usage/report|live`；首次定价后的历史未定价记录回填
   （Python `_fill_unpriced_usage`）尚未实现，从未定价时上报的记录会保持 `cost=0`；
   `used_models` 的 settings 空版本行为未变。
+
+## Phase 3 切片：会话 Runtime 状态 / 目录 / 选择（2026-12-15）
+
+- 新增 `repo/session_runtime.rs`，注册：
+  - `GET /api/v2/sessions/{id}/runtime/state`：Connector 在线时调用 `session.state`
+    （10s），校验回包 `sessionId/runtime/runtimeId` 绑定一致（否则 502 与 Python 相同文案），
+    成功后按返回状态回写 `sessions.status` 并回填 `updatedSeq`；离线或 RPC 失败回退为 DB
+    状态（`selections={}`），响应 `{state, serverTime}`；快照（`GET /snapshot`）改为用同一
+    状态模型但不发 RPC；
+  - `GET /api/v2/sessions/{id}/runtime/capabilities`：改为实时 `session.capabilities`
+    调用，返回 `{connectorId, capabilitySet, serverTime}`；离线 409 `connector_offline`、
+    超时 504 `runtime_capabilities_timeout`、其它 Remote 错误 502 原 code（此前为占位空集）；
+  - `GET /api/v2/sessions/{id}/runtime/catalogs/model` 与 `.../catalogs/permission`：
+    先 `ensure_session_runtime_running`（命名实例需按 runtime 类型匹配并自动 start，类型不符
+    409「runtime instance type mismatch」），再用会话绑定 + `limit=200` 调
+    `runtime.modelCatalog` / `runtime.permissionCatalog`（30s），非法回包 502
+    `invalid_runtime_catalog`；
+  - `PATCH /api/v2/sessions/{id}/runtime/selections`：体仅允许 `selections`（1–32 项，键
+    非空 ≤64、值字符串或 null，其它 422）；离线 409；按键做 `catalog.model` /
+    `catalog.permission` 实时能力校验（409 `session capability is unavailable: ...`）；
+    `ensure_session_runtime_running`；转发 `session.selections.update`
+    （`sessionId/runtime/runtimeId/selections/externalSessionId?`，30s）；回包 `ok=false`
+    或绑定不符 → 502；成功返回 `{ok, state, connectorResult, serverTime}` 并发布
+    `SessionCommitted`。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **39 passed**（新增真实 Connector WS 覆盖 runtime.state 落库与绑定校验、
+  实时 capabilities、两份目录与非法回包、selections 能力校验/转发/拒绝/422 1 项；既有
+  subagents/runtime 读取测试改为断言新响应结构与离线 409）。
+
+- 仍未完成：`session.state` 的共享状态缓存（Python 用 Redis 缓存最新 runtime state，Rust 当前
+  每次读实时/DB）；catalog 的持久化（`connector_runtime_catalogs` 仅在 Connector 通知入库，
+  会话快照仍返回空 `catalogs`）；`runtime.selections` 后的 protocol 更新广播仅在会话事件中体现；
+  `section.create-and-start` 与 `runtime-workflows` 仍缺。
