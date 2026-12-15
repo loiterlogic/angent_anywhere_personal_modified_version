@@ -417,3 +417,25 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
   `session.send_message`、失败标记、stale sweep、Resume/interrupt 语义）尚未迁移，排队消息需由
   Python Server 或后续 Rust 调度器发出；`update_item` 的附件只写占位元数据，未校验上传文件
   归属；`reorder` 未处理发送中行与稠密位置的完整重排。
+
+## Phase 3 切片：队列调度器（2026-12-15）
+
+- `repo/queue.rs` 扩展 dispatcher 持久化：`list_sessions_with_queue`、`head`（队首行）、
+  `claim_head`（仅当前队首 `queued`→`sending` 并写 claim_owner/claimed_at）、`finish_item`、
+  `release_claim`、`fail_item`、`mark_interrupt_attempted`、`cancel_interrupt`、`fail_stale_sends`
+  （超过 120s 仍为 sending 的消息标为 `queue_dispatch_unknown` 失败，不重发）、
+  `clear_queue_unowned`。
+- 新增 `rust/aa-server/src/queue_dispatcher.rs`：每 30s 后台循环执行 stale sweep 并尝试所有含
+  队列的会话；`drain_once` 在会话 `idle`/`error`（error 需 resumeRequested）时领取队首并经
+  Connector WS 调用 `session.send_message`，成功删除、离线回退 claim、其他错误标记 failed；
+  若队首 `interruptRequested` 先调用 `session.interrupt`（失败则取消失去中断标记）；
+  每次状态变化通过 Hub `SessionCommitted` 唤醒订阅者。`main.rs` 启动时 spawn。
+- `POST /sessions/{id}/runtime/messages` 在队列非空时即使用户空闲也按 `queue` 模式入队；
+  会话快照的 `queue` 字段改为读取真实队列（未迁移时返回空快照）。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **28 passed**（新增调度器把 idle 会话队首发出并清空队列的真实 Connector WS
+  集成测试 1 项）。
+
+- 仍未完成：调度器只在 30s 周期触发，未在会话离开 busy/Connector 就绪时立即 wake；未实现
+  跨进程 Redis 租约（当前单进程实现）；未实现发送中 claim 的续租与并发上限；`interrupt` 只发
+  `session.interrupt`，不保证与 Python 完全一致的 retry 语义。

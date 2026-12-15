@@ -214,7 +214,9 @@ pub async fn snapshot(
         "effectiveCapabilities": {"revision": 0, "capabilities": []},
         "runtimeCapabilities": {"revision": 0, "capabilities": []},
         "catalogs": {},
-        "queue": null,
+        "queue": crate::repo::queue::read_queue(&state.pool, &user_id, &session_id)
+            .await
+            .unwrap_or(serde_json::Value::Null),
         "eventCursor": event_cursor(next_seq),
         "serverTime": crate::time::utc_now(),
     })))
@@ -670,16 +672,6 @@ pub async fn runtime_message(
             },
             "error": null,
         })));
-    }
-    if busy
-        && queue_mode != Some("never")
-        && !matches!(queue_mode, Some("auto") | Some("interrupt"))
-    {
-        return Err(ApiError::coded(
-            axum::http::StatusCode::CONFLICT,
-            "session_busy",
-            &format!("session is {}", session.status),
-        ));
     }
     if busy {
         return Err(ApiError::coded(

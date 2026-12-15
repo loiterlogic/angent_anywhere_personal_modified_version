@@ -573,3 +573,245 @@ pub async fn has_items(pool: &PgPool, session_id: &str) -> Result<bool, ApiError
             .await?;
     Ok(count > 0)
 }
+
+// ---------------------------------------------------------------------------
+// Dispatcher support
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct QueueHead {
+    pub message_id: String,
+    pub session_id: String,
+    pub client_message_id: String,
+    pub content: String,
+    pub status: String,
+    pub created_by: String,
+    pub interrupt_requested: bool,
+    pub resume_requested: bool,
+}
+
+pub async fn list_sessions_with_queue(pool: &PgPool, limit: i64) -> Result<Vec<String>, ApiError> {
+    let rows = sqlx::query_scalar(
+        "SELECT DISTINCT session_id FROM session_queued_messages \
+         ORDER BY session_id LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn head(pool: &PgPool, session_id: &str) -> Result<Option<QueueHead>, ApiError> {
+    let row = sqlx::query(
+        "SELECT id, session_id, client_message_id, content, status, created_by, \
+         interrupt_requested, resume_requested FROM session_queued_messages \
+         WHERE session_id = $1 ORDER BY position ASC, created_at ASC LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|row| QueueHead {
+        message_id: row.get("id"),
+        session_id: row.get("session_id"),
+        client_message_id: row.get("client_message_id"),
+        content: row.get("content"),
+        status: row.get("status"),
+        created_by: row.get("created_by"),
+        interrupt_requested: row.get("interrupt_requested"),
+        resume_requested: row.get("resume_requested"),
+    }))
+}
+
+/// `queued` → `sending` for the current head only.
+pub async fn claim_head(
+    pool: &PgPool,
+    session_id: &str,
+    message_id: &str,
+    owner: &str,
+) -> Result<bool, ApiError> {
+    let mut tx = pool.begin().await?;
+    lock_queue(&mut tx, session_id).await?;
+    let now = crate::time::utc_now();
+    let updated = sqlx::query(
+        "UPDATE session_queued_messages SET status = 'sending', claim_owner = $3, \
+         claimed_at = $4, updated_at = $4 WHERE id = $1 AND session_id = $2 \
+         AND status = 'queued' AND id = (SELECT id FROM session_queued_messages \
+         WHERE session_id = $2 ORDER BY position ASC, created_at ASC LIMIT 1)",
+    )
+    .bind(message_id)
+    .bind(session_id)
+    .bind(owner)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() > 0 {
+        bump_queue(&mut tx, session_id).await?;
+    }
+    tx.commit().await?;
+    Ok(updated.rows_affected() > 0)
+}
+
+pub async fn finish_item(
+    pool: &PgPool,
+    session_id: &str,
+    message_id: &str,
+    owner: &str,
+) -> Result<bool, ApiError> {
+    let mut tx = pool.begin().await?;
+    lock_queue(&mut tx, session_id).await?;
+    let removed =
+        sqlx::query("DELETE FROM session_queued_messages WHERE id = $1 AND claim_owner = $2")
+            .bind(message_id)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
+    if removed.rows_affected() > 0 {
+        bump_queue(&mut tx, session_id).await?;
+    }
+    tx.commit().await?;
+    Ok(removed.rows_affected() > 0)
+}
+
+pub async fn release_claim(
+    pool: &PgPool,
+    session_id: &str,
+    message_id: &str,
+    owner: &str,
+) -> Result<bool, ApiError> {
+    let mut tx = pool.begin().await?;
+    lock_queue(&mut tx, session_id).await?;
+    let updated = sqlx::query(
+        "UPDATE session_queued_messages SET status = 'queued', claim_owner = NULL, \
+         claimed_at = NULL, updated_at = $3 WHERE id = $1 AND claim_owner = $2",
+    )
+    .bind(message_id)
+    .bind(owner)
+    .bind(crate::time::utc_now())
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() > 0 {
+        bump_queue(&mut tx, session_id).await?;
+    }
+    tx.commit().await?;
+    Ok(updated.rows_affected() > 0)
+}
+
+pub async fn fail_item(
+    pool: &PgPool,
+    session_id: &str,
+    message_id: &str,
+    owner: Option<&str>,
+    code: &str,
+    message: &str,
+) -> Result<bool, ApiError> {
+    let mut tx = pool.begin().await?;
+    lock_queue(&mut tx, session_id).await?;
+    let error_json = json!({"code": code, "message": message}).to_string();
+    let updated = sqlx::query(
+        "UPDATE session_queued_messages SET status = 'failed', error_json = $3, \
+         claim_owner = NULL, claimed_at = NULL, interrupt_requested = FALSE, \
+         resume_requested = FALSE, updated_at = $4 \
+         WHERE id = $1 AND ($2::text IS NULL OR claim_owner = $2)",
+    )
+    .bind(message_id)
+    .bind(owner)
+    .bind(&error_json)
+    .bind(crate::time::utc_now())
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() > 0 {
+        bump_queue(&mut tx, session_id).await?;
+    }
+    tx.commit().await?;
+    Ok(updated.rows_affected() > 0)
+}
+
+pub async fn mark_interrupt_attempted(
+    pool: &PgPool,
+    session_id: &str,
+    message_id: &str,
+) -> Result<bool, ApiError> {
+    let mut tx = pool.begin().await?;
+    lock_queue(&mut tx, session_id).await?;
+    let updated = sqlx::query(
+        "UPDATE session_queued_messages SET interrupt_attempted_at = $2 \
+         WHERE id = $1 AND interrupt_attempted_at IS NULL",
+    )
+    .bind(message_id)
+    .bind(crate::time::utc_now())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(updated.rows_affected() > 0)
+}
+
+pub async fn cancel_interrupt(
+    pool: &PgPool,
+    session_id: &str,
+    message_id: &str,
+) -> Result<(), ApiError> {
+    let mut tx = pool.begin().await?;
+    lock_queue(&mut tx, session_id).await?;
+    sqlx::query(
+        "UPDATE session_queued_messages SET interrupt_requested = FALSE, updated_at = $2 \
+         WHERE id = $1",
+    )
+    .bind(message_id)
+    .bind(crate::time::utc_now())
+    .execute(&mut *tx)
+    .await?;
+    bump_queue(&mut tx, session_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Turn sends whose dispatcher vanished into visible failures; never resend.
+pub async fn fail_stale_sends(
+    pool: &PgPool,
+    older_than_seconds: i64,
+) -> Result<Vec<String>, ApiError> {
+    let deadline = chrono::Utc::now() - chrono::Duration::seconds(older_than_seconds);
+    let deadline = crate::time::format_utc(deadline);
+    let rows = sqlx::query(
+        "SELECT id, session_id FROM session_queued_messages \
+         WHERE status = 'sending' AND claimed_at < $1",
+    )
+    .bind(&deadline)
+    .fetch_all(pool)
+    .await?;
+    let mut failed = Vec::new();
+    for row in rows {
+        let id: String = row.get("id");
+        let session_id: String = row.get("session_id");
+        if fail_item(
+            pool,
+            &session_id,
+            &id,
+            None,
+            "queue_dispatch_unknown",
+            "The message may not have been delivered. Check the conversation, then retry or delete it.",
+        )
+        .await?
+        {
+            failed.push(session_id);
+        }
+    }
+    Ok(failed)
+}
+
+/// Drop every non-sending message without an ownership check (dispatcher use).
+pub async fn clear_queue_unowned(pool: &PgPool, session_id: &str) -> Result<(), ApiError> {
+    let mut tx = pool.begin().await?;
+    lock_queue(&mut tx, session_id).await?;
+    let removed = sqlx::query(
+        "DELETE FROM session_queued_messages WHERE session_id = $1 AND status <> 'sending'",
+    )
+    .bind(session_id)
+    .execute(&mut *tx)
+    .await?;
+    if removed.rows_affected() > 0 {
+        bump_queue(&mut tx, session_id).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}

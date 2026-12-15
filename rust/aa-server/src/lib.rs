@@ -13,6 +13,7 @@ pub mod hub;
 pub mod metrics;
 pub mod migrations;
 pub mod models;
+pub mod queue_dispatcher;
 pub mod repo;
 pub mod routes;
 pub mod setup_token;

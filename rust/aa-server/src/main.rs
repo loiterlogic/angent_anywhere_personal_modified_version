@@ -87,6 +87,7 @@ async fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             let state = AppState::new(pool, config.clone());
+            let _dispatcher = aa_server::queue_dispatcher::spawn(state.clone());
             let app = aa_server::build_router(state);
             let listener =
                 match tokio::net::TcpListener::bind(format!("{}:{}", config.host, config.port))

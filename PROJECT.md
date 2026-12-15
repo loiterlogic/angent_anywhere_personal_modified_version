@@ -149,8 +149,9 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   commands/notices/交互响应与会话 sync。OAuth、邮件发送接口（Resend）、队列/目标/规划、
   用量报表、分享附件下载、Runtime 能力校验/自动启动与 config 校验/脱敏子路由及
   Python+Redis 退场仍在 Python 控制面；会话消息队列的读写/增删改/重排/重试/send-now 与
-  busy 时入队已迁移，但后台队列调度器（idle 后自动发队首）尚未迁移，本轮仍不能删 Python
-  Server 或 Redis。
+  busy 时入队与后台队列调度器（idle 后自动发队首、打断、失败标记、stale sweep）也已迁移；
+  调度器目前为 30s 轮询、单进程实现，尚未接 Redis 跨进程租约与事件即时唤醒，本轮仍不能删
+  Python Server 或 Redis。
 - **Phase 4 `aa-connector` 本地核心切片**（`rust/aa-connector`）：SQLite WAL `state.db` 与事务
   检查点；旧四文件（settings/account/bindings/connector.json 及 connector-state/kv）先备份后
   单事务导入、坏 JSON 不改库；持久发件箱支持幂等键、字节预算背压、租约过期回收与
