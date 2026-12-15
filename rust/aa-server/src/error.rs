@@ -46,6 +46,14 @@ impl ApiError {
     pub fn coded(status: StatusCode, code: &str, message: &str) -> Self {
         Self::new(status, json!({"code": code, "message": message}))
     }
+
+    /// Attach structured validation `issues` to a coded error (runtime config).
+    pub fn with_issues(mut self, issues: Vec<Value>) -> Self {
+        if let Some(object) = self.detail.as_object_mut() {
+            object.insert("issues".into(), Value::Array(issues));
+        }
+        self
+    }
 }
 
 impl IntoResponse for ApiError {

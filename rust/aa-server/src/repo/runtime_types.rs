@@ -368,6 +368,7 @@ fn runtime_instance_from_row(row: &sqlx::postgres::PgRow) -> Value {
         "defaults": parse_json_or::<Value>(row.get("type_defaults_json")),
         "capabilities": parse_json_or::<Value>(row.get("type_capabilities_json")),
         "config": config,
+        "secretFields": {},
         "error": if error.is_null() { Value::Null } else { error },
         "phase": if phase.is_null() { Value::Null } else { phase },
         "lastDiscoveredAt": row.get::<String, _>("type_last_discovered_at"),

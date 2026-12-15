@@ -637,3 +637,40 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：停服时对 `session_active_runs` 之外的 per-session 缓存清理（Rust 侧无 runtime
   state cache）；停服期间对队列调度器/通知订阅者的显式唤醒；`runtime.validateConfig` 与 config
   的 schema/secret 处理（下一片）。
+
+## Phase 3 切片：Runtime 配置 schema 校验、敏感字段脱敏与 validateConfig（2026-12-15）
+
+- 新增 `repo/secret_fields.rs`（Python `core/secret_fields.py` 的迁移）：按运行时类型自身的
+  config schema 识别 `writeOnly` 字段（顶层或对象内一层），计算
+  `{set, hint}`（≥16 字符时 `前7…后4`，≥8 时 `…后2`，否则 `…`），
+  支持 `redact_config` / `merge_secrets`（保存时未提交的 secret 沿用旧值）/
+  `secret_values`（长度 ≥4 才参与错误脱敏）/`scrub`（按长度倒序替换为 `***`）。
+- 新增 `repo/runtime_config.rs`：引入 `jsonschema 0.18`（`default-features = false` +
+  `draft202012`，无联网解析器），实现：
+  - `validate_config_schema`（256 KiB 上限、根类型 object、拒绝远程 `$ref`/`$dynamicRef`、Draft 2020-12 编译）；
+  - `config_schema_for_instance`（把 uiSchema 的 `requiredForNamedInstance` 并入 required）；
+  - `validate_config` 产出 Python 形状的 `issues`（`path`/`message`/`validator`，message 已脱敏，
+    按 path 排序）；
+  - `public_view`（响应去掉 secret 值、写入 `secretFields`、错误信息里的 secret 替换为 `***`）；
+  - `validate_for_runtime`（422 `invalid_runtime_config` + `issues`）。
+- `routes/runtimes.rs`：
+  - 所有响应（list/discover/create/get/patch/put_config/active/delete）过滤 `public_view`；
+  - `POST /runtimes` 与 `PUT /runtimes/{id}/config`：提交值先经服务端 schema 校验（422 不落库、
+    不发 RPC），再在 Connector 在线时调 `runtime.validateConfig`
+    （`{runtime,runtimeId,name,config,configRevision}`，90s），Connector 返回
+    `invalid_config`/`runtime_config_invalid` → 422 且不保存配置，其它错误 → 502
+    `runtime_upstream_error`，离线 → 503 `connector_offline`；成功后落库/启动，失败时实例状态标
+    `error` 并保存错误。`PUT config` 会 merge 旧 secret、按 `runtimeId != runtimeType` 决定是否
+    使用 named 实例的 required；active 实例保存后先 stop 再 start 重启；非 active 且状态非
+    stopped 时收敛为 `stopped`。
+  - `POST /runtimes` 新建后若 `active=true` 直接 `runtime.start`；已存在同名实例沿用幂等返回。
+- 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test -p aa-server -- --test-threads=1` 单元 25 passed、PostgreSQL 集成 **37 passed**
+  （重写原 runtimes CRUD 测试为 mock Connector WS 全链路：schema 拒绝 422 含 issues、
+  validateConfig 往返、Connector 拒绝不落库、active→start、delete→stop→retire；新增 secret 测试：
+  创建响应无 secret 值 + `secretFields{auth.apiKey:{set,hint}}`、list/get 不泄露、PUT 缺省保留旧
+  secret、validateConfig 错误信息脱敏为 `***` 共 2 项）。
+
+- 仍未完成：运行时类型的 `configSchema` 校验（发现阶段目前只做 `valid_descriptor` 结构检查，
+  未调用 `validate_config_schema`）；`runtime.stop` 后的 per-session 缓存清理；`/runtime-workflows`
+  全族；`session.create-and-start`；见 `docs/performance/phase3-remaining-checklist.md`。

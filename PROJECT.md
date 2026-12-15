@@ -158,7 +158,10 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   Runtime 实例的 `capabilities`、`catalogs/model|permission`、`commands` 读取子路由（含
   `ensure_active_running` 自动 `runtime.start` 与 404/409/503/502 错误映射）也已迁移；
   Runtime 启停（`PUT active`、`DELETE config` 前置的 `runtime.start`/`runtime.stop`、运行中会话
-  结算回 idle、活动运行清理与事件发布）同样已迁移。
+  结算回 idle、活动运行清理与事件发布）同样已迁移；Runtime config 的 JSON Schema 校验
+  （422 `invalid_runtime_config` 含 issues）、`runtime.validateConfig` 往返与 `writeOnly` 敏感字段
+  的响应脱敏/保存保留也已迁移。剩余 76 个方法与 68 条路径的逐条清单见
+  `docs/performance/phase3-remaining-checklist.md`。
   OAuth、邮件发送接口（Resend）、用量报表/导入与 Connector 用量上报、分享附件下载、
   Runtime 能力校验/自动启动与 config 校验/脱敏子路由，以及队列的 Redis 跨进程租约与事件
   即时唤醒仍未迁移；本轮仍不能删 Python Server 或 Redis。

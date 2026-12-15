@@ -2485,16 +2485,37 @@ async fn session_runtime_message_forwards_to_connector_websocket() {
 
 #[tokio::test]
 async fn runtime_instances_crud_round_trip() {
+    use futures_util::SinkExt;
+
     let Some(pool) = pool().await else {
         eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
         return;
     };
     let fixture = Fixture::new(pool).await;
     let router = aa_server::build_router(fixture.state.clone());
-    let user_token = fixture
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
         .state
         .auth
-        .create_user_access_token(&fixture.user_id);
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
     let descriptor = json!({
         "runtimeType": "codex",
         "displayName": "Codex",
@@ -2504,44 +2525,132 @@ async fn runtime_instances_crud_round_trip() {
         "recommended": false,
         "recommendationRank": null,
         "implementationType": "local",
-        "configSchema": null,
+        "configSchema": {
+            "revision": 1,
+            "schema": {
+                "type": "object",
+                "properties": {"model": {"type": "string"}},
+                "additionalProperties": false,
+                "required": ["model"]
+            },
+            "uiSchema": {},
+            "defaults": {"model": "gpt-5"},
+            "metadata": {}
+        },
         "capabilities": {},
         "metadata": {},
         "instancePolicy": "single",
         "maxInstances": 1
     });
-    aa_server::repo::runtime_types::replace_connector_runtime_types(
-        &fixture.pool,
-        &fixture.connector_id,
-        &[descriptor],
-    )
-    .await
-    .unwrap();
+    let discover = next_json(&mut socket).await;
+    assert_eq!(discover["method"], json!("runtime.discover"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [descriptor], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let runtimes_path = format!("/api/v2/connectors/{}/runtimes", fixture.connector_id);
 
-    let (status, created) = send_json(
+    // Invalid config is rejected by the Server before creating a row.
+    let (status, rejected) = send_json(
         &router,
         Method::POST,
-        &format!("/api/v2/connectors/{}/runtimes", fixture.connector_id),
+        &runtimes_path,
         Some(&user_token),
         Some(json!({
             "runtimeType": "codex",
             "name": "Codex One",
-            "config": {"model": "gpt-5"},
+            "config": {"model": 42},
             "active": false,
         })),
         &[],
     )
     .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid config: {rejected}"
+    );
+    assert_eq!(rejected["detail"]["code"], json!("invalid_runtime_config"));
+    let invalid_issues = rejected["detail"]["issues"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        invalid_issues
+            .iter()
+            .any(|issue| issue["path"] == json!("/model") && issue["validator"] == json!("type")),
+        "issues: {rejected}"
+    );
+
+    // Create forwards runtime.validateConfig then returns the public view.
+    let create_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = runtimes_path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({
+                    "runtimeType": "codex",
+                    "name": "Codex One",
+                    "config": {"model": "gpt-5"},
+                    "active": false,
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.validateConfig"));
+    assert_eq!(request["params"]["runtime"], json!("codex"));
+    assert_eq!(request["params"]["config"]["model"], json!("gpt-5"));
+    assert!(request["params"]["configRevision"]
+        .as_i64()
+        .is_some_and(|value| value >= 1));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true, "result": {"ok": true}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, created) = create_task.await.unwrap();
     assert_eq!(status, StatusCode::CREATED, "create runtime: {created}");
     let runtime_id = created["runtimeId"].as_str().unwrap().to_string();
     assert_eq!(created["runtimeType"], json!("codex"));
     assert_eq!(created["configured"], json!(true));
     assert_eq!(created["active"], json!(false));
+    assert_eq!(created["status"], json!("stopped"));
 
     let (status, listed) = send_json(
         &router,
         Method::GET,
-        &format!("/api/v2/connectors/{}/runtimes", fixture.connector_id),
+        &runtimes_path,
         Some(&user_token),
         None,
         &[],
@@ -2557,10 +2666,7 @@ async fn runtime_instances_crud_round_trip() {
     let (status, renamed) = send_json(
         &router,
         Method::PATCH,
-        &format!(
-            "/api/v2/connectors/{}/runtimes/{runtime_id}",
-            fixture.connector_id
-        ),
+        &format!("{runtimes_path}/{runtime_id}"),
         Some(&user_token),
         Some(json!({"name": "Codex Renamed"})),
         &[],
@@ -2569,60 +2675,160 @@ async fn runtime_instances_crud_round_trip() {
     assert_eq!(status, StatusCode::OK, "rename runtime: {renamed}");
     assert_eq!(renamed["name"], json!("Codex Renamed"));
 
-    let (status, configured) = send_json(
+    // PUT config: invalid value stays local; valid value validates and saves.
+    let (status, rejected) = send_json(
         &router,
         Method::PUT,
-        &format!(
-            "/api/v2/connectors/{}/runtimes/{runtime_id}/config",
-            fixture.connector_id
-        ),
+        &format!("{runtimes_path}/{runtime_id}/config"),
         Some(&user_token),
-        Some(json!({"config": {"model": "gpt-5.1"}})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "put config: {configured}");
-    assert_eq!(configured["config"]["model"], json!("gpt-5.1"));
-
-    let (status, active_error) = send_json(
-        &router,
-        Method::PUT,
-        &format!(
-            "/api/v2/connectors/{}/runtimes/{runtime_id}/active",
-            fixture.connector_id
-        ),
-        Some(&user_token),
-        Some(json!({"active": true})),
+        Some(json!({"config": {"model": "gpt-5.1", "extra": true}})),
         &[],
     )
     .await;
     assert_eq!(
         status,
-        StatusCode::CONFLICT,
-        "offline activation: {active_error}"
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "extra config: {rejected}"
     );
+    assert!(rejected["detail"]["issues"]
+        .as_array()
+        .is_some_and(|issues| issues
+            .iter()
+            .any(|issue| issue["validator"] == json!("additionalProperties"))));
 
-    let (status, cleared) = send_json(
-        &router,
-        Method::DELETE,
-        &format!(
-            "/api/v2/connectors/{}/runtimes/{runtime_id}/config",
-            fixture.connector_id
-        ),
-        Some(&user_token),
-        None,
-        &[],
-    )
-    .await;
+    let put_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{runtimes_path}/{runtime_id}/config");
+        async move {
+            send_json(
+                &router,
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(json!({"config": {"model": "gpt-5.1"}})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.validateConfig"));
+    assert_eq!(request["params"]["config"]["model"], json!("gpt-5.1"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true, "result": {"ok": true}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, configured) = put_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "put config: {configured}");
+    assert_eq!(configured["config"]["model"], json!("gpt-5.1"));
+
+    // Connector-side validation failure does not persist the config.
+    let reject_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{runtimes_path}/{runtime_id}/config");
+        async move {
+            send_json(
+                &router,
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(json!({"config": {"model": "gpt-6"}})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.validateConfig"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": false,
+                   "error": {"code": "invalid_config", "message": "model gpt-6 is unavailable"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, failure) = reject_task.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "connector reject: {failure}"
+    );
+    assert_eq!(failure["detail"]["code"], json!("invalid_config"));
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT config_json FROM device_runtimes WHERE connector_id = $1")
+            .bind(&fixture.connector_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.as_deref(), Some(r#"{"model":"gpt-5.1"}"#));
+
+    // Active=true starts the runtime and returns the started view.
+    let activate_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{runtimes_path}/{runtime_id}/active");
+        async move {
+            send_json(
+                &router,
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(json!({"active": true})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.start"));
+    assert_eq!(request["params"]["config"]["model"], json!("gpt-5.1"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"status": "running"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, activated) = activate_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "activate: {activated}");
+    assert_eq!(activated["status"], json!("running"));
+    assert_eq!(activated["active"], json!(true));
+
+    // Delete config stops the running runtime first, then retires it.
+    let delete_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{runtimes_path}/{runtime_id}/config");
+        async move { send_json(&router, Method::DELETE, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.stop"));
+    assert_eq!(request["params"]["runtimeId"], json!(runtime_id));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true, "result": {}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, cleared) = delete_task.await.unwrap();
     assert_eq!(status, StatusCode::OK, "delete runtime config: {cleared}");
     assert_eq!(cleared["deleted"], json!(true));
     let (status, _) = send_json(
         &router,
         Method::GET,
-        &format!(
-            "/api/v2/connectors/{}/runtimes/{runtime_id}",
-            fixture.connector_id
-        ),
+        &format!("{runtimes_path}/{runtime_id}"),
         Some(&user_token),
         None,
         &[],
@@ -2630,6 +2836,8 @@ async fn runtime_instances_crud_round_trip() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    let _ = socket.close(None).await;
+    server.abort();
     sqlx::query("DELETE FROM retired_device_runtimes WHERE connector_id = $1")
         .bind(&fixture.connector_id)
         .execute(&fixture.pool)
@@ -5603,6 +5811,266 @@ async fn runtime_activation_starts_stops_and_settles_sessions() {
         .execute(&fixture.pool)
         .await
         .unwrap();
+    sqlx::query("DELETE FROM device_runtimes WHERE connector_id = $1")
+        .bind(&fixture.connector_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn runtime_config_secrets_are_write_only_and_preserved() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let descriptor = json!({
+        "runtimeType": "acp",
+        "displayName": "ACP",
+        "description": null,
+        "available": true,
+        "reason": null,
+        "recommended": false,
+        "recommendationRank": null,
+        "implementationType": "local",
+        "configSchema": {
+            "revision": 1,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "endpoint": {"type": "string"},
+                    "auth": {
+                        "type": "object",
+                        "properties": {"apiKey": {"type": "string", "writeOnly": true}},
+                        "additionalProperties": false
+                    }
+                },
+                "additionalProperties": false
+            },
+            "uiSchema": {},
+            "defaults": {},
+            "metadata": {}
+        },
+        "capabilities": {},
+        "metadata": {},
+        "instancePolicy": "single",
+        "maxInstances": 1
+    });
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [descriptor], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let runtimes_path = format!("/api/v2/connectors/{}/runtimes", fixture.connector_id);
+    let secret = "sk-live-0123456789abcdef";
+
+    let create_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = runtimes_path.clone();
+        let secret = secret.to_string();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({
+                    "runtimeType": "acp",
+                    "name": "ACP One",
+                    "config": {"endpoint": "http://127.0.0.1:9000",
+                               "auth": {"apiKey": secret}},
+                    "active": false,
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.validateConfig"));
+    assert_eq!(request["params"]["config"]["auth"]["apiKey"], json!(secret));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true, "result": {"ok": true}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, created) = create_task.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "create: {created}");
+    let runtime_id = created["runtimeId"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["config"]["endpoint"],
+        json!("http://127.0.0.1:9000")
+    );
+    assert!(
+        created["config"]["auth"].get("apiKey").is_none(),
+        "leaked: {created}"
+    );
+    assert_eq!(created["secretFields"]["auth.apiKey"]["set"], json!(true));
+    assert_eq!(
+        created["secretFields"]["auth.apiKey"]["hint"],
+        json!("sk-live…cdef")
+    );
+    assert!(
+        !created.to_string().contains(secret),
+        "secret leaked: {created}"
+    );
+
+    // List and get never expose the secret.
+    for path in [
+        runtimes_path.clone(),
+        format!("{runtimes_path}/{runtime_id}"),
+    ] {
+        let (status, body) =
+            send_json(&router, Method::GET, &path, Some(&user_token), None, &[]).await;
+        assert_eq!(status, StatusCode::OK, "read: {body}");
+        assert!(!body.to_string().contains(secret), "secret leaked: {body}");
+    }
+
+    // Saving without the secret keeps the stored one.
+    let put_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{runtimes_path}/{runtime_id}/config");
+        async move {
+            send_json(
+                &router,
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(json!({"config": {"endpoint": "http://127.0.0.1:9001",
+                                       "auth": {}}})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.validateConfig"));
+    assert_eq!(
+        request["params"]["config"]["endpoint"],
+        json!("http://127.0.0.1:9001")
+    );
+    assert_eq!(request["params"]["config"]["auth"]["apiKey"], json!(secret));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true, "result": {"ok": true}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, updated) = put_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "put: {updated}");
+    assert!(
+        !updated.to_string().contains(secret),
+        "secret leaked: {updated}"
+    );
+    let stored: String =
+        sqlx::query_scalar("SELECT config_json FROM device_runtimes WHERE connector_id = $1")
+            .bind(&fixture.connector_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert!(stored.contains(secret), "stored secret lost: {stored}");
+
+    // Connector error messages are scrubbed before reaching the client.
+    let reject_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("{runtimes_path}/{runtime_id}/config");
+        async move {
+            send_json(
+                &router,
+                Method::PUT,
+                &path,
+                Some(&token),
+                Some(json!({"config": {"endpoint": "http://127.0.0.1:9002",
+                                       "auth": {}}})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.validateConfig"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": false,
+                   "error": {"code": "invalid_config",
+                             "message": format!("rejected key {secret}")}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, failure) = reject_task.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "reject: {failure}"
+    );
+    assert!(
+        !failure.to_string().contains(secret),
+        "secret leaked: {failure}"
+    );
+    assert!(failure["detail"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("***")));
+
+    let _ = socket.close(None).await;
+    server.abort();
     sqlx::query("DELETE FROM device_runtimes WHERE connector_id = $1")
         .bind(&fixture.connector_id)
         .execute(&fixture.pool)
