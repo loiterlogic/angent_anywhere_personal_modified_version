@@ -73,10 +73,17 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
   `rpc`、`version`（输出二进制版本、`schemaVersion` 与本地控制 `contractVersion`）；
   `aa-connector` 与 `anywhere-cli` 同一实现。
 - 后端传输（Phase 6 续）：`POST /api/v2/connector/auth` 获取 Connector access token，
-  Bearer WebSocket `/api/v2/connector/ws` JSON-RPC、心跳与重连；当前 RPC 分发实现
-  `runtime.discover`（空 runtimeTypes）与 `connector.deviceSettings.apply`，其余方法返回
-  `unsupported_method`。本地 `rpc` 走 stdio `stdio-json-v1`，支持 getState/getPaths/
-  getConfig/saveConfig/acquireOwnership/start/stop/restart/readLogs/events/shutdown。
+  Bearer WebSocket `/api/v2/connector/ws` JSON-RPC、心跳与重连；`connector.deviceSettings.apply`
+  在 Rust 内处理，其余运行时/本地 RPC 转发给受管的 Python worker（`src/worker.rs`）。本地 `rpc`
+  走 stdio `stdio-json-v1`，支持 getState/getPaths/getConfig/saveConfig/acquireOwnership/
+  start/stop/restart/readLogs/events/shutdown。
+- Python runtime worker（`worker.rs`）：`connector.json` 的 `worker` 字段（或
+  `AA_CONNECTOR_WORKER_PROGRAM` / `AA_CONNECTOR_WORKER_ARGS` / `AA_CONNECTOR_WORKER_CWD` 环境变量）
+  指定 `python -m connector.worker`；worker 以行分隔 JSON 在 stdio 上收 `runtime.call`/`sync.reconnect`/
+  `shutdown`，返回 runtime 协议结果。未配置 worker 时 `runtime.discover` 返回空列表（旧行为）。
+  Python 侧 `connector/worker.py` 复用 `BackendRpcClient` 的运行时适配器、HTTP ingest、用量扫描与
+  本地 MeshCall Router（DSH 桥与日志服务），因此 `runtime.discover` 现在返回真实 runtime 列表。
+  worker 崩溃由 Rust 侧 `Worker` 检测（请求返回 `worker is not running`），下一次连接重建。
 
 尚未迁移：
 

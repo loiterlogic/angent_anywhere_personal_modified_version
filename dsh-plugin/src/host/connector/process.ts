@@ -13,6 +13,7 @@ import { RpcLogOutput } from '../dsh-runtime/log-output.js'
 import { toRuntimeLogPage } from '../dsh-runtime/log-reader.js'
 import { ConnectorLogs } from './logs.js'
 import { ensureConnectorBinary, type InstalledConnectorBinary } from './binary.js'
+import { ensureWorkerEnvironment, resolveWorkerEnvironment, type WorkerLaunch } from './python-worker.js'
 import { RustControlClient, RustControlError, type RustEvent } from './rust-control.js'
 
 const PLUGIN_VERSION = (() => {
@@ -187,8 +188,16 @@ export class SourceConnector implements ConnectorProcess {
     return ensured.binary
   }
 
+  private worker: WorkerLaunch | null = null
+
   async prepare(_settings = this.settings()): Promise<void> {
     await this.installBinary()
+    const environment = await ensureWorkerEnvironment(this.config, this.config.uvPath)
+    this.worker = environment?.launch ?? null
+    this.diagnostics.log('info', 'connector.worker_resolved', {
+      resolved: this.worker !== null,
+      interpreter: this.worker?.program,
+    })
   }
 
   async start(binding: BoundDevice, apiBaseUrl: string, signal: AbortSignal): Promise<void> {
@@ -201,6 +210,8 @@ export class SourceConnector implements ConnectorProcess {
     const configPath = join(dataDir, 'connector.json')
     const settings = this.settings()
     await mkdir(dataDir, { recursive: true, mode: 0o700 })
+    const worker = this.worker ?? (await resolveWorkerEnvironment(this.config))?.launch ?? null
+    this.worker = worker
     await writeJson(configPath, {
       serverUrl: apiBaseUrl,
       connectorId: binding.connectorId,
@@ -211,6 +222,7 @@ export class SourceConnector implements ConnectorProcess {
       syncIntervalSeconds: settings.syncIntervalSeconds,
       syncExistingOnConnect: true,
       ...(settings.connectorProxy && settings.connectorProxy !== 'direct' ? { proxy: settings.connectorProxy } : {}),
+      ...(worker ? { worker } : {}),
     })
     signal.throwIfAborted()
     this.failure = null

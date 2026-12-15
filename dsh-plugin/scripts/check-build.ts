@@ -90,6 +90,7 @@ const binaryFile = new URL(`lib/${platformEntry.path}`, root)
 await access(binaryFile)
 const { createHash } = await import('node:crypto')
 assert.equal(createHash('sha256').update(await readFile(binaryFile)).digest('hex'), platformEntry.sha256)
+await access(new URL('lib/bundled-connector/connector/worker.py', root))
 
 const allowedClientImports = new Set(['@deepseek-ai/cordis', 'react', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives'])
 for (const match of clientSource.matchAll(/\brequire\(["']([^"']+)["']\)/g)) {

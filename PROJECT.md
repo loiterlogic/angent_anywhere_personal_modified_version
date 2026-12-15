@@ -203,10 +203,13 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   新增 2 项 mock Server 全链路集成测试）；插件三套 typecheck、`tsdown`、`check-build`、
   `check-client`、`test-locale`、依赖去重检查与 **31 项单测**通过（新增下载/回滚、stdio 控制、
   真实打包二进制驱动测试）。
-- **Phase 6 剩余缺口**：Rust 尚未迁移 DSH/Codex/Claude/Antigravity 运行时适配器及 session/local
-  RPC，当前 `runtime.discover` 返回空列表，Connector 可上线但 DSH 会话同步暂不可用；配对/代理、
-  跨平台预编译/CDN 清单、真实 DSH GUI 端到端与故障演练未完成。记录见
-  `docs/performance/refactor-phase6.md`。未部署生产服务。
+- **Phase 6 剩余缺口**：Rust 尚未原生迁移 DSH/Codex/Claude/Antigravity 运行时适配器及
+  session/local RPC；本轮改为受管的 Python runtime worker（`connector/connector/worker.py`，
+  行分隔 JSON over stdio）：Rust 负责认证 WebSocket、心跳与设备设置，其余 RPC 转发给 worker，
+  `runtime.discover` 返回真实 runtime 列表并恢复 DSH 同步链路；插件在启动 Connector 时把
+  worker 解释器/源码路径写进 `connector.json` 的 `worker` 字段，构建时把 Python 源码复制到
+  `lib/bundled-connector/`。配对/代理、跨平台预编译/CDN 清单、真实 DSH GUI 端到端与故障演练
+  仍未完成。记录见 `docs/performance/refactor-phase6.md`。未部署生产服务。
 
 ### 子智能体入口与运行时图标（2.7.1，仅 Android）
 

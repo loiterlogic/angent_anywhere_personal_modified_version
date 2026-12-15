@@ -3,6 +3,7 @@
 use crate::config::ConnectorConfig;
 use crate::control::ConnectorShared;
 use crate::error::ConnectorError;
+use crate::worker::{Worker, WorkerConfig, WorkerError};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -231,15 +232,52 @@ impl RpcError {
             message: format!("Rust connector does not implement {method} yet"),
         }
     }
+
+    fn from_worker(error: WorkerError) -> Self {
+        match error {
+            WorkerError::Remote { code, message } => Self { code, message },
+            other => Self {
+                code: "runtime_unavailable".to_string(),
+                message: other.to_string(),
+            },
+        }
+    }
 }
 
-fn dispatch_request(
+fn worker_config_for(config: &ConnectorConfig) -> Option<WorkerConfig> {
+    WorkerConfig::resolve(config.worker.as_ref())
+}
+
+fn worker_env(
+    config: &ConnectorConfig,
+    config_path: Option<&std::path::Path>,
+) -> std::collections::HashMap<String, String> {
+    let mut env = std::collections::HashMap::new();
+    if let Some(path) = config_path {
+        env.insert(
+            "AGENT_CONNECTOR_CONFIG".to_string(),
+            path.display().to_string(),
+        );
+    }
+    if let Some(state_path) = &config.state_path {
+        if let Some(parent) = std::path::Path::new(state_path).parent() {
+            env.insert(
+                "AGENT_CONNECTOR_DATA_DIR".to_string(),
+                parent.display().to_string(),
+            );
+        }
+    }
+    env
+}
+
+async fn dispatch_request(
     method: &str,
     params: &Value,
     shared: &Arc<ConnectorShared>,
+    worker: Option<&Arc<Worker>>,
 ) -> Result<Value, RpcError> {
     match method {
-        "runtime.discover" => Ok(json!({ "runtimeTypes": [], "features": [] })),
+        "runtime.discover" if worker.is_none() => Ok(json!({ "runtimeTypes": [], "features": [] })),
         "connector.deviceSettings.apply" => {
             let settings = params.get("settings").cloned().unwrap_or(Value::Null);
             shared
@@ -250,7 +288,16 @@ fn dispatch_request(
                 })?;
             Ok(json!({ "applied": true }))
         }
-        other => Err(RpcError::unsupported(other)),
+        method => match worker {
+            Some(worker) => worker
+                .request(
+                    "runtime.call",
+                    json!({ "method": method, "params": params }),
+                )
+                .await
+                .map_err(RpcError::from_worker),
+            None => Err(RpcError::unsupported(method)),
+        },
     }
 }
 
@@ -274,8 +321,51 @@ fn response_for(id: &str, result: Result<Value, RpcError>) -> Value {
 /// Runs the authenticated backend transport, reconnecting until a fatal error
 /// or process shutdown.
 pub async fn run_backend(config: ConnectorConfig, shared: Arc<ConnectorShared>) -> BackendExit {
+    let worker = match worker_config_for(&config) {
+        Some(mut worker_config) => {
+            // The worker runs with the same connector identity and state
+            // location as this process.
+            let config_path = shared.config_path().to_path_buf();
+            worker_config.env.retain(|key, _| {
+                !matches!(
+                    key.as_str(),
+                    "AGENT_CONNECTOR_CONFIG" | "AGENT_CONNECTOR_DATA_DIR"
+                )
+            });
+            worker_config
+                .env
+                .extend(worker_env(&config, Some(config_path.as_path())));
+            match Worker::spawn(&worker_config).await {
+                Ok(worker) => {
+                    shared.log("info", "runtime worker started", None);
+                    Some(worker)
+                }
+                Err(error) => {
+                    shared.log(
+                        "error",
+                        &format!("runtime worker failed to start: {error}"),
+                        None,
+                    );
+                    return BackendExit::Fatal(format!("runtime worker failed to start: {error}"));
+                }
+            }
+        }
+        None => None,
+    };
+    let result = run_backend_loop(&config, &shared, worker.as_ref()).await;
+    if let Some(worker) = worker.as_ref() {
+        let _ = worker.shutdown().await;
+    }
+    result
+}
+
+async fn run_backend_loop(
+    config: &ConnectorConfig,
+    shared: &Arc<ConnectorShared>,
+    worker: Option<&Arc<Worker>>,
+) -> BackendExit {
     loop {
-        match run_once(&config, &shared).await {
+        match run_once(config, shared, worker).await {
             Ok(()) => {
                 shared.log("info", "connector connection closed; reconnecting", None);
             }
@@ -299,6 +389,7 @@ pub async fn run_backend(config: ConnectorConfig, shared: Arc<ConnectorShared>) 
 async fn run_once(
     config: &ConnectorConfig,
     shared: &Arc<ConnectorShared>,
+    worker: Option<&Arc<Worker>>,
 ) -> Result<(), BackendError> {
     let access_token = authenticate(config).await?;
     let ws_url = websocket_url(&config.server_url)
@@ -331,6 +422,16 @@ async fn run_once(
                 other => BackendError::Transient(other.to_string()),
             })?;
     shared.log("info", "connector connected to backend websocket", None);
+    if let Some(worker) = worker {
+        // A fresh server connection means event runtimes recover their feeds.
+        if let Err(error) = worker.request("sync.reconnect", json!({})).await {
+            shared.log(
+                "warn",
+                &format!("runtime reconnect notification failed: {error}"),
+                None,
+            );
+        }
+    }
     let (mut write, mut read) = websocket.split();
     let heartbeat_seconds = config.heartbeat_seconds.max(0.2);
     let mut heartbeat = tokio::time::interval(Duration::from_secs_f64(heartbeat_seconds));
@@ -370,7 +471,7 @@ async fn run_once(
                         let params = value.get("params").cloned().unwrap_or(Value::Null);
                         let response = response_for(
                             &id,
-                            dispatch_request(method, &params, shared),
+                            dispatch_request(method, &params, shared, worker).await,
                         );
                         write
                             .send(Message::Text(response.to_string().into()))

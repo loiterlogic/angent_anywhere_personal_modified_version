@@ -73,3 +73,37 @@ Rust `aa-connector` 二进制 + stdio JSON 控制协议，并补齐后端认证 
   启动路径也不再使用；`project.ts` 已退役为空桩，旧 `lib/bundled-connector` 生成目录需由
   clean 构建清除。
 - 未在真实 DSH GUI 中完成登录—启动—同步—诊断验收，也未做无网络/磁盘满/升级回滚的端到端演练。
+
+## 续：Rust 连接器受管 Python 运行时 worker（2026-12-15）
+
+Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环境变量
+`AA_CONNECTOR_WORKER_PROGRAM` / `AA_CONNECTOR_WORKER_ARGS` / `AA_CONNECTOR_WORKER_CWD`）
+启动受管的 Python runtime worker（`python -m connector.worker`），由它承载运行时适配器、
+本地操作和 MeshCall 本地 Router。
+
+- 协议（`aa-worker-v1`，行分隔 JSON over stdio）：
+  - Rust → worker：`runtime.call`（转发任一连接器 RPC 方法）、`sync.reconnect`（重连后
+    重建事件运行时订阅与后台同步）、`ping`、`shutdown`；
+  - worker → Rust：`ready`（握手）、以及每条请求一条 `response`（`ok/result` 或
+    `code/message`）。
+  - Rust 仍持有认证 WebSocket、心跳与 `connector.deviceSettings.apply`；未配置 worker 时
+    保持原来的空 `runtime.discover` 行为。
+- `connector/connector/worker.py` 直接复用 `BackendRpcClient` 的运行时适配器、dispatcher、
+  HTTP ingest 队列、用量扫描和本地 Router（挂载 DSH Sync 与 Logs 服务）；它把 `statePath`
+  的 SQLite 路径改写成同目录的 `<connectorId>-sync-state.json`，不覆盖 Rust 的 `state.db`。
+- 插件：`src/host/connector/python-worker.ts` 在 `prepare()` 时解析 worker 源码目录与解释器
+  （优先 `stateRoot/connector-worker-venv`、`connector-venv`，再 `/usr/bin/python3`；
+  存在 `uv` 时按 `pyproject.toml` 建 venv），并把 `worker` 配置写进 `connector.json`；
+  `scripts/bundle-connector.ts` 重新把 `connector/connector/` 与 `pyproject.toml` 复制进
+  `lib/bundled-connector/`，`scripts/check-build.ts` 校验 `worker.py` 存在。
+- 验证：
+  - Rust `cargo test -p aa-connector --test transport_control`：4 passed（新增 mock worker
+    转发测试与真实 Python worker 端到端测试）；
+  - Rust `cargo test -p aa-connector --lib`：23 passed；
+  - 插件三套 `tsc` 通过、`tsdown` 与 `bundle-connector.ts` 构建通过、31 项单测通过、
+    `check-build` / `check-dependency-dedupe` / `test-locale` 通过；
+  - Python worker 本地冒烟：`start` → `connect` → `runtime.discover` 返回 13 个 runtime
+    （codex/claude/dsh/pi/hermes/…），`shutdown` 正常退出。
+- 未完成：Rust 原生运行时适配器仍未迁移（仍依赖 Python worker 与 Python 环境）；
+  插件尚未在有真实 DSH 的机器上完成登录—启动—同步—诊断端到端验收；配对/代理/跨平台
+  预编译清单未做。

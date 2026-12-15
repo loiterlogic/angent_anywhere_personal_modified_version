@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { access, chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { access, chmod, copyFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url))
@@ -56,5 +56,21 @@ const manifest = {
 }
 await mkdir(targetRoot, { recursive: true })
 await writeFile(join(targetRoot, 'connector-binary-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
-// The Python source snapshot is no longer copied or required.
-console.log(`已打包 Rust Connector 二进制 ${versionOutput.version}（${platform}）。`)
+
+// The runtime adapters still live in Python and run as a managed worker
+// (`connector/connector/worker.py`) under the Rust connector. Copy the
+// connector package next to the binary so the plugin can launch it with the
+// configured or discovered Python interpreter.
+const workerRoot = join(targetRoot, 'bundled-connector')
+await rm(workerRoot, { recursive: true, force: true })
+await cp(join(repoRoot, 'connector', 'pyproject.toml'), join(workerRoot, 'pyproject.toml'))
+await cp(join(repoRoot, 'connector', 'README.md'), join(workerRoot, 'README.md'))
+await cp(join(repoRoot, 'connector', 'connector'), join(workerRoot, 'connector'), {
+  recursive: true,
+  filter: (src) => {
+    const name = basename(src)
+    return !['__pycache__', '.venv', 'node_modules', 'tests', '.pytest_cache', '.ruff_cache', 'uv.lock'].includes(name)
+      && !name.endsWith('.pyc') && !name.endsWith('.pyo')
+  },
+})
+console.log(`已打包 Rust Connector 二进制 ${versionOutput.version}（${platform}），并复制 Python worker 源码。`)
