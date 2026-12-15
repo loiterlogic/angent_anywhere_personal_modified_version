@@ -103,7 +103,7 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
   - 插件三套 `tsc` 通过、`tsdown` 与 `bundle-connector.ts` 构建通过、31 项单测通过、
     `check-build` / `check-dependency-dedupe` / `test-locale` 通过；
   - Python worker 本地冒烟：`start` → `connect` → `runtime.discover` 返回 13 个 runtime
-    （codex/claude/dsh/pi/hermes/…），`shutdown` 正常退出。
+    （codex/dsh/antigravity/raccoon；2026-12-15 起仅保留这四个），`shutdown` 正常退出。
 - 未完成：Rust 原生运行时适配器仍未迁移（仍依赖 Python worker 与 Python 环境）；
   插件尚未在有真实 DSH 的机器上完成登录—启动—同步—诊断端到端验收；配对/代理/跨平台
   预编译清单未做。
@@ -570,7 +570,7 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 
 - 新增 `routes/agents.rs`，注册 `GET /api/v2/agents/{runtime}/model-catalog` 与
   `GET /api/v2/agents/{runtime}/permission-catalog`：始终先鉴权，只接受
-  codex/claude/opencode/acp/dsh 五个 runtime（其余 422），返回 410
+  codex/acp/dsh 三个 runtime（其余 422；2026-12-15 起 claude/opencode 已删除），返回 410
   `agent_catalog_route_removed`，`use` 指向
   `/connectors/{connectorId}/runtimes/{runtime}/catalogs/{model|permission}`，
   与 Python 行为一致（不启动 Runtime、不发 Connector RPC）。
