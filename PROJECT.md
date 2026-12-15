@@ -140,9 +140,10 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   runtime 类型持久化、`runtime.statusChanged` 状态落库），并迁移了设备（connectors）的
   列表/创建/改名/删除/令牌撤销/偏好/设备设置以及 runtime-types 的读取与发现路由；认证侧迁移
   了 setup token、注册/注册门控、资料/头像/邮箱绑定、改密与 Android 扫码登录全流程；项目
-  （projects）的列表/创建（同工作区自动复用、重名 409）/改名/置顶/删除也已迁移；OAuth、
-  邮箱验证码（Resend）、设备配对、队列/目标/规划/任务、项目会话分页/归档、分享/公告、
-  用量报表与管理 API 及 Python+Redis 退场仍在 Python 控制面，本轮仍不能删 Python Server 或 Redis。
+  （projects）的列表/创建（同工作区自动复用、重名 409）/改名/置顶/删除与会话元信息改名/
+  置顶/归档、批量归档/取消归档/已读也已迁移；OAuth、邮箱验证码（Resend）、设备配对、队列/
+  目标/规划/任务、项目会话分页/归档、分享/公告、用量报表与管理 API 及 Python+Redis 退场
+  仍在 Python 控制面，本轮仍不能删 Python Server 或 Redis。
 - **Phase 4 `aa-connector` 本地核心切片**（`rust/aa-connector`）：SQLite WAL `state.db` 与事务
   检查点；旧四文件（settings/account/bindings/connector.json 及 connector-state/kv）先备份后
   单事务导入、坏 JSON 不改库；持久发件箱支持幂等键、字节预算背压、租约过期回收与

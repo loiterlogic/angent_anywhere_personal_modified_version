@@ -449,3 +449,158 @@ pub fn ticket_response(ticket: String, expires_at: String) -> Json<Value> {
 
 #[allow(dead_code)]
 pub fn unused_marker(_: &TicketManager) {}
+
+// ---------------------------------------------------------------------------
+// Mutations: rename/pin/archive and bulk archive/read
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct SessionPatchRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+}
+
+fn validate_ids(ids: &[String]) -> Result<(), ApiError> {
+    if ids.is_empty() {
+        return Err(ApiError::unprocessable(
+            "ids must contain at least one session id",
+        ));
+    }
+    if ids.len() > 200 {
+        return Err(ApiError::unprocessable(
+            "ids must contain at most 200 session ids",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn patch_meta(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(payload): Json<SessionPatchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    if crate::repo::sessions::get_session(&state.pool, &user_id, &session_id)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::not_found("session not found"));
+    }
+    let mut current = None;
+    if let Some(title) = payload.title.as_deref() {
+        current = crate::repo::sessions::rename_session(&state.pool, &user_id, &session_id, title)
+            .await?;
+        if current.is_none() {
+            return Err(ApiError::not_found("session not found"));
+        }
+    }
+    if let Some(pinned) = payload.pinned {
+        current =
+            crate::repo::sessions::set_session_pinned(&state.pool, &user_id, &session_id, pinned)
+                .await?;
+        if current.is_none() {
+            return Err(ApiError::not_found("session not found"));
+        }
+    }
+    if let Some(archived) = payload.archived {
+        current = crate::repo::sessions::set_session_archived(
+            &state.pool,
+            &user_id,
+            &session_id,
+            archived,
+        )
+        .await?;
+        if current.is_none() {
+            return Err(ApiError::not_found("session not found"));
+        }
+    }
+    let session = match current {
+        Some(session) => session,
+        None => crate::repo::sessions::get_session(&state.pool, &user_id, &session_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found("session not found"))?,
+    };
+    if payload.title.is_some() || payload.pinned.is_some() || payload.archived.is_some() {
+        state.publish(crate::hub::HubEvent::SessionCommitted {
+            user_id: user_id.clone(),
+            session_id: session_id.clone(),
+            seq: session.updated_seq,
+            item_ids: Vec::new(),
+        });
+    }
+    Ok(Json(json!({
+        "session": session,
+        "serverTime": crate::time::utc_now(),
+    })))
+}
+
+pub async fn archive_many(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(ids): Json<Vec<String>>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    validate_ids(&ids)?;
+    let (sessions, not_found) =
+        crate::repo::sessions::bulk_set_archived(&state.pool, &user_id, &ids, true).await?;
+    publish_session_changes(&state, &user_id, &sessions);
+    Ok(Json(json!({
+        "sessions": sessions,
+        "notFound": not_found,
+        "serverTime": crate::time::utc_now(),
+    })))
+}
+
+pub async fn unarchive_many(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(ids): Json<Vec<String>>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    validate_ids(&ids)?;
+    let (sessions, not_found) =
+        crate::repo::sessions::bulk_set_archived(&state.pool, &user_id, &ids, false).await?;
+    publish_session_changes(&state, &user_id, &sessions);
+    Ok(Json(json!({
+        "sessions": sessions,
+        "notFound": not_found,
+        "serverTime": crate::time::utc_now(),
+    })))
+}
+
+pub async fn mark_read_many(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(ids): Json<Vec<String>>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    validate_ids(&ids)?;
+    let (sessions, not_found) =
+        crate::repo::sessions::bulk_mark_read(&state.pool, &user_id, &ids).await?;
+    publish_session_changes(&state, &user_id, &sessions);
+    Ok(Json(json!({
+        "sessions": sessions,
+        "notFound": not_found,
+        "serverTime": crate::time::utc_now(),
+    })))
+}
+
+fn publish_session_changes(
+    state: &AppState,
+    user_id: &str,
+    sessions: &[crate::models::SessionView],
+) {
+    for session in sessions {
+        state.publish(crate::hub::HubEvent::SessionCommitted {
+            user_id: user_id.to_string(),
+            session_id: session.id.clone(),
+            seq: session.updated_seq,
+            item_ids: Vec::new(),
+        });
+    }
+}

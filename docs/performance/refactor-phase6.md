@@ -187,3 +187,19 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：项目下的会话分页列表、项目级归档会话路由（`/projects/{id}/sessions`、archive-all）
   尚未迁移；项目创建/更新后未向 Dashboard WebSocket 发布 `project.*` 变更事件（客户端靠重连
   刷新）；`GET /projects/{project_id}` 单条读取未提供。
+
+## Phase 3 切片：会话元信息与批量归档/已读（2026-12-15）
+
+- `repo/sessions.rs` 新增 `rename_session`（写 `title_source='user'`，空标题 422）、
+  `set_session_pinned`、`set_session_archived`（subagent 按不存在处理，手动归档清
+  `dsh_archive_legacy`、取消归档清 `archived_at`）、`bulk_set_archived` 与 `bulk_mark_read`
+  （去重保序、过滤 subagent/已撤销 Connector/他人会话，返回 `notFound`）。
+- `routes/sessions.rs` 新增 `PATCH /api/v2/sessions/{id}/meta` 与 `POST /api/v2/sessions/{archive,
+  unarchive,read}`（直接 session id 数组，1–200 条校验）；变更后沿用现有 Hub 的
+  `SessionCommitted` 提示唤醒 Dashboard/Session 订阅者。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **14 passed**（新增会话改名/置顶/归档/取消归档/已读与 notFound/空数组/404 1 项）。
+
+- 仍未完成：Dashboard 目前用 `sessionsUpsert` 复用重连增量，不发送单独的 `project.*`/`sessions.*`
+  语义事件；批量归档/已读未做 Python 的 `timeline_write_buffer` 写栅栏；`/sessions` 详情中的
+  `connectorStatus` 仍按库内状态返回，未接 Connector 在线表。

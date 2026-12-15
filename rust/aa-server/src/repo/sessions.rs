@@ -340,6 +340,212 @@ pub async fn list_timeline_since(
     Ok((items, has_more))
 }
 
+/// Rename a session; an empty title is rejected like Python's ValueError.
+pub async fn rename_session(
+    pool: &PgPool,
+    user_id: &str,
+    session_id: &str,
+    title: &str,
+) -> Result<Option<SessionView>, ApiError> {
+    let cleaned = title.trim();
+    if cleaned.is_empty() {
+        return Err(ApiError::unprocessable("title must not be empty"));
+    }
+    if cleaned.chars().count() > 255 {
+        return Err(ApiError::unprocessable(
+            "title must be at most 255 characters",
+        ));
+    }
+    let now = crate::time::utc_now();
+    let result = sqlx::query(
+        "UPDATE sessions SET title = $3, title_source = 'user', updated_at = $4          WHERE id = $1 AND connector_id IN (SELECT id FROM connectors WHERE user_id = $2 AND revoked = 0)",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .bind(cleaned)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Ok(None);
+    }
+    get_session(pool, user_id, session_id)
+        .await
+        .map_err(ApiError::from)
+}
+
+pub async fn set_session_pinned(
+    pool: &PgPool,
+    user_id: &str,
+    session_id: &str,
+    pinned: bool,
+) -> Result<Option<SessionView>, ApiError> {
+    let now = crate::time::utc_now();
+    let result = sqlx::query(
+        "UPDATE sessions SET pinned = $3, pinned_at = $4, updated_at = $5          WHERE id = $1 AND connector_id IN (SELECT id FROM connectors WHERE user_id = $2 AND revoked = 0)",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .bind(i32::from(pinned))
+    .bind(pinned.then_some(now.as_str()))
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Ok(None);
+    }
+    get_session(pool, user_id, session_id)
+        .await
+        .map_err(ApiError::from)
+}
+
+/// Manual archive/unarchive: clears `dsh_archive_legacy` and drops archived_at
+/// when unarchiving, matching Python's `_manual_archive_values`.
+pub async fn set_session_archived(
+    pool: &PgPool,
+    user_id: &str,
+    session_id: &str,
+    archived: bool,
+) -> Result<Option<SessionView>, ApiError> {
+    if get_session(pool, user_id, session_id).await?.is_none() {
+        return Ok(None);
+    }
+    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM sessions WHERE id = $1")
+        .bind(session_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    if kind.as_deref() == Some("subagent") {
+        return Ok(None);
+    }
+    let now = crate::time::utc_now();
+    sqlx::query(
+        "UPDATE sessions SET archived = $2, archived_at = $3, dsh_archive_legacy = 0,          updated_at = $4 WHERE id = $1",
+    )
+    .bind(session_id)
+    .bind(i32::from(archived))
+    .bind(archived.then_some(now.as_str()))
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    get_session(pool, user_id, session_id)
+        .await
+        .map_err(ApiError::from)
+}
+
+fn dedupe_ordered(ids: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut ordered = Vec::with_capacity(ids.len());
+    for id in ids {
+        if seen.insert(id.clone()) {
+            ordered.push(id.clone());
+        }
+    }
+    ordered
+}
+
+async fn owned_visible_ids(
+    pool: &PgPool,
+    user_id: &str,
+    ordered: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let rows = sqlx::query(
+        "SELECT s.id FROM sessions s JOIN connectors c ON c.id = s.connector_id          WHERE s.id = ANY($2) AND s.kind <> 'subagent' AND c.revoked = 0 AND c.user_id = $1",
+    )
+    .bind(user_id)
+    .bind(ordered.to_vec())
+    .fetch_all(pool)
+    .await?;
+    let owned: std::collections::HashSet<String> =
+        rows.iter().map(|row| row.get::<String, _>("id")).collect();
+    Ok(ordered
+        .iter()
+        .filter(|id| owned.contains(*id))
+        .cloned()
+        .collect())
+}
+
+/// Bulk archive/unarchive; returns (updated sessions in request order, not found).
+pub async fn bulk_set_archived(
+    pool: &PgPool,
+    user_id: &str,
+    session_ids: &[String],
+    archived: bool,
+) -> Result<(Vec<SessionView>, Vec<String>), ApiError> {
+    let ordered = dedupe_ordered(session_ids);
+    if ordered.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let owned = owned_visible_ids(pool, user_id, &ordered).await?;
+    if !owned.is_empty() {
+        let now = crate::time::utc_now();
+        sqlx::query(
+            "UPDATE sessions SET archived = $2, archived_at = $3, dsh_archive_legacy = 0,              updated_at = $4 WHERE id = ANY($1)",
+        )
+        .bind(&owned)
+        .bind(i32::from(archived))
+        .bind(archived.then_some(now.as_str()))
+        .bind(&now)
+        .execute(pool)
+        .await?;
+    }
+    let owned_set: std::collections::HashSet<&str> = owned.iter().map(String::as_str).collect();
+    let not_found: Vec<String> = ordered
+        .iter()
+        .filter(|id| !owned_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let sessions = list_sessions_by_ids(pool, user_id, &owned).await?;
+    let by_id: std::collections::HashMap<&str, &SessionView> = sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session))
+        .collect();
+    let ordered_views = owned
+        .iter()
+        .filter_map(|id| by_id.get(id.as_str()).map(|session| (*session).clone()))
+        .collect();
+    Ok((ordered_views, not_found))
+}
+
+/// Mark sessions read by copying `updated_seq` into `last_read_seq`.
+pub async fn bulk_mark_read(
+    pool: &PgPool,
+    user_id: &str,
+    session_ids: &[String],
+) -> Result<(Vec<SessionView>, Vec<String>), ApiError> {
+    let ordered = dedupe_ordered(session_ids);
+    if ordered.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let owned = owned_visible_ids(pool, user_id, &ordered).await?;
+    if !owned.is_empty() {
+        let now = crate::time::utc_now();
+        sqlx::query(
+            "UPDATE sessions SET last_read_seq = updated_seq, updated_at = $2              WHERE id = ANY($1)",
+        )
+        .bind(&owned)
+        .bind(&now)
+        .execute(pool)
+        .await?;
+    }
+    let owned_set: std::collections::HashSet<&str> = owned.iter().map(String::as_str).collect();
+    let not_found: Vec<String> = ordered
+        .iter()
+        .filter(|id| !owned_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+    let sessions = list_sessions_by_ids(pool, user_id, &owned).await?;
+    let by_id: std::collections::HashMap<&str, &SessionView> = sessions
+        .iter()
+        .map(|session| (session.id.as_str(), session))
+        .collect();
+    let ordered_views = owned
+        .iter()
+        .filter_map(|id| by_id.get(id.as_str()).map(|session| (*session).clone()))
+        .collect();
+    Ok((ordered_views, not_found))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

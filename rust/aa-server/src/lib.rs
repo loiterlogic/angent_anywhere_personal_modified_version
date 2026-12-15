@@ -78,12 +78,24 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v2/sessions", get(routes::sessions::list))
         .route(
+            "/api/v2/sessions/archive",
+            post(routes::sessions::archive_many),
+        )
+        .route(
+            "/api/v2/sessions/unarchive",
+            post(routes::sessions::unarchive_many),
+        )
+        .route(
+            "/api/v2/sessions/read",
+            post(routes::sessions::mark_read_many),
+        )
+        .route(
             "/api/v2/sessions/list",
             get(routes::sessions::list_inventory),
         )
         .route(
             "/api/v2/sessions/{session_id}/meta",
-            get(routes::sessions::meta),
+            get(routes::sessions::meta).patch(routes::sessions::patch_meta),
         )
         .route(
             "/api/v2/sessions/{session_id}/timeline",

@@ -1599,3 +1599,132 @@ async fn projects_create_patch_delete_round_trip() {
 
     fixture.cleanup().await;
 }
+
+fn session_notification(session_id: &str, id: &str, text: &str) -> Notification {
+    serde_json::from_value(json!({
+        "method": "timeline.sync",
+        "params": {
+            "sessionId": session_id,
+            "complete": false,
+            "items": [{
+                "id": id,
+                "sessionId": session_id,
+                "type": "message",
+                "status": "done",
+                "role": "assistant",
+                "content": {"text": text},
+                "source": {"runtime": "codex"},
+                "orderSeq": 9,
+                "revision": 1,
+                "contentHash": "sha256:mut",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-01T00:00:00Z"
+            }]
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn session_patch_and_bulk_archive_read_round_trip() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    let notification = session_notification(&fixture.session_id, "mut-item", "unread message");
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[notification],
+    )
+    .await
+    .unwrap();
+
+    let (status, patched) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v2/sessions/{}/meta", fixture.session_id),
+        Some(&user_token),
+        Some(json!({"title": "  My Session  ", "pinned": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch meta: {patched}");
+    assert_eq!(patched["session"]["title"], json!("My Session"));
+    assert_eq!(patched["session"]["pinned"], json!(true));
+
+    let (status, archived) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/sessions/archive",
+        Some(&user_token),
+        Some(json!([fixture.session_id, "sess_missing"])),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "archive: {archived}");
+    assert_eq!(archived["sessions"][0]["archived"], json!(true));
+    assert_eq!(archived["notFound"], json!(["sess_missing"]));
+
+    let (status, unarchived) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/sessions/unarchive",
+        Some(&user_token),
+        Some(json!([fixture.session_id])),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "unarchive: {unarchived}");
+    assert_eq!(unarchived["sessions"][0]["archived"], json!(false));
+    assert!(unarchived["sessions"][0]["archivedAt"].is_null());
+
+    let (status, read) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/sessions/read",
+        Some(&user_token),
+        Some(json!([fixture.session_id])),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "mark read: {read}");
+    assert_eq!(read["sessions"][0]["unread"], json!(false));
+
+    let (status, empty) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/sessions/archive",
+        Some(&user_token),
+        Some(json!([])),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "empty ids: {empty}"
+    );
+
+    let (status, _) = send_json(
+        &router,
+        Method::PATCH,
+        "/api/v2/sessions/sess_missing/meta",
+        Some(&user_token),
+        Some(json!({"pinned": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    fixture.cleanup().await;
+}
