@@ -221,3 +221,16 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：`/auth/email-code` 与 `PATCH /admin/settings` 的 email/oauth 配置写入尚未迁移
   （无 Resend HTTP 客户端、无 OAuth provider 流程）；`DELETE /admin/users/{id}` 未做 Python
   的文件存储清理与 503 待重试语义；用户创建/更新/删除未发布 Dashboard 失效事件。
+
+## Phase 3 切片：公告（announcement）（2026-12-15）
+
+- 新增 `routes/announcements.rs`：`GET /api/v2/announcement`（公开，`Cache-Control: no-store`，
+  未启用或无 publishedAt 时返回 `{"announcement": null}`）与 `GET/PUT
+  /api/v2/admin/announcement`（仅 admin；启用时 Markdown 不能为空白、最多 20,000 字符；
+  仅当 enabled/markdown 变化时更新，启用时 publishedAt 单调递增毫秒精度，与 Python 的
+  `next_publication_time` 一致）。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **16 passed**（新增公告公开/管理读写与校验 1 项）。
+
+- 仍未完成：公告没有 Redis 跨进程锁（Rust 侧单进程 + PostgreSQL 原子写）；管理端写公告后
+  不广播客户端刷新提示。

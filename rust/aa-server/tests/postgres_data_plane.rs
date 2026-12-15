@@ -1889,3 +1889,110 @@ async fn admin_settings_and_users_round_trip() {
     .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn announcement_public_and_admin_round_trip() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(&fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let admin_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    sqlx::query("DELETE FROM instance_settings WHERE key = 'public_announcement'")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v2/announcement")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert!(body["announcement"].is_null());
+
+    let (status, updated) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/admin/announcement",
+        Some(&admin_token),
+        Some(json!({"enabled": true, "markdown": "# Hello"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update announcement: {updated}");
+    assert_eq!(updated["enabled"], json!(true));
+    assert!(updated["publishedAt"].is_string());
+
+    let (status, public) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/announcement",
+        None,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(public["announcement"]["markdown"], json!("# Hello"));
+
+    let (status, invalid) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/admin/announcement",
+        Some(&admin_token),
+        Some(json!({"enabled": true, "markdown": "   "})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "blank markdown: {invalid}"
+    );
+
+    let (status, _) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/admin/announcement",
+        Some(&admin_token),
+        Some(json!({"enabled": false, "markdown": "# Hello"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, public) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/announcement",
+        None,
+        None,
+        &[],
+    )
+    .await;
+    assert!(public["announcement"].is_null());
+
+    sqlx::query("DELETE FROM instance_settings WHERE key = 'public_announcement'")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

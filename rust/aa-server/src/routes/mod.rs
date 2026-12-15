@@ -4,6 +4,7 @@ use crate::state::AppState;
 use axum::http::{HeaderMap, StatusCode};
 
 pub mod admin;
+pub mod announcements;
 pub mod auth;
 pub mod connector;
 pub mod connector_ws;
