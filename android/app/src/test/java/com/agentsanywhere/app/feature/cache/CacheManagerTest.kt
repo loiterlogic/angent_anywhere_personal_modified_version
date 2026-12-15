@@ -1,8 +1,12 @@
 package com.agentsanywhere.app.feature.cache
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CacheManagerTest {
@@ -60,4 +64,15 @@ class CacheManagerTest {
         assertEquals(listOf("carol"), cleared)
         assertNull(manager.activeScope)
     }
+    @Test fun clearAccountRunsOffTheMainThread() = runBlocking {
+        val manager = CacheManager()
+        val threads = mutableListOf<String>()
+        manager.register("disk") { _ -> threads += Thread.currentThread().name }
+        val caller = Thread.currentThread().name
+        withContext(Dispatchers.Unconfined) { manager.clearAccount("alice") }
+        val clearedOn = threads.single()
+        assertTrue(clearedOn != caller)
+        assertFalse(clearedOn.startsWith("main"))
+    }
+
 }

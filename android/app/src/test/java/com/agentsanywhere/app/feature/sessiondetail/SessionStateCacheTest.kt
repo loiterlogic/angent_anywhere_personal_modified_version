@@ -122,6 +122,47 @@ class SessionStateCacheTest {
         assertNull(cache.open("account", "a", "token").cached)
     }
 
+    @Test
+    fun clearScopeClearsMatchingAccountOnlyAndKeepsOtherAccounts() {
+        val cache = SessionStateCache()
+        val alice = cache.open("server:alice\u0000auth-1", "a", "token")
+        cache.close(alice, loaded("a").copy(
+            timeline = SessionTimelineState(messages = listOf(message("kept")), nextSeq = 4),
+            realtime = SessionRealtimeState(cursor = "seq:4"),
+        ))
+        val parse = cache.markdown(cache.open("server:alice\u0000auth-1", "a", "token"), "# title")
+        assertTrue(cache.clearScope("server:alice"))
+        assertFalse(cache.clearScope("server:alice"))
+        val reopened = cache.open("server:alice\u0000auth-2", "a", "token")
+        assertNull(reopened.cached)
+        assertNotSame(parse, cache.markdown(reopened, "# title"))
+        val bob = cache.open("server:bob\u0000auth-3", "a", "token")
+        cache.close(bob, loaded("a"))
+        assertFalse(cache.clearScope("server:alice"))
+        assertNotNull(cache.open("server:bob\u0000auth-3", "a", "token").cached)
+    }
+
+    @Test
+    fun revokedSessionTombstonesAreDroppedByAccountClear() {
+        val cache = SessionStateCache()
+        val visit = cache.open("account:alice\u0000auth-1", "a", "token")
+        cache.invalidate(visit)
+        val afterRevoke = cache.open("account:alice\u0000auth-1", "a", "token")
+        assertFalse(cache.isOfflineAllowed(afterRevoke))
+        assertTrue(cache.clearScope("account:alice"))
+        val fresh = cache.open("account:alice\u0000auth-2", "a", "token")
+        assertTrue(cache.isOfflineAllowed(fresh))
+    }
+
+    @Test
+    fun unscopedVisitIsClearedOnAccountSignOutToo() {
+        val cache = SessionStateCache()
+        val visit = cache.open("unscoped\u0000", "a", "token")
+        cache.close(visit, loaded("a"))
+        assertTrue(cache.clearScope("some-account-scope"))
+        assertNull(cache.open("unscoped\u0000", "a", "token").cached)
+    }
+
     private fun message(id: String) = TimelineMessage(id = id, author = MessageAuthor.Agent, text = id)
 
     private fun loaded(id: String) = SessionDetailState(initialized = true, meta = SessionMeta(

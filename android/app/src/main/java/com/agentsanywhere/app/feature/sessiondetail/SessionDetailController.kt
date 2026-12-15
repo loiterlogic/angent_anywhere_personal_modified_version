@@ -61,8 +61,19 @@ class SessionDetailController(
         if (visit.scope == cacheScope()) sessionCache.close(visit, state)
     }
 
-    fun cacheScope(): String = listOf(sessionStore.readServerUrl(), sessionStore.readUserId(),
-        sessionStore.readAuthSessionId().orEmpty()).joinToString("\u0000")
+    fun cacheScope(): String {
+        val account = offlineAccountScope(sessionStore.readServerUrl(), sessionStore.readUserId()) ?: "unscoped"
+        return account + "\u0000" + sessionStore.readAuthSessionId().orEmpty()
+    }
+
+    /**
+     * CacheManager entry point: drops cached visits, markdown parses and pending
+     * optimistic messages owned by [accountScope] only. A stale registration from
+     * a replaced controller therefore cannot wipe the newly signed-in account.
+     */
+    fun clearAccountCache(accountScope: String) {
+        if (sessionCache.clearScope(accountScope)) optimisticStore.clearAll()
+    }
 
     fun visitKey(): String = cacheScope() + "\u0000" + sessionStore.readAccessToken()
 

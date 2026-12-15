@@ -88,6 +88,80 @@ class SessionCacheRecoveryTest {
         assertFalse(replaced.timeline.loadingOlder)
     }
 
+    @Test
+    fun cacheManagerClearsVisitHistoryMarkdownAndOptimisticMessagesOnAccountSwitch() = runBlocking {
+        val cacheManager = com.agentsanywhere.app.feature.cache.CacheManager()
+        var authSessionId = "auth-1"
+        val auth = object : AuthSessionReader {
+            override fun readAuthSessionId() = authSessionId
+            override fun readUserId() = "alice"
+            override fun readServerUrl() = "https://example.test"
+            override fun readAccessToken() = "token"
+        }
+        val controller = SessionDetailController(testLabels, SessionsApi(), auth)
+        cacheManager.register("session-state") { scope -> controller.clearAccountCache(scope) }
+        val accountScope = com.agentsanywhere.app.feature.cache.offlineAccountScope("https://example.test", "alice")!!
+        cacheManager.onAccountScope(accountScope)
+        try {
+            val visit = controller.openVisit("a")
+            controller.closeVisit(visit, loaded())
+            val parsed = controller.sessionCache.markdown(controller.openVisit("a"), "# title")
+            controller.addOptimisticMessage("a", loaded(), "pending", "client-1")
+            assertNotNull(controller.openVisit("a").cached)
+
+            cacheManager.clearAccount(accountScope)
+
+            assertEquals(emptyList<TimelineMessage>(), controller.optimisticMessages("a"))
+            authSessionId = "auth-2"
+            val fresh = controller.openVisit("a")
+            assertNull(fresh.cached)
+            assertNotSame(parsed, controller.sessionCache.markdown(fresh, "# title"))
+        } finally {
+            controller.dispose()
+        }
+    }
+
+    @Test
+    fun staleControllerRegistrationDoesNotClearTheNewAccountsState() = runBlocking {
+        var userId = "alice"
+        var authSessionId = "auth-1"
+        val auth = object : AuthSessionReader {
+            override fun readAuthSessionId() = authSessionId
+            override fun readUserId() = userId
+            override fun readServerUrl() = "https://example.test"
+            override fun readAccessToken() = "token"
+        }
+        val oldController = SessionDetailController(testLabels, SessionsApi(), auth)
+        val oldVisit = oldController.openVisit("a")
+        oldController.closeVisit(oldVisit, loaded())
+        oldController.addOptimisticMessage("a", loaded(), "alice pending", "client-alice")
+        // The app rebuilds the controller on auth-session change; the old one is replaced.
+        userId = "bob"
+        authSessionId = "auth-2"
+        val newController = SessionDetailController(testLabels, SessionsApi(), auth)
+        try {
+            val bobVisit = newController.openVisit("a")
+            newController.closeVisit(bobVisit, loaded())
+            newController.addOptimisticMessage("a", loaded(), "bob pending", "client-bob")
+            val bobScope = com.agentsanywhere.app.feature.cache.offlineAccountScope("https://example.test", "bob")!!
+            val aliceScope = com.agentsanywhere.app.feature.cache.offlineAccountScope("https://example.test", "alice")!!
+
+            // Delayed clear for the old account hits the stale controller only.
+            oldController.clearAccountCache(aliceScope)
+
+            assertEquals(emptyList<TimelineMessage>(), oldController.optimisticMessages("a"))
+            assertNull(oldController.openVisit("a").cached)
+            assertEquals(listOf("client-bob"), newController.optimisticMessages("a").map { it.id })
+            assertNotNull(newController.openVisit("a").cached)
+            newController.clearAccountCache(bobScope)
+            assertEquals(emptyList<TimelineMessage>(), newController.optimisticMessages("a"))
+            assertNull(newController.openVisit("a").cached)
+        } finally {
+            oldController.dispose()
+            newController.dispose()
+        }
+    }
+
     private fun withServer(planningStatus: Int = 200, block: (SessionDetailController) -> Unit) {
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {

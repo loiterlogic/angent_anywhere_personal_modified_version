@@ -170,6 +170,20 @@ class SessionStateCache internal constructor(policy: SessionHotCachePolicy) {
         markdownEntries.resize(pressure.limit(markdownLimit))
     }
 
+    /**
+     * Clears retained history, markdown parses and tombstones when the current
+     * visit scope belongs to [accountScope]. Returns true if anything was cleared.
+     */
+    @Synchronized
+    fun clearScope(accountScope: String): Boolean {
+        val current = scope ?: return false
+        val owner = current.substringBefore('\u0000')
+        // Unscoped visits have no account identity, so sign-out clears them too.
+        if (owner != "unscoped" && owner != accountScope && !current.startsWith("$accountScope\u0000")) return false
+        clear()
+        return true
+    }
+
     @Synchronized
     fun clear() {
         visits.values.forEach(SessionVisit::retire)

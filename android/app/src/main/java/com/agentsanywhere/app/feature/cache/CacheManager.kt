@@ -43,9 +43,15 @@ class CacheManager {
         activeScope = scope
     }
 
-    /** Clear every registered cache for one account scope. */
-    suspend fun clearAccount(scope: String) {
-        for (entry in clearers) {
+    /**
+     * Clear every registered cache for one account scope, in registration order.
+     *
+     * Disk-backed clearers suspend and must never run on the main thread, so the
+     * whole sweep runs on [Dispatchers.IO]; a failing or cancelled cache does not
+     * stop the remaining caches except by propagating cancellation.
+     */
+    suspend fun clearAccount(scope: String) = withContext(Dispatchers.IO) {
+        for (entry in clearers.toList()) {
             try {
                 entry.clearer.clearScope(scope)
             } catch (cancelled: CancellationException) {
@@ -62,9 +68,7 @@ class CacheManager {
         clearAccount(scope)
     }
 
-    suspend fun clearAccountOffMain(scope: String) {
-        withContext(Dispatchers.IO) { clearAccount(scope) }
-    }
+    suspend fun clearAccountOffMain(scope: String) = clearAccount(scope)
 
     fun registeredNames(): List<String> = clearers.map { it.name }
 }

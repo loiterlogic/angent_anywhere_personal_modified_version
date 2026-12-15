@@ -65,6 +65,14 @@ internal class SessionOptimisticMessageStore {
         }
     }
 
+    /** Account switch / sign-out: no optimistic message may cross account scopes. */
+    fun clearAll() {
+        synchronized(lock) {
+            messagesBySession.clear()
+            discardedBySession.clear()
+        }
+    }
+
     private fun MutableMap<String, Set<String>>.removeMessage(sessionId: String, messageId: String) {
         val remaining = get(sessionId)?.minus(messageId) ?: return
         if (remaining.isEmpty()) remove(sessionId) else put(sessionId, remaining)

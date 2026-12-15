@@ -150,3 +150,46 @@ cargo test -p aa-connector --test usage_golden -- --ignored --nocapture
 - 仍未完成：内存 `SessionStateCache`、outbox、`OfflineReadCache` 之外的 Markdown/用量等
   仍各有自己的清理路径，尚未全部接入 `CacheManager`；`CacheManager` 未持久化 tombstone；
   `RealtimeSession` 与多路复用协议 v3 仍未实现。
+
+## Phase 5 续：会话实时共享层与统一缓存清理（2026-12-15）
+
+- **进程级会话实时共享**（`android/app/src/main/java/com/agentsanywhere/app/feature/realtime/SessionRealtimeBroker.kt`、
+  `SessionRealtimeRunner.kt`、`SessionRealtimeController.kt`）：
+  - 同一 `(serverUrl, authSessionId, clientId, sessionId)` 的多个 `SessionRealtimeController`
+    共享一条 `/api/v2/sessions/{id}/ws` 连接；`SessionRealtimeController` 保留原 `start` 回调语义
+    （cursor/onEvents/onCursorAdvanced/onSnapshotRequired/onRuntimeRefreshRequired/
+    onConnectionChanged/onAccessRevoked）与连接/刷新 generation 校验；
+  - 连接循环移入内部 `SessionRealtimeRunner`，事件批处理、恢复翻页、`session.subscribed`、
+    `session.refetch_required`、403/404 撤销与退避重连行为保持不变；
+  - Broker 按连接缓冲最近 256 条事件并记录最新游标；后加入的订阅者在投递锁内重放未见过的事件，
+    若其游标早于缓冲起点则先触发 `onSnapshotRequired("events.replayGap")` 而不会跳事件；
+    快照失败时保留需求并让 runner 断开重连，重连后再次补齐；
+  - 订阅者按引用计数管理：单个离开不关闭连接，最后一个离开才取消 socket；连接失败/撤销/游标断开
+    同样清理全部订阅者；serverUrl 或 authSessionId 切换时隔离并取消旧连接的订阅者，新建连接；
+  - `requestImmediateReconnect` 按 controller 绑定的 `(server, auth, client, session)` 只重连该连接。
+  - 协议仍为现有 v2（每连接一个会话）；未实现 v3 多路复用握手，无法让不同会话共用一条 WS，
+    但同会话多消费者（页面/服务/未来恢复任务）已共享同一连接，兼容现有 Server 路径。
+- **缓存注册补全**：
+  - `CacheManager.clearAccount` 整体切到 `Dispatchers.IO` 执行，按注册顺序清理并隔离单个缓存异常；
+  - `AgentsAnywhereApp` 新增注册 `session-state`（`SessionDetailController.clearAccountCache`）与
+    `outbox`（`OutboxStore.clearScope`），与既有 dashboard/session-history/usage 一起按账户清理；
+    退出登录不再单独调用 `outboxStore.clearScope`，统一走 `CacheManager`；
+  - `SessionStateCache` 的账户作用域改为 `offlineAccountScope(server,userId) + "\0" + authSessionId`，
+    新增 `clearScope(accountScope)` 清理匹配账户的会话热缓存、Markdown 解析缓存与撤销 tombstone；
+  - `SessionOptimisticMessageStore` 新增 `clearAll()`，随 `SessionStateCache` 同账户清理一起清空；
+  - 未注册项及理由：文件预览磁盘缓存按 `(connectorId,path,sha256)` 内容寻址、跨账户共享且另有
+    `pruneFilePreviewCache` 容量/过期清理，不做账户级清理；`FilesController` 的工作目录 Map、
+    `SessionUsageReader`/`UsageReadFlights` 生命周期随页面/控制器实例结束，无需单独注册；
+    `SessionComposerDraftStore`/`RuntimeNoticeDraftStore` 为按账户键控的草稿存储，非派生缓存。
+- **验证**：
+  - 新增 `SessionRealtimeBrokerTest` 4 项（同会话共享连接+晚到重放、引用计数/最后关闭、
+    重放缺口触发快照、账号切换隔离）；
+  - `CacheManagerTest` 新增 1 项（清理在工作线程执行）；`SessionStateCacheTest` 新增 3 项
+    （按账户清理、撤销 tombstone 清理、无作用域访问清理）；`SessionCacheRecoveryTest` 新增 2 项
+    （CacheManager 清理会话缓存/Markdown/乐观消息、旧 controller 注册不误清账号状态）；
+  - `cd android && JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew :app:testDebugUnitTest --offline`：
+    **306 passed / 0 failed / 0 skipped（57 个测试类）**；
+  - `./gradlew :app:assembleDebug --offline`：通过。
+- **仍未完成**：RealtimeSession 多路复用协议 v3 与跨会话单 WS 未实现；Room 状态库、全量 tombstone
+  持久化未接入；`SessionMonitorService` 仍只订阅 Dashboard，无会话级后台订阅；Markdown 解析仍在
+  主线程触发（缓存仅复用已解析结果）；真机前后台/杀进程/低内存/字体放大与基准未覆盖。

@@ -187,10 +187,11 @@ fun AgentsAnywhereApp(
     }
     val usageCache = remember(context) { com.agentsanywhere.app.feature.usage.UsageCache(context.applicationContext) }
     val cacheManager = remember { com.agentsanywhere.app.feature.cache.CacheManager() }
-    remember(dashboardPreviewStore, sessionHistoryCache, usageCache, cacheManager) {
+    remember(dashboardPreviewStore, sessionHistoryCache, usageCache, outboxStore, cacheManager) {
         cacheManager.register("dashboard") { scope -> dashboardPreviewStore.clearScope(scope) }
         cacheManager.register("session-history") { scope -> sessionHistoryCache.clearScope(scope) }
         cacheManager.register("usage") { scope -> usageCache.invalidate(scope) }
+        cacheManager.register("outbox") { scope -> outboxStore.clearScope(scope) }
         cacheManager
     }
     val usageReadScope = rememberCoroutineScope()
@@ -255,6 +256,9 @@ fun AgentsAnywhereApp(
             sessionCacheLifecycle.removeObserver(observer)
             application.unregisterComponentCallbacks(memory)
         }
+    }
+    remember(sessionDetailController, cacheManager) {
+        cacheManager.register("session-state") { scope -> sessionDetailController.clearAccountCache(scope) }
     }
     DisposableEffect(sessionDetailController) {
         onDispose { sessionDetailController.dispose() }
@@ -458,7 +462,6 @@ fun AgentsAnywhereApp(
         if (!didClearSession) return
         previousCacheScope = null
         if (leavingScope != null) {
-            runCatching { outboxStore.clearScope(leavingScope) }
             scope.launch(start = CoroutineStart.UNDISPATCHED) { clearAccountReadCaches(leavingScope) }
         }
         dashboardFence.accessLost()
