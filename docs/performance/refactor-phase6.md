@@ -107,3 +107,26 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 未完成：Rust 原生运行时适配器仍未迁移（仍依赖 Python worker 与 Python 环境）；
   插件尚未在有真实 DSH 的机器上完成登录—启动—同步—诊断端到端验收；配对/代理/跨平台
   预编译清单未做。
+
+## Phase 3 切片：Rust Server Connector WebSocket 与运行时发现（2026-12-15）
+
+- 新增 `rust/aa-server/src/repo/connector_rpc.rs`：进程内 Connector 连接注册表，单连接互斥
+  （重复连接返回 4409）、ready 状态、心跳超时清理、请求/响应 future 配对、请求超时与离线
+  错误码；`state.connectors` 挂在 `AppState`。
+- 新增 `rust/aa-server/src/routes/connector_ws.rs`：`GET /api/v2/connector/ws` 复用现有连接器
+  访问令牌校验，记录 `device_os`/`presence_connection_id`，连接后即发 `runtime.discover`，
+  把返回的 runtime 类型持久化到 `connector_runtime_types`；之后接收 `response` 帧回填等待方，
+  `notification` 帧走与 HTTP ingest 相同的通知处理（含 `runtime.statusChanged`）。
+- 新增 `rust/aa-server/src/repo/runtime_types.rs` 与 `routes/runtime_types.rs`：
+  `connector_runtime_types` 的发现结果写入/读取（`__runtimeControlV2Descriptor` 信封、present
+  标记、排序），提供 `GET /api/v2/connectors/{id}/runtime-types` 与 `POST .../runtime-types/discover`。
+- `repo/ingest.rs` 新增 `runtime.statusChanged` 处理：校验 runtimeId/status，更新
+  `device_runtimes` 的 status/error/phase。
+- 验证：`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `AA_TEST_DATABASE_URL=... cargo test -p aa-server --test postgres_data_plane -- --test-threads=1`
+  **8 passed**（新增 Connector WS 发现持久化、runtime-types HTTP 读取、runtime status 持久化
+  3 项）。基准测试库为一次性 `aa_rust_test`（Docker `aa-test-pg`），未连接生产库。
+- 仍未完成：Python Server 的其余控制面路由（OAuth/配对/设备/队列/目标/规划/任务/分享/公告/
+  用量报表/管理接口）尚未迁移到 Rust，Python Server 与 Redis 还不能删除；Rust Server 的
+  `runtime.statusChanged` 未做 connection_id 绑定校验（Python 侧有）；Connector WS 不处理
+  `connector.deviceSettings.apply` 下发与 `session.*` 通知的完整校验（仅交由现有 ingest）。

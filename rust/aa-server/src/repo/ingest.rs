@@ -142,6 +142,18 @@ pub async fn ingest_notifications(
                     .map_err(ApiError::from)?;
                 accepted += 1;
             }
+            "runtime.statusChanged" => {
+                match apply_runtime_status(pool, connector_id, &notification.params).await {
+                    Ok(()) => accepted += 1,
+                    Err(error) => rejected.push(rejection(
+                        index,
+                        "runtime.statusChanged",
+                        "runtime_status_failed",
+                        &error,
+                        true,
+                    )),
+                }
+            }
             "timeline.sync" | "timeline.itemUpsert" => {
                 match prepare_timeline_notification(
                     pool,
@@ -888,6 +900,61 @@ async fn apply_session_group(
 
     tx.commit().await.map_err(|error| error.to_string())?;
     Ok(changes)
+}
+
+async fn apply_runtime_status(
+    pool: &PgPool,
+    connector_id: &str,
+    params: &Value,
+) -> Result<(), String> {
+    let runtime_id = params
+        .get("runtimeId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "runtime.statusChanged requires runtimeId".to_string())?;
+    let status = params
+        .get("status")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "runtime.statusChanged requires status".to_string())?;
+    if !matches!(
+        status,
+        "stopped"
+            | "discovering"
+            | "available"
+            | "unavailable"
+            | "validating"
+            | "starting"
+            | "running"
+            | "stopping"
+            | "error"
+            | "unknown"
+    ) {
+        return Err(format!("unsupported runtime status: {status}"));
+    }
+    let error_json = params
+        .get("error")
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()));
+    let phase_json = params
+        .get("phase")
+        .filter(|value| !value.is_null())
+        .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()));
+    let now = crate::time::utc_now();
+    sqlx::query(
+        "UPDATE device_runtimes SET status = $3, error_json = $4, phase_json = $5, \
+         updated_at = $6 WHERE connector_id = $1 AND runtime_id = $2",
+    )
+    .bind(connector_id)
+    .bind(runtime_id)
+    .bind(status)
+    .bind(error_json)
+    .bind(phase_json)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 #[cfg(test)]

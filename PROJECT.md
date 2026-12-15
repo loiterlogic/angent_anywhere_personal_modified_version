@@ -135,9 +135,11 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   `aa_request_idempotency` 重放同键同体响应，同键异体返回 409。新增 expand 迁移
   `rust/aa-server/migrations/0001_v3_expand.sql` 与 `aa-server migrate`（要求 Alembic 基线 `v2_64`；
   启动与 readiness 只校验版本，不在请求路径跑 DDL）。
-- **Phase 3 缺口（未完成）**：仅完成认证/健康/指标/会话数据面路径与内嵌迁移器入口；完整
+- **Phase 3 进展与缺口（未完成）**：在数据面之上补了 Rust 侧 Connector WebSocket
+  （`/api/v2/connector/ws`，连接注册/互斥、心跳超时、请求响应配对、`runtime.discover` 下发与
+  runtime 类型持久化、`runtime.statusChanged` 状态落库）以及 runtime-types 读取/发现路由；
   OAuth/设备配对/队列/目标/规划/任务/分享/公告/用量报表/管理 API 与 Python+Redis 退场仍在
-  Python 控制面，本轮不能删 Python Server 或 Redis。
+  Python 控制面，本轮仍不能删 Python Server 或 Redis。
 - **Phase 4 `aa-connector` 本地核心切片**（`rust/aa-connector`）：SQLite WAL `state.db` 与事务
   检查点；旧四文件（settings/account/bindings/connector.json 及 connector-state/kv）先备份后
   单事务导入、坏 JSON 不改库；持久发件箱支持幂等键、字节预算背压、租约过期回收与

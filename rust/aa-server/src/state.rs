@@ -4,6 +4,7 @@ use crate::auth::AuthConfig;
 use crate::config::ServerConfig;
 use crate::hub::{Hub, HubEvent};
 use crate::metrics::ServerMetrics;
+use crate::repo::connector_rpc::ConnectorRegistry;
 use crate::tickets::TicketManager;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -16,6 +17,7 @@ pub struct AppState {
     pub hub: Arc<Hub>,
     pub tickets: Arc<TicketManager>,
     pub metrics: Arc<ServerMetrics>,
+    pub connectors: Arc<ConnectorRegistry>,
     pub version: &'static str,
 }
 
@@ -25,6 +27,7 @@ impl AppState {
             config.secret.clone(),
             config.password_iterations,
         ));
+        let connectors = Arc::new(ConnectorRegistry::new(config.heartbeat_timeout));
         Self {
             pool,
             config: Arc::new(config),
@@ -32,6 +35,7 @@ impl AppState {
             hub: Hub::new(4096),
             tickets: Arc::new(TicketManager::new(std::time::Duration::from_secs(60))),
             metrics: Arc::new(ServerMetrics::default()),
+            connectors,
             version: env!("CARGO_PKG_VERSION"),
         }
     }

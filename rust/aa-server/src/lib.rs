@@ -71,5 +71,17 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::connector::exchange_token),
         )
         .route("/api/v2/connector/ingest", post(routes::connector::ingest))
+        .route(
+            "/api/v2/connector/ws",
+            get(routes::connector_ws::connector_ws),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/runtime-types",
+            get(routes::runtime_types::list_runtime_types),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/runtime-types/discover",
+            post(routes::runtime_types::discover_runtime_types),
+        )
         .with_state(state)
 }

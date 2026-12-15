@@ -811,3 +811,258 @@ async fn next_json(
         }
     }
 }
+
+#[tokio::test]
+async fn connector_websocket_discovers_runtime_types() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+
+    let request = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+        format!("ws://{addr}/api/v2/connector/ws"),
+    )
+    .unwrap();
+    let mut request = request;
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert("x-device-os", "linux".parse().unwrap());
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+
+    let discover = next_json(&mut socket).await;
+    assert_eq!(discover["type"], json!("request"));
+    assert_eq!(discover["method"], json!("runtime.discover"));
+    let descriptor = json!({
+        "runtimeType": "codex",
+        "displayName": "Codex",
+        "description": "test runtime",
+        "available": true,
+        "reason": null,
+        "recommended": false,
+        "recommendationRank": null,
+        "implementationType": "local",
+        "configSchema": {
+            "revision": 1,
+            "schema": {"type": "object"},
+            "uiSchema": null,
+            "defaults": {},
+            "metadata": {}
+        },
+        "capabilities": {"modelCatalog": true},
+        "metadata": {"source": "rust-test"},
+        "instancePolicy": "single",
+        "maxInstances": 1
+    });
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "response",
+                "id": discover["id"],
+                "ok": true,
+                "result": {"runtimeTypes": [descriptor], "features": []}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut stored = Vec::new();
+    for _ in 0..50 {
+        stored = aa_server::repo::runtime_types::list_connector_runtime_types(
+            &fixture.pool,
+            &fixture.connector_id,
+        )
+        .await
+        .unwrap_or_default();
+        if !stored.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(stored.len(), 1, "runtime types were not persisted");
+    assert_eq!(stored[0]["runtimeType"], json!("codex"));
+    assert_eq!(stored[0]["available"], json!(true));
+
+    let online: Option<Option<String>> =
+        sqlx::query_scalar("SELECT presence_connection_id FROM connectors WHERE id = $1")
+            .bind(&fixture.connector_id)
+            .fetch_optional(&fixture.pool)
+            .await
+            .expect("presence query");
+    assert!(online.flatten().is_some(), "connection presence not stored");
+
+    let _ = socket.close(None).await;
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn runtime_types_http_reads_persisted_discovery() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let descriptor = json!({
+        "runtimeType": "codex",
+        "displayName": "Codex",
+        "description": null,
+        "available": true,
+        "reason": null,
+        "recommended": false,
+        "recommendationRank": null,
+        "implementationType": "local",
+        "configSchema": {
+            "revision": 1,
+            "schema": {"type": "object"},
+            "uiSchema": null,
+            "defaults": {},
+            "metadata": {}
+        },
+        "capabilities": {"modelCatalog": true},
+        "metadata": {},
+        "instancePolicy": "single",
+        "maxInstances": 1
+    });
+    aa_server::repo::runtime_types::replace_connector_runtime_types(
+        &fixture.pool,
+        &fixture.connector_id,
+        &[descriptor],
+    )
+    .await
+    .unwrap();
+
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/connectors/{}/runtime-types", fixture.connector_id),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "runtime types: {body}");
+    assert_eq!(body["connectorId"], json!(fixture.connector_id));
+    assert_eq!(body["runtimeTypes"][0]["runtimeType"], json!("codex"));
+    assert_eq!(body["runtimeTypes"][0]["available"], json!(true));
+
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/connectors/{}/runtime-types", "conn_missing"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "missing connector: {body}");
+
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn connector_websocket_persists_runtime_status() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let descriptor = json!({
+        "runtimeType": "codex",
+        "displayName": "Codex",
+        "description": null,
+        "available": true,
+        "reason": null,
+        "recommended": false,
+        "recommendationRank": null,
+        "implementationType": "local",
+        "configSchema": null,
+        "capabilities": {},
+        "metadata": {},
+        "instancePolicy": "single",
+        "maxInstances": 1
+    });
+    aa_server::repo::runtime_types::replace_connector_runtime_types(
+        &fixture.pool,
+        &fixture.connector_id,
+        &[descriptor],
+    )
+    .await
+    .unwrap();
+    let now = aa_server::time::utc_now();
+    sqlx::query(
+        "INSERT INTO device_runtimes (connector_id, runtime_id, runtime_type, name, \
+         name_key, config_json, active, status, created_at, updated_at) \
+         VALUES ($1, 'codex', 'codex', 'Codex', 'codex', '{}', 1, 'starting', $2, $2)",
+    )
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let notification = serde_json::from_value(json!({
+        "method": "runtime.statusChanged",
+        "params": {
+            "runtime": "codex",
+            "runtimeId": "codex",
+            "status": "running",
+            "phase": {"code": "syncing"}
+        }
+    }))
+    .unwrap();
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[notification],
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.accepted, 1);
+    assert!(response.rejected.is_empty());
+
+    let row = sqlx::query(
+        "SELECT status, phase_json FROM device_runtimes \
+                           WHERE connector_id = $1 AND runtime_id = 'codex'",
+    )
+    .bind(&fixture.connector_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<String, _>("status"), "running");
+    assert_eq!(
+        row.get::<Option<String>, _>("phase_json").as_deref(),
+        Some("{\"code\":\"syncing\"}")
+    );
+
+    fixture.cleanup().await;
+}
