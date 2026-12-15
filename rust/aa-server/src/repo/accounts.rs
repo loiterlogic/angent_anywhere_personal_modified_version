@@ -568,3 +568,387 @@ pub fn verify_mobile_login(
         })
         .is_some_and(|subject| subject == user_id)
 }
+
+// ---------------------------------------------------------------------------
+// Email verification codes (stored by the Python server; no mail delivery here)
+// ---------------------------------------------------------------------------
+
+pub async fn email_verification_enabled(pool: &PgPool) -> Result<bool, ApiError> {
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM instance_settings WHERE key = 'email_verification' LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let enabled = raw
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("enabled").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false);
+    Ok(enabled)
+}
+
+fn email_code_scope(email: &str, purpose: &str, user_id: &str) -> String {
+    crate::repo::auth::sha256_hex(format!("{email}\0{purpose}\0{user_id}").as_bytes())
+}
+
+fn email_code_hash(secret: &str, nonce: &str, code: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(format!("email-code:{nonce}:{code}").as_bytes());
+    let digest = mac.finalize().into_bytes();
+    let mut output = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        output.push_str(&format!("{byte:02x}"));
+    }
+    output
+}
+
+/// Consume an email verification code inside an open transaction, mirroring
+/// Python's `_consume_email_code`.
+async fn consume_email_code_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    secret: &str,
+    email: &str,
+    purpose: &str,
+    user_id: &str,
+    code: Option<&str>,
+) -> Result<bool, ApiError> {
+    let scope = email_code_scope(email, purpose, user_id);
+    let row = sqlx::query(
+        "SELECT code_hash, nonce, expires_at, failed_attempts, consumed_at \
+         FROM email_verification_codes WHERE scope = $1 FOR UPDATE",
+    )
+    .bind(&scope)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let expires_at: i64 = row.get("expires_at");
+    let failed: i32 = row.get("failed_attempts");
+    let consumed_at: Option<String> = row.get("consumed_at");
+    if consumed_at.is_some()
+        || expires_at <= crate::time::epoch_seconds()
+        || failed >= CODE_ATTEMPTS
+    {
+        return Ok(false);
+    }
+    let stored_hash: String = row.get("code_hash");
+    let nonce: String = row.get("nonce");
+    let valid = code
+        .filter(|value| !value.is_empty())
+        .map(|value| email_code_hash(secret, &nonce, value))
+        .is_some_and(|candidate| {
+            crate::auth::constant_time_eq(candidate.as_bytes(), stored_hash.as_bytes())
+        });
+    if !valid {
+        sqlx::query(
+            "UPDATE email_verification_codes SET failed_attempts = failed_attempts + 1 \
+             WHERE scope = $1",
+        )
+        .bind(&scope)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(false);
+    }
+    let consumed = sqlx::query(
+        "UPDATE email_verification_codes SET consumed_at = $2 \
+         WHERE scope = $1 AND consumed_at IS NULL AND failed_attempts < $3",
+    )
+    .bind(&scope)
+    .bind(crate::time::epoch_seconds().to_string())
+    .bind(CODE_ATTEMPTS)
+    .execute(&mut **tx)
+    .await?;
+    Ok(consumed.rows_affected() == 1)
+}
+
+/// Public wrapper used by registration and admin user creation.
+pub async fn consume_email_code(
+    pool: &PgPool,
+    secret: &str,
+    email: &str,
+    purpose: &str,
+    user_id: &str,
+    code: Option<&str>,
+) -> Result<bool, ApiError> {
+    let normalized = crate::repo::auth::normalize_email(email).map_err(ApiError::unprocessable)?;
+    let mut tx = pool.begin().await?;
+    let valid =
+        consume_email_code_in_tx(&mut tx, secret, &normalized, purpose, user_id, code).await?;
+    tx.commit().await?;
+    Ok(valid)
+}
+
+/// Bind an email only after verifying the code when email verification is on.
+pub async fn bind_email_with_code(
+    pool: &PgPool,
+    secret: &str,
+    user_id: &str,
+    email: &str,
+    code: Option<&str>,
+) -> Result<AuthMeResponse, ApiError> {
+    let email = crate::repo::auth::normalize_email(email).map_err(ApiError::unprocessable)?;
+    let require_code = email_verification_enabled(pool).await?;
+    let mut tx = pool.begin().await?;
+    let mut valid_code = true;
+    if require_code {
+        valid_code =
+            consume_email_code_in_tx(&mut tx, secret, &email, "bind", user_id, code).await?;
+    }
+    if !valid_code {
+        return Err(ApiError::unprocessable(
+            "invalid or expired verification code",
+        ));
+    }
+    let now = crate::time::utc_now();
+    let result = sqlx::query(
+        "UPDATE users SET email = $2, email_verified_at = $3, updated_at = $3 \
+         WHERE id = $1 AND disabled = 0",
+    )
+    .bind(user_id)
+    .bind(&email)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await;
+    match result {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => return Err(ApiError::unprocessable("user is unavailable")),
+        Err(sqlx::Error::Database(database)) if database.is_unique_violation() => {
+            return Err(ApiError::conflict("email is already in use"));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    tx.commit().await?;
+    let user = crate::repo::auth::user_by_id(pool, user_id)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("user is unavailable"))?;
+    Ok(user.to_me(crate::time::utc_now()))
+}
+
+/// Register with required email code when email verification is enabled.
+pub async fn create_email_user_with_code(
+    pool: &PgPool,
+    secret: &str,
+    new_user: NewUser<'_>,
+    require_code: bool,
+    code: Option<&str>,
+) -> Result<UserRow, ApiError> {
+    if !require_code {
+        return create_email_user(pool, new_user).await;
+    }
+    let email =
+        crate::repo::auth::normalize_email(new_user.email).map_err(ApiError::unprocessable)?;
+    let display_name =
+        normalize_display_name(Some(new_user.display_name)).map_err(ApiError::unprocessable)?;
+    let mut tx = pool.begin().await?;
+    let valid_code =
+        consume_email_code_in_tx(&mut tx, secret, &email, "register", "", code).await?;
+    if !valid_code {
+        return Err(ApiError::unprocessable(
+            "invalid or expired verification code",
+        ));
+    }
+    let user_id = format!("usr_{}", random_hex(24));
+    let now = crate::time::utc_now();
+    let inserted = sqlx::query(
+        "INSERT INTO users (id, password_hash, role, disabled, email, email_verified_at, \
+         display_name, created_at, updated_at) \
+         VALUES ($1, $2, $3, 0, $4, $5, $6, $5, $5)",
+    )
+    .bind(&user_id)
+    .bind(new_user.password_hash)
+    .bind(new_user.role)
+    .bind(&email)
+    .bind(&now)
+    .bind(&display_name)
+    .execute(&mut *tx)
+    .await;
+    if let Err(error) = inserted {
+        if let sqlx::Error::Database(database) = &error {
+            if database.is_unique_violation() {
+                return Err(ApiError::conflict("email is already in use"));
+            }
+        }
+        return Err(error.into());
+    }
+    tx.commit().await?;
+    crate::repo::auth::user_by_id(pool, &user_id)
+        .await?
+        .ok_or_else(|| ApiError::internal("created user vanished"))
+}
+
+// ---------------------------------------------------------------------------
+// Admin user management
+// ---------------------------------------------------------------------------
+
+/// Admin-facing user shape (`UserView`), including createdAt/updatedAt.
+pub fn admin_user_json(user: &UserRow) -> serde_json::Value {
+    serde_json::json!({
+        "userId": user.id,
+        "email": user.email,
+        "emailVerified": user.email_verified_at.is_some(),
+        "displayName": user.display_name,
+        "role": user.role,
+        "disabled": user.disabled,
+        "avatar": user.avatar,
+        "createdAt": user.created_at,
+        "updatedAt": user.updated_at,
+    })
+}
+
+pub async fn list_users(
+    pool: &PgPool,
+    limit: Option<i64>,
+    offset: i64,
+) -> Result<Vec<UserRow>, ApiError> {
+    let rows = sqlx::query(
+        "SELECT id, password_hash, role, disabled, email, email_verified_at, display_name, \
+         avatar, created_at, updated_at FROM users \
+         ORDER BY created_at ASC, id ASC \
+         LIMIT $1 OFFSET $2",
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .map(crate::repo::auth::user_row_from_pg)
+        .collect())
+}
+
+async fn other_active_admin_count(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    excluded_user_id: &str,
+) -> Result<i64, ApiError> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM users WHERE role = 'admin' AND disabled = 0 AND id <> $1",
+    )
+    .bind(excluded_user_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(count)
+}
+
+pub async fn update_user_role(
+    pool: &PgPool,
+    target_id: &str,
+    role: &str,
+) -> Result<UserRow, ApiError> {
+    if !matches!(role, "admin" | "member") {
+        return Err(ApiError::unprocessable(format!("invalid role: {role}")));
+    }
+    let target = target_id.trim().to_lowercase();
+    let mut tx = pool.begin().await?;
+    let current = sqlx::query("SELECT role, disabled FROM users WHERE id = $1 FOR UPDATE")
+        .bind(&target)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
+    let current_role: String = current.get("role");
+    let current_disabled: i32 = current.get("disabled");
+    if current_role == "admin"
+        && role != "admin"
+        && current_disabled == 0
+        && other_active_admin_count(&mut tx, &target).await? == 0
+    {
+        return Err(ApiError::conflict("cannot demote the last admin"));
+    }
+    sqlx::query("UPDATE users SET role = $2, updated_at = $3 WHERE id = $1")
+        .bind(&target)
+        .bind(role)
+        .bind(crate::time::utc_now())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    crate::repo::auth::user_by_id(pool, &target)
+        .await?
+        .ok_or_else(|| ApiError::not_found("user not found"))
+}
+
+pub async fn set_user_disabled(
+    pool: &PgPool,
+    target_id: &str,
+    disabled: bool,
+) -> Result<UserRow, ApiError> {
+    let target = target_id.trim().to_lowercase();
+    let mut tx = pool.begin().await?;
+    let current = sqlx::query("SELECT role, disabled FROM users WHERE id = $1 FOR UPDATE")
+        .bind(&target)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
+    let current_role: String = current.get("role");
+    let current_disabled: i32 = current.get("disabled");
+    if disabled
+        && current_role == "admin"
+        && current_disabled == 0
+        && other_active_admin_count(&mut tx, &target).await? == 0
+    {
+        return Err(ApiError::conflict("cannot disable the last admin"));
+    }
+    sqlx::query("UPDATE users SET disabled = $2, updated_at = $3 WHERE id = $1")
+        .bind(&target)
+        .bind(i32::from(disabled))
+        .bind(crate::time::utc_now())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    crate::repo::auth::user_by_id(pool, &target)
+        .await?
+        .ok_or_else(|| ApiError::not_found("user not found"))
+}
+
+/// Delete a user after its devices, sessions and projects are removed.
+/// Guards the last active admin like Python's `ensure_user_deletable`.
+pub async fn delete_user(
+    pool: &PgPool,
+    target_id: &str,
+    manager: &crate::repo::connector_rpc::ConnectorRegistry,
+) -> Result<(), ApiError> {
+    let target = target_id.trim().to_lowercase();
+    let mut tx = pool.begin().await?;
+    let current = sqlx::query("SELECT role, disabled FROM users WHERE id = $1 FOR UPDATE")
+        .bind(&target)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::not_found("user not found"))?;
+    let role: String = current.get("role");
+    let disabled: i32 = current.get("disabled");
+    if role == "admin" && disabled == 0 && other_active_admin_count(&mut tx, &target).await? == 0 {
+        return Err(ApiError::conflict("cannot delete the last admin"));
+    }
+    let connectors: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM connectors WHERE user_id = $1")
+            .bind(&target)
+            .fetch_all(&mut *tx)
+            .await?;
+    for connector_id in &connectors {
+        if let Some(connection) = manager.connection_for(connector_id).await {
+            manager.unregister(&connection).await;
+        }
+        sqlx::query("DELETE FROM sessions WHERE connector_id = $1")
+            .bind(connector_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM projects WHERE connector_id = $1")
+            .bind(connector_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM pairing_codes WHERE connector_id = $1")
+            .bind(connector_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM connectors WHERE id = $1")
+            .bind(connector_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(&target)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}

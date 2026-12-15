@@ -203,3 +203,21 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：Dashboard 目前用 `sessionsUpsert` 复用重连增量，不发送单独的 `project.*`/`sessions.*`
   语义事件；批量归档/已读未做 Python 的 `timeline_write_buffer` 写栅栏；`/sessions` 详情中的
   `connectorStatus` 仍按库内状态返回，未接 Connector 在线表。
+
+## Phase 3 切片：管理接口与邮箱验证码校验（2026-12-15）
+
+- 新增 `routes/admin.rs`：`GET/PATCH /api/v2/admin/settings`（`registration_open`、
+  `oauth_registration_open`、`password_reset_enabled`；返回脱敏后的 `oauth` 与 `email` 视图）、
+  `GET/POST /api/v2/admin/users`、`PATCH/DELETE /api/v2/admin/users/{id}`；仅 admin 可访问，
+  禁止改自己角色/禁用/删除自己，禁止降级、禁用或删除最后一个活跃 admin。
+- `repo/accounts.rs` 扩展：用户列表/角色/禁用/删除（删除时先清理该用户名下的 sessions、
+  projects、pairing_codes、connectors，并注销本进程连接）、邮箱验证码消费
+  （`email_verification_codes` 行锁、失败计数、过期与一次性消费，HMAC-SHA256 与 Python 同构）。
+  `/auth/register`、`PUT /auth/me/email` 在 `email_verification.enabled=true` 时要求有效验证码，
+  admin 创建用户可用 `skipEmailVerification` 跳过。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **15 passed**（新增 admin settings/users 创建/禁用/自保护/删除 1 项）。
+
+- 仍未完成：`/auth/email-code` 与 `PATCH /admin/settings` 的 email/oauth 配置写入尚未迁移
+  （无 Resend HTTP 客户端、无 OAuth provider 流程）；`DELETE /admin/users/{id}` 未做 Python
+  的文件存储清理与 503 待重试语义；用户创建/更新/删除未发布 Dashboard 失效事件。

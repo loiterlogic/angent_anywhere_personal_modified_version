@@ -32,6 +32,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/metrics", get(routes::health::metrics))
         .route("/api/v2/auth/config", get(routes::auth::config))
         .route(
+            "/api/v2/admin/settings",
+            get(routes::admin::get_settings).patch(routes::admin::patch_settings),
+        )
+        .route(
+            "/api/v2/admin/users",
+            get(routes::admin::list_users).post(routes::admin::create_user),
+        )
+        .route(
+            "/api/v2/admin/users/{user_id}",
+            axum::routing::patch(routes::admin::update_user).delete(routes::admin::delete_user),
+        )
+        .route(
             "/api/v2/auth/password-salt",
             post(routes::auth::password_salt),
         )

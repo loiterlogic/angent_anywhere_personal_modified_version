@@ -131,6 +131,8 @@ pub struct RegisterRequest {
     pub password_salt: Option<String>,
     #[serde(default)]
     pub setup_token: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 pub async fn register(
@@ -171,8 +173,10 @@ pub async fn register(
         .display_name
         .clone()
         .unwrap_or_else(|| payload.email.clone());
-    let created = crate::repo::accounts::create_email_user(
+    let require_code = crate::repo::accounts::email_verification_enabled(&state.pool).await?;
+    let created = crate::repo::accounts::create_email_user_with_code(
         &state.pool,
+        &state.config.secret,
         crate::repo::accounts::NewUser {
             email: &payload.email,
             display_name: &display_name,
@@ -180,6 +184,8 @@ pub async fn register(
             role: if bootstrap { "admin" } else { "member" },
             bootstrap,
         },
+        require_code,
+        payload.code.as_deref(),
     )
     .await?;
     if bootstrap {
@@ -318,6 +324,8 @@ pub async fn change_password(
 #[derive(Debug, Deserialize)]
 pub struct BindEmailRequest {
     pub email: String,
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 pub async fn bind_email(
@@ -327,7 +335,14 @@ pub async fn bind_email(
 ) -> Result<Json<crate::models::AuthMeResponse>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
     Ok(Json(
-        crate::repo::accounts::bind_email(&state.pool, &user_id, &payload.email).await?,
+        crate::repo::accounts::bind_email_with_code(
+            &state.pool,
+            &state.config.secret,
+            &user_id,
+            &payload.email,
+            payload.code.as_deref(),
+        )
+        .await?,
     ))
 }
 

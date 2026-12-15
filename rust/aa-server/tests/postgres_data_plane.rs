@@ -1728,3 +1728,164 @@ async fn session_patch_and_bulk_archive_read_round_trip() {
 
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn admin_settings_and_users_round_trip() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    // Promote the fixture user so admin routes can be exercised.
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(&fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let admin_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let now = aa_server::time::utc_now();
+    sqlx::query(
+        "INSERT INTO instance_settings (key, value, updated_at) VALUES ('registration_open', 'false', $1) \
+         ON CONFLICT (key) DO UPDATE SET value = 'false', updated_at = EXCLUDED.updated_at",
+    )
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    let (status, settings) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/admin/settings",
+        Some(&admin_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "get settings: {settings}");
+    assert_eq!(settings["registrationOpen"], json!(false));
+
+    let (status, settings) = send_json(
+        &router,
+        Method::PATCH,
+        "/api/v2/admin/settings",
+        Some(&admin_token),
+        Some(json!({"registrationOpen": true, "passwordResetEnabled": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch settings: {settings}");
+    assert_eq!(settings["registrationOpen"], json!(true));
+    assert_eq!(settings["passwordResetEnabled"], json!(true));
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let created_email = format!("admin_created_{}@test.local", &suffix[..8]);
+    let (status, created) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/admin/users",
+        Some(&admin_token),
+        Some(json!({
+            "email": created_email,
+            "displayName": "Created By Admin",
+            "password": "secret",
+            "role": "member",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create user: {created}");
+    let created_id = created["userId"].as_str().unwrap().to_string();
+    assert_eq!(created["role"], json!("member"));
+
+    let (status, listed) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/admin/users?limit=1000",
+        Some(&admin_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list users: {listed}");
+    assert!(listed["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|user| user["userId"] == json!(created_id)));
+    assert!(listed["total"].as_i64().unwrap() >= 1);
+
+    let (status, disabled) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v2/admin/users/{created_id}"),
+        Some(&admin_token),
+        Some(json!({"disabled": true, "displayName": "Disabled User"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update user: {disabled}");
+    assert_eq!(disabled["disabled"], json!(true));
+    assert_eq!(disabled["displayName"], json!("Disabled User"));
+
+    let (status, self_disable) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v2/admin/users/{}", fixture.user_id),
+        Some(&admin_token),
+        Some(json!({"disabled": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "self disable: {self_disable}");
+
+    let (status, _) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/v2/admin/users/{created_id}"),
+        Some(&admin_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, no_admin) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/admin/users",
+        Some(
+            &fixture
+                .state
+                .auth
+                .create_user_access_token(&fixture.user_id),
+        ),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin list: {no_admin}");
+
+    // Restore registration flag after the test so other tests are unaffected.
+    sqlx::query(
+        "INSERT INTO instance_settings (key, value, updated_at) VALUES ('registration_open', 'false', $1) \
+         ON CONFLICT (key) DO UPDATE SET value = 'false', updated_at = EXCLUDED.updated_at",
+    )
+    .bind(aa_server::time::utc_now())
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO instance_settings (key, value, updated_at) VALUES ('password_reset_enabled', 'false', $1) \
+         ON CONFLICT (key) DO UPDATE SET value = 'false', updated_at = EXCLUDED.updated_at",
+    )
+    .bind(aa_server::time::utc_now())
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    fixture.cleanup().await;
+}

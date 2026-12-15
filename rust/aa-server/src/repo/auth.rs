@@ -32,7 +32,7 @@ impl UserRow {
     }
 }
 
-fn user_from_row(row: &sqlx::postgres::PgRow) -> UserRow {
+pub fn user_row_from_pg(row: &sqlx::postgres::PgRow) -> UserRow {
     UserRow {
         id: row.get("id"),
         password_hash: row.get("password_hash"),
@@ -87,7 +87,7 @@ pub async fn verified_user_by_email(
         .bind(normalized)
         .fetch_optional(pool)
         .await?;
-    Ok(row.as_ref().map(user_from_row))
+    Ok(row.as_ref().map(user_row_from_pg))
 }
 
 pub async fn password_salt_for_email(
@@ -117,7 +117,7 @@ pub async fn user_by_id(pool: &PgPool, user_id: &str) -> Result<Option<UserRow>,
         .bind(user_id)
         .fetch_optional(pool)
         .await?;
-    Ok(row.as_ref().map(user_from_row))
+    Ok(row.as_ref().map(user_row_from_pg))
 }
 
 pub async fn count_users(pool: &PgPool) -> Result<i64, sqlx::Error> {
