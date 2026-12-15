@@ -274,6 +274,10 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::sessions::runtime_interrupt),
         )
         .route("/api/v2/dashboard/ws", get(routes::realtime::dashboard_ws))
+        .route(
+            "/api/v2/.well-known/oauth-authorization-server",
+            get(routes::oauth::authorization_server_metadata),
+        )
         .route("/api/v2/pairing/start", post(routes::pairing::start))
         .route("/api/v2/pairing/claim", post(routes::pairing::claim))
         .route("/api/v2/pairing/poll", post(routes::pairing::poll))
@@ -346,6 +350,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/connectors/{connector_id}/sessions/archive-all",
             post(routes::connectors::archive_all_sessions),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/protocol/capabilities",
+            get(routes::connectors::removed_protocol_capabilities),
         )
         .route(
             "/api/v2/connectors/{connector_id}/metrics",

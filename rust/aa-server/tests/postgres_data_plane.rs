@@ -6783,3 +6783,70 @@ async fn session_runtime_state_catalogs_and_selections() {
     server.abort();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn oauth_metadata_and_removed_protocol_capabilities_route() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/.well-known/oauth-authorization-server",
+        None,
+        None,
+        &[("host", "aa.example.test"), ("x-forwarded-proto", "https")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "metadata: {body}");
+    assert_eq!(body["issuer"], json!("https://aa.example.test"));
+    assert_eq!(
+        body["authorization_endpoint"],
+        json!("https://aa.example.test/api/v2/oauth/authorize")
+    );
+    assert_eq!(
+        body["token_endpoint"],
+        json!("https://aa.example.test/api/v2/oauth/token")
+    );
+    assert_eq!(body["response_types_supported"], json!(["code"]));
+    assert_eq!(body["grant_types_supported"], json!(["authorization_code"]));
+    assert_eq!(body["code_challenge_methods_supported"], json!(["S256"]));
+
+    let token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let path = format!(
+        "/api/v2/connectors/{}/protocol/capabilities",
+        fixture.connector_id
+    );
+    let (status, body) = send_json(&router, Method::GET, &path, None, None, &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "unauthenticated: {body}");
+    let (status, body) = send_json(&router, Method::GET, &path, Some(&token), None, &[]).await;
+    assert_eq!(status, StatusCode::GONE, "removed route: {body}");
+    assert_eq!(
+        body["detail"]["code"],
+        json!("connector_protocol_capabilities_route_removed")
+    );
+    assert_eq!(
+        body["detail"]["use"],
+        json!(format!(
+            "/connectors/{}/runtimes/{{runtimeId}}/capabilities",
+            fixture.connector_id
+        ))
+    );
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/connectors/conn_missing/protocol/capabilities",
+        Some(&token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "missing: {body}");
+    fixture.cleanup().await;
+}

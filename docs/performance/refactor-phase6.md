@@ -735,3 +735,22 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
   每次读实时/DB）；catalog 的持久化（`connector_runtime_catalogs` 仅在 Connector 通知入库，
   会话快照仍返回空 `catalogs`）；`runtime.selections` 后的 protocol 更新广播仅在会话事件中体现；
   `section.create-and-start` 与 `runtime-workflows` 仍缺。
+
+## Phase 3 切片：OAuth 元数据与已移除的协议能力路由（2026-12-15）
+
+- 新增 `routes/oauth.rs` 并注册 `GET /api/v2/.well-known/oauth-authorization-server`
+  （无鉴权）：按 `AGENT_SERVER_PUBLIC_ORIGIN` 或 forwarded/host 头生成 `issuer`，
+  `authorization_endpoint`/`token_endpoint` 为 `/api/v2/oauth/authorize|token`，
+  `response_types_supported=["code"]`、`grant_types_supported=["authorization_code"]`、
+  `code_challenge_methods_supported=["S256"]`；授权/换取/用户信息流程仍未迁移。
+- 新增 `GET /api/v2/connectors/{id}/protocol/capabilities` 的移除占位（`routes/connectors.rs`）：
+  未鉴权 401、未知或他人 Connector 404，已存在则 410
+  `connector_protocol_capabilities_route_removed`，`use` 指向
+  `/connectors/{connectorId}/runtimes/{runtimeId}/capabilities`。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **40 passed**（新增 metadata 字段与 forwarded 头推导、410 占位与 401/404
+  1 项）。
+
+- 仍未完成：OAuth 授权码全流程（`/oauth/authorize` GET/POST、`/oauth/token`、
+  `/oauth/userinfo`、PKCE 与第一方客户端注册表）、`/auth/oauth/start|callback|finalize`、
+  `POST /auth/email-code` 与 Resend 发送。

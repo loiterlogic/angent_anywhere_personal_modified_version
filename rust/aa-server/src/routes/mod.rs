@@ -13,6 +13,7 @@ pub mod connectors;
 pub mod device_tools;
 pub mod goals;
 pub mod health;
+pub mod oauth;
 pub mod pairing;
 pub mod planning;
 pub mod projects;
