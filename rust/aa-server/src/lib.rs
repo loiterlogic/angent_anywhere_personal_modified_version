@@ -156,6 +156,14 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::sessions::runtime_state),
         )
         .route(
+            "/api/v2/sessions/{session_id}/goal",
+            get(routes::goals::read).post(routes::goals::execute),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/goal/operations/{operation_id}",
+            get(routes::goals::operation),
+        )
+        .route(
             "/api/v2/sessions/{session_id}/runtime/capabilities",
             get(routes::sessions::runtime_capabilities),
         )

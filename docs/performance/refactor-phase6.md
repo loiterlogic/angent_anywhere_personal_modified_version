@@ -460,3 +460,26 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
   `/usage/import/{format}`、`/connector/usage` 用量上报、价格峰值时段计算与首次定价后的历史记录
   回填（`_fill_unpriced_usage`）均未迁移；display 的 IANA 时区未做实际时区存在性校验（只检查
   长度和非空）。
+
+## Phase 3 切片：会话 Goal 控制（2026-12-15）
+
+- 新增 `repo/goals.rs` 与 `routes/goals.rs`，并注册 `GET /api/v2/sessions/{id}/goal`、
+  `POST /api/v2/sessions/{id}/goal`、`GET /api/v2/sessions/{id}/goal/operations/{operation_id}`：
+  - `read`：Connector 在线时调用 `session.goal.get` 取实时状态，有 goal/lastOutcome 时把状态快照写入
+    `session_goal_state`（删除 `_` 私有键、补 `sessionId/runtime/runtimeId`）；离线或失败回退到
+    库内快照并标 `freshness=stale`、`capabilities.reason=goal_state_unavailable`；有
+    reserved/dispatched/unknown 操作或会话归档时清空 `capabilities.actions`；
+  - `execute`：校验 operationId/expectedRevision/action/objective，先按 `(session, operationId)` 重放
+    （同请求返回既有结果，异请求 409 `goal_operation_identity_conflict`），归档会话 409；
+    在 `sessions` 行锁下校验绑定未变、revision 匹配（否则 409 `goal_revision_conflict`）、无挂起
+    操作（409 `goal_operation_pending`），插入 `goal_operations(reserved)` 后读取/保存状态并标记
+    `dispatched`，调用 `session.goal.execute`；回包 operationId 不匹配或 RPC 失败时记录
+    `goal_outcome_unknown`；有 state 时保存快照并写回执（confirmed/rejected/unknown）；
+  - `operation`：查回执；pending/unknown 且 Connector 在线时调用 `session.goal.operation` 刷新并保存。
+  - `save_state_snapshot` 同时 upsert `session_goals` 历史行以满足状态表外键约束。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **30 passed**（新增 goal 读取/设置/重放/同 ID 异请求冲突/操作回执查询 1 项）。
+
+- 仍未完成：goal 控制前的 `session.goal`/`runtime.attachment` 能力校验、附件解析与上传文件校验、
+  goal 历史切换（replaced/cleared 结束旧目标）、时间线 goal 标记条目、`goal_event_outbox`
+  事件发布、`session.create-and-start` 的 goalIntent 分支尚未迁移。

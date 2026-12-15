@@ -3742,3 +3742,247 @@ async fn usage_settings_round_trip() {
     }
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn session_goal_read_execute_replay_and_operation() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let router = aa_server::build_router(fixture.state.clone());
+
+    // GET goal (live snapshot, empty).
+    let get_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::GET,
+                &format!("/api/v2/sessions/{session_id}/goal"),
+                Some(&token),
+                None,
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.goal.get"));
+    assert_eq!(request["params"]["sessionId"], json!(fixture.session_id));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"goal": null, "lastOutcome": null, "revision": 0,
+                              "bindingGeneration": 0, "sourceEpoch": "ep", "sourceRevision": 0,
+                              "freshness": "fresh", "capabilities": {"supported": true, "actions": ["set"]}}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = get_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "goal read: {body}");
+    assert_eq!(body["sessionId"], json!(fixture.session_id));
+    assert_eq!(body["freshness"], json!("fresh"));
+    assert_eq!(body["revision"], json!(0));
+
+    // POST goal set -> connector returns applied state.
+    let goal_state = json!({
+        "sessionId": fixture.session_id,
+        "runtime": "codex",
+        "runtimeId": "codex",
+        "externalSessionId": "ext_x",
+        "revision": 1,
+        "bindingGeneration": 0,
+        "sourceEpoch": "ep",
+        "sourceRevision": 1,
+        "goal": {
+            "id": "goal_1",
+            "objective": "Ship the Rust server",
+            "status": "active",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+        },
+        "lastOutcome": null,
+        "freshness": "fresh",
+        "capabilities": {"supported": true, "actions": ["set", "pause"]},
+    });
+    let execute_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/goal"),
+                Some(&token),
+                Some(json!({
+                    "operationId": "op-1",
+                    "expectedRevision": 0,
+                    "action": "set",
+                    "objective": "Ship the Rust server",
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    // The server reads fresh state before dispatching (no snapshot stored yet).
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.goal.get"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true, "result": goal_state})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.goal.execute"));
+    assert_eq!(request["params"]["request"]["operationId"], json!("op-1"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"operationId": "op-1", "ok": true, "outcome": "applied", "state": goal_state}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = execute_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "goal execute: {body}");
+    assert_eq!(body["outcome"], json!("applied"));
+    assert_eq!(
+        body["state"]["goal"]["objective"],
+        json!("Ship the Rust server")
+    );
+
+    // Replay same operationId: no connector call, same result.
+    let (status, replay) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{}/goal", fixture.session_id),
+        Some(&user_token),
+        Some(json!({
+            "operationId": "op-1",
+            "expectedRevision": 0,
+            "action": "set",
+            "objective": "Ship the Rust server",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "replay: {replay}");
+    assert_eq!(replay["outcome"], json!("applied"));
+    assert_eq!(
+        replay["state"]["goal"]["objective"],
+        json!("Ship the Rust server")
+    );
+
+    // Conflict on different request with the same operationId.
+    let (status, conflict) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{}/goal", fixture.session_id),
+        Some(&user_token),
+        Some(json!({
+            "operationId": "op-1",
+            "expectedRevision": 0,
+            "action": "set",
+            "objective": "Different objective",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "op conflict: {conflict}");
+
+    // Operation lookup hits stored receipt.
+    let (status, op) = send_json(
+        &router,
+        Method::GET,
+        &format!(
+            "/api/v2/sessions/{}/goal/operations/op-1",
+            fixture.session_id
+        ),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "goal operation: {op}");
+    assert_eq!(op["outcome"], json!("applied"));
+
+    sqlx::query("DELETE FROM goal_event_outbox WHERE session_id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM goal_operations WHERE session_id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM session_goal_state WHERE session_id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let _ = socket.close(None).await;
+    server.abort();
+    fixture.cleanup().await;
+}

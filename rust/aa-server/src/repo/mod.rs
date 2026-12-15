@@ -4,6 +4,7 @@ pub mod connector_rpc;
 pub mod connectors;
 pub mod dashboard;
 pub mod events;
+pub mod goals;
 pub mod idempotency;
 pub mod ingest;
 pub mod projects;
