@@ -98,23 +98,6 @@ install_codex_if_requested() {
   link_runtime_binary codex "${CODEX_BIN:-/usr/local/bin/codex}"
 }
 
-install_claude_if_requested() {
-  if ! is_truthy "${INSTALL_CLAUDE:-}"; then
-    return
-  fi
-  local package_name="${CLAUDE_NPM_PACKAGE:-@anthropic-ai/claude-code}"
-  if [ -n "${CLAUDE_VERSION:-}" ]; then
-    package_name="${package_name}@${CLAUDE_VERSION}"
-  fi
-  log "installing Claude Code package ${package_name}"
-  npm_install_global "$package_name"
-  if ! command -v claude >/dev/null 2>&1; then
-    log "Claude Code install completed but claude is not on PATH"
-    exit 2
-  fi
-  link_runtime_binary claude "${CLAUDE_BIN:-/usr/local/bin/claude}"
-}
-
 connector_args() {
   local mode="${AGENT_CONNECTOR_MODE:-auto}"
   require_env AGENT_SERVER_URL
@@ -147,7 +130,6 @@ chown -R agent:agent /data /workspace "${AGENT_CONNECTOR_ATTACHMENTS_ROOT:-/data
 
 setup_ssh
 install_codex_if_requested
-install_claude_if_requested
 
 cd "${AGENT_CONNECTOR_WORKDIR:-/workspace}"
 
