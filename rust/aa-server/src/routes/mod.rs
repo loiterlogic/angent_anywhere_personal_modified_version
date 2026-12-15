@@ -14,6 +14,7 @@ pub mod pairing;
 pub mod projects;
 pub mod realtime;
 pub mod runtime_types;
+pub mod runtimes;
 pub mod sessions;
 pub mod tasks;
 

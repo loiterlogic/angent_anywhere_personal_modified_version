@@ -2469,3 +2469,158 @@ async fn session_runtime_message_forwards_to_connector_websocket() {
     server.abort();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn runtime_instances_crud_round_trip() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let descriptor = json!({
+        "runtimeType": "codex",
+        "displayName": "Codex",
+        "description": null,
+        "available": true,
+        "reason": null,
+        "recommended": false,
+        "recommendationRank": null,
+        "implementationType": "local",
+        "configSchema": null,
+        "capabilities": {},
+        "metadata": {},
+        "instancePolicy": "single",
+        "maxInstances": 1
+    });
+    aa_server::repo::runtime_types::replace_connector_runtime_types(
+        &fixture.pool,
+        &fixture.connector_id,
+        &[descriptor],
+    )
+    .await
+    .unwrap();
+
+    let (status, created) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/connectors/{}/runtimes", fixture.connector_id),
+        Some(&user_token),
+        Some(json!({
+            "runtimeType": "codex",
+            "name": "Codex One",
+            "config": {"model": "gpt-5"},
+            "active": false,
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create runtime: {created}");
+    let runtime_id = created["runtimeId"].as_str().unwrap().to_string();
+    assert_eq!(created["runtimeType"], json!("codex"));
+    assert_eq!(created["configured"], json!(true));
+    assert_eq!(created["active"], json!(false));
+
+    let (status, listed) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/connectors/{}/runtimes", fixture.connector_id),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list runtimes: {listed}");
+    assert!(listed["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["runtimeId"] == json!(runtime_id)));
+
+    let (status, renamed) = send_json(
+        &router,
+        Method::PATCH,
+        &format!(
+            "/api/v2/connectors/{}/runtimes/{runtime_id}",
+            fixture.connector_id
+        ),
+        Some(&user_token),
+        Some(json!({"name": "Codex Renamed"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rename runtime: {renamed}");
+    assert_eq!(renamed["name"], json!("Codex Renamed"));
+
+    let (status, configured) = send_json(
+        &router,
+        Method::PUT,
+        &format!(
+            "/api/v2/connectors/{}/runtimes/{runtime_id}/config",
+            fixture.connector_id
+        ),
+        Some(&user_token),
+        Some(json!({"config": {"model": "gpt-5.1"}})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "put config: {configured}");
+    assert_eq!(configured["config"]["model"], json!("gpt-5.1"));
+
+    let (status, active_error) = send_json(
+        &router,
+        Method::PUT,
+        &format!(
+            "/api/v2/connectors/{}/runtimes/{runtime_id}/active",
+            fixture.connector_id
+        ),
+        Some(&user_token),
+        Some(json!({"active": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "offline activation: {active_error}"
+    );
+
+    let (status, cleared) = send_json(
+        &router,
+        Method::DELETE,
+        &format!(
+            "/api/v2/connectors/{}/runtimes/{runtime_id}/config",
+            fixture.connector_id
+        ),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "delete runtime config: {cleared}");
+    assert_eq!(cleared["deleted"], json!(true));
+    let (status, _) = send_json(
+        &router,
+        Method::GET,
+        &format!(
+            "/api/v2/connectors/{}/runtimes/{runtime_id}",
+            fixture.connector_id
+        ),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    sqlx::query("DELETE FROM retired_device_runtimes WHERE connector_id = $1")
+        .bind(&fixture.connector_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

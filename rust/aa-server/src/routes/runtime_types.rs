@@ -44,17 +44,16 @@ pub async fn list_runtime_types(
     ))
 }
 
-pub async fn discover_runtime_types(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(connector_id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let user_id = require_user(&state, &headers).await?;
-    require_owned_connector(&state, &user_id, &connector_id).await?;
+pub async fn refresh_discovery(
+    state: &AppState,
+    user_id: &str,
+    connector_id: &str,
+) -> Result<(), ApiError> {
+    require_owned_connector(state, user_id, connector_id).await?;
     let response = state
         .connectors
         .send_request(
-            &connector_id,
+            connector_id,
             "runtime.discover",
             json!({}),
             DISCOVERY_TIMEOUT,
@@ -69,8 +68,17 @@ pub async fn discover_runtime_types(
         .into_iter()
         .filter(runtime_types::valid_descriptor)
         .collect();
-    runtime_types::replace_connector_runtime_types(&state.pool, &connector_id, &descriptors)
-        .await?;
+    runtime_types::replace_connector_runtime_types(&state.pool, connector_id, &descriptors).await?;
+    Ok(())
+}
+
+pub async fn discover_runtime_types(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(connector_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    refresh_discovery(&state, &user_id, &connector_id).await?;
     Ok(Json(
         runtime_types::runtime_type_list_response(&state.pool, &connector_id).await?,
     ))

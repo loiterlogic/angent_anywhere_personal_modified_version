@@ -296,3 +296,23 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：未做 `active_runs` 占位/清理、运行能力校验、队列（auto/interrupt）与附件参数；
   `session.send_message` 以 Connector 的 `{ok:false}` 结果时当前直接透传为 200/`ok:true`，
   未像 Python 那样提升为 409；`steer` 的 runtime 状态来自会话缓存而非实时读取，可能滞后。
+
+## Phase 3 切片：Runtime 实例（device_runtimes）控制面（2026-12-15）
+
+- `repo/runtime_types.rs` 扩展：`list_runtimes`（仅返回类型 present、已配置或非默认 runtimeId
+  的实例，按 name_key/runtime_id 排序）、`get_runtime`、`create_runtime`（类型必须存在且
+  present，名称规范化+用户内唯一，生成 `rti_<hex>`，同类型单实例/多实例策略未在服务层强制）、
+  `rename_runtime`、`set_runtime_config`、`set_runtime_active`、`clear_runtime_config`
+  （单事务删除该 runtime 的 sessions、catalogs、runtime 行并写 `retired_device_runtimes`）。
+  实例视图按 Python `DeviceRuntimeView` 字段返回（含 typeDisplayName/configured/available=
+  configured 且 running/phase/error/discovery 等）。
+- 新增 `routes/runtimes.rs` 并注册：`GET/POST /connectors/{id}/runtimes`、
+  `POST .../runtimes/discover`（复用 runtime-types 的发现刷新）、`GET/PATCH
+  .../runtimes/{runtime_id}`、`PUT|DELETE .../runtimes/{runtime_id}/config`、
+  `PUT .../runtimes/{runtime_id}/active`（激活前要求已配置且 Connector 在线）。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **21 passed**（新增 runtime 实例创建/列表/改名/配置/离线激活拒绝/删除 1 项）。
+
+- 仍未完成：配置 JSON Schema 校验、secret 脱敏/合并、`active` 变更时向 Connector 发
+  runtime.start/stop 与 `active_runs` 栅栏未迁移；`sample`/`capabilities`/`catalogs`/`commands`
+  子路由、runtime 实例事件发布和 `maxInstances` 并发限制未迁移。

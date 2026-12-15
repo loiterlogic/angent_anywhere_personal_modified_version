@@ -208,6 +208,27 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::runtime_types::list_runtime_types),
         )
         .route(
+            "/api/v2/connectors/{connector_id}/runtimes",
+            get(routes::runtimes::list).post(routes::runtimes::create),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/runtimes/discover",
+            post(routes::runtimes::discover),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/runtimes/{runtime_id}",
+            get(routes::runtimes::get).patch(routes::runtimes::patch),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/runtimes/{runtime_id}/config",
+            axum::routing::put(routes::runtimes::put_config)
+                .delete(routes::runtimes::delete_config),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/runtimes/{runtime_id}/active",
+            axum::routing::put(routes::runtimes::put_active),
+        )
+        .route(
             "/api/v2/connectors/{connector_id}/runtime-types/discover",
             post(routes::runtime_types::discover_runtime_types),
         )
