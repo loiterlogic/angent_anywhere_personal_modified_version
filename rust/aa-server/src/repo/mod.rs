@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod connector_rpc;
+pub mod connectors;
 pub mod dashboard;
 pub mod events;
 pub mod idempotency;

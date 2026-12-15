@@ -1,0 +1,297 @@
+//! Connector (device) CRUD, token rotation and device settings.
+//!
+//! Mirrors the Python `/api/v2/connectors` control-plane routes. Status returned
+//! to clients is the effective status: online when the in-process Connector
+//! WebSocket registry holds a live connection, otherwise offline.
+
+use crate::error::ApiError;
+use crate::models::ConnectorView;
+use crate::repo::auth::sha256_hex;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde_json::{json, Value};
+use sqlx::{PgPool, Row};
+
+const CONNECTOR_COLUMNS: &str =
+    "id, user_id, name, connector_kind, device_os, status, last_seen_at, created_at, updated_at";
+
+fn connector_from_row(row: &sqlx::postgres::PgRow) -> ConnectorView {
+    ConnectorView {
+        id: row.get("id"),
+        user_id: row.get("user_id"),
+        name: row.get("name"),
+        connector_kind: row.get("connector_kind"),
+        device_os: row.get("device_os"),
+        status: row.get("status"),
+        last_seen_at: row.get("last_seen_at"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+fn new_connector_token() -> String {
+    // Two v4 UUIDs give 32 random bytes. URL-safe base64 without padding
+    // matches Python's `secrets.token_urlsafe(32)` shape.
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    format!("cxt_{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn installation_connector_id(user_id: &str, installation_id: &str) -> String {
+    let digest = sha256_hex(format!("{user_id}:{installation_id}").as_bytes());
+    format!("conn_{}", &digest[..24])
+}
+
+pub async fn list_connectors(pool: &PgPool, user_id: &str) -> Result<Vec<ConnectorView>, ApiError> {
+    let rows = sqlx::query(&format!(
+        "SELECT {CONNECTOR_COLUMNS} FROM connectors \
+         WHERE user_id = $1 AND revoked = 0 ORDER BY updated_at DESC, created_at DESC"
+    ))
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(connector_from_row).collect())
+}
+
+pub async fn get_connector(
+    pool: &PgPool,
+    user_id: &str,
+    connector_id: &str,
+) -> Result<ConnectorView, ApiError> {
+    let row = sqlx::query(&format!(
+        "SELECT {CONNECTOR_COLUMNS} FROM connectors \
+         WHERE id = $1 AND user_id = $2 AND revoked = 0 LIMIT 1"
+    ))
+    .bind(connector_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    .ok_or_else(|| ApiError::not_found("connector not found"))?;
+    Ok(connector_from_row(&row))
+}
+
+pub struct CreatedConnector {
+    pub connector: ConnectorView,
+    pub token: String,
+    pub token_prefix: String,
+}
+
+pub async fn create_connector(
+    pool: &PgPool,
+    user_id: &str,
+    name: &str,
+    connector_kind: &str,
+    installation_id: Option<&str>,
+) -> Result<CreatedConnector, ApiError> {
+    let token = new_connector_token();
+    let token_prefix: String = token.chars().take(12).collect();
+    let token_hash = sha256_hex(token.as_bytes());
+    let now = crate::time::utc_now();
+    let connector_id = match installation_id {
+        Some(value) => installation_connector_id(user_id, value),
+        None => format!(
+            "conn_{}",
+            URL_SAFE_NO_PAD
+                .encode(uuid::Uuid::new_v4().as_bytes())
+                .chars()
+                .take(14)
+                .collect::<String>()
+        ),
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO connectors (id, user_id, name, connector_kind, status, token_hash, \
+         token_prefix, revoked, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 'offline', $5, $6, 0, $7, $7) \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(&connector_id)
+    .bind(user_id)
+    .bind(name)
+    .bind(connector_kind)
+    .bind(&token_hash)
+    .bind(&token_prefix)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    if inserted.rows_affected() == 0 {
+        if installation_id.is_none() {
+            return Err(ApiError::conflict("connector already exists"));
+        }
+        // A registration response may have been lost; explicit retry with the
+        // same installation key reissues credentials for the same connector.
+        return rotate_connector_token(pool, user_id, &connector_id).await;
+    }
+
+    let connector = get_connector(pool, user_id, &connector_id).await?;
+    Ok(CreatedConnector {
+        connector,
+        token,
+        token_prefix,
+    })
+}
+
+pub async fn update_connector_name(
+    pool: &PgPool,
+    user_id: &str,
+    connector_id: &str,
+    name: Option<&str>,
+) -> Result<ConnectorView, ApiError> {
+    if let Some(name) = name {
+        let now = crate::time::utc_now();
+        let result = sqlx::query(
+            "UPDATE connectors SET name = $3, updated_at = $4 \
+             WHERE id = $1 AND user_id = $2 AND revoked = 0",
+        )
+        .bind(connector_id)
+        .bind(user_id)
+        .bind(name)
+        .bind(&now)
+        .execute(pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(ApiError::not_found("connector not found"));
+        }
+    }
+    get_connector(pool, user_id, connector_id).await
+}
+
+pub async fn rotate_connector_token(
+    pool: &PgPool,
+    user_id: &str,
+    connector_id: &str,
+) -> Result<CreatedConnector, ApiError> {
+    let token = new_connector_token();
+    let token_prefix: String = token.chars().take(12).collect();
+    let token_hash = sha256_hex(token.as_bytes());
+    let now = crate::time::utc_now();
+    let result = sqlx::query(
+        "UPDATE connectors SET token_hash = $3, token_prefix = $4, status = 'offline', \
+         presence_instance_id = NULL, presence_connection_id = NULL, updated_at = $5 \
+         WHERE id = $1 AND user_id = $2 AND revoked = 0",
+    )
+    .bind(connector_id)
+    .bind(user_id)
+    .bind(&token_hash)
+    .bind(&token_prefix)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::not_found("connector not found"));
+    }
+    let connector = get_connector(pool, user_id, connector_id).await?;
+    Ok(CreatedConnector {
+        connector,
+        token,
+        token_prefix,
+    })
+}
+
+/// Permanently delete a connector and the rows that depend on it.
+///
+/// Mirrors the SQL deletion half of the Python service; blob storage cleanup
+/// stays on the Python server until file storage is ported.
+pub async fn delete_connector(
+    pool: &PgPool,
+    user_id: &str,
+    connector_id: &str,
+) -> Result<(), ApiError> {
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query("SELECT id FROM connectors WHERE id = $1 AND user_id = $2 FOR UPDATE")
+        .bind(connector_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if row.is_none() {
+        return Err(ApiError::not_found("connector not found"));
+    }
+    // Sessions cascade their timeline/attachments; projects restrict deletion,
+    // so sessions must go first. Pairing rows predate the FK and are explicit.
+    sqlx::query("DELETE FROM sessions WHERE connector_id = $1")
+        .bind(connector_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM projects WHERE connector_id = $1")
+        .bind(connector_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM pairing_codes WHERE connector_id = $1")
+        .bind(connector_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM connectors WHERE id = $1")
+        .bind(connector_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn get_preferences(
+    pool: &PgPool,
+    user_id: &str,
+    connector_id: &str,
+) -> Result<Value, ApiError> {
+    let value: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT user_preferences FROM connectors \
+         WHERE id = $1 AND user_id = $2 AND revoked = 0 LIMIT 1",
+    )
+    .bind(connector_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    let stored = value.ok_or_else(|| ApiError::not_found("connector not found"))?;
+    Ok(stored
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({})))
+}
+
+/// Stored device settings, tolerant of missing/partial/legacy JSON.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceSettings {
+    pub confirm_quit_on_shutdown: bool,
+}
+
+pub async fn stored_device_settings(
+    pool: &PgPool,
+    connector_id: &str,
+) -> Result<DeviceSettings, ApiError> {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT device_settings FROM connectors WHERE id = $1 LIMIT 1")
+            .bind(connector_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+    let value: Option<Value> = stored.and_then(|text| serde_json::from_str(&text).ok());
+    let Some(Value::Object(map)) = value else {
+        return Ok(DeviceSettings::default());
+    };
+    Ok(DeviceSettings {
+        confirm_quit_on_shutdown: map
+            .get("confirmQuitOnShutdown")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+pub async fn update_device_settings(
+    pool: &PgPool,
+    connector_id: &str,
+    settings: &DeviceSettings,
+) -> Result<(), ApiError> {
+    let now = crate::time::utc_now();
+    sqlx::query(
+        "UPDATE connectors SET device_settings = $2, updated_at = $3 \
+         WHERE id = $1 AND revoked = 0",
+    )
+    .bind(connector_id)
+    .bind(serde_json::to_string(settings).unwrap_or_else(|_| "{}".to_string()))
+    .bind(&now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

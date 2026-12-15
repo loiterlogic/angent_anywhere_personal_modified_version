@@ -76,6 +76,29 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::connector_ws::connector_ws),
         )
         .route(
+            "/api/v2/connectors",
+            get(routes::connectors::list).post(routes::connectors::create),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}",
+            get(routes::connectors::get)
+                .patch(routes::connectors::update)
+                .delete(routes::connectors::delete),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/revoke",
+            post(routes::connectors::revoke),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/preferences",
+            get(routes::connectors::preferences),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/device-settings",
+            get(routes::connectors::get_device_settings)
+                .patch(routes::connectors::patch_device_settings),
+        )
+        .route(
             "/api/v2/connectors/{connector_id}/runtime-types",
             get(routes::runtime_types::list_runtime_types),
         )

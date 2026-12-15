@@ -1066,3 +1066,125 @@ async fn connector_websocket_persists_runtime_status() {
 
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn connectors_crud_revoke_and_device_settings_round_trip() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    let (status, created) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connectors",
+        Some(&user_token),
+        Some(json!({"name": "Rust Device", "connectorKind": "cli"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create connector: {created}");
+    let connector_id = created["connector"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["connector"]["status"], json!("offline"));
+    assert!(created["connectorToken"]
+        .as_str()
+        .unwrap()
+        .starts_with("cxt_"));
+
+    let (status, listed) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/connectors",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(listed["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == json!(connector_id)));
+
+    let (status, updated) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v2/connectors/{connector_id}"),
+        Some(&user_token),
+        Some(json!({"name": "Renamed Device"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update connector: {updated}");
+    assert_eq!(updated["connector"]["name"], json!("Renamed Device"));
+
+    let (status, revoked) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/connectors/{connector_id}/revoke"),
+        Some(&user_token),
+        Some(json!({})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "revoke connector: {revoked}");
+    assert_ne!(
+        revoked["connectorToken"].as_str().unwrap(),
+        created["connectorToken"].as_str().unwrap()
+    );
+
+    let (status, settings) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v2/connectors/{connector_id}/device-settings"),
+        Some(&user_token),
+        Some(json!({"confirmQuitOnShutdown": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch settings: {settings}");
+    assert_eq!(settings["settings"]["confirmQuitOnShutdown"], json!(true));
+    assert_eq!(settings["delivered"], json!(false));
+
+    let (status, settings) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/connectors/{connector_id}/device-settings"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["settings"]["confirmQuitOnShutdown"], json!(true));
+
+    let (status, _) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/v2/connectors/{connector_id}"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/connectors/{connector_id}"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    fixture.cleanup().await;
+}

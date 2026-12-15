@@ -130,3 +130,20 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
   用量报表/管理接口）尚未迁移到 Rust，Python Server 与 Redis 还不能删除；Rust Server 的
   `runtime.statusChanged` 未做 connection_id 绑定校验（Python 侧有）；Connector WS 不处理
   `connector.deviceSettings.apply` 下发与 `session.*` 通知的完整校验（仅交由现有 ingest）。
+
+## Phase 3 切片：设备（connectors）控制面（2026-12-15）
+
+- `repo/connectors.rs`：`connectors` 列表/读取/创建（含 `installationId` 派生稳定 connector id 与
+  重复注册重发凭证）/改名/令牌轮换/删除（先删 sessions、projects、pairing_codes 再删 connector，
+  单事务）/偏好/设备设置读写；token 形如 `cxt_<base64url(32B)>`，存 SHA-256。
+- `routes/connectors.rs`：`GET/POST /api/v2/connectors`、`GET/PATCH/DELETE /api/v2/connectors/{id}`、
+  `POST .../revoke`、`GET .../preferences`、`GET/PATCH .../device-settings`；状态按 Connector WS
+  注册表返回 online/offline；删除/撤销时注销本进程里的连接；设备设置变更后向在线 Connector
+  发 `connector.deviceSettings.apply`（5 秒超时，失败返回 `delivered=false`）。
+- 验证：`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test -p aa-server --test postgres_data_plane -- --test-threads=1` **9 passed**（新增
+  设备 CRUD/撤销/设备设置往返 1 项）。一次性 `aa_rust_test` 库，未连接生产。
+
+- 仍未完成：删除时未清理文件存储（留给 Python 侧 `files.delete_session`）；撤销后未像 Python
+  那样等待旧连接 drain 通知；`connector_kind` 仅做 cli/desktop 校验；其余控制面（OAuth、配对、
+  队列、目标、规划、任务、分享、公告、用量、管理 API）仍未迁移。
