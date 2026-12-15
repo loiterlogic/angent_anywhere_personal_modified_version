@@ -707,3 +707,263 @@ pub async fn runtime_capabilities(
         crate::repo::sessions::runtime_capabilities(&state.pool, &user_id, &session_id).await?,
     ))
 }
+
+// ---------------------------------------------------------------------------
+// Runtime commands, notices and sync
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct RuntimeCommandsQuery {
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+pub async fn runtime_commands_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(query): Query<RuntimeCommandsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "limit".to_string(),
+        json!(query.limit.unwrap_or(100).clamp(1, 1000)),
+    );
+    if let Some(query) = query.query {
+        if query.len() > 4096 {
+            return Err(ApiError::unprocessable("query is too long"));
+        }
+        extra.insert("query".to_string(), json!(query));
+    }
+    let (result, _session) = crate::repo::sessions::forward_session_rpc(
+        &state,
+        &user_id,
+        &session_id,
+        "session.commands",
+        extra,
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
+    let commands = result
+        .get("commands")
+        .filter(|value| value.is_array())
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::coded(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "invalid_command_catalog",
+                "connector did not return a command list",
+            )
+        })?;
+    Ok(Json(json!({
+        "commands": commands,
+        "serverTime": crate::time::utc_now(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SessionCommandRequest {
+    #[serde(default)]
+    pub operation_id: Option<String>,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub raw: Option<String>,
+}
+
+fn unknown_command(command: &str) -> Value {
+    json!({
+        "command": command,
+        "ok": false,
+        "code": "command_outcome_unknown",
+        "message": "Command outcome is unknown. Refresh session state before taking further action.",
+        "result": {"executionState": "unknown", "retryable": false},
+        "serverTime": crate::time::utc_now(),
+    })
+}
+
+pub async fn runtime_command_execute(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(payload): Json<SessionCommandRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    if payload.command.is_empty() || payload.command.len() > 64 {
+        return Err(ApiError::unprocessable("command is required"));
+    }
+    if payload.args.len() > 32 {
+        return Err(ApiError::unprocessable(
+            "args must contain at most 32 items",
+        ));
+    }
+    let mut extra = serde_json::Map::new();
+    extra.insert("command".to_string(), json!(payload.command));
+    extra.insert("args".to_string(), json!(payload.args));
+    if let Some(raw) = payload.raw {
+        extra.insert("raw".to_string(), json!(raw));
+    }
+    let result = match crate::repo::sessions::forward_session_rpc(
+        &state,
+        &user_id,
+        &session_id,
+        "session.command.execute",
+        extra,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok((result, _)) => result,
+        Err(error) => {
+            if matches!(
+                error.status,
+                axum::http::StatusCode::CONFLICT | axum::http::StatusCode::GATEWAY_TIMEOUT
+            ) {
+                return Ok(Json(unknown_command(&payload.command)));
+            }
+            return Err(error);
+        }
+    };
+    let valid_result = result.get("command").and_then(Value::as_str)
+        == Some(payload.command.as_str())
+        && result.get("ok").and_then(Value::as_bool).is_some()
+        && result.get("result").is_some_and(Value::is_object);
+    if !valid_result {
+        return Ok(Json(unknown_command(&payload.command)));
+    }
+    Ok(Json(json!({
+        "command": payload.command,
+        "ok": result["ok"],
+        "code": result.get("code").cloned().unwrap_or(Value::Null),
+        "message": result.get("message").cloned().unwrap_or(Value::Null),
+        "result": result["result"],
+        "serverTime": crate::time::utc_now(),
+    })))
+}
+
+pub async fn runtime_notices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let (result, _session) = crate::repo::sessions::forward_session_rpc(
+        &state,
+        &user_id,
+        &session_id,
+        "session.notices",
+        serde_json::Map::new(),
+        std::time::Duration::from_secs(30),
+    )
+    .await?;
+    let notices = result
+        .get("notices")
+        .filter(|value| value.is_array())
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::coded(
+                axum::http::StatusCode::BAD_GATEWAY,
+                "invalid_runtime_notices",
+                "connector did not return runtime notices",
+            )
+        })?;
+    Ok(Json(json!({
+        "notices": notices,
+        "serverTime": crate::time::utc_now(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionRespondRequest {
+    pub action_id: String,
+    #[serde(default)]
+    pub input: Option<Value>,
+}
+
+pub async fn runtime_notice_respond(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, notice_id)): Path<(String, String)>,
+    Json(payload): Json<InteractionRespondRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let mut extra = serde_json::Map::new();
+    extra.insert("noticeId".to_string(), json!(notice_id));
+    extra.insert("actionId".to_string(), json!(payload.action_id));
+    extra.insert(
+        "inputData".to_string(),
+        payload.input.unwrap_or_else(|| json!({})),
+    );
+    let result = match crate::repo::sessions::forward_session_rpc(
+        &state,
+        &user_id,
+        &session_id,
+        "interaction.respond",
+        extra,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok((result, _)) => result,
+        Err(error) => {
+            if error.status == axum::http::StatusCode::CONFLICT {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "result": null,
+                    "error": {
+                        "code": "conflict",
+                        "message": error.detail,
+                    },
+                })));
+            }
+            return Err(error);
+        }
+    };
+    if result.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Ok(Json(json!({
+            "ok": false,
+            "result": result,
+            "error": {
+                "code": result.get("code").and_then(Value::as_str).unwrap_or("runtime_operation_failed"),
+                "message": result.get("message").and_then(Value::as_str).unwrap_or("Runtime did not accept the response."),
+            },
+        })));
+    }
+    Ok(Json(json!({"ok": true, "result": result, "error": null})))
+}
+
+pub async fn sync_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let session = crate::repo::sessions::get_session(&state.pool, &user_id, &session_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    if !state.connectors.is_online(&session.connector_id).await {
+        return Err(crate::repo::sessions::runtime_conflict(
+            "connector is offline",
+        ));
+    }
+    if session.external_session_id.is_none() {
+        return Err(crate::repo::sessions::runtime_conflict(
+            "session has no external runtime id",
+        ));
+    }
+    let (result, _) = crate::repo::sessions::forward_session_rpc(
+        &state,
+        &user_id,
+        &session_id,
+        "session.sync",
+        serde_json::Map::new(),
+        std::time::Duration::from_secs(60),
+    )
+    .await?;
+    Ok(Json(json!({"ok": true, "result": result, "error": null})))
+}

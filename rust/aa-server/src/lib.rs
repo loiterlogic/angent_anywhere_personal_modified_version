@@ -162,6 +162,23 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::sessions::runtime_steer),
         )
         .route(
+            "/api/v2/sessions/{session_id}/runtime/commands",
+            get(routes::sessions::runtime_commands_list)
+                .post(routes::sessions::runtime_command_execute),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/notices",
+            get(routes::sessions::runtime_notices),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/notices/{notice_id}/respond",
+            post(routes::sessions::runtime_notice_respond),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/sync",
+            post(routes::sessions::sync_session),
+        )
+        .route(
             "/api/v2/sessions/{session_id}/runtime/interrupt",
             post(routes::sessions::runtime_interrupt),
         )

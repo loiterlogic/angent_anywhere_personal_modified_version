@@ -884,6 +884,67 @@ pub async fn runtime_capabilities(
     }))
 }
 
+pub fn runtime_conflict(message: impl Into<String>) -> ApiError {
+    session_conflict(message)
+}
+
+/// Forward a session-scoped runtime RPC (`session.notices`, `session.commands`,
+/// `session.command.execute`, `session.sync`, `interaction.respond`) using the
+/// session identity params shared by all of them.
+pub async fn forward_session_rpc(
+    state: &crate::state::AppState,
+    user_id: &str,
+    session_id: &str,
+    method: &str,
+    extra: serde_json::Map<String, Value>,
+    timeout: std::time::Duration,
+) -> Result<(Value, SessionView), ApiError> {
+    let session = get_session(&state.pool, user_id, session_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    if !state.connectors.is_online(&session.connector_id).await {
+        return Err(session_conflict("connector is offline"));
+    }
+    let mut params = serde_json::Map::new();
+    params.insert("sessionId".to_string(), json!(session.id));
+    params.insert("runtime".to_string(), json!(session.runtime));
+    params.insert("runtimeId".to_string(), json!(session.runtime_id));
+    if let Some(external) = session.external_session_id.as_deref() {
+        params.insert("externalSessionId".to_string(), json!(external));
+    }
+    for (key, value) in extra {
+        params.insert(key, value);
+    }
+    let result = state
+        .connectors
+        .send_request(
+            &session.connector_id,
+            method,
+            Value::Object(params),
+            timeout,
+        )
+        .await
+        .map_err(connector_rpc_error)?;
+    Ok((result, session))
+}
+
+fn connector_rpc_error(error: crate::repo::connector_rpc::ConnectorRpcError) -> ApiError {
+    use crate::repo::connector_rpc::ConnectorRpcError;
+    match error {
+        ConnectorRpcError::Offline => session_conflict("connector is offline"),
+        ConnectorRpcError::Timeout => ApiError::coded(
+            axum::http::StatusCode::GATEWAY_TIMEOUT,
+            "connector_timeout",
+            "connector RPC timed out",
+        ),
+        other => ApiError::coded(
+            axum::http::StatusCode::BAD_GATEWAY,
+            "connector_error",
+            &other.to_string(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

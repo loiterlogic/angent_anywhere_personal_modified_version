@@ -2978,3 +2978,234 @@ async fn session_subagents_and_runtime_reads() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn session_runtime_commands_and_notices_forward() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    sqlx::query("UPDATE sessions SET external_session_id = 'ext_shared' WHERE id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let router = aa_server::build_router(fixture.state.clone());
+
+    // GET commands
+    let commands_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::GET,
+                &format!("/api/v2/sessions/{session_id}/runtime/commands?limit=5"),
+                Some(&token),
+                None,
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.commands"));
+    assert_eq!(request["params"]["limit"], json!(5));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"commands": [{"id": "plan", "title": "Plan"}]}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = commands_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "commands: {body}");
+    assert_eq!(body["commands"][0]["id"], json!("plan"));
+
+    // POST command execute with a valid result
+    let execute_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/runtime/commands"),
+                Some(&token),
+                Some(json!({"command": "compact", "args": ["--force"]})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.command.execute"));
+    assert_eq!(request["params"]["command"], json!("compact"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"command": "compact", "ok": true, "result": {"executionState": "completed"}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = execute_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "execute: {body}");
+    assert_eq!(body["ok"], json!(true));
+
+    // GET notices
+    let notices_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::GET,
+                &format!("/api/v2/sessions/{session_id}/runtime/notices"),
+                Some(&token),
+                None,
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.notices"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"notices": [{"id": "n-1", "type": "notification"}]}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = notices_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "notices: {body}");
+    assert_eq!(body["notices"][0]["id"], json!("n-1"));
+
+    // POST notice respond
+    let respond_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/runtime/notices/n-1/respond"),
+                Some(&token),
+                Some(json!({"actionId": "approve", "input": {"value": "yes"}})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("interaction.respond"));
+    assert_eq!(request["params"]["noticeId"], json!("n-1"));
+    assert_eq!(request["params"]["actionId"], json!("approve"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true, "result": {"accepted": true}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = respond_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "respond: {body}");
+    assert_eq!(body["ok"], json!(true));
+
+    // POST sync
+    let sync_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/sync"),
+                Some(&token),
+                None,
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.sync"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true, "result": {"queued": true}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = sync_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "sync: {body}");
+    assert_eq!(body["result"]["queued"], json!(true));
+
+    let _ = socket.close(None).await;
+    server.abort();
+    fixture.cleanup().await;
+}

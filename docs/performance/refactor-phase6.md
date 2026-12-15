@@ -367,3 +367,27 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：runtime_state/capabilities 只是占位兼容响应，尚未读取 Connector 实时状态或
   `session_runtime_state`/capability 快照；subagent 列表没有分页与 archived 过滤；父会话
   缺 externalSessionId 时返回空列表（与 Python 用 parent 关系推断的逻辑不完全一致）。
+
+## Phase 3 切片：会话 Runtime 命令、Notices、交互响应与同步（2026-12-15）
+
+- `repo/sessions.rs` 新增 `forward_session_rpc(state, user_id, session_id, method, extra, timeout)`：
+  统一校验会话归属与 Connector 在线，拼装 `sessionId/runtime/runtimeId/externalSessionId` 并把
+  方法特有参数合并后转发；错误映射离线 409、超时 504、Connector 错误 502；另导出
+  `runtime_conflict` 供路由构造 409。
+- `routes/sessions.rs` 新增并注册：
+  - `GET /sessions/{id}/runtime/commands`（`session.commands`，limit 1–1000、query ≤4096；
+    返回非数组时 502 `invalid_command_catalog`）；
+  - `POST /sessions/{id}/runtime/commands`（`session.command.execute`，校验返回 command/ok/result
+    形状，离线/超时/畸形结果按 Python 返回 `command_outcome_unknown`）；
+  - `GET /sessions/{id}/runtime/notices`（`session.notices`，非数组 502 `invalid_runtime_notices`）；
+  - `POST /sessions/{id}/runtime/notices/{notice_id}/respond`（`interaction.respond`，参数
+    noticeId/actionId/inputData，结果 `{ok:false}` 提升为错误 payload）；
+  - `POST /sessions/{id}/sync`（要求会话有 externalSessionId 且 Connector 在线，`session.sync`
+    60 秒超时）。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **25 passed**（新增 commands 列表/执行、notices 列表、notice 响应、session.sync
+  经真实 Connector WS 往返 1 项）。
+
+- 仍未完成：未做会话能力（capability）前置校验、runtime 未运行时自动启动（ensure_active_running）、
+  交互响应前补齐 notice 上下文的 `interaction_input_with_runtime_notice_context`，以及命令 `plan`
+  的规划服务分支；`sync` 失败统一映射 502。
