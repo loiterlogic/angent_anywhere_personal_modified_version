@@ -172,9 +172,13 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   也已迁移（preparations/creations 工作流仍缺）；会话创建 `POST /sessions` 与
   `/sessions/create-and-start`（项目绑定、`/goal`/`/plan` 意图解析、goal/planning 创建预留、
   `session.create` 转发与 active run 跟踪，未含内联附件与 runtimeOptions）也已迁移。
-  OAuth、邮件发送接口（Resend）、用量报表/导入与 Connector 用量上报、分享附件下载、
-  Runtime 能力校验/自动启动与 config 校验/脱敏子路由，以及队列的 Redis 跨进程租约与事件
-  即时唤醒仍未迁移；本轮仍不能删 Python Server 或 Redis。
+  第一方 OAuth 授权码流程（`GET/POST /oauth/authorize`、`POST /oauth/token`，仅
+  mobile/dsh-plugin 两个公开客户端；`agents-anywhere-desktop` 已删除）也已迁移。
+  仍缺：`/oauth/userinfo` 与可选机密客户端 `tokens-anywhere`、邮件发送接口（Resend）与
+  `/auth/email-code`、用量报表/导出/导入（`/connector/usage` 上报已迁移）与首次定价历史回填、
+  分享附件下载、`/runtime-workflows` 的 preparations/creations、`create-and-start` 的内联附件
+  与 runtimeOptions、Runtime 目录持久化与队列的 Redis 跨进程租约/即时唤醒；本轮仍不能删
+  Python Server 或 Redis。
 - **Phase 4 `aa-connector` 本地核心切片**（`rust/aa-connector`）：SQLite WAL `state.db` 与事务
   检查点；旧四文件（settings/account/bindings/connector.json 及 connector-state/kv）先备份后
   单事务导入、坏 JSON 不改库；持久发件箱支持幂等键、字节预算背压、租约过期回收与
