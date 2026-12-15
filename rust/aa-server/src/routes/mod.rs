@@ -9,6 +9,7 @@ pub mod auth;
 pub mod connector;
 pub mod connector_ws;
 pub mod connectors;
+pub mod device_tools;
 pub mod goals;
 pub mod health;
 pub mod pairing;

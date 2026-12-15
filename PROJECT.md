@@ -149,9 +149,11 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   commands/notices/交互响应与会话 sync；会话消息队列（读写/增删改/重排/重试/send-now、busy
   时入队与后台调度器：idle 后自动发队首、打断、失败标记、stale sweep、30s 轮询单进程）与用量
   设置（settings/display/group/channel/price）与会话 Goal 控制（读取/执行/幂等重放/操作回执）
-  也已迁移。OAuth、邮件发送接口（Resend）、规划、用量报表/导入与 Connector 用量上报、分享附件
-  下载、Runtime 能力校验/自动启动与 config 校验/脱敏子路由，以及队列的 Redis 跨进程租约与事件
-  即时唤醒仍未迁移；本轮仍不能删 Python Server 或 Redis。
+  也已迁移；设备指标/电源/应用列表与启动转发（metrics、power 的 state/inhibit/display/profile、
+  apps 列表与启动，按 Connector 错误码映射 404/409/422/501/502）同样已迁移。OAuth、邮件发送
+  接口（Resend）、规划、用量报表/导入与 Connector 用量上报、分享附件下载、Runtime 能力校验/
+  自动启动与 config 校验/脱敏子路由，以及队列的 Redis 跨进程租约与事件即时唤醒仍未迁移；
+  本轮仍不能删 Python Server 或 Redis。
 - **Phase 4 `aa-connector` 本地核心切片**（`rust/aa-connector`）：SQLite WAL `state.db` 与事务
   检查点；旧四文件（settings/account/bindings/connector.json 及 connector-state/kv）先备份后
   单事务导入、坏 JSON 不改库；持久发件箱支持幂等键、字节预算背压、租约过期回收与

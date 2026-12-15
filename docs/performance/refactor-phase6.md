@@ -483,3 +483,31 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：goal 控制前的 `session.goal`/`runtime.attachment` 能力校验、附件解析与上传文件校验、
   goal 历史切换（replaced/cleared 结束旧目标）、时间线 goal 标记条目、`goal_event_outbox`
   事件发布、`session.create-and-start` 的 goalIntent 分支尚未迁移。
+
+## Phase 3 切片：设备指标 / 电源 / 应用转发（2026-12-15）
+
+- `repo/connector_rpc.rs` 的 `ConnectorRpcError::Remote` 改为保留 Connector 回包的
+  `code` 与 `message`（此前只保留 message，导致服务端无法按错误码映射状态）；其它调用点仍按
+  `connector_error` 处理，不改变既有路由的状态码。
+- 新增 `routes/device_tools.rs`，注册：
+  - `GET /api/v2/connectors/{connector_id}/metrics`：转发 `system.metrics`，回包必须为对象，
+    合并 `connectorId` 与 `serverTime`；
+  - `GET /api/v2/connectors/{connector_id}/power`、`POST .../power/inhibit`、
+    `POST .../power/display`、`POST .../power/profile`：分别转发 `system.power.state`、
+    `system.power.inhibit`、`system.power.displayOff` + 再读 `system.power.state`、
+    `system.power.profile`；profile 只允许 `performance`/`balanced`/`power-saver`，其余 422；
+  - `GET /api/v2/connectors/{connector_id}/apps` 与
+    `POST .../apps/{app_id}/launch`：转发 `apps.list` / `apps.launch`，校验 `apps` 为数组、
+    `launched` 为 true。
+- 每个路由都先校验 Connector 归属与在线状态；错误映射保持 Python 语义：
+  `offline`→409 `connector_offline`，`unsupported_method`（metrics/power）→501，
+  `unsupported_platform`/`no_graphical_session`→409，`invalid_argument`→422，
+  `app_not_found`→404，其余 Remote 错误→502 并保留原始 code。
+- 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test -p aa-server -- --test-threads=1` 单元 25 passed、PostgreSQL 集成 **31 passed**
+  （新增真实 Connector WS 覆蓋 metrics 成功/不支持、power 状态/抑制/关屏/档位/平台不支持、
+  apps 列表/启动/app 不存在 1 项）。
+
+- 仍未完成：Runtime 能力校验/自动启动与 config 校验/脱敏子路由、OAuth、Resend 邮件、规划、
+  用量报表与 Connector 用量上报、分享附件下载以及队列的 Redis 租约/即时唤醒（详见本文件前文
+  各切片与 `docs/performance/phase3-remaining-checklist.md`）。

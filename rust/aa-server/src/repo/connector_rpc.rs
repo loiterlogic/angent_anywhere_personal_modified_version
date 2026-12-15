@@ -29,8 +29,8 @@ pub enum ConnectorRpcError {
     Duplicate,
     #[error("connector RPC timed out")]
     Timeout,
-    #[error("connector RPC failed: {0}")]
-    Remote(String),
+    #[error("connector RPC failed: {message}")]
+    Remote { code: String, message: String },
     #[error("{0}")]
     OfflineReason(String),
 }
@@ -41,7 +41,7 @@ impl ConnectorRpcError {
             Self::Offline | Self::OfflineReason(_) => "connector_offline",
             Self::Duplicate => "connector_already_connected",
             Self::Timeout => "connector_timeout",
-            Self::Remote(_) => "connector_error",
+            Self::Remote { .. } => "connector_error",
         }
     }
 }
@@ -261,13 +261,18 @@ impl ConnectorRegistry {
             Ok(response.get("result").cloned().unwrap_or(Value::Null))
         } else {
             let error = response.get("error").cloned().unwrap_or(Value::Null);
-            Err(ConnectorRpcError::Remote(
-                error
+            Err(ConnectorRpcError::Remote {
+                code: error
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("error")
+                    .to_string(),
+                message: error
                     .get("message")
                     .and_then(Value::as_str)
                     .unwrap_or("connector error")
                     .to_string(),
-            ))
+            })
         }
     }
 

@@ -3986,3 +3986,339 @@ async fn session_goal_read_execute_replay_and_operation() {
     server.abort();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn connector_device_metrics_power_and_apps_forward() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served_router = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served_router).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let metrics_path = format!("/api/v2/connectors/{}/metrics", fixture.connector_id);
+    let power_path = format!("/api/v2/connectors/{}/power", fixture.connector_id);
+    let apps_path = format!("/api/v2/connectors/{}/apps", fixture.connector_id);
+
+    // Metrics success and unsupported_method mapping.
+    let metrics_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = metrics_path.clone();
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("system.metrics"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"cpu": {"percent": 12.5}, "platform": {"os": "linux"}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = metrics_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "metrics: {body}");
+    assert_eq!(body["connectorId"], json!(fixture.connector_id));
+    assert_eq!(body["cpu"]["percent"], json!(12.5));
+    assert!(body["serverTime"].is_string());
+
+    let unsupported_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = metrics_path.clone();
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": false,
+                   "error": {"code": "unsupported_method", "message": "system.metrics unavailable"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = unsupported_task.await.unwrap();
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "unsupported: {body}");
+    assert_eq!(body["detail"]["code"], json!("unsupported_method"));
+
+    // Power state, inhibit, profile validation and display-off chain.
+    let state_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = power_path.clone();
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("system.power.state"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"platform": "linux", "inhibited": false,
+                              "supported": {"inhibit": true, "displayOff": true, "profile": true},
+                              "profile": "balanced",
+                              "availableProfiles": ["performance", "balanced", "power-saver"]}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = state_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "power state: {body}");
+    assert_eq!(body["platform"], json!("linux"));
+    assert_eq!(body["supported"]["inhibit"], json!(true));
+
+    let inhibit_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("/api/v2/connectors/{}/power/inhibit", fixture.connector_id);
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({"active": true})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("system.power.inhibit"));
+    assert_eq!(request["params"]["active"], json!(true));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"platform": "linux", "inhibited": true}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = inhibit_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "inhibit: {body}");
+    assert_eq!(body["inhibited"], json!(true));
+
+    let display_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("/api/v2/connectors/{}/power/display", fixture.connector_id);
+        async move { send_json(&router, Method::POST, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("system.power.displayOff"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true, "result": {}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("system.power.state"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"platform": "linux", "inhibited": true}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = display_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "display: {body}");
+    assert_eq!(body["platform"], json!("linux"));
+
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/connectors/{}/power/profile", fixture.connector_id),
+        Some(&user_token),
+        Some(json!({"profile": "turbo"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "profile: {body}");
+
+    let profile_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("/api/v2/connectors/{}/power/profile", fixture.connector_id);
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({"profile": "power-saver"})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("system.power.profile"));
+    assert_eq!(request["params"]["profile"], json!("power-saver"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"platform": "linux", "profile": "power-saver"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = profile_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "profile: {body}");
+    assert_eq!(body["profile"], json!("power-saver"));
+
+    // Power unsupported_platform maps to 409 with the connector code.
+    let platform_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = power_path.clone();
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": false,
+                   "error": {"code": "unsupported_platform", "message": "linux host"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = platform_task.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "platform: {body}");
+    assert_eq!(body["detail"]["code"], json!("unsupported_platform"));
+
+    // Apps list and launch, including app_not_found mapping.
+    let apps_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = apps_path.clone();
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("apps.list"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"apps": [{"appId": "code", "name": "VS Code", "running": true}]}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = apps_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "apps: {body}");
+    assert_eq!(body["connectorId"], json!(fixture.connector_id));
+    assert_eq!(body["apps"][0]["appId"], json!("code"));
+    assert!(body["serverTime"].is_string());
+
+    let launch_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!(
+            "/api/v2/connectors/{}/apps/browser/launch",
+            fixture.connector_id
+        );
+        async move { send_json(&router, Method::POST, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("apps.launch"));
+    assert_eq!(request["params"]["appId"], json!("browser"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"launched": true, "alreadyRunning": true}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = launch_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "launch: {body}");
+    assert_eq!(body["launched"], json!(true));
+    assert_eq!(body["alreadyRunning"], json!(true));
+
+    let missing_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!(
+            "/api/v2/connectors/{}/apps/missing/launch",
+            fixture.connector_id
+        );
+        async move { send_json(&router, Method::POST, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": false,
+                   "error": {"code": "app_not_found", "message": "app not found: missing"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = missing_task.await.unwrap();
+    assert_eq!(status, StatusCode::NOT_FOUND, "missing app: {body}");
+
+    let _ = socket.close(None).await;
+    server.abort();
+    fixture.cleanup().await;
+}

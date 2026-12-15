@@ -303,6 +303,34 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::connectors::archive_all_sessions),
         )
         .route(
+            "/api/v2/connectors/{connector_id}/metrics",
+            get(routes::device_tools::metrics),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/power",
+            get(routes::device_tools::power_state_get),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/power/inhibit",
+            post(routes::device_tools::power_inhibit),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/power/display",
+            post(routes::device_tools::power_display_off),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/power/profile",
+            post(routes::device_tools::power_profile),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/apps",
+            get(routes::device_tools::apps_list),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/apps/{app_id}/launch",
+            post(routes::device_tools::apps_launch),
+        )
+        .route(
             "/api/v2/connectors/{connector_id}/runtime-types",
             get(routes::runtime_types::list_runtime_types),
         )
