@@ -7270,3 +7270,363 @@ async fn runtime_workflow_session_actions_check_capabilities_and_forward() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn session_create_and_start_forwards_and_tracks_active_run() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let now = aa_server::time::utc_now();
+    let project_id = format!("proj_rust_{}", &fixture.session_id[10..]);
+    sqlx::query(
+        "INSERT INTO projects (id, user_id, connector_id, name, workspace_path, \
+         workspace_key, pinned, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'Repo', '/work/repo', '/work/repo', 0, $4, $4)",
+    )
+    .bind(&project_id)
+    .bind(&fixture.user_id)
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let descriptor = json!({
+        "runtimeType": "codex",
+        "displayName": "Codex",
+        "description": null,
+        "available": true,
+        "reason": null,
+        "recommended": false,
+        "recommendationRank": null,
+        "implementationType": "local",
+        "configSchema": null,
+        "capabilities": {},
+        "metadata": {},
+        "instancePolicy": "single",
+        "maxInstances": 1
+    });
+    aa_server::repo::runtime_types::replace_connector_runtime_types(
+        &fixture.pool,
+        &fixture.connector_id,
+        &[descriptor],
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO device_runtimes (connector_id, runtime_id, runtime_type, name, \
+         name_key, config_json, active, status, created_at, updated_at) \
+         VALUES ($1, 'codex', 'codex', 'Codex', 'codex', '{}', 1, 'running', $2, $2)",
+    )
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let path = "/api/v2/sessions/create-and-start";
+
+    // Validation failures never create a session or reach the Connector.
+    for broken in [
+        json!({"connectorId": fixture.connector_id, "projectId": project_id}),
+        json!({"connectorId": fixture.connector_id, "projectId": project_id,
+               "content": "hi", "extra": true}),
+        json!({"connectorId": fixture.connector_id, "projectId": project_id,
+               "content": "hi", "goalIntent": {"mode": "goal", "operationId": "g1"},
+               "planningIntent": {"mode": "plan", "operationId": "p1"}}),
+    ] {
+        let (status, body) = send_json(
+            &router,
+            Method::POST,
+            path,
+            Some(&user_token),
+            Some(broken),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "invalid: {body}");
+    }
+    let created_sessions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sessions WHERE project_id = $1")
+            .bind(&project_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(created_sessions, 0);
+
+    // Mismatched cwd is a 422 project_workspace_mismatch.
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        path,
+        Some(&user_token),
+        Some(json!({
+            "connectorId": fixture.connector_id,
+            "projectId": project_id,
+            "content": "hi",
+            "cwd": "/elsewhere"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "cwd: {body}");
+    assert_eq!(body["detail"]["code"], json!("project_workspace_mismatch"));
+
+    // Create and start: new row, session.create forwarded with project cwd.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let connector_id = fixture.connector_id.clone();
+        let project_id = project_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                "/api/v2/sessions/create-and-start",
+                Some(&token),
+                Some(json!({
+                    "connectorId": connector_id,
+                    "projectId": project_id,
+                    "runtime": "codex",
+                    "content": "hello from rust",
+                    "title": "  My   Session  ",
+                    "clientMessageId": "cm-create-1"
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.create"));
+    let session_id = request["params"]["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(request["params"]["runtime"], json!("codex"));
+    assert_eq!(request["params"]["cwd"], json!("/work/repo"));
+    assert_eq!(request["params"]["content"], json!("hello from rust"));
+    assert_eq!(request["params"]["clientMessageId"], json!("cm-create-1"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"sessionId": session_id, "runtime": "codex",
+                              "runtimeId": "codex", "externalSessionId": "thr_new",
+                              "ok": true, "messageAccepted": true}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "create: {body}");
+    assert_eq!(body["session"]["id"], json!(session_id));
+    assert_eq!(body["session"]["title"], json!("My Session"));
+    assert_eq!(body["session"]["externalSessionId"], json!("thr_new"));
+    assert_eq!(body["session"]["cwd"], json!("/work/repo"));
+    assert_eq!(body["connectorResult"]["ok"], json!(true));
+    let run: (String, String, String) = sqlx::query_as(
+        "SELECT runtime, runtime_id, status FROM session_active_runs WHERE session_id = $1",
+    )
+    .bind(&session_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        run,
+        (
+            "codex".to_string(),
+            "codex".to_string(),
+            "running".to_string()
+        )
+    );
+
+    // A refusal that proves no native session exists discards the row.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let connector_id = fixture.connector_id.clone();
+        let project_id = project_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                "/api/v2/sessions/create-and-start",
+                Some(&token),
+                Some(json!({
+                    "connectorId": connector_id,
+                    "projectId": project_id,
+                    "content": "refused"
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    let refused_id = request["params"]["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(request["params"]["runtime"], json!("codex"));
+    assert_eq!(request["params"]["cwd"], json!("/work/repo"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"ok": false, "created": false, "messageAccepted": false,
+                              "sessionId": refused_id, "runtime": "codex",
+                              "runtimeId": "codex", "code": "runtime_refused",
+                              "message": "runtime refused the session"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "refused: {body}");
+    assert_eq!(body["detail"]["code"], json!("runtime_refused"));
+    assert_eq!(body["detail"]["platformSessionCreated"], json!(false));
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE id = $1")
+        .bind(&refused_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // Unknown runtime binding in a successful reply is a 502 and keeps the row.
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let connector_id = fixture.connector_id.clone();
+        let project_id = project_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                "/api/v2/sessions/create-and-start",
+                Some(&token),
+                Some(json!({
+                    "connectorId": connector_id,
+                    "projectId": project_id,
+                    "content": "mismatched"
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"sessionId": "sess_other", "runtime": "codex",
+                              "runtimeId": "codex", "ok": true}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "binding: {body}");
+    assert_eq!(body["detail"]["code"], json!("invalid_runtime_binding"));
+
+    // `POST /sessions` needs an external id and rejects creating fresh sessions.
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/sessions",
+        Some(&user_token),
+        Some(json!({
+            "connectorId": fixture.connector_id,
+            "projectId": project_id,
+            "runtime": "codex",
+            "title": "Existing"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "no ext: {body}");
+
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/sessions",
+        Some(&user_token),
+        Some(json!({
+            "connectorId": fixture.connector_id,
+            "projectId": project_id,
+            "runtime": "codex",
+            "externalSessionId": "ext-existing",
+            "title": "Existing"
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "existing: {body}");
+    assert_eq!(body["session"]["externalSessionId"], json!("ext-existing"));
+    assert!(body["connectorResult"].is_null());
+
+    let _ = socket.close(None).await;
+    server.abort();
+    sqlx::query("DELETE FROM session_active_runs WHERE session_id IN (SELECT id FROM sessions WHERE project_id = $1)")
+        .bind(&project_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM sessions WHERE project_id = $1")
+        .bind(&project_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM projects WHERE id = $1")
+        .bind(&project_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

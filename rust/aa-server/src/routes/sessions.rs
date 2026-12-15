@@ -1068,3 +1068,27 @@ pub async fn patch_runtime_selections(
             .await?,
     ))
 }
+
+/// `POST /api/v2/sessions` — create a session bound to a known external id.
+pub async fn create_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    Ok(Json(
+        crate::repo::session_create::create(&state, &user_id, &payload).await?,
+    ))
+}
+
+/// `POST /api/v2/sessions/create-and-start` — create and start a new session.
+pub async fn create_and_start_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    Ok(Json(
+        crate::repo::session_create::create_and_start(&state, &user_id, &payload).await?,
+    ))
+}

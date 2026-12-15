@@ -790,3 +790,41 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：`POST /runtime-workflows/preparations`、`/creations`（workflow 预约、附件与
   planningIntent/goalIntent 分支）、`GET /runtime-workflows/{kind}/{identifier}`、
   `/{kind}/{identifier}/responses|cancel` 与 `runtime_workflows` 表。
+
+## Phase 3 切片：会话创建（`POST /sessions` 与 `/sessions/create-and-start`）（2026-12-15）
+
+- 新增 `repo/session_create.rs`，注册 `POST /api/v2/sessions`（与 `GET` 同路由）与
+  `POST /api/v2/sessions/create-and-start`：
+  - `POST /sessions`：字段白名单（connectorId/projectId/runtime/runtimeId/externalSessionId/
+    title/cwd/selections，未知字段 422）；Connector 归属 404；项目归属 404「project not found」；
+    项目 connector 不匹配或 cwd 归一化不匹配 → 422 `project_workspace_mismatch`；cwd 缺省取项目
+    workspace；`runtimeId` 必须等于 runtime 或 `rti_*` 格式；命名实例需先 ensure running；
+    无 `externalSessionId` → 422「new sessions must use /sessions/create-and-start」；插入
+    `origin='platform'` 会话行（标题按空白折叠并截断 48 字符）并返回
+    `{session, connectorResult:null}`、发布 Dashboard 事件。
+  - `POST /sessions/create-and-start`：额外校验 content 必填；`/goal` 前缀（未显式 goalIntent 时）
+    生成 goalIntent 并剥离前缀，goal 必须有非空目标（422 `goal_objective_required`）；
+    `/plan` 前缀解析（裸 `/plan` → 422，`/plan off` → 422，带任务内容 → planningIntent）；
+    goalIntent 与 planningIntent 同时存在 422 `goal_and_plan_creation_conflict`，
+    goalIntent.operationId 与 clientMessageId 不一致 422 `goal_creation_identity_mismatch`；
+    attachments 当前 422 明确拒绝，runtimeOptions 非空 422 拒绝；Connector 离线 409；
+    goalIntent → 实时 `runtime.capabilities` 需 `session.goal`，planningIntent 需
+    `session.planning`（否则 409 `runtime capability is unavailable: ...`）；
+    `runtime_workflows(kind=goal_creation)` / `planning_creations` 预留按
+    `(connector, runtime, operationId)` 幂等（同指纹返回既有结果，异指纹 409）；会话行插入后
+    转发 `session.create`（`runtime/runtimeId/sessionId/content/title/cwd/selections/
+    goalIntent/planningIntent/clientMessageId`，60s）；成功写入 `session_active_runs` 并更新
+    `external_session_id`/`last_synced_at`；失败按 Connector 离线/超时/Remote/非对象/绑定不符/
+    业务拒绝分别返回 409/502 与 Python 相同的 `platformSessionCreated/resultUnknown/
+    retryable` 字段；业务拒绝且证明平台未创建（created=false、messageAccepted=false、同 id）
+    时删除空会话行。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **42 passed**（新增真实 Connector WS 覆盖校验失败不建行、cwd 不匹配 422、
+  正常创建转发/标题折叠/活动运行落库、明确拒绝删除空行、绑定不符 502、`POST /sessions`
+  缺 externalSessionId 422 与指定 external 200 1 项）。
+
+- 仍未完成：`create-and-start` 的内联附件（fileId/name/mediaType/size/sha256/contentBase64）
+  与文件落盘、`runtime.attachment` 能力校验；`runtimeOptions`；goal creation 的
+  `reserve_goal_operation`/`mark_goal_dispatched`/`save_goal_operation` 回执与 connector
+  回包 `goal` 字段处理；`usage_events` 记录（session_created/message_sent）；创建后的
+  protocol 更新广播。

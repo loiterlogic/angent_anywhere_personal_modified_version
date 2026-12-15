@@ -286,46 +286,55 @@ fn capability_error(error: crate::repo::connector_rpc::ConnectorRpcError) -> Api
     }
 }
 
-/// Make sure a session's runtime instance is active and running when the
-/// session is bound to a named instance (`runtimeId != runtime`). Mirrors
+/// Make sure a runtime instance is active and running when the session is
+/// bound to a named instance (`runtimeId != runtime`). Mirrors
 /// `DeviceRuntimeService.ensure_session_routable`.
+pub async fn ensure_runtime_running(
+    state: &AppState,
+    user_id: &str,
+    connector_id: &str,
+    runtime: &str,
+    runtime_id: &str,
+) -> Result<(), ApiError> {
+    if runtime_id == runtime {
+        return Ok(());
+    }
+    let instance =
+        crate::repo::runtime_types::get_runtime(&state.pool, user_id, connector_id, runtime_id)
+            .await
+            .map_err(|error| {
+                if error.status == StatusCode::NOT_FOUND {
+                    ApiError::coded(
+                        StatusCode::NOT_FOUND,
+                        "runtime_not_found",
+                        "runtime not found",
+                    )
+                } else {
+                    error
+                }
+            })?;
+    if instance.get("runtimeType").and_then(Value::as_str) != Some(runtime) {
+        return Err(ApiError::conflict("runtime instance type mismatch"));
+    }
+    crate::routes::runtime_control::ensure_active_running(state, user_id, connector_id, runtime_id)
+        .await?;
+    Ok(())
+}
+
+/// Convenience wrapper for session-scoped callers.
 pub async fn ensure_session_runtime_running(
     state: &AppState,
     user_id: &str,
     session: &SessionView,
 ) -> Result<(), ApiError> {
-    if session.runtime_id == session.runtime {
-        return Ok(());
-    }
-    let runtime = crate::repo::runtime_types::get_runtime(
-        &state.pool,
-        user_id,
-        &session.connector_id,
-        &session.runtime_id,
-    )
-    .await
-    .map_err(|error| {
-        if error.status == StatusCode::NOT_FOUND {
-            ApiError::coded(
-                StatusCode::NOT_FOUND,
-                "runtime_not_found",
-                "runtime not found",
-            )
-        } else {
-            error
-        }
-    })?;
-    if runtime.get("runtimeType").and_then(Value::as_str) != Some(session.runtime.as_str()) {
-        return Err(ApiError::conflict("runtime instance type mismatch"));
-    }
-    crate::routes::runtime_control::ensure_active_running(
+    ensure_runtime_running(
         state,
         user_id,
         &session.connector_id,
+        &session.runtime,
         &session.runtime_id,
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 // ---------------------------------------------------------------------------

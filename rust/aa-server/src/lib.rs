@@ -123,7 +123,14 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v2/ws-ticket",
             post(routes::realtime::create_ws_ticket),
         )
-        .route("/api/v2/sessions", get(routes::sessions::list))
+        .route(
+            "/api/v2/sessions",
+            get(routes::sessions::list).post(routes::sessions::create_session),
+        )
+        .route(
+            "/api/v2/sessions/create-and-start",
+            post(routes::sessions::create_and_start_session),
+        )
         .route(
             "/api/v2/sessions/archive",
             post(routes::sessions::archive_many),
