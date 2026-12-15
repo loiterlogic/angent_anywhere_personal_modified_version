@@ -133,3 +133,20 @@ cargo test -p aa-connector --test usage_golden -- --ignored --nocapture
   - 未做真实 DSH GUI 全新安装—登录—启动—同步—诊断流程，也未覆盖插件升级、磁盘满、
     无网络、二进制损坏等端到端场景。
 
+
+## Phase 5 续：统一 CacheManager（2026-12-15）
+
+- 新增 `android/app/src/main/java/com/agentsanywhere/app/feature/cache/CacheManager.kt`：
+  - 账户作用域缓存统一注册/清理入口，`register(name, clearer)` 按名字替换、`unregister`、
+    `onAccountScope` 跟踪当前账户、`clearAccount(scope)` 逐个清理并隔离单个缓存异常、
+    `clearActiveAccount`/`clearAccountOffMain` 供退出登录与后台清理使用；
+  - `AgentsAnywhereApp` 把 Dashboard 预览缓存、会话历史离线缓存、用量缓存统一注册到
+    `CacheManager`，`clearAccountReadCaches(oldScope)` 改走 `cacheManager.clearAccount`，
+    账户切换时同步 `cacheManager.onAccountScope`。
+- 验证：新增 `CacheManagerTest` 4 项（全量清理、异常隔离、重复注册替换/注销、
+  `clearActiveAccount` 仅清当前账户）；`./gradlew :app:testDebugUnitTest --tests
+  com.agentsanywhere.app.feature.cache.CacheManagerTest --offline` 通过（BUILD SUCCESSFUL）。
+
+- 仍未完成：内存 `SessionStateCache`、outbox、`OfflineReadCache` 之外的 Markdown/用量等
+  仍各有自己的清理路径，尚未全部接入 `CacheManager`；`CacheManager` 未持久化 tombstone；
+  `RealtimeSession` 与多路复用协议 v3 仍未实现。

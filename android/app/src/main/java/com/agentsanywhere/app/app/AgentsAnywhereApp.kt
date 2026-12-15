@@ -186,6 +186,13 @@ fun AgentsAnywhereApp(
         OfflineReadCache(context, "session-history-v1", 16, 512 * 1024, 4L * 1024 * 1024, 7L * 24 * 60 * 60 * 1000)
     }
     val usageCache = remember(context) { com.agentsanywhere.app.feature.usage.UsageCache(context.applicationContext) }
+    val cacheManager = remember { com.agentsanywhere.app.feature.cache.CacheManager() }
+    remember(dashboardPreviewStore, sessionHistoryCache, usageCache, cacheManager) {
+        cacheManager.register("dashboard") { scope -> dashboardPreviewStore.clearScope(scope) }
+        cacheManager.register("session-history") { scope -> sessionHistoryCache.clearScope(scope) }
+        cacheManager.register("usage") { scope -> usageCache.invalidate(scope) }
+        cacheManager
+    }
     val usageReadScope = rememberCoroutineScope()
     val realtimeApi = remember(apiClient) { RealtimeApi(client = apiClient) }
     val announcementsApi = remember(apiClient) { AnnouncementsApi(apiClient) }
@@ -369,13 +376,12 @@ fun AgentsAnywhereApp(
     val scope = rememberCoroutineScope()
     var previousCacheScope by remember { mutableStateOf(accountCacheScope) }
     suspend fun clearAccountReadCaches(oldScope: String) {
-        dashboardPreviewStore.clearScope(oldScope)
-        sessionHistoryCache.clearScope(oldScope)
-        usageCache.invalidate(oldScope)
+        cacheManager.clearAccount(oldScope)
     }
     LaunchedEffect(accountCacheScope) {
         val previous = previousCacheScope
         previousCacheScope = accountCacheScope
+        cacheManager.onAccountScope(accountCacheScope)
         if (previous != null && previous != accountCacheScope) clearAccountReadCaches(previous)
     }
     LaunchedEffect(hasAuthSession, authSessionId, accountCacheScope) {
