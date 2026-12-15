@@ -1477,3 +1477,125 @@ async fn setup_token_snapshot_is_stable_and_consumable() {
     let (third, _) = token.snapshot();
     assert_ne!(first, third);
 }
+
+#[tokio::test]
+async fn projects_create_patch_delete_round_trip() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    // Session fixture has no project yet; make one from an absolute workspace.
+    let (status, created) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/projects",
+        Some(&user_token),
+        Some(json!({
+            "name": "Workspace",
+            "connectorId": fixture.connector_id,
+            "workspacePath": "/tmp/rust-workspace",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create project: {created}");
+    let project_id = created["project"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["project"]["workspacePath"],
+        json!("/tmp/rust-workspace")
+    );
+    assert_eq!(created["project"]["manuallyCreated"], json!(true));
+
+    // Same workspace auto-adopts the existing project instead of duplicating it.
+    let (status, adopted) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/projects",
+        Some(&user_token),
+        Some(json!({
+            "name": "Workspace Renamed",
+            "connectorId": fixture.connector_id,
+            "workspacePath": "/tmp/rust-workspace/",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "adopt workspace: {adopted}");
+    assert_eq!(adopted["project"]["id"], json!(project_id));
+    assert_eq!(adopted["project"]["name"], json!("Workspace Renamed"));
+
+    let (status, listed) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/projects",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(listed["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == json!(project_id)));
+
+    let (status, patched) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v2/projects/{project_id}"),
+        Some(&user_token),
+        Some(json!({"pinned": true})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch project: {patched}");
+    assert_eq!(patched["project"]["pinned"], json!(true));
+    assert!(patched["project"]["pinnedAt"].is_string());
+
+    let (status, rejected) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/projects",
+        Some(&user_token),
+        Some(json!({
+            "name": "Workspace Renamed",
+            "connectorId": fixture.connector_id,
+            "workspacePath": "/tmp/rust-other",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "duplicate name: {rejected}");
+    assert_eq!(rejected["detail"]["code"], json!("project_name_conflict"));
+
+    let (status, _) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/v2/projects/{project_id}"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v2/projects/{project_id}"),
+        Some(&user_token),
+        Some(json!({"pinned": false})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    fixture.cleanup().await;
+}

@@ -1,6 +1,6 @@
 //! Authentication and account repository queries.
 
-use crate::models::{AuthMeResponse, ConnectorView, ProjectView};
+use crate::models::{AuthMeResponse, ConnectorView};
 use sqlx::{PgPool, Row};
 
 #[derive(Debug, Clone)]
@@ -206,40 +206,6 @@ pub async fn list_connectors(
             device_os: row.get("device_os"),
             status: row.get("status"),
             last_seen_at: row.get("last_seen_at"),
-            created_at: row.get("created_at"),
-            updated_at: row.get("updated_at"),
-        })
-        .collect())
-}
-
-pub async fn list_projects(pool: &PgPool, user_id: &str) -> Result<Vec<ProjectView>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT p.id, p.user_id, p.connector_id, p.name, p.workspace_path, \
-                p.manually_created, p.pinned, p.pinned_at, p.created_at, p.updated_at, \
-                (SELECT count(*) FROM sessions s WHERE s.project_id = p.id \
-                   AND s.archived = 0 AND s.kind <> 'subagent') AS active_session_count, \
-                (SELECT max(COALESCE(NULLIF(s.latest_item_time, ''), NULLIF(s.last_activity_at, ''), s.created_at)) \
-                   FROM sessions s WHERE s.project_id = p.id AND s.kind <> 'subagent') AS last_activity_at \
-         FROM projects p WHERE p.user_id = $1 \
-         ORDER BY p.pinned DESC, p.pinned_at DESC NULLS LAST, last_activity_at DESC NULLS LAST, p.updated_at DESC, p.id DESC",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .iter()
-        .map(|row| ProjectView {
-            id: row.get("id"),
-            user_id: row.get("user_id"),
-            connector_id: row.get("connector_id"),
-            name: row.get("name"),
-            workspace_path: row.get("workspace_path"),
-            manually_created: row.get("manually_created"),
-            pinned: row.get::<i32, _>("pinned") != 0,
-            pinned_at: row.get("pinned_at"),
-            active_session_count: row.get("active_session_count"),
-            sidebar_session_counts: crate::models::empty_sidebar_counts(),
-            last_activity_at: row.get("last_activity_at"),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
         })

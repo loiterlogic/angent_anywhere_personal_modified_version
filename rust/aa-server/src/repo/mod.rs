@@ -6,5 +6,6 @@ pub mod dashboard;
 pub mod events;
 pub mod idempotency;
 pub mod ingest;
+pub mod projects;
 pub mod runtime_types;
 pub mod sessions;

@@ -112,6 +112,14 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::connector_ws::connector_ws),
         )
         .route(
+            "/api/v2/projects",
+            get(routes::projects::list).post(routes::projects::create),
+        )
+        .route(
+            "/api/v2/projects/{project_id}",
+            axum::routing::patch(routes::projects::update).delete(routes::projects::delete),
+        )
+        .route(
             "/api/v2/connectors",
             get(routes::connectors::list).post(routes::connectors::create),
         )

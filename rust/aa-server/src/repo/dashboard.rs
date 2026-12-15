@@ -1,7 +1,8 @@
 //! Dashboard snapshot and delta projections.
 
 use crate::error::ApiError;
-use crate::repo::auth::{list_connectors, list_projects};
+use crate::repo::auth::list_connectors;
+use crate::repo::projects::list_projects;
 use crate::repo::sessions::{list_session_inventory, list_sessions_by_ids};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};

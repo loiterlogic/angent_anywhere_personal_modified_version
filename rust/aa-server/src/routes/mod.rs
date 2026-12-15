@@ -8,6 +8,7 @@ pub mod connector;
 pub mod connector_ws;
 pub mod connectors;
 pub mod health;
+pub mod projects;
 pub mod realtime;
 pub mod runtime_types;
 pub mod sessions;

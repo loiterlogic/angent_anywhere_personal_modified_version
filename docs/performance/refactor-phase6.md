@@ -169,3 +169,21 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：`/auth/email-code`（依赖 Resend 出站邮件）与 `/auth/me/email` 的验证码校验未迁移，
   当前绑定邮箱不要求验证码；`/auth/oauth/*` 与 `/oauth/*` 未迁移；Rust 侧 `role`/`disabled`
   的 admin 接口未迁移；删除用户/禁用后的在线 token 失效仍靠每次请求查库。
+
+## Phase 3 切片：项目（projects）控制面（2026-12-15）
+
+- 新增 `repo/projects.rs`：工作区路径规范化（POSIX normpath、Windows 反斜杠/大小写 key、拒绝
+  Connector 静态状态目录 `.agents-anywhere`/`.agent-server`）、项目列表/读取/创建（同工作区
+  自动复用已有项目、重名返回 `project_name_conflict` 409、自动创建不改名）、改名/置顶与
+  取消置顶、删除（仍有会话时 409）；列表带 `active_session_count` 与
+  `sidebarSessionCounts{active,archived}` 与最近活动时间。
+- 新增 `routes/projects.rs` 并注册 `GET/POST /api/v2/projects`、`PATCH/DELETE
+  /api/v2/projects/{project_id}`；Dashboard 快照改用新项目查询，删除 `repo/auth.rs` 里旧的
+  简化版 `list_projects`。
+- 验证：`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test -p aa-server -- --test-threads=1` 单元 25 passed、PostgreSQL 集成 **13 passed**
+  （新增项目创建/同工作区复用/重名冲突/置顶/删除 1 项）。一次性 `aa_rust_test` 库。
+
+- 仍未完成：项目下的会话分页列表、项目级归档会话路由（`/projects/{id}/sessions`、archive-all）
+  尚未迁移；项目创建/更新后未向 Dashboard WebSocket 发布 `project.*` 变更事件（客户端靠重连
+  刷新）；`GET /projects/{project_id}` 单条读取未提供。
