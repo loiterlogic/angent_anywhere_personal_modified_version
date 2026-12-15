@@ -52,6 +52,23 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v2/admin/users/{user_id}",
             axum::routing::patch(routes::admin::update_user).delete(routes::admin::delete_user),
         )
+        .route("/api/v2/usage/settings", get(routes::usage::settings))
+        .route(
+            "/api/v2/usage/price",
+            axum::routing::put(routes::usage::save_price),
+        )
+        .route(
+            "/api/v2/usage/display",
+            axum::routing::put(routes::usage::save_display),
+        )
+        .route(
+            "/api/v2/usage/group",
+            axum::routing::put(routes::usage::save_group),
+        )
+        .route(
+            "/api/v2/usage/channel",
+            axum::routing::put(routes::usage::save_channel),
+        )
         .route(
             "/api/v2/auth/password-salt",
             post(routes::auth::password_salt),

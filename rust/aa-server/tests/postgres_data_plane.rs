@@ -3575,3 +3575,170 @@ async fn queue_dispatcher_sends_head_when_session_idle() {
     server.abort();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn usage_settings_round_trip() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    let (status, settings) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/usage/settings",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "read settings: {settings}");
+    assert_eq!(settings["display"]["timeZone"], json!("Asia/Shanghai"));
+    assert_eq!(settings["display"]["widgets"][0]["key"], json!("today"));
+    assert!(settings["channels"].as_array().unwrap().is_empty());
+
+    let display = json!({
+        "timeZone": "UTC",
+        "sidebarLayout": "compact",
+        "widgets": [
+            {"key": "peak", "enabled": false},
+            {"key": "today", "enabled": true},
+            {"key": "models", "enabled": true},
+        ],
+        "composer": false,
+        "turnCost": true,
+        "reminders": {
+            "enabled": false,
+            "minutesBefore": 30,
+            "popup": false,
+            "notification": true,
+            "position": "bottom-left",
+        },
+    });
+    let (status, saved) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/display",
+        Some(&user_token),
+        Some(display.clone()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "save display: {saved}");
+    assert_eq!(saved["sidebarLayout"], json!("compact"));
+
+    let (status, invalid) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/display",
+        Some(&user_token),
+        Some(json!({"timeZone": "UTC", "widgets": [{"key": "today"}]})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "bad widgets: {invalid}"
+    );
+
+    let (status, group) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/group",
+        Some(&user_token),
+        Some(json!({"key": "work", "deleted": false})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "save group: {group}");
+
+    let (status, channel) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/channel",
+        Some(&user_token),
+        Some(json!({"key": "deepseek", "group": "work"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "save channel: {channel}");
+    assert_eq!(channel["group"], json!("work"));
+
+    let (status, missing_group) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/channel",
+        Some(&user_token),
+        Some(json!({"key": "other", "group": "nope"})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "missing group: {missing_group}"
+    );
+
+    let price_body = json!({
+        "model": "gpt-5",
+        "rates": {"input": "0.5", "output": "1.5", "cacheRead": "0.1", "cacheWrite": "0.2"},
+    });
+    let (status, price) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/price",
+        Some(&user_token),
+        Some(price_body.clone()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "save price: {price}");
+    assert!(price["id"].is_string());
+    // Same rates return the existing version (no new row).
+    let (status, same) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/price",
+        Some(&user_token),
+        Some(price_body),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same price: {same}");
+    assert_eq!(same["id"], price["id"]);
+
+    let (status, settings) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/usage/settings",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "settings after writes: {settings}");
+    assert_eq!(settings["display"]["timeZone"], json!("UTC"));
+    assert_eq!(settings["channels"][0]["key"], json!("deepseek"));
+    assert_eq!(settings["groups"][0]["key"], json!("work"));
+    assert_eq!(settings["prices"][0]["model"], json!("gpt-5"));
+
+    for sql in [
+        "DELETE FROM model_usage_prices WHERE user_id = $1",
+        "DELETE FROM model_usage_channels WHERE user_id = $1",
+        "DELETE FROM model_usage_groups WHERE user_id = $1",
+        "DELETE FROM model_usage_display WHERE user_id = $1",
+    ] {
+        let _ = sqlx::query(sql)
+            .bind(&fixture.user_id)
+            .execute(&fixture.pool)
+            .await;
+    }
+    fixture.cleanup().await;
+}

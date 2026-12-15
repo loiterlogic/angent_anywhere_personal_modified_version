@@ -439,3 +439,24 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：调度器只在 30s 周期触发，未在会话离开 busy/Connector 就绪时立即 wake；未实现
   跨进程 Redis 租约（当前单进程实现）；未实现发送中 claim 的续租与并发上限；`interrupt` 只发
   `session.interrupt`，不保证与 Python 完全一致的 retry 语义。
+
+## Phase 3 切片：用量设置（usage settings）（2026-12-15）
+
+- 新增 `repo/usage_settings.rs` 与 `routes/usage.rs`：
+  - `GET /api/v2/usage/settings`：返回 `display`（缺省为 Asia/Shanghai/standard/三 widget/启用的
+    reminders）、`prices`（按 model 分组、版本倒序，并补上已用于记录但无价格的 model 空版本）、
+    `channels`/`groups`（含 deleted 标记）；
+  - `PUT /api/v2/usage/price`：按用户行锁校验账号可用，同 model 且 rates/peak 未变时返回上一版本，
+    否则以 `clock_timestamp` 插入新版本（`effective_at::text` 读取）；
+  - `PUT /api/v2/usage/display`：字段白名单、widgets 必须恰为 today/models/peak 各一次、
+    reminders.minutesBefore 1–120、position 枚举校验后 upsert；
+  - `PUT /api/v2/usage/group` 与 `PUT /api/v2/usage/channel`：upsert，deleted 时保留首次删除时间，
+    channel 引用未删除 group 才允许（冲突 409 `usage_group_unavailable`）。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **29 passed**（新增 settings 读取/display 校验/group/channel 冲突/price 幂等
+  1 项）。
+
+- 仍未完成：`/usage/report`、`/usage/session`、`/usage/export`（聚合/时区/价格计算/CSV/JSON）、
+  `/usage/import/{format}`、`/connector/usage` 用量上报、价格峰值时段计算与首次定价后的历史记录
+  回填（`_fill_unpriced_usage`）均未迁移；display 的 IANA 时区未做实际时区存在性校验（只检查
+  长度和非空）。

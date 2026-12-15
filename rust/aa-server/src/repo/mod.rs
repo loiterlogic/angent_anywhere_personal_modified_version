@@ -12,3 +12,4 @@ pub mod runtime_types;
 pub mod sessions;
 pub mod shares;
 pub mod tasks;
+pub mod usage_settings;
