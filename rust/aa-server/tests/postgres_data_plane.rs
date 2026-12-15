@@ -1996,3 +1996,113 @@ async fn announcement_public_and_admin_round_trip() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn pairing_start_claim_poll_round_trip() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    let (status, started) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/pairing/start",
+        None,
+        Some(json!({"serverUrl": "https://example.test", "ttlSeconds": 600})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "start pairing: {started}");
+    let pairing_id = started["pairingId"].as_str().unwrap().to_string();
+    let code = started["code"].as_str().unwrap().to_string();
+    assert_eq!(code.len(), 6);
+
+    let (status, polled) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/pairing/poll",
+        None,
+        Some(json!({"pairingId": pairing_id})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "poll pending: {polled}");
+    assert_eq!(polled["status"], json!("pending"));
+
+    let (status, claimed) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/pairing/claim",
+        Some(&user_token),
+        Some(json!({
+            "code": code,
+            "name": "Paired Connector",
+            "serverUrl": "https://example.test",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "claim pairing: {claimed}");
+    assert_eq!(claimed["status"], json!("claimed"));
+    let connector_id = claimed["connector"]["id"].as_str().unwrap().to_string();
+
+    let (status, bundle) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/pairing/poll",
+        None,
+        Some(json!({"pairingId": pairing_id})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "poll claimed: {bundle}");
+    assert_eq!(bundle["status"], json!("claimed"));
+    assert_eq!(bundle["config"]["serverUrl"], json!("https://example.test"));
+    assert_eq!(bundle["config"]["connectorId"], json!(connector_id));
+    assert!(bundle["config"]["connectorToken"]
+        .as_str()
+        .unwrap()
+        .starts_with("cxt_"));
+
+    let (status, consumed) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/pairing/poll",
+        None,
+        Some(json!({"pairingId": pairing_id})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "poll consumed: {consumed}");
+    assert_eq!(consumed["status"], json!("consumed"));
+
+    let (status, reused) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/pairing/claim",
+        Some(&user_token),
+        Some(json!({"code": code, "name": "Again"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "re-claim: {reused}");
+
+    sqlx::query("DELETE FROM pairing_codes WHERE id = $1")
+        .bind(&pairing_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM connectors WHERE id = $1")
+        .bind(&connector_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}

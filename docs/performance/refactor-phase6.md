@@ -234,3 +234,18 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 
 - 仍未完成：公告没有 Redis 跨进程锁（Rust 侧单进程 + PostgreSQL 原子写）；管理端写公告后
   不广播客户端刷新提示。
+
+## Phase 3 切片：设备配对（pairing）（2026-12-15）
+
+- `repo/connectors.rs` 新增 `create_pairing`（6 位数字码冲突重试、TTL 60–86400 秒）、
+  `claim_pairing`（校验 pending + 未过期；可带已有 connectorId/token 校验归属，否则新建 cli
+  connector 并签发 token；单事务写入 claimed 状态）与 `poll_pairing`（pending 过期置 expired；
+  claimed 时一次性返回 `serverUrl`/`connectorId`/`connectorToken` 配置包并置 consumed；
+  缺配置返回 409）。
+- 新增 `routes/pairing.rs` 并注册 `POST /api/v2/pairing/{start,claim,poll}`；claim 需要用户
+  Bearer，start/poll 保持公开与 Python 一致。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **17 passed**（新增配对 start/claim/poll/一次性消费/重复领取 1 项）。
+
+- 仍未完成：没有 Redis 锁/跨进程协调；claim 中的新建 Connector + 配对状态写入不是同一个
+  数据库事务（与 Python 实现一致）；配对码历史清理未做。

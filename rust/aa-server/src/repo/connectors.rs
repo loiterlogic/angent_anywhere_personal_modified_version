@@ -307,3 +307,189 @@ pub async fn update_device_settings(
     .await?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Pairing codes (pairing/start, claim, poll)
+// ---------------------------------------------------------------------------
+
+pub struct StartedPairing {
+    pub pairing_id: String,
+    pub code: String,
+    pub expires_at: String,
+    pub ttl_seconds: i64,
+}
+
+pub async fn create_pairing(
+    pool: &PgPool,
+    server_url: Option<&str>,
+    ttl_seconds: i64,
+) -> Result<StartedPairing, ApiError> {
+    if !(60..=86_400).contains(&ttl_seconds) {
+        return Err(ApiError::unprocessable(
+            "ttlSeconds must be between 60 and 86400",
+        ));
+    }
+    let now = crate::time::utc_now();
+    let expires_at =
+        crate::repo::accounts::iso_from_epoch(crate::time::epoch_seconds() + ttl_seconds);
+    for _ in 0..16 {
+        let pairing_id = format!("pair_{}", crate::repo::accounts::random_hex(10));
+        let code = format!("{:06}", random_code());
+        let inserted = sqlx::query(
+            "INSERT INTO pairing_codes (id, code, status, server_url, expires_at, created_at) \
+             VALUES ($1, $2, 'pending', $3, $4, $5) ON CONFLICT (code) DO NOTHING",
+        )
+        .bind(&pairing_id)
+        .bind(&code)
+        .bind(server_url)
+        .bind(&expires_at)
+        .bind(&now)
+        .execute(pool)
+        .await?;
+        if inserted.rows_affected() == 1 {
+            return Ok(StartedPairing {
+                pairing_id,
+                code,
+                expires_at,
+                ttl_seconds,
+            });
+        }
+    }
+    Err(ApiError::internal("could not allocate pairing code"))
+}
+
+fn random_code() -> u32 {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 1_000_000
+}
+
+pub struct ClaimedPairing {
+    pub connector: ConnectorView,
+    pub token: String,
+}
+
+pub async fn claim_pairing(
+    pool: &PgPool,
+    user_id: &str,
+    code: &str,
+    name: &str,
+    server_url: Option<&str>,
+    connector_id: Option<&str>,
+    connector_token: Option<&str>,
+) -> Result<ClaimedPairing, ApiError> {
+    let now = crate::time::utc_now();
+    let row = sqlx::query("SELECT id, status, expires_at FROM pairing_codes WHERE code = $1")
+        .bind(code)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("pairing code not found"))?;
+    let row_id: String = row.get("id");
+    let status: String = row.get("status");
+    let expires_at: String = row.get("expires_at");
+    if status != "pending" || expires_at <= now {
+        return Err(ApiError::conflict("pairing code is not claimable"));
+    }
+
+    let claimed = if connector_id.is_some() || connector_token.is_some() {
+        let (Some(connector_id), Some(connector_token)) = (connector_id, connector_token) else {
+            return Err(ApiError::conflict(
+                "connector id and token must be provided together",
+            ));
+        };
+        let owner = crate::repo::auth::connector_owner(pool, connector_id)
+            .await?
+            .ok_or_else(|| ApiError::conflict("invalid connector credential"))?;
+        if owner != user_id
+            || !crate::repo::auth::verify_connector_token(pool, connector_id, connector_token)
+                .await?
+        {
+            return Err(ApiError::conflict("invalid connector credential"));
+        }
+        let connector = get_connector(pool, user_id, connector_id).await?;
+        ClaimedPairing {
+            connector,
+            token: connector_token.to_string(),
+        }
+    } else {
+        let created = create_connector(pool, user_id, name, "cli", None).await?;
+        ClaimedPairing {
+            connector: created.connector,
+            token: created.token,
+        }
+    };
+
+    let mut tx = pool.begin().await?;
+    let updated = sqlx::query(
+        "UPDATE pairing_codes SET status = 'claimed', connector_id = $2, \
+         connector_token = $3, claimed_at = $4, \
+         server_url = COALESCE($5, server_url) \
+         WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(&row_id)
+    .bind(&claimed.connector.id)
+    .bind(&claimed.token)
+    .bind(&now)
+    .bind(server_url)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::conflict("pairing code is not claimable"));
+    }
+    tx.commit().await?;
+    Ok(claimed)
+}
+
+/// Poll a pairing; on a claimed record with a server URL, hand the connector
+/// bundle once and mark it consumed.
+pub async fn poll_pairing(pool: &PgPool, pairing_id: &str) -> Result<Value, ApiError> {
+    let now = crate::time::utc_now();
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query(
+        "SELECT id, status, connector_id, connector_token, server_url, expires_at \
+         FROM pairing_codes WHERE id = $1 FOR UPDATE",
+    )
+    .bind(pairing_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::not_found("pairing id not found"))?;
+    let id: String = row.get("id");
+    let status: String = row.get("status");
+    let expires_at: String = row.get("expires_at");
+    if status == "pending" && expires_at <= now {
+        sqlx::query("UPDATE pairing_codes SET status = 'expired' WHERE id = $1")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(json!({"status": "expired", "expiresAt": expires_at}));
+    }
+    if status != "claimed" {
+        tx.commit().await?;
+        return Ok(json!({"status": status, "expiresAt": expires_at}));
+    }
+    let connector_id: Option<String> = row.get("connector_id");
+    let connector_token: Option<String> = row.get("connector_token");
+    let server_url: Option<String> = row.get("server_url");
+    let (Some(connector_id), Some(connector_token), Some(server_url)) =
+        (connector_id, connector_token, server_url)
+    else {
+        return Err(ApiError::conflict(
+            "claimed pairing is missing connector config",
+        ));
+    };
+    sqlx::query("UPDATE pairing_codes SET status = 'consumed', consumed_at = $2 WHERE id = $1")
+        .bind(&id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(json!({
+        "status": "claimed",
+        "config": {
+            "serverUrl": server_url,
+            "connectorId": connector_id,
+            "connectorToken": connector_token,
+        },
+        "expiresAt": expires_at,
+    }))
+}

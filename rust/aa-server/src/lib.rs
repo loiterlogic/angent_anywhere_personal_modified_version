@@ -134,6 +134,9 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::sessions::session_ws),
         )
         .route("/api/v2/dashboard/ws", get(routes::realtime::dashboard_ws))
+        .route("/api/v2/pairing/start", post(routes::pairing::start))
+        .route("/api/v2/pairing/claim", post(routes::pairing::claim))
+        .route("/api/v2/pairing/poll", post(routes::pairing::poll))
         .route(
             "/api/v2/connector/auth",
             post(routes::connector::exchange_token),

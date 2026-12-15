@@ -10,6 +10,7 @@ pub mod connector;
 pub mod connector_ws;
 pub mod connectors;
 pub mod health;
+pub mod pairing;
 pub mod projects;
 pub mod realtime;
 pub mod runtime_types;
