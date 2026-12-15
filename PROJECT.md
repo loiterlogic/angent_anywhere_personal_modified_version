@@ -206,13 +206,16 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   `noticeId:actionId` 稳定键，与页面 `respondNotice` 清理共享幂等记录；403/404 撤销会话时
   清除待发动作并拒绝迟到入队；退出登录清理该账户待发队列。验证：新增 13 项单测，
   Android `testDebugUnitTest` **292 passed**、`assembleDebug` 通过。
-- **Phase 5 缺口（未完成）**：尚未实现进程级 `RealtimeSession` + 多路复用协议 v3
-  （Dashboard WS 已由 `DashboardConnectionBroker` 共享，但会话 WS 仍独立）；未接入 Room
-  （使用内置 SQLiteOpenHelper，缓存 tombstone 未全面持久化）；2026-12-15 起新增统一
-  `CacheManager` 并接入 Dashboard 预览/会话历史/用量缓存的账户清理，但内存 `SessionStateCache`、
-  outbox 与 Markdown 缓存尚未全部注册；离线发件箱暂不覆盖 queue/interrupt 与未上传附件；
-  未做 Compose 拆分、Macrobenchmark/Baseline Profile、真机前后台/杀进程/飞行模式/低电量与
-  v2/v3 兼容矩阵验收。
+- **Phase 5 缺口（未完成）**：2026-12-15 新增进程级 `SessionRealtimeBroker` +
+  `SessionRealtimeRunner`：同一 `(server,authSession,clientId,sessionId)` 的多消费者共享一条
+  会话 WS，后加入订阅者按游标重放、缺口触发快照、账号切换隔离、引用计数管理关闭；但协议仍是
+  v2（每连接一个会话），未实现 v3 多路复用握手与跨会话单 WS；`CacheManager` 已补全
+  `session-state`（会话热缓存/Markdown 缓存/tombstone/乐观消息）与 `outbox` 的账户清理并统一切到
+  IO 线程；未接入 Room（仍用内置 SQLiteOpenHelper，tombstone 未全面持久化）；`SessionMonitorService`
+  的会话级后台订阅尚未接到共享层；离线发件箱暂不覆盖 queue/interrupt 与未上传附件；未做
+  Compose 拆分、Macrobenchmark/Baseline Profile、真机前后台/杀进程/飞行模式/低电量与 v2/v3
+  兼容矩阵验收。验证：Android 单元测试 306 passed，`assembleDebug` 通过；详见
+  `docs/performance/refactor-phase2-4.md` 的「Phase 5 续」一节。
 - **Phase 6 插件切片**：新增 `connector/binary.ts`：清单校验（平台、相对路径安全、SHA-256、
   大小、版本/契约）、按版本目录暂存复制 + fsync/chmod + 二次校验 + rename 原子安装、
   `current.json`/`previous.json` 指针与校验后回滚、同 major+minor≤1+同契约兼容检查；新增
