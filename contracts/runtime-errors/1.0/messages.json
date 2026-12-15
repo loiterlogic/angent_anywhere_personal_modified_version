@@ -490,10 +490,6 @@
       "zh-CN": "同步积压已达到上限，请恢复连接。",
       "en": "Too much sync work is pending. Restore the connection."
     },
-    "takeover_required": {
-      "zh-CN": "请先授权工作台控制此会话。",
-      "en": "Allow the workbench to control this session first."
-    },
     "unsupported_acp_version": {
       "zh-CN": "该入口只启用了 ACP v1。",
       "en": "This executable only supports ACP v1."

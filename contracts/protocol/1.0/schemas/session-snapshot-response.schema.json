@@ -1319,6 +1319,15 @@
           "title": "Id",
           "type": "string"
         },
+        "kind": {
+          "default": "chat",
+          "enum": [
+            "chat",
+            "subagent"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
         "lastActivityAt": {
           "anyOf": [
             {
@@ -1376,6 +1385,18 @@
           "default": 0,
           "title": "Latestturnendseq",
           "type": "integer"
+        },
+        "parentSessionId": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parentsessionid"
         },
         "pinned": {
           "default": false,
@@ -1509,10 +1530,6 @@
           "title": "Status",
           "type": "string"
         },
-        "takeover": {
-          "title": "Takeover",
-          "type": "boolean"
-        },
         "title": {
           "anyOf": [
             {
@@ -1546,7 +1563,6 @@
         "connectorStatus",
         "runtime",
         "status",
-        "takeover",
         "updatedSeq"
       ],
       "title": "SessionView",

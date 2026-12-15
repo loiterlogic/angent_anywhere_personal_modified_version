@@ -16,7 +16,7 @@
 - `POST /api/v2/runtime-workflows/sessions/{id}/recover`：`{operationId, expectedGeneration}`。
 - 配置查询响应保留 `configuration`，可附带 `ownerGeneration` 和可用 `actions: [{operation,title}]`；四端只能展示当前返回的动作。
 - 通用操作包括 authentication.status、resources.get/reload、queue.get/clear、message.follow_up、session.rename/fork、directories.add 和 tools.set。存在请求类型不代表 Agent 已实现或已开放。
-- 只读状态查询仍须账号和设备授权；写操作另须 takeover、有效能力和执行者代际。
+- 只读状态查询仍须账号和设备授权；写操作另须有效能力和执行者代际。
 
 ## ACP 边界
 

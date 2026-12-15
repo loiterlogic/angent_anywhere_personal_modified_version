@@ -125,7 +125,7 @@
       "model": "ProtocolSessionSnapshotResponse",
       "path": "schemas/session-snapshot-response.schema.json",
       "pydanticMode": "serialization",
-      "sha256": "9468d02b5b920e092977436df215b8c0834e67686ed80eda84ef6e593b8b5627",
+      "sha256": "5f90b693a1a9e8089347dfad36b4c1ae841b7e4bf424a601f4433c544cdd79ca",
       "slug": "session-snapshot-response"
     },
     {
