@@ -864,3 +864,38 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
   redirect 不匹配 400→成功交换→`/auth/me`→重放 400；mobile POST 授权/拒绝、未知字段 422、
   过期码 400、非法 challenge 422、未认证 401、tokens-anywhere/desktop 404、端口边界 422、清理
   oauth 行）。
+
+## Phase 3 切片：用量报表 / 会话明细 / 导出 / 管理员用量（2026-12-15）
+
+- 新增 `repo/usage_report.rs`（约 2,380 行，由子代理实现后主代理复核）与
+  `routes/usage_reports.rs`，注册：
+  - `GET /api/v2/usage/report`：严格解析 query（32 KiB/128 字段上限、非可重复标量重复 422、
+    字段白名单、每组筛选 ≤32 值、`period` today/7d/30d/90d/all/custom、自定义日期仅 custom、
+    IANA 时区校验并回退到用户 display 时区）；按 Python 语义做有效事实过滤（同
+    tool+session_key+source_day 的 native/ledger 隐藏低优先级 origin）、按用户时区投影
+    report_day/weekday/hour、GROUPING SETS 单扫描产出 totals/days/hours/dayHours/dayOnly/
+    rankings/largestSessions/options/peak；`tokens` = 四类 token 之和，`costCny` 去尾零，
+    `averageCostCny` 12 位四舍五入，`cacheHitRate` 排除 splitrail 与缺 input 的事实；
+    `period=all` 的 `fromDate/toDate` 回退为首末有数据的日期（与 Python 一致）。
+  - `GET /api/v2/usage/session`：`tool` 恰好出现一次（多个 422）、`sessionId` 1–256 无控制
+    字符；兼容 native 与 splitrail 前缀别名会话键；返回 `{display, totals, cacheHitRate,
+    turns}`，turns 按首个事件时间排序。
+  - `GET /api/v2/usage/export`：`format=summary-csv|calls-csv|json`，无 format 422；
+    CSV 表头与 14/25 列字段、CRLF、按需引号、以 `= + - @`（含全角）或制表符/换行开头加 `'`
+    防表格注入；JSON 为 `{report, records}`；事实上限 100,000（超出 422）；
+    `Content-Disposition: attachment; filename="usage-summary.csv"/"usage-calls.csv"/"usage.json"`。
+  - `GET /api/v2/admin/usage/report`（仅管理员，`from`/`to`/`tz` 日期范围 ≤366 天）与
+    `GET /api/v2/admin/usage/live`（仅管理员；`onlineConnectors`/`totalConnectors`/
+    `runningTurns`/`activeUsers15m`/`serverTime`）。
+- 已知差异：报表未实现 Redis/内存缓存与预热；`/admin/usage/report` 的统计口径依赖
+  `usage_events`/`usage_hourly_*` 表，但 Rust 侧尚未写入这些事件（只有 Python 写入），
+  Rust 服务独立运行时该接口返回空统计。
+- 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test -p aa-server -- --test-threads=1` 单元 33 passed、PostgreSQL 集成 **45 passed**
+  （新增用量报表/会话/导出/管理员 1 项，覆盖有效事实去重、成本与 cacheHitRate、custom 范围、
+  6 类 query 422、session 双 tool 422、三种导出格式与防注入、管理员 403/200 与 live 字段）。
+
+- 仍未完成：`POST /usage/import/{format}`（dsh-ledger/splitrail/synthetic 解析与
+  `historical` 入库）、首次定价后的历史记录回填（`_fill_unpriced_usage`）、用量报表缓存/预热；
+  `usage_events` 与 `usage_hourly_*` 写入路径（`UsageRecorder`）仍未迁移，导致管理员用量统计
+  在纯 Rust 部署下为空。

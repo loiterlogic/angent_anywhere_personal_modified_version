@@ -174,10 +174,13 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   `session.create` 转发与 active run 跟踪，未含内联附件与 runtimeOptions）也已迁移。
   第一方 OAuth 授权码流程（`GET/POST /oauth/authorize`、`POST /oauth/token`，仅
   mobile/dsh-plugin 两个公开客户端；`agents-anywhere-desktop` 已删除）也已迁移。
-  仍缺：`/oauth/userinfo` 与可选机密客户端 `tokens-anywhere`、邮件发送接口（Resend）与
-  `/auth/email-code`、用量报表/导出/导入（`/connector/usage` 上报已迁移）与首次定价历史回填、
-  分享附件下载、`/runtime-workflows` 的 preparations/creations、`create-and-start` 的内联附件
-  与 runtimeOptions、Runtime 目录持久化与队列的 Redis 跨进程租约/即时唤醒；本轮仍不能删
+  用量报表/会话明细/导出与管理员用量查询（`/usage/report|session|export`、
+  `/admin/usage/report|live`）也已迁移（报表缓存/预热未做；管理员统计依赖的
+  `usage_events`/`usage_hourly_*` 写入仍只有 Python 侧）。仍缺：`/oauth/userinfo` 与可选机密
+  客户端 `tokens-anywhere`、邮件发送接口（Resend）与 `/auth/email-code`、用量导入
+  `/usage/import/{format}` 与首次定价历史回填、`UsageRecorder` 事件记录、分享附件下载、
+  `/runtime-workflows` 的 preparations/creations、`create-and-start` 的内联附件与
+  runtimeOptions、Runtime 目录持久化与队列的 Redis 跨进程租约/即时唤醒；本轮仍不能删
   Python Server 或 Redis。
 - **Phase 4 `aa-connector` 本地核心切片**（`rust/aa-connector`）：SQLite WAL `state.db` 与事务
   检查点；旧四文件（settings/account/bindings/connector.json 及 connector-state/kv）先备份后

@@ -63,6 +63,26 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v2/usage/settings", get(routes::usage::settings))
         .route(
+            "/api/v2/usage/report",
+            get(routes::usage_reports::usage_report),
+        )
+        .route(
+            "/api/v2/usage/session",
+            get(routes::usage_reports::usage_session),
+        )
+        .route(
+            "/api/v2/usage/export",
+            get(routes::usage_reports::usage_export),
+        )
+        .route(
+            "/api/v2/admin/usage/report",
+            get(routes::usage_reports::admin_usage_report),
+        )
+        .route(
+            "/api/v2/admin/usage/live",
+            get(routes::usage_reports::admin_usage_live),
+        )
+        .route(
             "/api/v2/usage/price",
             axum::routing::put(routes::usage::save_price),
         )

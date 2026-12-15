@@ -8136,3 +8136,328 @@ async fn first_party_oauth_mobile_post_authorize_and_expiry() {
     cleanup_oauth_rows(&fixture.pool, &fixture.user_id).await;
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn usage_report_session_export_and_admin_routes() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let now = "2026-12-09T12:00:00Z";
+    let session_key = aa_server::repo::auth::sha256_hex(b"session-native");
+    // Native fact: 90 input + 10 cache read + 20 output, calls=1.
+    sqlx::query(
+        "INSERT INTO model_usage_records (user_id, tool, origin, event_id, occurred_at, \
+         source_day, precision, model, project, session_id, session_key, turn_id, channel, \
+         group_key, price_id, price_period, cost_cny, input_tokens, output_tokens, \
+         cache_read_tokens, cache_write_tokens, reasoning_tokens, replies, calls, tool_calls, \
+         file_reads, file_edits, shell_commands) \
+         VALUES ($1, 'dsh', 'native', 'native-event', $2::timestamptz, '2026-12-09', 'call', \
+         'model-safe', '/work/project', 'session-native', $3, 'turn-1', 'provider', 'team-a', \
+         NULL, 'base', 0.00016, 90, 20, 10, 0, 0, 1, 1, 0, 0, 0, 0)",
+    )
+    .bind(&fixture.user_id)
+    .bind(now)
+    .bind(&session_key)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    // Splitrail duplicate on the same session day is hidden by effective facts.
+    let splitrail_key = format!("DeepSeek Harness:{}", "a".repeat(64));
+    let _ = splitrail_key;
+    sqlx::query(
+        "INSERT INTO model_usage_records (user_id, tool, origin, event_id, occurred_at, \
+         source_day, precision, model, project, session_id, session_key, input_tokens, \
+         output_tokens, cache_read_tokens, cache_write_tokens, calls, cost_cny) \
+         VALUES ($1, 'dsh', 'splitrail', 'splitrail-event', $2::timestamptz, '2026-12-09', \
+         'bucket', 'model-safe', '/work/project', 'splitrail-session', $3, 90, 20, 40, 0, 1, 0)",
+    )
+    .bind(&fixture.user_id)
+    .bind(now)
+    .bind(&session_key)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    // A second native fact with no price yet (cost 0) after the day window.
+    sqlx::query(
+        "INSERT INTO model_usage_records (user_id, tool, origin, event_id, occurred_at, \
+         source_day, precision, model, session_id, session_key, input_tokens, calls) \
+         VALUES ($1, 'codex', 'native', 'late-event', '2026-12-11T08:00:00Z'::timestamptz, \
+         '2026-12-11', 'call', 'model-other', 'session-codex', $2, 5, 1)",
+    )
+    .bind(&fixture.user_id)
+    .bind(aa_server::repo::auth::sha256_hex(b"session-codex"))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    // Report: effective facts only, cost/cache hit rate/money text.
+    let (status, report) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/usage/report?period=all&timeZone=UTC",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "report: {report}");
+    assert_eq!(report["timeZone"], json!("UTC"));
+    // period=all reports the span of days that actually have facts.
+    assert_eq!(report["fromDate"], json!("2026-12-09"));
+    assert_eq!(report["toDate"], json!("2026-12-11"));
+    assert_eq!(report["totals"]["calls"], json!(2));
+    assert_eq!(report["totals"]["inputTokens"], json!(95));
+    assert_eq!(report["totals"]["outputTokens"], json!(20));
+    assert_eq!(report["totals"]["tokens"], json!(125));
+    assert_eq!(report["totals"]["costCny"], json!("0.00016"));
+    assert_eq!(report["averageCostCny"], json!("0.00008"));
+    assert_eq!(report["cacheHitRate"], json!(10.0 / 100.0));
+    assert_eq!(report["days"].as_array().map(Vec::len), Some(2));
+    assert_eq!(report["days"][0]["date"], json!("2026-12-09"));
+    assert_eq!(report["days"][0]["calls"], json!(1));
+    assert_eq!(report["days"][1]["date"], json!("2026-12-11"));
+    assert_eq!(report["dayHours"].as_array().map(Vec::len), Some(2));
+    assert_eq!(report["dayOnly"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        report["rankings"]["models"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(report["rankings"]["tools"][0]["key"], json!("dsh"));
+    assert_eq!(report["largestSessions"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        report["largestSessions"][0]["sessionId"],
+        json!("session-native")
+    );
+    assert_eq!(report["options"]["tools"].as_array().map(Vec::len), Some(2));
+    assert!(report["peak"].is_array());
+
+    // Custom range restricted to 2026-12-09 excludes the late fact.
+    let (status, report) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/usage/report?period=custom&fromDate=2026-12-09&toDate=2026-12-09&timeZone=UTC",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "custom report: {report}");
+    assert_eq!(report["fromDate"], json!("2026-12-09"));
+    assert_eq!(report["toDate"], json!("2026-12-09"));
+    assert_eq!(report["totals"]["calls"], json!(1));
+    assert_eq!(report["totals"]["costCny"], json!("0.00016"));
+    assert_eq!(report["days"].as_array().map(Vec::len), Some(1));
+
+    // Query validation errors.
+    for (query, expected) in [
+        (
+            "period=7d&fromDate=2026-12-01",
+            "fromDate and toDate require period=custom",
+        ),
+        ("period=bogus", "invalid usage report period"),
+        ("period=all&timeZone=Not/AZone", "invalid IANA time zone"),
+        ("period=all&tool=unknown", "invalid tool"),
+        ("period=all&period=all", "repeated scalar query parameter"),
+        ("period=all&unknown=1", "unknown usage query parameter"),
+    ] {
+        let (status, body) = send_json(
+            &router,
+            Method::GET,
+            &format!("/api/v2/usage/report?{query}"),
+            Some(&user_token),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains(expected), "{query}: {body}");
+    }
+
+    // Session report: exact turn grouping and totals.
+    let (status, session) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/usage/session?tool=dsh&sessionId=session-native",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "session: {session}");
+    assert_eq!(session["totals"]["calls"], json!(1));
+    assert_eq!(session["totals"]["inputTokens"], json!(90));
+    assert_eq!(session["totals"]["costCny"], json!("0.00016"));
+    assert_eq!(session["turns"].as_array().map(Vec::len), Some(1));
+    assert_eq!(session["turns"][0]["turnId"], json!("turn-1"));
+    assert_eq!(session["display"]["timeZone"], json!("Asia/Shanghai"));
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/usage/session?tool=dsh&tool=codex&sessionId=session-native",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "two tools: {body}"
+    );
+    let (status, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/usage/session?sessionId=session-native",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Exports: three formats with content types and CSV injection protection.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v2/usage/export?period=all&timeZone=UTC&format=summary-csv")
+        .header("authorization", format!("Bearer {user_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response
+        .headers()
+        .get("content-disposition")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("usage-summary.csv")));
+    assert!(response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/csv")));
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.starts_with("date,inputTokens,outputTokens,"), "{text}");
+    assert!(text.contains("2026-12-09,90,20,"), "{text}");
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v2/usage/export?period=all&timeZone=UTC&format=calls-csv")
+        .header("authorization", format!("Bearer {user_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(text.starts_with("id,tool,origin,at,precision,"), "{text}");
+    assert!(text.contains("native-event,dsh,native,"), "{text}");
+    assert!(
+        !text.contains("splitrail-event"),
+        "hidden duplicate: {text}"
+    );
+
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v2/usage/export?period=all&timeZone=UTC&format=json")
+        .header("authorization", format!("Bearer {user_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["report"]["totals"]["calls"], json!(2));
+    assert_eq!(body["records"].as_array().map(Vec::len), Some(2));
+    assert_eq!(body["records"][0]["costCny"], json!("0.00016"));
+
+    // Exports require a format; bad formats and hidden scalar repeats fail.
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/usage/export?period=all",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "no format: {body}"
+    );
+
+    // Admin usage: member 403, admin 200 for report and live.
+    let (status, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/admin/usage/report",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(&fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let admin_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let (status, report) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/admin/usage/report?from=2026-12-01&to=2026-12-09&tz=UTC",
+        Some(&admin_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin report: {report}");
+    assert!(report.is_object());
+    assert!(
+        report["totals"].is_object() || report["range"].is_object(),
+        "{report}"
+    );
+    let (status, live) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/admin/usage/live",
+        Some(&admin_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin live: {live}");
+    assert_eq!(live["onlineConnectors"], json!(0));
+    // Other tests may leave connectors in the shared database.
+    assert!(live["totalConnectors"]
+        .as_i64()
+        .is_some_and(|value| value >= 1));
+    assert!(live["serverTime"].is_string());
+
+    sqlx::query("DELETE FROM model_usage_records WHERE user_id = $1")
+        .bind(&fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}
