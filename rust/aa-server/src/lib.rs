@@ -46,6 +46,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v2/admin/service", get(routes::health::admin_service))
         .route(
+            "/api/v2/agents/{runtime}/model-catalog",
+            get(routes::agents::model_catalog),
+        )
+        .route(
+            "/api/v2/agents/{runtime}/permission-catalog",
+            get(routes::agents::permission_catalog),
+        )
+        .route(
             "/api/v2/admin/users",
             get(routes::admin::list_users).post(routes::admin::create_user),
         )

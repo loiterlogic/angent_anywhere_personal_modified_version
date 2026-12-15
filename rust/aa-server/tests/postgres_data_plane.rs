@@ -4891,3 +4891,62 @@ async fn admin_service_reports_runtime_and_schema() {
     assert!(body["serverTime"].is_string());
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn legacy_agent_catalog_routes_return_gone() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/agents/codex/model-catalog",
+        None,
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "unauthenticated: {body}");
+    for (runtime, catalog) in [("codex", "model-catalog"), ("claude", "permission-catalog")] {
+        let (status, body) = send_json(
+            &router,
+            Method::GET,
+            &format!("/api/v2/agents/{runtime}/{catalog}"),
+            Some(&token),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE, "{runtime} {catalog}: {body}");
+        assert_eq!(body["detail"]["code"], json!("agent_catalog_route_removed"));
+        let expected = if catalog == "model-catalog" {
+            "model"
+        } else {
+            "permission"
+        };
+        assert_eq!(
+            body["detail"]["use"],
+            json!(format!(
+                "/connectors/{{connectorId}}/runtimes/{runtime}/catalogs/{expected}"
+            ))
+        );
+    }
+    let (status, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/agents/unknown/model-catalog",
+        Some(&token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    fixture.cleanup().await;
+}

@@ -565,3 +565,19 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 
 - 仍未完成：`/admin/usage/report`、`/admin/usage/live` 与 `/usage/report|session|export`
   用量报表族；`/admin/settings` 尚未返回完整的 OAuth/邮件配置写接口。
+
+## Phase 3 切片：已移除的旧目录路由（agents）（2026-12-15）
+
+- 新增 `routes/agents.rs`，注册 `GET /api/v2/agents/{runtime}/model-catalog` 与
+  `GET /api/v2/agents/{runtime}/permission-catalog`：始终先鉴权，只接受
+  codex/claude/opencode/acp/dsh 五个 runtime（其余 422），返回 410
+  `agent_catalog_route_removed`，`use` 指向
+  `/connectors/{connectorId}/runtimes/{runtime}/catalogs/{model|permission}`，
+  与 Python 行为一致（不启动 Runtime、不发 Connector RPC）。
+- 验证：clippy 通过；新增 PostgreSQL 集成 1 项（未鉴权 401、两个目录 410 及 `use` 字段、
+  未知 runtime 422），`cargo test -p aa-server -- --test-threads=1` 总数为单元 25 passed、
+  PostgreSQL 集成 **34 passed**。
+
+- 仍未完成：Runtime 级目录子路由
+  `/connectors/{connectorId}/runtimes/{runtime_id}/catalogs/{model,permission}` 尚未迁移，
+  当前 410 中给出的替代路径在 Rust Server 侧还不存在。
