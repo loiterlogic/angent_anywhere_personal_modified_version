@@ -9,3 +9,4 @@ pub mod ingest;
 pub mod projects;
 pub mod runtime_types;
 pub mod sessions;
+pub mod tasks;

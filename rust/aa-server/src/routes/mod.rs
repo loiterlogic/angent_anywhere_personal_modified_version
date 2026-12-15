@@ -15,6 +15,7 @@ pub mod projects;
 pub mod realtime;
 pub mod runtime_types;
 pub mod sessions;
+pub mod tasks;
 
 pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let value = headers

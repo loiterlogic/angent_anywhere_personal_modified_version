@@ -264,3 +264,17 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
 - 仍未完成：`runtime.capability.updated`（runtime 级能力合并）、`session.inventory.begin`、
   `notice.upsert`、`approval.requested` 等通知仍返回 `not_implemented_v3`；接入这些需要先迁移
   对应的 Runtime Control 数据表与 RPC 入口。
+
+## Phase 3 切片：任务（tasks）控制面（2026-12-15）
+
+- 新增 `repo/tasks.rs`：任务列表（按 `state` 过滤）、单条读取、创建（校验 Connector 与项目归属、
+  runtime/runtimeId/title/prompt/priority 文本与长度）、更新（title/priority/state 至少一项，
+  枚举校验 422）、删除，以及 `link_task_session`（会话须属于同一 Connector，重复链接幂等）。
+  `TaskView` 带 `projectName`/`deviceName` 与按链接时间排序的 `sessionIds`。
+- 新增 `routes/tasks.rs`：`GET/POST /api/v2/tasks`、`GET/PATCH/DELETE /api/v2/tasks/{id}`、
+  `POST /api/v2/tasks/{id}/sessions`。
+- 验证：clippy 通过；`cargo test -p aa-server -- --test-threads=1` 单元 25 passed、
+  PostgreSQL 集成 **19 passed**（新增任务创建/列表/更新/关联会话/校验/删除 1 项）。
+
+- 仍未完成：未提供 `unlink` 路由（Python 只有内部 `unlink_task_session`）；任务变更不发布
+  Dashboard 事件；任务与项目的 `DELETE` 清理依赖外键级联，未测试并发删除。

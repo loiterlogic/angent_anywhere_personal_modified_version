@@ -147,6 +147,20 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::connector_ws::connector_ws),
         )
         .route(
+            "/api/v2/tasks",
+            get(routes::tasks::list).post(routes::tasks::create),
+        )
+        .route(
+            "/api/v2/tasks/{task_id}",
+            get(routes::tasks::get)
+                .patch(routes::tasks::patch)
+                .delete(routes::tasks::delete),
+        )
+        .route(
+            "/api/v2/tasks/{task_id}/sessions",
+            post(routes::tasks::link_session),
+        )
+        .route(
             "/api/v2/projects",
             get(routes::projects::list).post(routes::projects::create),
         )

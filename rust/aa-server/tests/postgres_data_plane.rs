@@ -2211,3 +2211,147 @@ async fn connector_preferences_and_protocol_capabilities_ingest() {
         .unwrap();
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn tasks_create_patch_link_delete_round_trip() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    let (status, created_project) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/projects",
+        Some(&user_token),
+        Some(json!({
+            "name": "Task Project",
+            "connectorId": fixture.connector_id,
+            "workspacePath": "/tmp/task-workspace",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create project: {created_project}");
+    let project_id = created_project["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (status, created) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/tasks",
+        Some(&user_token),
+        Some(json!({
+            "connectorId": fixture.connector_id,
+            "projectId": project_id,
+            "runtime": "codex",
+            "title": "  Write docs  ",
+            "prompt": "Document the Rust server",
+            "priority": "high",
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "create task: {created}");
+    let task_id = created["task"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["task"]["title"], json!("Write docs"));
+    assert_eq!(created["task"]["projectName"], json!("Task Project"));
+    assert_eq!(created["task"]["runtimeId"], json!("codex"));
+    assert_eq!(created["task"]["state"], json!("open"));
+
+    let (status, listed) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/tasks?state=open",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list tasks: {listed}");
+    assert!(listed["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|task| task["id"] == json!(task_id)));
+
+    let (status, patched) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v2/tasks/{task_id}"),
+        Some(&user_token),
+        Some(json!({"state": "done", "priority": "normal"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch task: {patched}");
+    assert_eq!(patched["task"]["state"], json!("done"));
+
+    let (status, linked) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/tasks/{task_id}/sessions"),
+        Some(&user_token),
+        Some(json!({"sessionId": fixture.session_id})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "link session: {linked}");
+    assert_eq!(linked["task"]["sessionIds"], json!([fixture.session_id]));
+
+    let (status, invalid) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v2/tasks/{task_id}"),
+        Some(&user_token),
+        Some(json!({"state": "bogus"})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid state: {invalid}"
+    );
+
+    let (status, deleted) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/v2/tasks/{task_id}"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "delete task: {deleted}");
+    let (status, _) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/tasks/{task_id}"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Remove the project created for this test (no sessions attached to it).
+    let _ = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/v2/projects/{project_id}"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    fixture.cleanup().await;
+}
