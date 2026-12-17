@@ -45,7 +45,7 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
   `/sessions/{id}/ws`（订阅、事件增量、lag/超大窗口时 `session.snapshotRequired`），
   单条消息字节上限与慢消费者兜底。
 - schema：`aa-server migrate` 内嵌 `migrations/0000_baseline_v2_64.sql`（空库直接建全量）+
-  `0001_v3_expand.sql` + `0002_v3_experience.sql`，已有 Alembic `v2_64` 库无重放接管；
+  `0001_v3_expand.sql` + `0002_v3_experience.sql` + `0003_v3_search_messages.sql`，已有 Alembic `v2_64` 库无重放接管；
   启动与 ready 只校验版本，不在请求路径跑 DDL。
 
 当前状态（个人自用精简后）：

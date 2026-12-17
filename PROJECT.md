@@ -15,7 +15,7 @@ Apache-2.0 项目，已经裁剪成**单人自用的自托管部署**：一台 G
 
 **已完成**
 
-- `aa-server`：内嵌迁移 `0000_baseline_v2_64` + `0001_v3_expand` + `0002_v3_experience`，空库直接建全量 schema，已有 Alembic `v2_64` 库无重放接管；队列改为 PostgreSQL advisory 领导锁 + 入队/空闲即时唤醒；新增 `aa-server backup|restore|backup-verify`、`/api/v2/search`、`/api/v2/usage/budget`、`/api/v2/admin/diagnostics`、`/api/v2/realtime/v3`。
+- `aa-server`：内嵌迁移 `0000_baseline_v2_64` + `0001_v3_expand` + `0002_v3_experience` + `0003_v3_search_messages`，空库直接建全量 schema，已有 Alembic `v2_64` 库无重放接管；队列改为 PostgreSQL advisory 领导锁 + 入队/空闲即时唤醒；新增 `aa-server backup|restore|backup-verify`、`/api/v2/search`、`/api/v2/usage/budget`、`/api/v2/admin/diagnostics`、`/api/v2/realtime/v3`。
 - 部署：`docker/Dockerfile`、Compose、`local-up.sh`、`scripts/run-aa-server-tests.sh` 均切到 Rust + PostgreSQL，默认不再启动 Redis。
 - **Phase 8 删除 Python 参考实现（2026-12-17）**：历史 Python `server/` 与 `connector/` 目录
   （含 `connector/.venv`）整体从仓库删除；只服务 Python 包的 `docker/Dockerfile.connector-*.`、
@@ -31,6 +31,19 @@ Apache-2.0 项目，已经裁剪成**单人自用的自托管部署**：一台 G
   `POST /api/v2/connector/usage`，失败保留队列并指数退避）。历史用量库路径沿用 Python 的
   `usage/<sha256(serverUrl,connectorId)>.sqlite3`，旧待发记录不丢。验证：生产
   `model_usage_records` 恢复实时入库，2026-12-17 当天 DSH/Codex 记录均出现。
+- **2026-12-17 修复 DSH 同步卡死与用量上传 401**：两个线上问题一起修。① 生产 Caddy 默认
+  60 秒上游读超时（`readfrom ... i/o timeout`，返回 504），而 `session.inventory.complete`
+  与整份快照本来就要跑一分钟以上，Connector 把超时当 `backend_unavailable` 无限重试，
+  同步完全停住；`session.inventory.complete` 原来每个会话查两次、写一次，747 条要几分钟，
+  现改为一次读取 + 一条 `UNNEST` 批量更新、未变化行不写。② 线上 158 MB 的
+  `idx_timeline_items_text_trgm` 覆盖整个 `payload_json`，DSH 每次工具调用写入大载荷都要
+  重写它（单行 225 kB 约 3 秒），把同步批次拖过 60 秒；新增迁移
+  `0003_v3_search_messages.sql` 改为只索引 `type='message'` 的文本，搜索仍然命中消息、
+  不再命中工具输出。③ Caddy 侧把 `servers.timeouts` 与上游 `transport http` 读写超时调到
+  15 分钟；Connector 的 ingest 超时放宽到 180/300 秒，并新增 `TokenSource`（到期前 60 秒
+  刷新、401 重试一次），长连接不再用 900 秒后过期的令牌上传用量。验证：生产
+  `sessions.max(updated_at)` 持续前进、`sync.inventory_completed` 正常、无 `sync.batch_retry`
+  循环、用量 401 消失；Rust 单测/集成测试、插件与 Android 检查全部通过。
 - **2026-12-17 修复手机端看不到 DSH 新回复**：原因是生产 Server 镜像缺少 `session.inventory.begin` 处理导致 Sync 批次被拒、Rust MeshCall 客户端没有 keepalive ping 被 Router 45s 空闲断开、以及插件仍带已废弃的 uv/Python 设置；三处均已修复并部署（Rust 全文编译测试通过、生产 DB `sessions`/`timeline_items` 实时更新、DSH runtime 状态 running 且无错误）。
 - Android：新增 v3 多路复用进程级连接 `RealtimeV3Broker`（Dashboard、会话、前台服务共享一条控制 WS，v2 自动回退）；离线发件箱扩展到 queue/interrupt、待上传附件的持久化与重试；版本号 3.0.0。
 - **Android 收尾（2026-12-17）**：离线发件箱迁移到 Room（`OutboxDatabase`，旧 `SQLiteOpenHelper` 数据库首次打开时事务导入后替换，待发动作不丢）；新增全局搜索 UI（`AppDestination.Search` + `SearchController`/`SearchScreen`，接 `/api/v2/search`）与用量预算 UI（`UsageBudgetCard`/编辑器，接 `GET/PUT /api/v2/usage/budget`）；新增 `:macrobenchmark` 模块（冷启动基准，`./gradlew :macrobenchmark:pixel6Api34BenchmarkAndroidTest` 需真机/模拟器）；Android 单测 317 通过。
@@ -630,6 +643,10 @@ Connector 把整批当失败重试 —— **一条小浣熊记录会让同批的
 - 域名用 **sslip.io 通配解析**：`34-180-83-53.sslip.io` 自动解析到该静态 IP，不需要注册和备案。
 - TLS 由 **Caddy**（`/usr/local/bin/caddy`，systemd `caddy.service`，配置 `/etc/caddy/Caddyfile`）
   反代到 `127.0.0.1:5174`，证书来自 Let's Encrypt，自动续期，无需手工维护。
+  2026-12-17 起 Caddy 的 `servers.timeouts`（`read_body`/`read_header`/`write`/`idle`）和上游
+  `transport http` 的 `read_timeout`/`write_timeout` 都设为 15 分钟；默认 60 秒上游读超时会让
+  整份 DSH 清单/快照的 ingest 返回 504。改配置后因为 `admin off` 不能热重载，需
+  `sudo systemctl restart caddy`。
 - `:5174` 明文端口仍然保留，只用于本机排障；客户端一律走 `https://`。
 - 迁移后实测 TCP 连接 80–120ms（原 230–300ms）。
 - **IP 变了，插件四处凭据必须一起改**：`bindings/` 的文件名变成

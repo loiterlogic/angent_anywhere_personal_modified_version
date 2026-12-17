@@ -10356,3 +10356,80 @@ async fn session_inventory_complete_batches_and_skips_unchanged_rows() {
 
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn message_search_matches_message_text_but_not_tool_output() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool.clone()).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let now = aa_server::time::utc_now();
+    // A message and a tool result both contain the term. The search index now
+    // covers message text only, so tool output must not match.
+    for (id, item_type, role, payload) in [
+        (
+            "msg-search",
+            "message",
+            "assistant",
+            json!({"content": {"text": "the needle is in the message"}}),
+        ),
+        (
+            "tool-search",
+            "tool",
+            "assistant",
+            json!({"content": {"diff": "the needle is in a tool diff"}}),
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO timeline_items (session_id, id, type, status, role, order_seq, \
+             updated_seq, item_time, payload_json) VALUES ($1,$2,$3,'done',$4,1,1,$5,$6)",
+        )
+        .bind(&fixture.session_id)
+        .bind(id)
+        .bind(item_type)
+        .bind(role)
+        .bind(&now)
+        .bind(payload.to_string())
+        .execute(&pool)
+        .await
+        .expect("insert search item");
+    }
+
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/search?q=needle&types=messages",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "search: {body}");
+    let ids: Vec<&str> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|hit| hit["itemId"].as_str())
+        .collect();
+    assert!(ids.contains(&"msg-search"), "message hit missing: {body}");
+    assert!(
+        !ids.contains(&"tool-search"),
+        "tool output must not be searched: {body}"
+    );
+
+    let index: Option<String> = sqlx::query_scalar(
+        "SELECT indexname FROM pg_indexes WHERE indexname = 'idx_timeline_items_message_trgm'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read index");
+    assert_eq!(index.as_deref(), Some("idx_timeline_items_message_trgm"));
+
+    fixture.cleanup().await;
+}

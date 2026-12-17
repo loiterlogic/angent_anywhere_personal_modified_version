@@ -27,6 +27,10 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0002_v3_experience",
         include_str!("../migrations/0002_v3_experience.sql"),
     ),
+    (
+        "0003_v3_search_messages",
+        include_str!("../migrations/0003_v3_search_messages.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

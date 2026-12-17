@@ -1,8 +1,9 @@
 //! `GET /api/v2/search` — global session/message/task search.
 //!
-//! Uses PostgreSQL `pg_trgm` indexes created by `0002_v3_experience.sql` for
-//! substring matching. Every query joins through `connectors` so revoked
-//! devices and another user's data can never leak into results.
+//! Message search uses the expression index created by `0003_v3_search_messages.sql`
+//! (message text only, not tool output) for substring matching. Every query joins
+//! through `connectors` so revoked devices and another user's data can never leak
+//! into results.
 
 use crate::error::ApiError;
 use crate::routes::require_user;
@@ -119,7 +120,9 @@ pub async fn search(
              JOIN sessions s ON s.id = ti.session_id \
              JOIN connectors c ON c.id = s.connector_id \
              WHERE c.user_id = $1 AND c.revoked = 0 AND s.archived = 0 AND s.kind = 'chat' \
-             AND ti.payload_json ILIKE $2 ESCAPE '\\' \
+             AND ti.type = 'message' \
+             AND (CASE WHEN strpos(ti.payload_json, '\\u0000') > 0 THEN '' \
+                  ELSE ti.payload_json::jsonb -> 'content' ->> 'text' END) ILIKE $2 ESCAPE '\\' \
              ORDER BY ti.updated_seq DESC, ti.item_time DESC LIMIT $3",
         )
         .bind(&user_id)
