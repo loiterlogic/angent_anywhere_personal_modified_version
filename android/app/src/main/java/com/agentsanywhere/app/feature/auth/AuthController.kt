@@ -92,9 +92,6 @@ class AuthController(
     suspend fun updateDisplayName(displayName: String): Result<AuthMeResponse> =
         withAccountCredentials { serverUrl, token -> api.updateDisplayName(serverUrl, token, displayName) }
 
-    suspend fun sendEmailCode(email: String): Result<com.agentsanywhere.app.api.EmailCodeResponse> =
-        withAccountCredentials { serverUrl, token -> api.sendEmailCode(serverUrl, token, email) }
-
     suspend fun bindEmail(email: String, code: String?): Result<AuthMeResponse> =
         withAccountCredentials { serverUrl, token -> api.bindEmail(serverUrl, token, email, code) }
 

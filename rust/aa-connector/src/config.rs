@@ -22,9 +22,6 @@ pub struct ConnectorConfig {
     pub state_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
-    /// Managed Python worker that owns runtime adapters and local operations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker: Option<crate::worker::WorkerConfig>,
 }
 
 fn default_heartbeat() -> f64 {

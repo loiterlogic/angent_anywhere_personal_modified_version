@@ -217,4 +217,19 @@
     <string name="usage_composer_tokens">%1$s tokens</string>
     <string name="usage_turn_output">Output %1$s tokens</string>
     <string name="usage_session_empty">No usage recorded for this session yet</string>
+    <string name="usage_budget_title">Budget</string>
+    <string name="usage_budget_none">No budget set. Set a limit to track spending against it.</string>
+    <string name="usage_budget_set">Set budget</string>
+    <string name="usage_budget_edit">Edit budget</string>
+    <string name="usage_budget_load_error">Couldn’t load the budget.</string>
+    <string name="usage_budget_limit_detail">Limit %1$s · %2$s used</string>
+    <string name="usage_budget_reached">Alert threshold %1$d%% reached</string>
+    <string name="usage_budget_off">Budget alerts are off.</string>
+    <string name="usage_budget_period">Period</string>
+    <string name="usage_budget_limit">Limit (CNY)</string>
+    <string name="usage_budget_limit_invalid">Enter a limit above 0 and up to 1,000,000,000.</string>
+    <string name="usage_budget_thresholds">Alert thresholds (%)</string>
+    <string name="usage_budget_thresholds_hint">Comma-separated whole percentages: 1 to 10 values from 1 to 1000.</string>
+    <string name="usage_budget_thresholds_invalid">Enter 1 to 10 whole percentages between 1 and 1000.</string>
+    <string name="usage_budget_alert">Enable budget alerts</string>
 </resources>

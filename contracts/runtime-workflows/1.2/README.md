@@ -1,5 +1,9 @@
 # Runtime 工作流 1.2
 
+> **历史文档说明（2026-12-17 Phase 8）**：Python 参考实现 `server/`、`connector/` 与 `uv` 环境已从仓库删除；
+> 下文中的 `cd server`、`uv run ...`、`server/...`、`connector/...` 命令和路径仅作历史记录。
+> 这些契约目录仅作历史协议参考；当前生产类型与生成物在 `rust/aa-contract` 与 `contracts/v3/`。
+
 工作流响应中的 `state.catalog` 复用主协议的 `ProtocolModelCatalog`，模型和推理强度名称均使用 `displayName`。Server 在接收 Runtime 响应时校验目录，非法目录返回 `502 invalid_runtime_response`，不会保存或作为可选模型下发。Web 与 Desktop 的 `protocol:generate` / `protocol:check` 同时覆盖本目录的契约、校验和与生成类型。
 
 在 `server/` 执行 `uv run python -m scripts.export_workflow_schemas --check` 可检查契约是否与 Server 模型一致；CI 会执行同一检查。更新模型后去掉 `--check` 重新生成契约，再在 Web 与 Desktop renderer 执行 `protocol:generate`。

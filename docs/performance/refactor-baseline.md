@@ -1,5 +1,9 @@
 # 重构基线（Phase 0，2026-12-15）
 
+> **历史文档说明（2026-12-17 Phase 8）**：Python 参考实现 `server/`、`connector/` 已从仓库删除；
+> 下文中的 `server/...`、`connector/...`、`uv run`、`pytest` 等路径与命令仅作历史记录，
+> 当前生产实现是 `rust/aa-server`、`rust/aa-connector` 与 `dsh-plugin/`（见 PROJECT.md）。
+
 本机环境：Linux，2 CPU / 1 GiB 测试目标配额（本次压测未额外限制容器，仅使用同一台机器和一次性 PostgreSQL 17 测试库），一次性测试库 `aa-test-pg`（`127.0.0.1:55432/agents_anywhere_test`）。所有脚本在 `server/` 下通过应用托管 Python 运行。
 
 ## Server 混合压测

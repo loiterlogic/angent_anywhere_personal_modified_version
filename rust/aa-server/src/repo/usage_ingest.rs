@@ -331,21 +331,31 @@ fn rates_for(version: &Value, peak_schedule: Option<&Value>, period: &str) -> [D
     ]
 }
 
-/// Cost in CNY for a record against one price version.
-pub fn record_charge(record: &UsageRecord, version: &Value) -> (Decimal, String) {
+/// Cost in CNY for one fact shape against a price version.
+pub fn charge_for(
+    precision: &str,
+    at: DateTime<Utc>,
+    counts: &[Option<i64>; 11],
+    version: &Value,
+) -> (Decimal, String) {
     let peak_schedule = version.get("peak").filter(|value| value.is_object());
-    let period = if record.precision != "day" {
-        price_period(peak_schedule, record.at)
+    let period = if precision != "day" {
+        price_period(peak_schedule, at)
     } else {
         "base".to_string()
     };
     let [input, output, cache_read, cache_write] = rates_for(version, peak_schedule, &period);
-    let total = Decimal::from(record.counts[0].unwrap_or(0)) * input
-        + Decimal::from(record.counts[1].unwrap_or(0)) * output
-        + Decimal::from(record.counts[2].unwrap_or(0)) * cache_read
-        + Decimal::from(record.counts[3].unwrap_or(0)) * cache_write;
+    let total = Decimal::from(counts[0].unwrap_or(0)) * input
+        + Decimal::from(counts[1].unwrap_or(0)) * output
+        + Decimal::from(counts[2].unwrap_or(0)) * cache_read
+        + Decimal::from(counts[3].unwrap_or(0)) * cache_write;
     let million = Decimal::from(1_000_000);
     (total / million, period)
+}
+
+/// Cost in CNY for a record against one price version.
+pub fn record_charge(record: &UsageRecord, version: &Value) -> (Decimal, String) {
+    charge_for(&record.precision, record.at, &record.counts, version)
 }
 
 fn source_day(at: DateTime<Utc>) -> String {
@@ -392,27 +402,58 @@ fn price_for(versions: &[Value], at: DateTime<Utc>) -> Option<&Value> {
     versions.get(index)
 }
 
+enum IngestOwner<'a> {
+    Connector(&'a str),
+    User(&'a str),
+}
+
 /// Ingest one batch of native usage records for a connector's owner.
 pub async fn ingest(
     pool: &PgPool,
     connector_id: &str,
     records: &[UsageRecord],
 ) -> Result<i64, ApiError> {
+    ingest_internal(pool, IngestOwner::Connector(connector_id), records, false).await
+}
+
+/// Ingest user-attributed facts from the historical import route.
+pub async fn ingest_for_user(
+    pool: &PgPool,
+    user_id: &str,
+    records: &[UsageRecord],
+    historical: bool,
+) -> Result<i64, ApiError> {
+    ingest_internal(pool, IngestOwner::User(user_id), records, historical).await
+}
+
+async fn ingest_internal(
+    pool: &PgPool,
+    owner: IngestOwner<'_>,
+    records: &[UsageRecord],
+    historical: bool,
+) -> Result<i64, ApiError> {
     if records.is_empty() {
         return Ok(0);
     }
     let mut tx = pool.begin().await?;
-    let owner: Option<String> =
-        sqlx::query_scalar("SELECT user_id FROM connectors WHERE id = $1 AND revoked = 0 LIMIT 1")
+    let user_id: String = match owner {
+        IngestOwner::Connector(connector_id) => {
+            let owner: Option<String> = sqlx::query_scalar(
+                "SELECT user_id FROM connectors WHERE id = $1 AND revoked = 0 LIMIT 1",
+            )
             .bind(connector_id)
             .fetch_optional(&mut *tx)
             .await?;
-    let Some(user_id) = owner else {
-        return Err(ApiError::coded(
-            axum::http::StatusCode::UNAUTHORIZED,
-            "connector_unauthorized",
-            "device no longer paired",
-        ));
+            let Some(user_id) = owner else {
+                return Err(ApiError::coded(
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "connector_unauthorized",
+                    "device no longer paired",
+                ));
+            };
+            user_id
+        }
+        IngestOwner::User(user_id) => user_id.to_string(),
     };
     let disabled: Option<i32> =
         sqlx::query_scalar("SELECT disabled FROM users WHERE id = $1 FOR UPDATE")
@@ -439,7 +480,9 @@ pub async fn ingest(
         Vec::new()
     } else {
         sqlx::query(
-            "SELECT id, model, effective_at::text AS effective_at, rates, peak \
+            "SELECT id, model, \
+             to_char(effective_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS effective_at, \
+             rates, peak \
              FROM model_usage_prices WHERE user_id = $1 AND model = ANY($2) \
              ORDER BY effective_at ASC",
         )
@@ -522,20 +565,27 @@ pub async fn ingest(
         }
         let (cost, price_id, period) =
             match record.model.as_ref().and_then(|model| history.get(model)) {
-                Some(versions) => match price_for(versions, record.at) {
-                    Some(version) => {
-                        let (cost, period) = record_charge(record, version);
-                        (
-                            cost,
-                            version
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            Some(period),
-                        )
+                Some(versions) => {
+                    let matched = if historical {
+                        versions.last()
+                    } else {
+                        price_for(versions, record.at)
+                    };
+                    match matched {
+                        Some(version) => {
+                            let (cost, period) = record_charge(record, version);
+                            (
+                                cost,
+                                version
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                                Some(period),
+                            )
+                        }
+                        None => (Decimal::ZERO, None, None),
                     }
-                    None => (Decimal::ZERO, None, None),
-                },
+                }
                 None => (Decimal::ZERO, None, None),
             };
         let session_key = record

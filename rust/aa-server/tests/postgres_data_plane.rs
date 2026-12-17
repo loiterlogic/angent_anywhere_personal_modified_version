@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 use tower::ServiceExt;
 
-const SECRET: &str = "test-secret";
+const SECRET: &str = "test-secret-for-rust-server-0123456789abcdef";
 
 struct Fixture {
     pool: PgPool,
@@ -25,6 +25,7 @@ struct Fixture {
     connector_id: String,
     connector_token: String,
     session_id: String,
+    _files_root: tempfile::TempDir,
 }
 
 impl Fixture {
@@ -86,6 +87,11 @@ impl Fixture {
             "AGENT_SERVER_PASSWORD_ITERATIONS".to_string(),
             "1000".to_string(),
         );
+        let files_root = tempfile::tempdir().expect("files root");
+        env.insert(
+            "AGENT_SERVER_FILES_LOCAL_ROOT".to_string(),
+            files_root.path().to_string_lossy().to_string(),
+        );
         let config =
             ServerConfig::from_parts("postgresql://unused".to_string(), &env).expect("config");
         let state = AppState::new(pool.clone(), config);
@@ -97,6 +103,7 @@ impl Fixture {
             connector_id,
             connector_token,
             session_id,
+            _files_root: files_root,
         }
     }
 
@@ -803,6 +810,28 @@ async fn websocket_dashboard_and_session_streams() {
     fixture.cleanup().await;
 }
 
+/// Answer the `runtime.start` that connector-online reconciliation sends for
+/// an active, configured runtime.
+async fn expect_runtime_start(
+    socket: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    status: &str,
+) {
+    use futures_util::SinkExt;
+    let request = next_json(socket).await;
+    assert_eq!(request["method"], json!("runtime.start"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": true,
+                   "result": {"status": status}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+}
+
 async fn next_json(
     socket: &mut tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -928,6 +957,190 @@ async fn connector_websocket_discovers_runtime_types() {
 
     let _ = socket.close(None).await;
     server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn connector_websocket_reconciles_active_runtimes_on_connect() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let descriptor = json!({
+        "runtimeType": "codex",
+        "displayName": "Codex",
+        "description": null,
+        "available": true,
+        "reason": null,
+        "recommended": false,
+        "recommendationRank": null,
+        "implementationType": "local",
+        "configSchema": null,
+        "capabilities": {},
+        "metadata": {},
+        "instancePolicy": "single",
+        "maxInstances": 1
+    });
+    aa_server::repo::runtime_types::replace_connector_runtime_types(
+        &fixture.pool,
+        &fixture.connector_id,
+        std::slice::from_ref(&descriptor),
+    )
+    .await
+    .unwrap();
+    let now = aa_server::time::utc_now();
+    // Active with an empty `{}` config: this is configured and must start.
+    sqlx::query(
+        "INSERT INTO device_runtimes (connector_id, runtime_id, runtime_type, name, \
+         name_key, config_json, active, status, created_at, updated_at) \
+         VALUES ($1, 'codex', 'codex', 'Codex', 'codex', '{}', 1, 'stopped', $2, $2)",
+    )
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    // Inactive but still marked running: reconciliation stops it.
+    sqlx::query(
+        "INSERT INTO device_runtimes (connector_id, runtime_id, runtime_type, name, \
+         name_key, config_json, active, status, created_at, updated_at) \
+         VALUES ($1, 'codex-2', 'codex', 'Zeta', 'zeta', '{}', 0, 'running', $2, $2)",
+    )
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    assert_eq!(discover["method"], json!("runtime.discover"));
+
+    // Before discovery completes, the active runtime is parked in
+    // `starting` with the reconnecting phase.
+    let mut parked = false;
+    for _ in 0..50 {
+        let row: (String, Option<String>) = sqlx::query_as(
+            "SELECT status, phase_json FROM device_runtimes \
+             WHERE connector_id = $1 AND runtime_id = 'codex'",
+        )
+        .bind(&fixture.connector_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        if row.0 == "starting" && row.1.as_deref() == Some("{\"stage\":\"reconnecting\"}") {
+            parked = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(parked, "active runtime was not marked reconnecting");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [descriptor], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Active runtime starts with its `{}` config.
+    let start = next_json(&mut socket).await;
+    assert_eq!(start["method"], json!("runtime.start"));
+    assert_eq!(start["params"]["runtime"], json!("codex"));
+    assert_eq!(start["params"]["runtimeId"], json!("codex"));
+    assert_eq!(start["params"]["name"], json!("Codex"));
+    assert_eq!(start["params"]["config"], json!({}));
+    assert!(start["params"]["configRevision"]
+        .as_i64()
+        .is_some_and(|value| value >= 1));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": start["id"], "ok": true,
+                   "result": {"status": "running"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Inactive runtime that still claimed running is stopped.
+    let stop = next_json(&mut socket).await;
+    assert_eq!(stop["method"], json!("runtime.stop"));
+    assert_eq!(stop["params"]["runtimeId"], json!("codex-2"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": stop["id"], "ok": true, "result": {}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut states = Vec::new();
+    for _ in 0..50 {
+        states = sqlx::query_as::<_, (String, String, Option<String>)>(
+            "SELECT runtime_id, status, phase_json FROM device_runtimes \
+             WHERE connector_id = $1 ORDER BY runtime_id",
+        )
+        .bind(&fixture.connector_id)
+        .fetch_all(&fixture.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.0, row.1, row.2.unwrap_or_default()))
+        .collect();
+        if states
+            == vec![
+                ("codex".to_string(), "running".to_string(), String::new()),
+                ("codex-2".to_string(), "stopped".to_string(), String::new()),
+            ]
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        states,
+        vec![
+            ("codex".to_string(), "running".to_string(), String::new()),
+            ("codex-2".to_string(), "stopped".to_string(), String::new()),
+        ]
+    );
+
+    let _ = socket.close(None).await;
+    server.abort();
+    sqlx::query("DELETE FROM device_runtimes WHERE connector_id = $1")
+        .bind(&fixture.connector_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     fixture.cleanup().await;
 }
 
@@ -1787,13 +2000,12 @@ async fn admin_settings_and_users_round_trip() {
         Method::PATCH,
         "/api/v2/admin/settings",
         Some(&admin_token),
-        Some(json!({"registrationOpen": true, "passwordResetEnabled": true})),
+        Some(json!({"registrationOpen": true})),
         &[],
     )
     .await;
     assert_eq!(status, StatusCode::OK, "patch settings: {settings}");
     assert_eq!(settings["registrationOpen"], json!(true));
-    assert_eq!(settings["passwordResetEnabled"], json!(true));
 
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let created_email = format!("admin_created_{}@test.local", &suffix[..8]);
@@ -1886,14 +2098,6 @@ async fn admin_settings_and_users_round_trip() {
     // Restore registration flag after the test so other tests are unaffected.
     sqlx::query(
         "INSERT INTO instance_settings (key, value, updated_at) VALUES ('registration_open', 'false', $1) \
-         ON CONFLICT (key) DO UPDATE SET value = 'false', updated_at = EXCLUDED.updated_at",
-    )
-    .bind(aa_server::time::utc_now())
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO instance_settings (key, value, updated_at) VALUES ('password_reset_enabled', 'false', $1) \
          ON CONFLICT (key) DO UPDATE SET value = 'false', updated_at = EXCLUDED.updated_at",
     )
     .bind(aa_server::time::utc_now())
@@ -5093,7 +5297,7 @@ async fn admin_service_reports_runtime_and_schema() {
         !schema.is_empty() && schema != "unknown",
         "schema: {schema}"
     );
-    assert_eq!(body["coordination"], json!("memory"));
+    assert_eq!(body["coordination"], json!("postgres-advisory"));
     assert!(body["instanceId"].as_str().is_some_and(|id| !id.is_empty()));
     assert!(body["startedAt"].is_string());
     assert!(body["uptimeSeconds"]
@@ -5191,7 +5395,7 @@ async fn runtime_control_capabilities_catalogs_commands_and_auto_start() {
     aa_server::repo::runtime_types::replace_connector_runtime_types(
         &fixture.pool,
         &fixture.connector_id,
-        &[descriptor],
+        std::slice::from_ref(&descriptor),
     )
     .await
     .unwrap();
@@ -5234,7 +5438,7 @@ async fn runtime_control_capabilities_catalogs_commands_and_auto_start() {
     socket
         .send(tokio_tungstenite::tungstenite::Message::Text(
             json!({"type": "response", "id": discover["id"], "ok": true,
-                   "result": {"runtimeTypes": [], "features": []}})
+                   "result": {"runtimeTypes": [descriptor], "features": []}})
             .to_string()
             .into(),
         ))
@@ -5251,6 +5455,8 @@ async fn runtime_control_capabilities_catalogs_commands_and_auto_start() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    // The active runtime is reconciled on connector online.
+    expect_runtime_start(&mut socket, "running").await;
     let user_token = fixture
         .state
         .auth
@@ -6874,43 +7080,8 @@ async fn runtime_workflow_session_actions_check_capabilities_and_forward() {
         .state
         .auth
         .create_connector_access_token(&fixture.connector_id, &token_hash);
-    let mut request =
-        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
-            "ws://{addr}/api/v2/connector/ws"
-        ))
-        .unwrap();
-    request.headers_mut().insert(
-        "authorization",
-        format!("Bearer {access_token}").parse().unwrap(),
-    );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .expect("connector ws connect");
-    let discover = next_json(&mut socket).await;
-    socket
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({"type": "response", "id": discover["id"], "ok": true,
-                   "result": {"runtimeTypes": [], "features": []}})
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
-    for _ in 0..50 {
-        if fixture
-            .state
-            .connectors
-            .is_online(&fixture.connector_id)
-            .await
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let user_token = fixture
-        .state
-        .auth
-        .create_user_access_token(&fixture.user_id);
+    // Seed the active runtime before connecting so the connector-online
+    // reconciliation starts it deterministically.
     let now = aa_server::time::utc_now();
     let descriptor = json!({
         "runtimeType": "codex",
@@ -6930,7 +7101,7 @@ async fn runtime_workflow_session_actions_check_capabilities_and_forward() {
     aa_server::repo::runtime_types::replace_connector_runtime_types(
         &fixture.pool,
         &fixture.connector_id,
-        &[descriptor],
+        std::slice::from_ref(&descriptor),
     )
     .await
     .unwrap();
@@ -6944,6 +7115,45 @@ async fn runtime_workflow_session_actions_check_capabilities_and_forward() {
     .execute(&fixture.pool)
     .await
     .unwrap();
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [descriptor], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The active runtime is reconciled on connector online.
+    expect_runtime_start(&mut socket, "running").await;
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
     let base = format!("/api/v2/runtime-workflows/sessions/{}", fixture.session_id);
 
     // GET configuration: capability check then session.configuration.get.
@@ -7294,57 +7504,9 @@ async fn session_create_and_start_forwards_and_tracks_active_run() {
         .state
         .auth
         .create_connector_access_token(&fixture.connector_id, &token_hash);
-    let mut request =
-        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
-            "ws://{addr}/api/v2/connector/ws"
-        ))
-        .unwrap();
-    request.headers_mut().insert(
-        "authorization",
-        format!("Bearer {access_token}").parse().unwrap(),
-    );
-    let (mut socket, _) = tokio_tungstenite::connect_async(request)
-        .await
-        .expect("connector ws connect");
-    let discover = next_json(&mut socket).await;
-    socket
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({"type": "response", "id": discover["id"], "ok": true,
-                   "result": {"runtimeTypes": [], "features": []}})
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
-    for _ in 0..50 {
-        if fixture
-            .state
-            .connectors
-            .is_online(&fixture.connector_id)
-            .await
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    let user_token = fixture
-        .state
-        .auth
-        .create_user_access_token(&fixture.user_id);
+    // Seed the active runtime before connecting so the connector-online
+    // reconciliation starts it deterministically.
     let now = aa_server::time::utc_now();
-    let project_id = format!("proj_rust_{}", &fixture.session_id[10..]);
-    sqlx::query(
-        "INSERT INTO projects (id, user_id, connector_id, name, workspace_path, \
-         workspace_key, pinned, created_at, updated_at) \
-         VALUES ($1, $2, $3, 'Repo', '/work/repo', '/work/repo', 0, $4, $4)",
-    )
-    .bind(&project_id)
-    .bind(&fixture.user_id)
-    .bind(&fixture.connector_id)
-    .bind(&now)
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
     let descriptor = json!({
         "runtimeType": "codex",
         "displayName": "Codex",
@@ -7363,7 +7525,7 @@ async fn session_create_and_start_forwards_and_tracks_active_run() {
     aa_server::repo::runtime_types::replace_connector_runtime_types(
         &fixture.pool,
         &fixture.connector_id,
-        &[descriptor],
+        std::slice::from_ref(&descriptor),
     )
     .await
     .unwrap();
@@ -7372,6 +7534,58 @@ async fn session_create_and_start_forwards_and_tracks_active_run() {
          name_key, config_json, active, status, created_at, updated_at) \
          VALUES ($1, 'codex', 'codex', 'Codex', 'codex', '{}', 1, 'running', $2, $2)",
     )
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [descriptor], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The active runtime is reconciled on connector online.
+    expect_runtime_start(&mut socket, "running").await;
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let project_id = format!("proj_rust_{}", &fixture.session_id[10..]);
+    sqlx::query(
+        "INSERT INTO projects (id, user_id, connector_id, name, workspace_path, \
+         workspace_key, pinned, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'Repo', '/work/repo', '/work/repo', 0, $4, $4)",
+    )
+    .bind(&project_id)
+    .bind(&fixture.user_id)
     .bind(&fixture.connector_id)
     .bind(&now)
     .execute(&fixture.pool)
@@ -8138,7 +8352,7 @@ async fn first_party_oauth_mobile_post_authorize_and_expiry() {
 }
 
 #[tokio::test]
-async fn usage_report_session_export_and_admin_routes() {
+async fn usage_report_session_export_routes() {
     let Some(pool) = pool().await else {
         eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
         return;
@@ -8402,62 +8616,1605 @@ async fn usage_report_session_export_and_admin_routes() {
         "no format: {body}"
     );
 
-    // Admin usage: member 403, admin 200 for report and live.
-    let (status, _) = send_json(
-        &router,
-        Method::GET,
-        "/api/v2/admin/usage/report",
-        Some(&user_token),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
-        .bind(&fixture.user_id)
-        .execute(&fixture.pool)
-        .await
-        .unwrap();
-    let admin_token = fixture
-        .state
-        .auth
-        .create_user_access_token(&fixture.user_id);
-    let (status, report) = send_json(
-        &router,
-        Method::GET,
-        "/api/v2/admin/usage/report?from=2026-12-01&to=2026-12-09&tz=UTC",
-        Some(&admin_token),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "admin report: {report}");
-    assert!(report.is_object());
-    assert!(
-        report["totals"].is_object() || report["range"].is_object(),
-        "{report}"
-    );
-    let (status, live) = send_json(
-        &router,
-        Method::GET,
-        "/api/v2/admin/usage/live",
-        Some(&admin_token),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "admin live: {live}");
-    assert_eq!(live["onlineConnectors"], json!(0));
-    // Other tests may leave connectors in the shared database.
-    assert!(live["totalConnectors"]
-        .as_i64()
-        .is_some_and(|value| value >= 1));
-    assert!(live["serverTime"].is_string());
-
     sqlx::query("DELETE FROM model_usage_records WHERE user_id = $1")
         .bind(&fixture.user_id)
         .execute(&fixture.pool)
         .await
         .unwrap();
+    fixture.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// Session attachments / files
+// ---------------------------------------------------------------------------
+
+fn multipart_body(boundary: &str, files: &[(&str, &str, &str, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (name, filename, content_type, data) in files {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(format!("Content-Type: {content_type}\r\n\r\n").as_bytes());
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+async fn send_raw(
+    router: &axum::Router,
+    request: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let response = router.clone().oneshot(request).await.expect("response");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+    let image = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8])
+    });
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image)
+        .write_to(&mut buffer, image::ImageFormat::Png)
+        .unwrap();
+    buffer.into_inner()
+}
+
+fn multipart_upload_request(
+    path: &str,
+    token: &str,
+    boundary: &str,
+    body: Vec<u8>,
+) -> Request<Body> {
+    Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header("authorization", format!("Bearer {token}"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn session_attachments_upload_download_open_thumb_and_signed_local() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let png = png_bytes(800, 600);
+    let text = b"hello attachment".to_vec();
+    let boundary = "----aa-test-boundary";
+    let body = multipart_body(
+        boundary,
+        &[
+            ("files", "photo.png", "image/png", &png),
+            ("files", "note.txt", "text/plain", &text),
+        ],
+    );
+    let request = multipart_upload_request(
+        &format!("/api/v2/sessions/{}/attachments", fixture.session_id),
+        &user_token,
+        boundary,
+        body,
+    );
+    let (status, _headers, bytes) = send_raw(&router, request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "upload: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let uploaded: Value = serde_json::from_slice(&bytes).unwrap();
+    let attachments = uploaded["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 2);
+    let photo = &attachments[0];
+    assert_eq!(photo["name"], json!("photo.png"));
+    assert_eq!(photo["size"], json!(png.len()));
+    assert_eq!(photo["sha256"], json!(aa_server::files::sha256_hex(&png)));
+    assert_eq!(photo["mediaType"], json!("image/png"));
+    assert!(photo["thumbnailUrl"]
+        .as_str()
+        .unwrap()
+        .ends_with("/thumb?w=512"));
+    assert_eq!(attachments[1]["thumbnailUrl"], json!(""));
+    let file_id = photo["fileId"].as_str().unwrap().to_string();
+    let sha = photo["sha256"].as_str().unwrap().to_string();
+
+    // JSON download carries the base64 blob.
+    let (status, download) = send_json(
+        &router,
+        Method::GET,
+        photo["downloadUrl"].as_str().unwrap(),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "download: {download}");
+    assert_eq!(download["sha256"], json!(sha));
+    assert_eq!(download["name"], json!("photo.png"));
+    use base64::Engine;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(download["contentBase64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(decoded, png);
+
+    // Inline open streams the blob with immutable cache headers.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(photo["openUrl"].as_str().unwrap())
+        .header("authorization", format!("Bearer {user_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, png);
+    assert_eq!(headers.get("x-file-sha256").unwrap().to_str().unwrap(), sha);
+    assert_eq!(
+        headers.get("cache-control").unwrap().to_str().unwrap(),
+        "private, max-age=31536000, immutable"
+    );
+    assert_eq!(
+        headers.get("x-file-name").unwrap().to_str().unwrap(),
+        "photo.png"
+    );
+    let etag = headers.get("etag").unwrap().to_str().unwrap().to_string();
+    assert_eq!(etag, format!("\"{sha}\""));
+
+    // Query-string user access token also authorizes open.
+    let open_with_token = format!("{}?token={user_token}", photo["openUrl"].as_str().unwrap());
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(&open_with_token)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _headers, bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, png);
+
+    // Thumbnail is WebP at the snapped width and revalidates with 304.
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(photo["thumbnailUrl"].as_str().unwrap())
+        .header("authorization", format!("Bearer {user_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, thumb_bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers.get("content-type").unwrap().to_str().unwrap(),
+        "image/webp"
+    );
+    assert_eq!(
+        headers.get("x-thumbnail-width").unwrap().to_str().unwrap(),
+        "512"
+    );
+    assert_eq!(
+        headers.get("cache-control").unwrap().to_str().unwrap(),
+        "private, max-age=31536000, immutable"
+    );
+    let thumb = image::load_from_memory(&thumb_bytes).unwrap();
+    assert_eq!((thumb.width(), thumb.height()), (512, 384));
+    let thumb_etag = headers.get("etag").unwrap().to_str().unwrap().to_string();
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(photo["thumbnailUrl"].as_str().unwrap())
+        .header("authorization", format!("Bearer {user_token}"))
+        .header("if-none-match", &thumb_etag)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _headers, _bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+
+    // Signed local URL works without an Authorization header.
+    let signed = aa_server::routes::session_files::signed_local_file_url(
+        &fixture.state,
+        &fixture.session_id,
+        &file_id,
+    );
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(&signed)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _headers, bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, png);
+    let tampered = signed.replace(&file_id, "file_other000000000");
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(&tampered)
+        .body(Body::empty())
+        .unwrap();
+    let (status, _headers, _bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // A tampered blob fails the integrity check with 500.
+    let blob = fixture
+        .state
+        .files
+        .local_path(&fixture.session_id, &file_id)
+        .await
+        .unwrap();
+    let mut tampered_bytes = png.clone();
+    tampered_bytes[0] ^= 0xFF;
+    std::fs::write(&blob, &tampered_bytes).unwrap();
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(photo["openUrl"].as_str().unwrap())
+        .header("authorization", format!("Bearer {user_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _headers, _bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    // Empty upload is rejected and unknown file ids are 404.
+    let boundary = "----aa-empty-boundary";
+    let body = multipart_body(boundary, &[("files", "empty.txt", "text/plain", b"")]);
+    let request = multipart_upload_request(
+        &format!("/api/v2/sessions/{}/attachments", fixture.session_id),
+        &user_token,
+        boundary,
+        body,
+    );
+    let (status, _headers, _bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _missing) = send_json(
+        &router,
+        Method::GET,
+        &format!(
+            "/api/v2/sessions/{}/attachments/file_missing000000",
+            fixture.session_id
+        ),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn share_attachment_and_connector_attachment_content() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let data = b"connector visible bytes".to_vec();
+    let file_id = "file_sharetest12345678".to_string();
+    let created = aa_server::time::utc_now();
+    let mut metadata = aa_server::files::file_metadata(
+        &file_id,
+        &fixture.session_id,
+        "report.bin",
+        "application/octet-stream",
+        "user",
+        &created,
+    );
+    metadata.insert("size".into(), json!(data.len()));
+    metadata.insert("sha256".into(), json!(aa_server::files::sha256_hex(&data)));
+    fixture
+        .state
+        .files
+        .write(
+            &fixture.session_id,
+            &file_id,
+            &data,
+            &Value::Object(metadata),
+        )
+        .await
+        .unwrap();
+
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let connector_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/v2/connector/sessions/{}/attachments/{file_id}/content",
+            fixture.session_id
+        ))
+        .header("authorization", format!("Bearer {connector_token}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, data);
+    assert_eq!(
+        headers.get("x-file-name").unwrap().to_str().unwrap(),
+        "report.bin"
+    );
+    assert_eq!(
+        headers.get("x-file-sha256").unwrap().to_str().unwrap(),
+        aa_server::files::sha256_hex(&data)
+    );
+
+    // Public share attachments are limited to allowedFileIds.
+    let share_id = format!("shr_rust_{}", &fixture.session_id[12..]);
+    let allowed = serde_json::to_string(&vec![file_id.clone()]).unwrap();
+    sqlx::query(
+        "INSERT INTO session_shares (id, user_id, session_id, scope, snapshot_json, \
+         allowed_file_ids_json, created_at) VALUES ($1, $2, $3, 'session', '{}', $4, $5)",
+    )
+    .bind(&share_id)
+    .bind(&fixture.user_id)
+    .bind(&fixture.session_id)
+    .bind(&allowed)
+    .bind(&created)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/v2/public/shares/{share_id}/attachments/{file_id}"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, data);
+    assert_eq!(
+        headers.get("cache-control").unwrap().to_str().unwrap(),
+        "private, max-age=3600"
+    );
+    assert_eq!(
+        headers.get("etag").unwrap().to_str().unwrap(),
+        format!("\"{}\"", aa_server::files::sha256_hex(&data))
+    );
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/v2/public/shares/{share_id}/attachments/file_notallowed1"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let (status, _headers, _bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    sqlx::query("DELETE FROM session_shares WHERE id = $1")
+        .bind(&share_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn connector_fs_routes_forward_paths_preview_tokens_and_transfer_relay() {
+    use futures_util::SinkExt;
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served_router = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served_router).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let connector_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {connector_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    async fn respond(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: Value,
+        result: Value,
+    ) {
+        use futures_util::SinkExt;
+        let frame = json!({"type": "response", "id": id, "ok": true, "result": result});
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                frame.to_string().into(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    // fs/list: body and query roots resolve against the workspace.
+    let list_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!(
+            "/api/v2/connectors/{}/fs/list?root=%2Frepo",
+            fixture.connector_id
+        );
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({"path": "src"})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("fs.readDir"));
+    assert_eq!(request["params"]["path"], json!("/repo/src"));
+    assert_eq!(
+        request["params"]["sessionId"],
+        json!(format!("browse_{}", fixture.connector_id))
+    );
+    respond(&mut socket, request["id"].clone(), json!({"entries": []})).await;
+    let (status, body) = list_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "fs/list: {body}");
+    assert_eq!(body["ok"], json!(true));
+    assert_eq!(body["result"]["entries"], json!([]));
+
+    // fs/read prepares a download transfer.
+    let read_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!(
+            "/api/v2/connectors/{}/fs/read?root=%2Frepo",
+            fixture.connector_id
+        );
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({"path": "docs/readme.md"})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("fs.prepareDownload"));
+    assert_eq!(request["params"]["path"], json!("/repo/docs/readme.md"));
+    respond(
+        &mut socket,
+        request["id"].clone(),
+        json!({"path": "/repo/docs/readme.md", "name": "readme.md", "size": 5,
+               "sha256": "abc123", "mediaType": "text/plain"}),
+    )
+    .await;
+    let (status, body) = read_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "fs/read: {body}");
+    let transfer_id = body["result"]["transferId"].as_str().unwrap().to_string();
+    let download_url = body["result"]["downloadUrl"].as_str().unwrap().to_string();
+    assert!(transfer_id.starts_with("fsdl_"));
+    assert!(download_url.starts_with(&format!(
+        "/api/v2/connectors/{}/fs/transfers/{transfer_id}?token=",
+        fixture.connector_id
+    )));
+
+    // Browser GET triggers fs.uploadPreparedDownload, then the connector PUTs bytes.
+    let download_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let url = download_url.clone();
+        async move {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri(&url)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            send_raw(&router, request).await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("fs.uploadPreparedDownload"));
+    let upload_url = request["params"]["uploadUrl"].as_str().unwrap().to_string();
+    let upload_token = request["params"]["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        upload_url,
+        format!("/api/v2/connector/fs/transfers/{transfer_id}")
+    );
+    respond(&mut socket, request["id"].clone(), json!({})).await;
+    let put_request = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("{upload_url}?token={upload_token}"))
+        .header("authorization", format!("Bearer {connector_token}"))
+        .body(Body::from(b"hello".to_vec()))
+        .unwrap();
+    let (put_status, _put_headers, put_body) = send_raw(&router, put_request).await;
+    assert_eq!(
+        put_status,
+        StatusCode::OK,
+        "transfer put: {}",
+        String::from_utf8_lossy(&put_body)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&put_body).unwrap()["status"],
+        json!("accepted")
+    );
+    let (status, headers, bytes) = download_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"hello");
+    assert_eq!(
+        headers.get("content-type").unwrap().to_str().unwrap(),
+        "text/plain"
+    );
+    assert_eq!(
+        headers.get("x-file-sha256").unwrap().to_str().unwrap(),
+        "abc123"
+    );
+    assert_eq!(headers.get("x-file-size").unwrap().to_str().unwrap(), "5");
+    assert!(headers
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("attachment; filename=\"readme.md\""));
+
+    // Preview token is single-use and produces a short-lived access token.
+    let (status, preview) = send_json(
+        &router,
+        Method::POST,
+        &format!(
+            "/api/v2/connectors/{}/fs/preview-token?root=%2Frepo",
+            fixture.connector_id
+        ),
+        Some(&user_token),
+        Some(json!({"path": "notes/todo.md"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "preview-token: {preview}");
+    let preview_token = preview["previewToken"].as_str().unwrap().to_string();
+    assert!(preview["expiresAt"].is_string());
+    let (status, session) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connectors/fs/preview-session",
+        None,
+        Some(json!({"previewToken": preview_token})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "preview-session: {session}");
+    assert_eq!(session["connectorId"], json!(fixture.connector_id));
+    assert_eq!(session["root"], json!("/repo"));
+    assert_eq!(session["path"], json!("/repo/notes/todo.md"));
+    let access_token = session["previewAccessToken"].as_str().unwrap().to_string();
+    let (status, _replay) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connectors/fs/preview-session",
+        None,
+        Some(json!({"previewToken": preview_token})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // preview/readText forwards the signed path without a user header.
+    let text_task = tokio::spawn({
+        let router = router.clone();
+        let access = access_token.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                "/api/v2/connectors/fs/preview/readText",
+                None,
+                Some(json!({"previewAccessToken": access, "maxBytes": 64})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("fs.readText"));
+    assert_eq!(request["params"]["path"], json!("/repo/notes/todo.md"));
+    assert_eq!(request["params"]["maxBytes"], json!(64));
+    respond(
+        &mut socket,
+        request["id"].clone(),
+        json!({"path": "/repo/notes/todo.md", "name": "todo.md", "size": 8,
+               "sha256": "def456", "encoding": "utf-8", "content": "- [ ] hi",
+               "truncated": false, "binary": false}),
+    )
+    .await;
+    let (status, body) = text_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "preview readText: {body}");
+    assert_eq!(body["content"], json!("- [ ] hi"));
+    assert!(body["serverTime"].is_string());
+
+    // fs/write forwards encoding and the optional ifMatch token.
+    let if_match = "a".repeat(64);
+    let write_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!(
+            "/api/v2/connectors/{}/fs/write?root=%2Frepo",
+            fixture.connector_id
+        );
+        let if_match = if_match.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({"path": "a.txt", "content": "x", "encoding": "utf-8",
+                            "ifMatch": if_match})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("fs.writeFile"));
+    assert_eq!(request["params"]["path"], json!("/repo/a.txt"));
+    assert_eq!(request["params"]["encoding"], json!("utf-8"));
+    assert_eq!(request["params"]["ifMatch"], json!(if_match));
+    respond(&mut socket, request["id"].clone(), json!({"bytes": 1})).await;
+    let (status, body) = write_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "fs/write: {body}");
+    assert_eq!(body["ok"], json!(true));
+
+    // preview/read reuses the same transfer flow and appends the access token.
+    let preview_read_task = tokio::spawn({
+        let router = router.clone();
+        let access = access_token.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                "/api/v2/connectors/fs/preview/read",
+                None,
+                Some(json!({"previewAccessToken": access})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("fs.prepareDownload"));
+    respond(
+        &mut socket,
+        request["id"].clone(),
+        json!({"path": "/repo/notes/todo.md", "name": "todo.md", "size": 8,
+               "sha256": "def456", "mediaType": "text/markdown"}),
+    )
+    .await;
+    let (status, body) = preview_read_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "preview read: {body}");
+    let preview_url = body["result"]["downloadUrl"].as_str().unwrap();
+    assert!(preview_url.contains("previewAccessToken="));
+    let (status, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connectors/fs/preview/read",
+        None,
+        Some(json!({"previewAccessToken": "bogus"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    server.abort();
+    fixture.cleanup().await;
+}
+
+async fn workflow_fixture_setup(fixture: &Fixture) -> (String, String, String) {
+    // project + runtime instance rows used by the workspace workflow tests.
+    let now = aa_server::time::utc_now();
+    let project = aa_server::repo::projects::create_project(
+        &fixture.pool,
+        aa_server::repo::projects::NewProject {
+            user_id: &fixture.user_id,
+            connector_id: &fixture.connector_id,
+            name: "Workflow Project",
+            workspace_path: "/repo",
+            manually_created: false,
+        },
+    )
+    .await
+    .expect("create project");
+    sqlx::query(
+        "INSERT INTO connector_runtime_types (connector_id, runtime_type, implementation_type, \
+         display_name, present, available, discovery_json, defaults_json, capabilities_json, \
+         metadata_json, instance_policy, last_discovered_at, created_at, updated_at) \
+         VALUES ($1, 'codex', 'codex', 'Codex', 1, 1, '{}', '{}', '{}', '{}', 'single', $2, $2, $2)",
+    )
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .expect("insert runtime type");
+    let runtime_id = "codex".to_string();
+    sqlx::query(
+        "INSERT INTO device_runtimes (connector_id, runtime_id, runtime_type, name, name_key, \
+         config_json, active, status, created_at, updated_at) \
+         VALUES ($1, $2, 'codex', 'Codex', 'codex', '{}', 1, 'running', $3, $3)",
+    )
+    .bind(&fixture.connector_id)
+    .bind(&runtime_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .expect("insert runtime instance");
+    (project.id, runtime_id, fixture.connector_id.clone())
+}
+
+#[tokio::test]
+async fn runtime_workflow_prepare_create_respond_cancel_and_reject() {
+    use futures_util::SinkExt;
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let (project_id, runtime_id, connector_id) = workflow_fixture_setup(&fixture).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served_router = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served_router).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let connector_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {connector_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    assert_eq!(discover["method"], json!("runtime.discover"));
+    let descriptor = json!({
+        "runtimeType": "codex",
+        "displayName": "Codex",
+        "description": null,
+        "available": true,
+        "reason": null,
+        "recommended": false,
+        "recommendationRank": null,
+        "implementationType": "local",
+        "configSchema": null,
+        "capabilities": {},
+        "metadata": {},
+        "instancePolicy": "single",
+        "maxInstances": 1
+    });
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [descriptor], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The active runtime is reconciled on connector online.
+    expect_runtime_start(&mut socket, "running").await;
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    async fn respond(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        id: Value,
+        result: Value,
+    ) {
+        use futures_util::SinkExt;
+        let frame = json!({"type": "response", "id": id, "ok": true, "result": result});
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                frame.to_string().into(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    let capabilities_ok = json!({"capabilitySet": {"capabilities": [
+        {"capabilityId": "runtime.workspace.prepare", "supported": true, "available": true, "allowed": true}
+    ]}});
+    let prepare_path = "/api/v2/runtime-workflows/preparations";
+    let prepare_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let body = json!({"connectorId": connector_id, "runtimeId": runtime_id,
+                          "projectId": project_id, "clientPreparationId": "prep-client-1"});
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                prepare_path,
+                Some(&token),
+                Some(body),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.capabilities"));
+    assert_eq!(request["params"]["runtime"], json!("codex"));
+    assert_eq!(request["params"]["runtimeId"], json!("codex"));
+    respond(&mut socket, request["id"].clone(), capabilities_ok.clone()).await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("workspace.prepare"));
+    let preparation_id = request["params"]["preparationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(preparation_id.starts_with("prep_"));
+    assert_eq!(request["params"]["cwd"], json!("/repo"));
+    assert_eq!(request["params"]["projectId"], json!(project_id));
+    respond(
+        &mut socket,
+        request["id"].clone(),
+        json!({"phase": "ready", "revision": 1}),
+    )
+    .await;
+    let (status, view) = prepare_task.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "prepare: {view}");
+    assert_eq!(view["protocolVersion"], json!("1.1"));
+    assert_eq!(view["id"], json!(preparation_id));
+    assert_eq!(view["kind"], json!("preparation"));
+    assert_eq!(view["connectorId"], json!(connector_id));
+    assert_eq!(view["runtimeId"], json!("codex"));
+    assert_eq!(view["projectId"], json!(project_id));
+    assert_eq!(view["sessionId"], Value::Null);
+    assert_eq!(view["state"]["phase"], json!("ready"));
+
+    // GET without a stored truthy result re-runs workspace.prepare; after the
+    // first prepare stored a result it reads through workspace.preparation.get.
+    let get_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = format!("/api/v2/runtime-workflows/preparation/{preparation_id}");
+        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("workspace.preparation.get"));
+    assert_eq!(request["params"]["preparationId"], json!(preparation_id));
+    respond(
+        &mut socket,
+        request["id"].clone(),
+        json!({"phase": "ready", "revision": 1}),
+    )
+    .await;
+    let (status, got) = get_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "get workflow: {got}");
+    assert_eq!(got["id"], json!(preparation_id));
+
+    // Creation: reserve → session row → session.creation.begin.
+    use base64::Engine;
+    let attachment_bytes = b"hello-attachment".to_vec();
+    let attachment_b64 = base64::engine::general_purpose::STANDARD.encode(&attachment_bytes);
+    let creation_body = json!({
+        "preparationId": preparation_id,
+        "createOperationId": "create-op-1",
+        "expectedRevision": 2,
+        "catalogRevision": 3,
+        "selections": {"model": "model-a", "permission": null},
+        "clientMessageId": "msg-1",
+        "content": "please build it",
+        "title": "  Workflow   session  ",
+        "attachments": [{
+            "fileId": "file_inline001",
+            "name": "note.txt",
+            "mediaType": "text/plain",
+            "size": attachment_bytes.len(),
+            "sha256": aa_server::files::sha256_hex(&attachment_bytes),
+            "contentBase64": attachment_b64,
+        }],
+    });
+    let creation_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let body = creation_body.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                "/api/v2/runtime-workflows/creations",
+                Some(&token),
+                Some(body),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("workspace.preparation.reserve"));
+    assert_eq!(request["params"]["preparationId"], json!(preparation_id));
+    assert_eq!(request["params"]["createOperationId"], json!("create-op-1"));
+    assert_eq!(request["params"]["expectedRevision"], json!(2));
+    assert_eq!(request["params"]["catalogRevision"], json!(3));
+    assert_eq!(request["params"]["selections"]["model"], json!("model-a"));
+    let session_id = request["params"]["platformSessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(session_id.starts_with("sess_"));
+    respond(
+        &mut socket,
+        request["id"].clone(),
+        json!({"reserved": true}),
+    )
+    .await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.creation.begin"));
+    assert_eq!(request["params"]["sessionId"], json!(session_id));
+    assert_eq!(request["params"]["content"], json!("please build it"));
+    assert_eq!(request["params"]["clientMessageId"], json!("msg-1"));
+    assert_eq!(request["params"]["title"], json!("  Workflow   session  "));
+    assert_eq!(
+        request["params"]["attachments"].as_array().unwrap().len(),
+        1
+    );
+    let attachment_ref = request["params"]["attachments"][0].clone();
+    assert!(attachment_ref["fileId"]
+        .as_str()
+        .unwrap()
+        .starts_with("file_"));
+    assert_eq!(attachment_ref["name"], json!("note.txt"));
+    assert_eq!(attachment_ref["size"], json!(attachment_bytes.len()));
+    assert_eq!(
+        request["params"]["timelineAttachments"],
+        json!([attachment_ref.clone()])
+    );
+    assert_eq!(request["params"]["selections"]["model"], json!("model-a"));
+    assert_eq!(request["params"]["selections"]["permission"], Value::Null);
+    respond(
+        &mut socket,
+        request["id"].clone(),
+        json!({"phase": "running", "revision": 1, "platformSessionCreated": true}),
+    )
+    .await;
+    let (status, created) = creation_task.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "creation: {created}");
+    assert_eq!(created["kind"], json!("creation"));
+    assert_eq!(created["sessionId"], json!(session_id));
+    assert_eq!(created["protocolVersion"], json!("1.1"));
+    assert_eq!(created["state"]["phase"], json!("running"));
+
+    // The platform session row carries the selections and cwd from preparation.
+    let row = sqlx::query(
+        "SELECT project_id, runtime, runtime_id, model_selection_id, permission_selection_id, \
+         title, cwd, origin FROM sessions WHERE id = $1",
+    )
+    .bind(&session_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        row.get::<Option<String>, _>("project_id"),
+        Some(project_id.clone())
+    );
+    assert_eq!(row.get::<String, _>("runtime"), "codex");
+    assert_eq!(row.get::<String, _>("model_selection_id"), "model-a");
+    assert_eq!(
+        row.get::<Option<String>, _>("permission_selection_id"),
+        None
+    );
+    assert_eq!(
+        row.get::<Option<String>, _>("title"),
+        Some("Workflow session".to_string())
+    );
+    assert_eq!(
+        row.get::<Option<String>, _>("cwd"),
+        Some("/repo".to_string())
+    );
+    assert_eq!(row.get::<String, _>("origin"), "platform");
+
+    // The inline attachment was persisted under the same session.
+    let stored_file = attachment_ref["fileId"].as_str().unwrap();
+    assert!(fixture.state.files.exists(&session_id, stored_file).await);
+
+    // Interaction response forwards the validated payload and returns runtime JSON.
+    let response_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let body = json!({
+            "interactionId": "int-1",
+            "requestRevision": 1,
+            "ownerGeneration": "gen-1",
+            "responseOperationId": "resp-op-1",
+            "actionId": "approve",
+            "input": {"choice": "yes"},
+        });
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                "/api/v2/runtime-workflows/creation/create-op-1/responses",
+                Some(&token),
+                Some(body),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.creation.respond"));
+    assert_eq!(request["params"]["createOperationId"], json!("create-op-1"));
+    assert_eq!(request["params"]["interactionId"], json!("int-1"));
+    assert_eq!(request["params"]["actionId"], json!("approve"));
+    assert_eq!(request["params"]["input"]["choice"], json!("yes"));
+    respond(
+        &mut socket,
+        request["id"].clone(),
+        json!({"accepted": true}),
+    )
+    .await;
+    let (status, responded) = response_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "respond: {responded}");
+    assert_eq!(responded["accepted"], json!(true));
+
+    // Cancel stores the result and returns the workflow view.
+    let cancel_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                "/api/v2/runtime-workflows/creation/create-op-1/cancel",
+                Some(&token),
+                Some(json!({"operationId": "cancel-op-1"})),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.creation.cancel"));
+    assert_eq!(request["params"]["createOperationId"], json!("create-op-1"));
+    assert_eq!(request["params"]["cancelOperationId"], json!("cancel-op-1"));
+    respond(
+        &mut socket,
+        request["id"].clone(),
+        json!({"phase": "cancelled", "revision": 2}),
+    )
+    .await;
+    let (status, cancelled) = cancel_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "cancel: {cancelled}");
+    assert_eq!(cancelled["state"]["phase"], json!("cancelled"));
+    assert_eq!(cancelled["id"], json!("create-op-1"));
+
+    // Reservation rejection path: a second creation is explicitly refused.
+    let prepare2_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let body = json!({"connectorId": connector_id, "runtimeId": runtime_id,
+                          "projectId": project_id, "clientPreparationId": "prep-client-2"});
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                prepare_path,
+                Some(&token),
+                Some(body),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("runtime.capabilities"));
+    respond(&mut socket, request["id"].clone(), capabilities_ok.clone()).await;
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("workspace.prepare"));
+    let preparation2_id = request["params"]["preparationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    respond(
+        &mut socket,
+        request["id"].clone(),
+        json!({"phase": "ready", "revision": 1}),
+    )
+    .await;
+    let (status, _view) = prepare2_task.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    let reject_body = json!({
+        "preparationId": preparation2_id,
+        "createOperationId": "create-op-2",
+        "expectedRevision": 0,
+        "catalogRevision": 0,
+        "selections": {},
+        "clientMessageId": "msg-2",
+        "content": "will be refused",
+    });
+    let reject_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let body = reject_body.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                "/api/v2/runtime-workflows/creations",
+                Some(&token),
+                Some(body),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("workspace.preparation.reserve"));
+    respond(
+        &mut socket,
+        request["id"].clone(),
+        json!({"reserved": false, "failure": {"code": "busy", "message": "busy now"}}),
+    )
+    .await;
+    let (status, rejected) = reject_task.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "rejected creation: {rejected}"
+    );
+    assert_eq!(rejected["state"]["phase"], json!("rejected"));
+    assert_eq!(rejected["state"]["failure"]["code"], json!("busy"));
+    assert_eq!(rejected["state"]["platformSessionCreated"], json!(false));
+    assert_eq!(rejected["sessionId"], Value::Null);
+
+    // Rejected creations have no pending interaction and report conflicts on reuse.
+    let (status, conflict) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/runtime-workflows/creation/create-op-2/responses",
+        Some(&user_token),
+        Some(
+            json!({"interactionId": "i", "requestRevision": 0, "ownerGeneration": "g",
+                    "responseOperationId": "r", "actionId": "a"}),
+        ),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "responses on rejected: {conflict}"
+    );
+    assert_eq!(conflict["detail"]["code"], json!("not_pending"));
+    let (status, cancelled_rejected) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/runtime-workflows/creation/create-op-2/cancel",
+        Some(&user_token),
+        Some(json!({"operationId": "cancel-2"})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "cancel rejected: {cancelled_rejected}"
+    );
+    assert_eq!(cancelled_rejected["state"]["phase"], json!("rejected"));
+
+    let mut changed = reject_body.clone();
+    changed["content"] = json!("different content");
+    let (status, mismatch) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/runtime-workflows/creations",
+        Some(&user_token),
+        Some(changed),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "identity mismatch: {mismatch}"
+    );
+    assert_eq!(mismatch["detail"]["code"], json!("operation_conflict"));
+
+    // Validation rejects unknown fields and unknown kinds.
+    let (status, _invalid) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/runtime-workflows/preparations",
+        Some(&user_token),
+        Some(json!({"connectorId": connector_id, "runtimeId": runtime_id,
+                    "projectId": project_id, "clientPreparationId": "x", "extra": 1})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _invalid_kind) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/runtime-workflows/other/whatever",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn usage_import_route_and_historical_pricing() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    // Authentication and request-shape rejections.
+    let (status, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/usage/import/synthetic",
+        None,
+        Some(json!({"days": []})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v2/usage/import/synthetic")
+        .header("authorization", format!("Bearer {user_token}"))
+        .header("content-type", "text/plain")
+        .body(Body::from("{}"))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let (status, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/usage/import/bogus",
+        Some(&user_token),
+        Some(json!({"days": []})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, invalid_zone) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/usage/import/synthetic?timeZone=Not%2FAZone",
+        Some(&user_token),
+        Some(json!({"days": []})),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "zone: {invalid_zone}"
+    );
+    assert_eq!(
+        invalid_zone["detail"],
+        json!("invalid JSON or IANA time zone")
+    );
+
+    let synthetic = json!({
+        "schema": "agents-anywhere/usage-baseline/v1",
+        "totalTokens": 46,
+        "days": [{
+            "date": "2026-02-03",
+            "rows": [
+                {"model": "example-a", "input": 20, "output": 4, "cached": 12, "calls": 3},
+                {"model": "example-b", "input": 8, "output": 2, "cached": 0, "calls": 1}
+            ]
+        }]
+    });
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/usage/import/synthetic",
+        Some(&user_token),
+        Some(synthetic.clone()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "import: {body}");
+    assert_eq!(body["inserted"], json!(2));
+    assert_eq!(body["records"], json!(2));
+    assert_eq!(body["notices"], json!([]));
+    let row: (String, String, String, String, i64) = sqlx::query_as(
+        "SELECT to_char(occurred_at AT TIME ZONE 'UTC', \
+                         'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
+                source_day::text, origin, tool, input_tokens \
+         FROM model_usage_records WHERE user_id = $1 \
+           AND event_id = 'synthetic:3f97c3fcc30f7f98e9b5bc482ceea641a41ab42271a310824ac05fb3a8d47039:1'",
+    )
+    .bind(&fixture.user_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "2026-02-02T16:00:00Z");
+    assert_eq!(row.1, "2026-02-03");
+    assert_eq!(row.2, "synthetic");
+    assert_eq!(row.3, "dsh");
+    assert_eq!(row.4, 20);
+
+    // Repeated import is idempotent and reports parsed counts.
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/usage/import/synthetic",
+        Some(&user_token),
+        Some(synthetic),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "repeat: {body}");
+    assert_eq!(body["inserted"], json!(0));
+    assert_eq!(body["records"], json!(2));
+
+    let (status, malformed) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/usage/import/synthetic",
+        Some(&user_token),
+        Some(json!({"totalTokens": 1, "days": [{"date": "2026-02-03", "rows": []}]})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        malformed["detail"],
+        json!("synthetic.totalTokens disagrees with the sum of daily rows")
+    );
+
+    // First configured price backfills earlier unpriced facts.
+    let (status, first_price) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/price",
+        Some(&user_token),
+        Some(json!({
+            "model": "example-a",
+            "rates": {"input": "1", "output": "2", "cacheRead": "3", "cacheWrite": "4"}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "price: {first_price}");
+    let (cost, price_id, period): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT cost_cny::text, price_id, price_period FROM model_usage_records \
+         WHERE user_id = $1 \
+           AND event_id = 'synthetic:3f97c3fcc30f7f98e9b5bc482ceea641a41ab42271a310824ac05fb3a8d47039:1'",
+    )
+    .bind(&fixture.user_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        price_id.as_deref(),
+        Some(first_price["id"].as_str().unwrap())
+    );
+    assert_eq!(period.as_deref(), Some("base"));
+    let numeric: f64 = cost.parse().unwrap();
+    // (20*1 + 4*2 + 12*3) / 1e6 = 0.000064
+    assert!((numeric - 0.000064).abs() < 1e-12, "cost: {cost}");
+
+    // A second version does not rewrite old facts, but historical imports use
+    // the latest configured version regardless of event time.
+    let (status, second_price) = send_json(
+        &router,
+        Method::PUT,
+        "/api/v2/usage/price",
+        Some(&user_token),
+        Some(json!({
+            "model": "example-a",
+            "rates": {"input": "10", "output": "20", "cacheRead": "30", "cacheWrite": "40"}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "second price: {second_price}");
+
+    let ledger = json!({
+        "days": {
+            "2079-95-20": {
+                "date": "2079-95-20",
+                "at": "2026-12-10T01:15:00Z",
+                "input": 31,
+                "output": 12,
+                "cacheRead": 8,
+                "cacheWrite": 4,
+                "reasoning": 2,
+                "calls": 5,
+                "byProviderModel": {
+                    "example-route:example-a": {
+                        "input": 27, "output": 10, "cacheRead": 8,
+                        "cacheWrite": 4, "reasoning": 2, "calls": 4
+                    }
+                },
+                "sessions": [{
+                    "id": "fixture-dsh-session",
+                    "at": "2026-12-10T01:15:00Z",
+                    "project": "/work/example",
+                    "input": 20, "output": 8, "cacheRead": 7,
+                    "cacheWrite": 0, "reasoning": 2, "calls": 3,
+                    "byProviderModel": {
+                        "example-route:example-a": {
+                            "input": 20, "output": 8, "cacheRead": 7,
+                            "cacheWrite": 0, "reasoning": 2, "calls": 3
+                        }
+                    }
+                }]
+            }
+        }
+    });
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/usage/import/dsh-ledger",
+        Some(&user_token),
+        Some(ledger),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ledger: {body}");
+    assert_eq!(body["inserted"], json!(3));
+    assert_eq!(body["records"], json!(3));
+    assert_eq!(body["notices"].as_array().unwrap().len(), 2);
+
+    let (cost, period, price_id): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT cost_cny::text, price_period, price_id FROM model_usage_records \
+         WHERE user_id = $1 \
+           AND event_id = 'ledger:40c4f15a5a90fc2ff13ec76a29bfd7592c215eb61a9687c0fd95816d0d9b723c:1'",
+    )
+    .bind(&fixture.user_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        price_id.as_deref(),
+        Some(second_price["id"].as_str().unwrap())
+    );
+    assert_eq!(period.as_deref(), Some("base"));
+    let numeric: f64 = cost.parse().unwrap();
+    // Historical import uses the last version: (20*10 + 8*20 + 7*30) / 1e6
+    assert!((numeric - 0.00057).abs() < 1e-12, "cost: {cost}");
+
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/usage/import/splitrail?timeZone=UTC",
+        Some(&user_token),
+        Some(json!({
+            "projects": [{"id": "example", "paths": ["relative", "/work/example"]}],
+            "rows": [{
+                "tool": "DeepSeek Harness",
+                "timestamp": 1770051600000i64,
+                "date": "2026-02-03",
+                "session": "DeepSeek Harness:09d0dd884322049556286aa171dfa6fd196d070934c0d9b7eb548c771e3bf8e6",
+                "model": "example-a",
+                "project": "example",
+                "inputTokens": 20,
+                "outputTokens": 8,
+                "cachedTokens": 7,
+                "messages": 3
+            }]
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "splitrail: {body}");
+    assert_eq!(body["inserted"], json!(1));
+    assert_eq!(body["records"], json!(1));
+    assert_eq!(body["notices"].as_array().unwrap().len(), 2);
+
+    for sql in [
+        "DELETE FROM model_usage_records WHERE user_id = $1",
+        "DELETE FROM model_usage_prices WHERE user_id = $1",
+        "DELETE FROM model_usage_channels WHERE user_id = $1",
+        "DELETE FROM model_usage_groups WHERE user_id = $1",
+    ] {
+        let _ = sqlx::query(sql)
+            .bind(&fixture.user_id)
+            .execute(&fixture.pool)
+            .await;
+    }
     fixture.cleanup().await;
 }

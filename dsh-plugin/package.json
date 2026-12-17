@@ -1,6 +1,6 @@
 {
   "name": "@agents-anywhere/dsh-bridge-next",
-  "version": "2.5.0",
+  "version": "3.0.0",
   "description": "Agents Anywhere onboarding, Connector management, event-driven session runtime and usage & cost reporting for DeepSeek Harness",
   "icon": "./icon.svg",
   "repository": {
@@ -32,9 +32,6 @@
     "docs",
     "cordis.patch.yml",
     "README.md",
-    "TECHNICAL.md",
-    "RUNTIME_READS.md",
-    "USER_QUESTIONS.md",
     "NOTICE"
   ],
   "dsh": {
@@ -188,7 +185,6 @@
   },
   "license": "Apache-2.0",
   "dependencies": {
-    "@dataiku/uv": "0.12.0",
     "clsx": "2.1.1",
     "lucide-react": "1.41.0",
     "meshcall": "0.3.0",

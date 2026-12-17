@@ -6,9 +6,12 @@
 //! remain on the Python server until Phase 3.
 
 pub mod auth;
+pub mod backup;
 pub mod config;
 pub mod db;
 pub mod error;
+pub mod files;
+pub mod fs_transfers;
 pub mod hub;
 pub mod metrics;
 pub mod migrations;
@@ -18,6 +21,7 @@ pub mod repo;
 pub mod routes;
 pub mod setup_token;
 pub mod state;
+pub mod thumbnails;
 pub mod tickets;
 pub mod time;
 
@@ -27,6 +31,8 @@ use state::AppState;
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/", get(routes::web::index))
+        .route("/login", get(routes::web::index))
         .route("/api/v2/health", get(routes::health::health))
         .route("/api/v2/health/live", get(routes::health::health))
         .route("/api/v2/health/ready", get(routes::health::ready))
@@ -46,6 +52,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v2/admin/service", get(routes::health::admin_service))
         .route(
+            "/api/v2/admin/diagnostics",
+            get(routes::diagnostics::diagnostics),
+        )
+        .route("/api/v2/search", get(routes::search::search))
+        .route(
+            "/api/v2/usage/budget",
+            get(routes::budget::read).put(routes::budget::save),
+        )
+        .route(
             "/api/v2/agents/{runtime}/model-catalog",
             get(routes::agents::model_catalog),
         )
@@ -63,6 +78,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v2/usage/settings", get(routes::usage::settings))
         .route(
+            "/api/v2/usage/import/{format}",
+            post(routes::usage::import_usage)
+                .layer(axum::extract::DefaultBodyLimit::max(33 * 1024 * 1024)),
+        )
+        .route(
             "/api/v2/usage/report",
             get(routes::usage_reports::usage_report),
         )
@@ -73,14 +93,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/usage/export",
             get(routes::usage_reports::usage_export),
-        )
-        .route(
-            "/api/v2/admin/usage/report",
-            get(routes::usage_reports::admin_usage_report),
-        )
-        .route(
-            "/api/v2/admin/usage/live",
-            get(routes::usage_reports::admin_usage_live),
         )
         .route(
             "/api/v2/usage/price",
@@ -192,6 +204,27 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::sessions::runtime_state),
         )
         .route(
+            "/api/v2/sessions/{session_id}/attachments",
+            post(routes::session_files::upload_attachment)
+                .layer(axum::extract::DefaultBodyLimit::max(132 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/attachments/{file_id}",
+            get(routes::session_files::download_attachment),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/attachments/{file_id}/open",
+            get(routes::session_files::open_attachment),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/attachments/{file_id}/thumb",
+            get(routes::session_files::attachment_thumbnail),
+        )
+        .route(
+            "/api/v2/sessions/local/{session_id}/{file_id}",
+            get(routes::session_files::local_file_raw),
+        )
+        .route(
             "/api/v2/sessions/{session_id}/goal",
             get(routes::goals::read).post(routes::goals::execute),
         )
@@ -214,6 +247,26 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/sessions/{session_id}/runtime/selections",
             axum::routing::patch(routes::sessions::patch_runtime_selections),
+        )
+        .route(
+            "/api/v2/runtime-workflows/preparations",
+            post(routes::runtime_workflows::prepare_workspace),
+        )
+        .route(
+            "/api/v2/runtime-workflows/creations",
+            post(routes::runtime_workflows::begin_creation),
+        )
+        .route(
+            "/api/v2/runtime-workflows/{kind}/{identifier}",
+            get(routes::runtime_workflows::get_workflow),
+        )
+        .route(
+            "/api/v2/runtime-workflows/{kind}/{identifier}/responses",
+            post(routes::runtime_workflows::respond_workflow),
+        )
+        .route(
+            "/api/v2/runtime-workflows/{kind}/{identifier}/cancel",
+            post(routes::runtime_workflows::cancel_workflow),
         )
         .route(
             "/api/v2/runtime-workflows/sessions/{session_id}/configuration",
@@ -273,6 +326,10 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::shares::public_get),
         )
         .route(
+            "/api/v2/public/shares/{share_id}/attachments/{file_id}",
+            get(routes::shares::public_attachment),
+        )
+        .route(
             "/api/v2/sessions/{session_id}/runtime/messages",
             post(routes::sessions::runtime_message),
         )
@@ -326,6 +383,7 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::sessions::runtime_interrupt),
         )
         .route("/api/v2/dashboard/ws", get(routes::realtime::dashboard_ws))
+        .route("/api/v2/realtime/v3", get(routes::realtime_v3::control_ws))
         .route(
             "/api/v2/.well-known/oauth-authorization-server",
             get(routes::oauth::authorization_server_metadata),
@@ -342,7 +400,55 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v2/connector/auth",
             post(routes::connector::exchange_token),
         )
-        .route("/api/v2/connector/ingest", post(routes::connector::ingest))
+        .route(
+            "/api/v2/connector/sessions/{session_id}/attachments/{file_id}/content",
+            get(routes::connector::attachment_content),
+        )
+        .route(
+            "/api/v2/connector/fs/transfers/{transfer_id}",
+            axum::routing::put(routes::connector_files::connector_fs_transfer_upload),
+        )
+        .route(
+            "/api/v2/connectors/fs/preview-session",
+            post(routes::connector_files::create_connector_fs_preview_session),
+        )
+        .route(
+            "/api/v2/connectors/fs/preview/readText",
+            post(routes::connector_files::connector_fs_preview_read_text),
+        )
+        .route(
+            "/api/v2/connectors/fs/preview/read",
+            post(routes::connector_files::connector_fs_preview_read),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/fs/list",
+            post(routes::connector_files::connector_fs_list),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/fs/read",
+            post(routes::connector_files::connector_fs_read),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/fs/preview-token",
+            post(routes::connector_files::connector_fs_preview_token),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/fs/readText",
+            post(routes::connector_files::connector_fs_read_text),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/fs/write",
+            post(routes::connector_files::connector_fs_write),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/fs/transfers/{transfer_id}",
+            get(routes::connector_files::connector_fs_transfer_download),
+        )
+        .route(
+            "/api/v2/connector/ingest",
+            post(routes::connector::ingest)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route(
             "/api/v2/connector/usage",
             post(routes::usage::ingest_connector_usage),

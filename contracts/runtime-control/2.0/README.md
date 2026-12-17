@@ -1,5 +1,9 @@
 # Runtime Control 2.0 Contract
 
+> **历史文档说明（2026-12-17 Phase 8）**：Python 参考实现 `server/`、`connector/` 与 `uv` 环境已从仓库删除；
+> 下文中的 `cd server`、`uv run ...`、`server/...`、`connector/...` 命令和路径仅作历史记录。
+> 这些契约目录仅作历史协议参考；当前生产类型与生成物在 `rust/aa-contract` 与 `contracts/v3/`。
+
 Runtime Control is the Server-to-Connector RPC contract for discovering and
 operating runtime types and named runtime instances. Server and Connector are
 released together and use one protocol. Runtime requests never negotiate versions

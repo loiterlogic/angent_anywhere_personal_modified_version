@@ -75,9 +75,7 @@ fun ProfileSettingsDrawer(
     notificationsEnabled: Boolean = true,
     onNotificationsEnabledChange: (Boolean) -> Unit = {},
     onLoadAccount: suspend () -> Result<AuthMeResponse>,
-    onLoadAccountAuthConfig: suspend () -> Result<com.agentsanywhere.app.api.AuthConfigResponse>,
     onUpdateDisplayName: suspend (String) -> Result<com.agentsanywhere.app.api.AuthMeResponse>,
-    onSendEmailCode: suspend (String) -> Result<com.agentsanywhere.app.api.EmailCodeResponse>,
     onBindEmail: suspend (String, String?) -> Result<com.agentsanywhere.app.api.AuthMeResponse>,
     onUpdateAvatar: suspend (String) -> Result<AuthMeResponse>,
     onClearAvatar: suspend () -> Result<AuthMeResponse>,
@@ -329,8 +327,6 @@ fun ProfileSettingsDrawer(
         EmailBindingDialog(
             currentEmail = account.email.orEmpty(),
             onDismiss = { emailOpen = false },
-            onLoadConfig = onLoadAccountAuthConfig,
-            onSendCode = onSendEmailCode,
             onSave = { email, code ->
                 onBindEmail(email, code).onSuccess {
                     account = it

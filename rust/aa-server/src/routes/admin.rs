@@ -31,44 +31,12 @@ pub(crate) async fn require_admin(
     Ok(user_id)
 }
 
-async fn setting_bool(state: &AppState, key: &str) -> Result<bool, ApiError> {
-    Ok(crate::repo::auth::instance_setting(&state.pool, key)
+async fn settings_view(state: &AppState) -> Result<Value, ApiError> {
+    let registration_open = crate::repo::auth::instance_setting(&state.pool, "registration_open")
         .await?
         .as_deref()
-        == Some("true"))
-}
-
-async fn settings_view(state: &AppState) -> Result<Value, ApiError> {
-    let registration_open = setting_bool(state, "registration_open").await?;
-    let oauth_registration_open = setting_bool(state, "oauth_registration_open").await?;
-    let password_reset_enabled = setting_bool(state, "password_reset_enabled").await?;
-    let oauth: Option<Value> = crate::repo::auth::instance_setting(&state.pool, "oauth_provider")
-        .await?
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(|value| value.is_object())
-        .map(|mut value| {
-            if let Value::Object(ref mut map) = value {
-                map.remove("clientSecret");
-            }
-            value
-        });
-    let email: Value = crate::repo::auth::instance_setting(&state.pool, "email_verification")
-        .await?
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
-    Ok(json!({
-        "registrationOpen": registration_open,
-        "oauthRegistrationOpen": oauth_registration_open,
-        "passwordResetEnabled": password_reset_enabled,
-        "oauth": oauth,
-        "email": {
-            "enabled": email.get("enabled").and_then(Value::as_bool).unwrap_or(false),
-            "fromAddress": email.get("fromAddress").and_then(Value::as_str).unwrap_or(""),
-            "apiKeyConfigured": email.get("apiKey").and_then(Value::as_str)
-                .is_some_and(|value| !value.is_empty()),
-        },
-    }))
+        == Some("true");
+    Ok(json!({"registrationOpen": registration_open}))
 }
 
 pub async fn get_settings(
@@ -84,10 +52,6 @@ pub async fn get_settings(
 pub struct SettingsUpdate {
     #[serde(default)]
     pub registration_open: Option<bool>,
-    #[serde(default)]
-    pub oauth_registration_open: Option<bool>,
-    #[serde(default)]
-    pub password_reset_enabled: Option<bool>,
 }
 
 pub async fn patch_settings(
@@ -97,23 +61,16 @@ pub async fn patch_settings(
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&state, &headers).await?;
     let now = crate::time::utc_now();
-    for (key, value) in [
-        ("registration_open", payload.registration_open),
-        ("oauth_registration_open", payload.oauth_registration_open),
-        ("password_reset_enabled", payload.password_reset_enabled),
-    ] {
-        if let Some(value) = value {
-            sqlx::query(
-                "INSERT INTO instance_settings (key, value, updated_at) VALUES ($1, $2, $3) \
-                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, \
-                 updated_at = EXCLUDED.updated_at",
-            )
-            .bind(key)
-            .bind(if value { "true" } else { "false" })
-            .bind(&now)
-            .execute(&state.pool)
-            .await?;
-        }
+    if let Some(value) = payload.registration_open {
+        sqlx::query(
+            "INSERT INTO instance_settings (key, value, updated_at) VALUES ('registration_open', $1, $2) \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, \
+             updated_at = EXCLUDED.updated_at",
+        )
+        .bind(if value { "true" } else { "false" })
+        .bind(&now)
+        .execute(&state.pool)
+        .await?;
     }
     Ok(Json(settings_view(&state).await?))
 }
@@ -162,10 +119,6 @@ pub struct AdminUserCreate {
     pub password_salt: Option<String>,
     #[serde(default = "default_member")]
     pub role: String,
-    #[serde(default)]
-    pub code: Option<String>,
-    #[serde(default)]
-    pub skip_email_verification: bool,
 }
 
 fn default_member() -> String {
@@ -186,11 +139,8 @@ pub async fn create_user(
     )
     .map_err(ApiError::unprocessable)?
     .ok_or_else(|| ApiError::unprocessable("password is required"))?;
-    let require_code = accounts::email_verification_enabled(&state.pool).await?
-        && !payload.skip_email_verification;
-    let created = accounts::create_email_user_with_code(
+    let created = accounts::create_email_user(
         &state.pool,
-        &state.config.secret,
         accounts::NewUser {
             email: &payload.email,
             display_name: &payload.display_name,
@@ -198,8 +148,6 @@ pub async fn create_user(
             role: &payload.role,
             bootstrap: false,
         },
-        require_code,
-        payload.code.as_deref(),
     )
     .await?;
     Ok((

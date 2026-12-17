@@ -1,5 +1,9 @@
 # 用量与费用 API
 
+> **历史文档说明（2026-12-17 Phase 8）**：Python 参考实现 `server/`、`connector/` 已从仓库删除；
+> 下文中的 `server/...`、`connector/...`、`uv run`、`pytest` 等路径与命令仅作历史记录，
+> 当前生产实现是 `rust/aa-server`、`rust/aa-connector` 与 `dsh-plugin/`（见 PROJECT.md）。
+
 路径以 `/api/v2` 为前缀。所有读取和设置按当前账号隔离，使用 `Authorization: Bearer <用户访问令牌>`。采集器使用同样的请求头传送 Connector 访问令牌至 `/connector/usage`，账号由已配对设备确定。另见[功能规格](../usage-feature-spec.md)。
 
 ## 用量事实与采集
@@ -41,4 +45,4 @@
 
 ## 历史导入
 
-`POST /usage/import/{format}?timeZone=Asia%2FShanghai` 接收原始 JSON 请求体（`Content-Type: application/json`），最大 32 MiB，返回 `{inserted, records, notices}`。`format` 为 `dsh-ledger`、`splitrail` 或 `synthetic`。整份文件先验证和转换，再在一个事务中写入，重复导入相同文件不会重复计数。历史日桶缺有效日期时使用其中可校验的记录时间，并在导入结果中披露。平台活动统计继续由[管理用量 API](admin-usage.md)提供。
+`POST /usage/import/{format}?timeZone=Asia%2FShanghai` 接收原始 JSON 请求体（`Content-Type: application/json`），最大 32 MiB，返回 `{inserted, records, notices}`。`format` 为 `dsh-ledger`、`splitrail` 或 `synthetic`。整份文件先验证和转换，再在一个事务中写入，重复导入相同文件不会重复计数。历史日桶缺有效日期时使用其中可校验的记录时间，并在导入结果中披露。管理员用量统计已在个人自用清理中移除。

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Run aa-server PostgreSQL integration tests against a disposable database.
 #
-# Provisioning uses postgres:17-alpine in Docker and the existing Python
-# Alembic migrations for the v2_64 baseline. Never point this at production.
+# Provisioning uses postgres:17-alpine in Docker. The Rust `aa-server migrate`
+# command creates the schema from the embedded v2.64 baseline; Python/Alembic
+# is not required. Never point this at production.
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
@@ -38,12 +39,9 @@ else
   fi
   db_url="postgres://agents_anywhere:agents_anywhere_dev_password@127.0.0.1:${port}/aa_rust_test"
 
-  # Establish the Alembic v2_64 baseline using the repository's existing
-  # migration entrypoint (uv is the documented server toolchain).
-  if ! (cd "$root/server" && AGENT_SERVER_DB_URL="${db_url/postgres:///postgresql+asyncpg://}" uv run python -m agent_server.infra.db.migrations upgrade); then
-    echo "Could not establish the Alembic baseline. Set AA_TEST_DATABASE_URL to a v2_64 database instead." >&2
-    exit 1
-  fi
+  # Start from an empty schema so the embedded baseline path is exercised.
+  docker exec "$container" psql -q -U agents_anywhere -d aa_rust_test \
+    -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
 fi
 
 cd "$root/rust"

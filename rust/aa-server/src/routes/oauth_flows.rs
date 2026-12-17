@@ -3,13 +3,12 @@
 //! Mirrors `server/agent_server/api/oauth.py` for the two public first-party
 //! clients (`agents-anywhere-mobile`, `agents-anywhere-dsh-plugin`):
 //!
-//! - `GET  /api/v2/oauth/authorize` (302 redirect, bearer user token required)
+//! - `GET  /api/v2/oauth/authorize`
 //! - `POST /api/v2/oauth/authorize` (JSON, `{redirectUrl, serverTime}`)
-//! - `POST /api/v2/oauth/token` (form-encoded PKCE exchange → user access token)
+//! - `POST /api/v2/oauth/token` (form-encoded PKCE exchange → user access
+//!   token)
 //!
-//! Not migrated in this slice: `/api/v2/oauth/userinfo` (profile token) and the
-//! optional confidential `tokens-anywhere` client, which therefore resolves to
-//! 404. `agents-anywhere-desktop` was removed from the product.
+//! `agents-anywhere-desktop` was removed from the product.
 
 use crate::error::ApiError;
 use crate::repo::auth::UserRow;
@@ -158,7 +157,7 @@ fn parse_authorize_json(body: &Bytes) -> Result<AuthorizeRequest, ApiError> {
 // Validation helpers
 // ---------------------------------------------------------------------------
 
-/// Python `_validate_authorization` for the two public first-party clients.
+/// Python `_validate_authorization` for public first-party clients.
 fn validate_authorization(request: &AuthorizeRequest) -> Result<FirstPartyOAuthClient, ApiError> {
     if request.response_type != "code" {
         return Err(ApiError::unprocessable("response_type must be code"));
@@ -380,21 +379,16 @@ pub async fn token(State(state): State<AppState>, Form(form): Form<TokenForm>) -
 }
 
 async fn token_inner(state: &AppState, form: TokenForm) -> Result<Response, ApiError> {
-    let grant_type = form
-        .grant_type
-        .ok_or_else(|| ApiError::unprocessable("grant_type is required"))?;
-    let code = form
-        .code
-        .ok_or_else(|| ApiError::unprocessable("code is required"))?;
-    let client_id = form
-        .client_id
-        .ok_or_else(|| ApiError::unprocessable("client_id is required"))?;
-    let redirect_uri = form
-        .redirect_uri
-        .ok_or_else(|| ApiError::unprocessable("redirect_uri is required"))?;
-    let code_verifier = form
-        .code_verifier
-        .ok_or_else(|| ApiError::unprocessable("code_verifier is required"))?;
+    let required = |value: Option<String>, name: &str| {
+        value
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| ApiError::unprocessable(format!("{name} is required")))
+    };
+    let grant_type = required(form.grant_type, "grant_type")?;
+    let code = required(form.code, "code")?;
+    let client_id = required(form.client_id, "client_id")?;
+    let redirect_uri = required(form.redirect_uri, "redirect_uri")?;
+    let code_verifier = required(form.code_verifier, "code_verifier")?;
 
     if grant_type != "authorization_code" {
         return Err(ApiError::unprocessable(
@@ -515,11 +509,6 @@ mod tests {
         request.response_type = "code".to_string();
 
         request.client_id = "agents-anywhere-desktop".to_string();
-        assert_eq!(
-            validate_authorization(&request).unwrap_err().status,
-            StatusCode::NOT_FOUND
-        );
-        request.client_id = "tokens-anywhere".to_string();
         assert_eq!(
             validate_authorization(&request).unwrap_err().status,
             StatusCode::NOT_FOUND

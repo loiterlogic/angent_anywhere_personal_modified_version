@@ -1,5 +1,9 @@
 # DSH 大历史的慢速上传
 
+> **历史文档说明（2026-12-17 Phase 8）**：Python 参考实现 `server/`、`connector/` 已从仓库删除；
+> 下文中的 `server/...`、`connector/...`、`uv run`、`pytest` 等路径与命令仅作历史记录，
+> 当前生产实现是 `rust/aa-server`、`rust/aa-connector` 与 `dsh-plugin/`（见 PROJECT.md）。
+
 > **2.1.0 起本文描述的进度续期机制已移除。** DSH 桥接迁移到 MeshCall（见 [Bridge 2.0 契约](../PROJECT.md)）后，每批增量历史通过 `aa.dsh.v2.Sync.ingestBatch` 交回 Connector，完整快照通过 `aa.dsh.v2.Sync.ingestSnapshot` 客户端流提交；调用本身不设超时：上传慢就是调用返回慢，连接由 MeshCall keepalive 维持，不再需要 `runtime.sync.progress` 续期。以下内容保留 Bridge 1.0 过渡期的实现记录。
 
 ## 问题与最小修复
@@ -28,7 +32,7 @@ sequenceDiagram
 
 进度来自 HTTP 异步正文生成器：先 yield 一段字节，传输再次请求下一段时才报告上一段。它代表传输消费正文，不能证明服务器已持久化，不能提前 ACK。累计字节包含同一批次中的先前排队请求和 401 认证重放，避免计数重置导致续期失效。
 
-重复、倒退的字节计数不续期；错误 stream/batch、非正整数或超出 JavaScript 安全整数范围的值被拒绝。没有继续推进则仍在 60 秒后关闭；HTTP connect/write/read/pool 超时也保留。新版 Connector 只有在 Bridge 确认支持后才发送进度；旧端保持原流程。最低配套版本见[2.1.0 发布说明](releases/2.1.0.md)。
+重复、倒退的字节计数不续期；错误 stream/batch、非正整数或超出 JavaScript 安全整数范围的值被拒绝。没有继续推进则仍在 60 秒后关闭；HTTP connect/write/read/pool 超时也保留。新版 Connector 只有在 Bridge 确认支持后才发送进度；旧端保持原流程。最低配套版本为 2.1.0。
 
 ## 为什么保留一次完整提交
 

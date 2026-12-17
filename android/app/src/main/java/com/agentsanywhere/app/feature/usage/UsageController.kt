@@ -3,6 +3,8 @@ package com.agentsanywhere.app.feature.usage
 import android.content.Context
 import android.net.Uri
 import com.agentsanywhere.app.api.UsageApi
+import com.agentsanywhere.app.api.UsageBudget
+import com.agentsanywhere.app.api.UsageBudgetState
 import com.agentsanywhere.app.api.UsageChannel
 import com.agentsanywhere.app.api.UsageDisplay
 import com.agentsanywhere.app.api.UsageExportFormat
@@ -84,6 +86,11 @@ internal class UsageController(
             }
             if (generation == currentGeneration()) return result
         }
+    }
+
+    suspend fun budget(): Result<UsageBudgetState> = request { token -> api.budget(origin, token) }
+    suspend fun saveBudget(budget: UsageBudget): Result<UsageBudgetState> = mutate { token ->
+        api.saveBudget(origin, token, budget)
     }
 
     suspend fun session(tool: String, id: String) = request { token -> api.session(origin, token, tool, id) }

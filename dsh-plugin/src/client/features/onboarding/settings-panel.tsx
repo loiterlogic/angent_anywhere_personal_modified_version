@@ -113,7 +113,7 @@ export function SettingsPanel({ t, host, state, snapshot, onConnection }: {
             ? t('版本：{version}', { version: management.binaryVersion })
             : t('尚未安装 Connector 二进制')}
         </p>
-        <p className={css.hint}>{t('当前路径：')}<span className={css.path}>{management.binaryPath || management.resolvedUvPath || t('未找到')}</span></p>
+        <p className={css.hint}>{t('当前路径：')}<span className={css.path}>{management.binaryPath || t('未找到')}</span></p>
       </div>
 
       <div className={css.section}>

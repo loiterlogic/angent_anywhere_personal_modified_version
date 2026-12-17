@@ -110,7 +110,7 @@ export class OnboardingManager {
 
   constructor(private readonly config: ResolvedConfig, private readonly dependencies: Dependencies = {}) {
     this.settings = { apiBaseUrl: config.apiBaseUrl }
-    this.connectorSettings = new ConnectorSettingsStore(config, dependencies.systemLanguages)
+    this.connectorSettings = new ConnectorSettingsStore(config)
     this.logOutput = dependencies.logOutput ?? new RpcLogOutput(512, 'plugin')
     this.diagnostics = dependencies.diagnostics ?? new RuntimeDiagnostics(this.logOutput, {}, 'dsh-plugin')
     this.connector = dependencies.connector ?? new SourceConnector(
@@ -672,11 +672,10 @@ export class OnboardingManager {
       await this.requireStandalone()
       if (this.stage === 'authorizing' || this.stage === 'pairing' || this.stage === 'starting') throw new Error('连接正在进行，请完成或取消后再保存设置。')
       const next = validateConnectorSettings(input)
-      const previous = this.connectorSettings.get()
-      if (JSON.stringify(next) === JSON.stringify(previous)) return null
+      if (JSON.stringify(next) === JSON.stringify(this.connectorSettings.get())) return null
       const restart = this.connector.running
       if (restart) this.requireSignedIn()
-      if (restart || next.uvPath !== previous.uvPath) await this.connector.prepare(next)
+      await this.connector.prepare(next)
       if (this.disposed) throw new Error('插件已关闭。')
       await this.connectorSettings.save(next)
       await this.refreshBinaryInfo()
@@ -931,7 +930,7 @@ export class OnboardingManager {
       connectorId: this.binding?.connectorId ?? null, connectorRunning: this.connector.running, flowId: this.flow?.id ?? null,
       deviceRecovery: this.recovery ? { ...this.recovery } : null,
       connector: {
-        settings: this.connectorSettings.get(), resolvedUvPath: null,
+        settings: this.connectorSettings.get(),
         binaryPath: this.connector.binaryInfo?.()?.path ?? this.resolvedBinaryPath,
         binaryVersion: this.connector.binaryInfo?.()?.version ?? this.resolvedBinaryVersion,
         binaryPreviousVersion: this.resolvedPreviousVersion,

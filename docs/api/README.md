@@ -1,8 +1,7 @@
 # API Documentation
 
-API documentation index for the v2 mainline. Proposal, gap and migration
-documents below retain their design-time scope; check active routes and contracts
-when implementing a client.
+API documentation index for the v2 mainline. Check active routes and contracts
+when implementing a client; this repository only keeps current documentation.
 
 All Server HTTP, SSE, and WebSocket API documentation should live under this directory. Older API notes outside `docs/api/` should be moved here or marked deprecated when touched.
 
@@ -11,23 +10,14 @@ All Server HTTP, SSE, and WebSocket API documentation should live under this dir
 - [任务卡](tasks.md)：手机端任务元数据、会话链接与重试语义（`/tasks`）。
 - [运行中排队消息](session-message-queue.md)：会话运行中继续发送、Server 排队与派发、打断并发送、队列管理接口。
 - [统一目标模式](goals.md)：Codex 的目标栏、操作回执、原生续跑和数据库恢复（Claude Code 运行时已删除）。
-
-- [统一原生 Plan](planning.md)：规划命令、流式卡片、不可变版本、审阅和回执 API；[完整设计](../runtime-protocol/unified-plan-implementation-plan.md)保留原生研究与分层依据。
-- [Upgrading to v2](../upgrading.md): current deployment and client upgrade
-  guidance, including legacy v1 migrations.
+- [统一原生 Plan](planning.md)：规划命令、流式卡片、不可变版本、审阅和回执 API。
 - [API v2 namespace](./namespace.md): `/api/v2` namespace and client/connector URL rules.
-- [Session API proposal](./session-api-proposal.md): authoritative target for the split `SessionMeta` / `SessionTimeline` / `RuntimeLive` client API.
-- [Session API current gap](./session-api-current-gap.md): current backend implementation gaps against the target session API.
-- [Session service architecture](./session-service-architecture.md): Server, Connector, Runtime, and Web ownership boundaries for session data and realtime updates.
 - [Effective capability API](./capabilities.md): global and session-scoped effective capability semantics, paths, and realtime events.
-- [Capability event deduplication](./capability-event-deduplication.md): why repeated session capability events occurred and how live projection delivery is deduplicated safely.
 - [设备电源](device-power.md)：保持唤醒、关闭显示器、切换电源方案（`/connectors/{connectorId}/power*`）。
 - [设备应用](device-apps.md)：列出工作设备上可启动的桌面应用并从客户端远程拉起（`/connectors/{connectorId}/apps`）。
-- [Realtime API](./realtime.md): session, dashboard, connector, and terminal realtime channel semantics.
-- [Admin Usage API](./admin-usage.md): event-driven usage statistics for administrators (`/admin/usage/*`), how events are collected and what each metric means.
+- [Realtime API](./realtime.md): session, dashboard, and connector realtime channel semantics.
 - [用量与费用](model-usage.md)：桌面用量采集、历史导入、报表与人民币定价接口。另见[功能规格](../usage-feature-spec.md)。
 - [子智能体会话](subagents.md)：子对话的父链接、列表排除与 `/sessions/{id}/subagents` 接口。
-- [Frontend migration checklist](./frontend-migration-checklist.md): frontend API call-site replacements and behavior changes to apply after backend cleanup.
 
 ## Current API groups
 
@@ -87,8 +77,8 @@ SessionTimeline  -> durable Server DB, written by Runtime updates
 RuntimeLive      -> non-durable Runtime state/notices/catalogs/capabilities
 ```
 
-See [Session API proposal](./session-api-proposal.md) and
-[Session service architecture](./session-service-architecture.md).
+See [Session history snapshot](./session-history-snapshot.md) for the current
+snapshot read model and [Realtime API](./realtime.md) for live updates.
 
 ### Realtime API
 
@@ -98,7 +88,6 @@ Realtime API is split by lifecycle:
 client dashboard lifecycle -> /dashboard/ws
 client session lifecycle   -> /sessions/{sessionId}/ws and /sessions/{sessionId}/events
 connector lifecycle        -> /connector/ws
-terminal lifecycle         -> session/connector terminal streams
 ```
 
 See [Realtime API](./realtime.md).
@@ -169,8 +158,7 @@ RPC 正常返回或包含外部会话 ID 而当作成功。拒绝响应使用 HT
 `resultUnknown:true`，客户端通过 `sessionId` 查询，不直接重新创建。RPC 超时同样保守处理。
 业务拒绝会清理本次 active run，且不计入成功创建或消息发送。
 
-Web/Desktop 也防御旧 Server 的 HTTP 200 + 业务拒绝：保留草稿和附件并引导查询。
 启动阶段的 409 `runtime_starting` 可手动重试，但重试前必须用最新能力、模型和权限目录、
 Agent 模式配置验证原请求；缺失/失效时回到编辑器明确补选，不自动替换用户选择。
-DSH 模型目录未就绪时禁止首次提交。Android/iOS 通过现有 HTTP 非成功分支处理拒绝，
-不会获得 Web/Desktop 的本地恢复 UI；未升级的 Bridge 缺少确定的接收证据时按结果未知处理。
+DSH 模型目录未就绪时禁止首次提交。Android 通过现有 HTTP 非成功分支处理拒绝，
+未升级的 Bridge 缺少确定的接收证据时按结果未知处理。

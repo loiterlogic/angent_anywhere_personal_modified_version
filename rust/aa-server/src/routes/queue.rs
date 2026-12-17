@@ -27,9 +27,9 @@ pub async fn clear(
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
-    Ok(Json(
-        queue::clear_queue(&state.pool, &user_id, &session_id).await?,
-    ))
+    let snapshot = queue::clear_queue(&state.pool, &user_id, &session_id).await?;
+    state.wake_queue();
+    Ok(Json(snapshot))
 }
 
 pub async fn resume(
@@ -38,9 +38,9 @@ pub async fn resume(
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
-    Ok(Json(
-        queue::resume_queue(&state.pool, &user_id, &session_id).await?,
-    ))
+    let snapshot = queue::resume_queue(&state.pool, &user_id, &session_id).await?;
+    state.wake_queue();
+    Ok(Json(snapshot))
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,9 +61,9 @@ pub async fn reorder(
             "messageIds must contain between 1 and 20 items",
         ));
     }
-    Ok(Json(
-        queue::reorder_queue(&state.pool, &user_id, &session_id, &payload.message_ids).await?,
-    ))
+    let snapshot =
+        queue::reorder_queue(&state.pool, &user_id, &session_id, &payload.message_ids).await?;
+    Ok(Json(snapshot))
 }
 
 pub async fn delete_item(
@@ -72,9 +72,8 @@ pub async fn delete_item(
     Path((session_id, message_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
-    Ok(Json(
-        queue::delete_item(&state.pool, &user_id, &session_id, &message_id).await?,
-    ))
+    let snapshot = queue::delete_item(&state.pool, &user_id, &session_id, &message_id).await?;
+    Ok(Json(snapshot))
 }
 
 pub async fn retry_item(
@@ -83,9 +82,9 @@ pub async fn retry_item(
     Path((session_id, message_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
-    Ok(Json(
-        queue::retry_item(&state.pool, &user_id, &session_id, &message_id).await?,
-    ))
+    let snapshot = queue::retry_item(&state.pool, &user_id, &session_id, &message_id).await?;
+    state.wake_queue();
+    Ok(Json(snapshot))
 }
 
 pub async fn send_now(
@@ -94,9 +93,9 @@ pub async fn send_now(
     Path((session_id, message_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
-    Ok(Json(
-        queue::send_item_now(&state.pool, &user_id, &session_id, &message_id).await?,
-    ))
+    let snapshot = queue::send_item_now(&state.pool, &user_id, &session_id, &message_id).await?;
+    state.wake_queue();
+    Ok(Json(snapshot))
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,15 +127,14 @@ pub async fn update_item(
     let ids: Option<Vec<String>> = payload
         .attachments
         .map(|items| items.into_iter().map(|item| item.file_id).collect());
-    Ok(Json(
-        queue::update_item(
-            &state.pool,
-            &user_id,
-            &session_id,
-            &message_id,
-            payload.content.as_deref(),
-            ids.as_deref(),
-        )
-        .await?,
-    ))
+    let snapshot = queue::update_item(
+        &state.pool,
+        &user_id,
+        &session_id,
+        &message_id,
+        payload.content.as_deref(),
+        ids.as_deref(),
+    )
+    .await?;
+    Ok(Json(snapshot))
 }

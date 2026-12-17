@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 把本机仓库同步到 GCP VM，然后按需重启服务。
 #   ./sync-to-vm.sh           只同步，不重启
-#   ./sync-to-vm.sh --dev     同步 + 重启（热重载模式下 .py 改动其实不用重启）
-#   ./sync-to-vm.sh --prod    同步 + 重建镜像（改了登录页 / pyproject.toml 时用）
+#   ./sync-to-vm.sh --dev     同步 + 重启（调用 VM 上的 ~/agents-anywhere/dev.sh）
+#   ./sync-to-vm.sh --prod    同步 + 重建镜像（改了 rust/ 源码、Dockerfile 或登录页时用）
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -11,14 +11,13 @@ KEY="$HOME/.ssh/google_compute_engine"
 SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20)
 
 # 只同步、不 --delete：VM 上有本机没有的运行期产物（日志、缓存、手工留下的目录），
-# 加上 --delete 会因为删不掉非空目录（如 antigravity-bridge/adapter/__pycache__）
-# 直接失败（rsync 退出码 255），把整次同步搞挂。
+# 加 --delete 会因删不掉非空目录而 rsync 失败（退出码 255），把整次同步搞挂。
 rsync -az \
   -e "ssh ${SSH_OPTS[*]}" \
   --exclude node_modules --exclude .venv --exclude .next --exclude out \
   --exclude .git --exclude '*.apk' --exclude '.local-dev' \
   --exclude '.box-agent-scratch' --exclude '__pycache__' \
-  --exclude 'deploy.env' --exclude 'docker-compose.vm-dev.yml' \
+  --exclude rust/target --exclude 'deploy.env' --exclude 'docker-compose.vm-dev.yml' \
   --exclude 'dev.sh' --exclude 'prod.sh' --exclude 'sync-to-vm.sh' \
   ./ "$VM:~/agents-anywhere/"
 

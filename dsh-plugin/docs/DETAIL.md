@@ -1,8 +1,8 @@
-![Connect to this computer from phone, tablet or Web via Agents Anywhere to use DSH, Codex, Claude Code and more Agent sessions, handle approvals and manage files and terminal.](preview.svg)
+![Connect to this computer from phone or tablet via Agents Anywhere to use DSH, Codex and other Agent sessions, handle approvals and manage files.](preview.svg)
 
 ## Usage and cost
 
-One dataset lives on the Agents Anywhere server; DSH, the phone and the Web app read the same API, so a small delay is possible.
+One dataset lives on the Agents Anywhere server; DSH and the phone read the same API, so a small delay is possible.
 
 - **Entry**: Settings → Usage & cost, the only entry point. The scope bar on top carries the period (today / last 7 days / last 30 days / all time / custom) and the filters; four tabs: Overview, Usage, Pricing, Display. The last tab and period are remembered.
 - **Overview**: the headline is the period’s token total, with the amount, calls and cache hit rate beneath it; the token trend (folded into weeks beyond 31 days); input, output, cache, tool-call, reply and cost rows; and a model / project / tool ranking ordered by tokens behind one segmented switch. A row filters by itself and selecting it again clears it, while the ranking stays whole.

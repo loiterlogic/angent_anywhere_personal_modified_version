@@ -1,5 +1,10 @@
 # Agents Anywhere 全域重构计划（3.0）
 
+> **历史文档说明（2026-12-17 Phase 8）**：本计划是 2026-12-15 的设计稿。Python 参考实现
+> `server/`、`connector/` 已从仓库删除；文中提到的源目录/行数、`cd server && uv run ...`
+> 和 `lib/bundled-connector` 等均为当时状态。当前实现是 `rust/aa-server`、`rust/aa-connector`
+> 与 `dsh-plugin/`，状态见 [PROJECT.md](PROJECT.md)。
+
 > 状态：设计稿（本轮只产出计划，不修改业务代码）  
 > 基线：2026-12-15；Server `2.7.0` / schema `2.64`，Connector `2.6.0`，DSH 插件 `2.5.0`，Android `2.7.1`  
 > 目标：在保持现有 API/数据可平滑迁移的前提下，完成一次真正影响性能、可靠性、可维护性和使用体验的大幅重构。
@@ -50,7 +55,7 @@
 
 ### 1.2 已确认的结构性问题
 
-这些问题来自现有代码与[架构文档](docs/server-architecture.md)、[性能报告](docs/performance/session-pipeline.md)、[生命周期报告](docs/performance/connector-lifecycle.md)和 [PROJECT.md](PROJECT.md)，不是推测：
+这些问题来自现有代码与[性能报告](docs/performance/session-pipeline.md)、[生命周期报告](docs/performance/connector-lifecycle.md)和 [PROJECT.md](PROJECT.md)，不是推测：
 
 | 编号 | 问题 | 证据与影响 |
 | --- | --- | --- |

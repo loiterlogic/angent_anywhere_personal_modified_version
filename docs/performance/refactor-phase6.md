@@ -1,5 +1,9 @@
 # Phase 6 续：Rust Connector 切换与二进制下载/回滚（2026-12-15）
 
+> **历史文档说明（2026-12-17 Phase 8）**：Python 参考实现 `server/`、`connector/` 已从仓库删除；
+> 下文中的 `server/...`、`connector/...`、`uv run`、`pytest` 等路径与命令仅作历史记录，
+> 当前生产实现是 `rust/aa-server`、`rust/aa-connector` 与 `dsh-plugin/`（见 PROJECT.md）。
+
 本轮将 DSH 插件的默认启动路径从 `uv + Python 源码物化 + MeshCall` 切到
 Rust `aa-connector` 二进制 + stdio JSON 控制协议，并补齐后端认证 WebSocket/RPC 与
 二进制下载/校验/回滚链路。**运行时适配器尚未迁移，因此完整 Phase 6 退出标准仍未达成。**
@@ -899,3 +903,117 @@ Rust `aa-connector` 现在通过 `connector.json` 的 `worker` 字段（或环�
   `historical` 入库）、首次定价后的历史记录回填（`_fill_unpriced_usage`）、用量报表缓存/预热；
   `usage_events` 与 `usage_hourly_*` 写入路径（`UsageRecorder`）仍未迁移，导致管理员用量统计
   在纯 Rust 部署下为空。
+
+## Phase 3 切片：文件与附件存储、上传下载、缩略图与 fs 预览/传输（2026-12-16）
+
+- 新增 `files.rs`（本地 blob 存储，镜像 `infra/files/local.py`）：每会话一目录，
+  `<file_id>.bin` + `<file_id>.json` sidecar；流式写 `<file_id>.bin.part` 边写边算 sha256，
+  完成后 rename 原子替换；`UploadTooLarge`/`UploadEmpty` 语义与 Python 一致。
+  `AGENT_SERVER_FILES_LOCAL_ROOT`（缺省 `agent-server-<db>.files`，与 Python 一致）、
+  `AGENT_SERVER_FILES_BACKEND` 仅支持 local（其它值启动报错）。`AppState.files` 注入存储。
+- 新增 `thumbnails.rs`（`image` crate 纯 Rust 解码 JPEG/PNG/WebP/GIF/BMP，16 MP 像素预算，
+  WebP 编码，宽度吸附 256/512/1024、默认 512，`<file_id>.thumb-<w>.webp` 缓存）。
+- 新增 `routes/session_files.rs`：
+  - `POST /sessions/{id}/attachments`（multipart，1–5 文件、单文件 ≤25 MiB；空文件 422、
+    超限 413、超数量 422；流式写盘 + 后台预热 512 缩略图；返回 UploadedAttachment 列表）；
+  - `GET /sessions/{id}/attachments/{file_id}`（sha256/size 校验 + base64 JSON）；
+  - `GET .../attachments/{file_id}/open`（Bearer 或 `?token=` 用户访问令牌；流式 +
+    ETag/If-None-Match 304 + immutable Cache-Control + Content-Disposition/X-File-*）；
+  - `GET .../attachments/{file_id}/thumb`（`w` 吸附 256/512/1024；`<sha>-w<w>` ETag 304）；
+  - `GET /sessions/local/{sid}/{file_id}?token=`（`local_file` 签名令牌 5 min，校验
+    sessionId/fileId；损坏 blob 500）。
+- `routes/shares.rs` 新增 `GET /public/shares/{share_id}/attachments/{file_id}`（按
+  `allowed_file_ids_json` 限制，ETag + `private, max-age=3600`）；`routes/connector.rs`
+  新增 `GET /connector/sessions/{sid}/attachments/{fid}/content`（Connector Bearer，
+  session 归属该 Connector，X-File-Name/X-File-Sha256/ETag）。
+- 新增 `fs_transfers.rs`（单进程有界 channel 中继，8 块背压，300 s TTL）与
+  `routes/connector_files.rs`：`/connectors/{id}/fs/list|read|preview-token|readText|write`、
+  `GET /connectors/{id}/fs/transfers/{tid}`（`fs.uploadPreparedDownload` 触发 + 流式响应）、
+  `POST /connectors/fs/preview-session`（单次消费 `fs_preview_tokens`，签发 15 min
+  `fs_preview_access`）、`fs/preview/readText|read`、`PUT /connector/fs/transfers/{tid}`
+  （Connector 上传侧）；`resolve_workspace_path` 兼容 POSIX 与 Windows 路径
+  （`~`、`/C:/...`、盘符、`..` 归一）。预览打开令牌落库 `fs_preview_tokens`，消费使用
+  条件 UPDATE（`consumed_at IS NULL AND expires_at >= now`）。
+- 已知差异/未完成：S3 后端未迁移（仅 local）；`open` 未实现多段 Range 响应（完整流 + 304）；
+  `create-and-start` 的内联附件与 `runtime.attachment` MIME 策略校验仍未迁移；
+  MIME 猜测只覆盖常见扩展名；缩略图为无损 WebP（Python 为 quality=76 有损，字节数不同）。
+- 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test -p aa-server -- --test-threads=1` 单元 **46 passed**、PostgreSQL 集成
+  **48 passed**（新增 3 项：上传/下载/open/thumb/签名本地 URL/篡改 500/空文件 422；
+  分享附件与 Connector 内容下载；fs 路由转发/预览令牌单次消费/transfer 中继）。
+
+## Phase 3 切片：runtime-workflows 准备/创建/应答/取消（2026-12-16）
+
+- 新增 `repo/runtime_workflows.rs` 与 `routes/runtime_workflows.rs` 的 5 条路由：
+  `POST /runtime-workflows/preparations`（202）、`POST /runtime-workflows/creations`（202）、
+  `GET /runtime-workflows/{kind}/{identifier}`、`POST .../responses`、`POST .../cancel`。
+  - request 校验镜像 pydantic：extra=forbid 白名单、字段长度/整数范围、`selections` 仅
+    model/permission、`configuration` ≤128 项 str|bool、`planningIntent{mode:"plan",operationId}`、
+    附件 ≤10 且 `size`/`sha256` 一致性（base64 解码失败 422 `invalid_attachment`，总量 >32 MiB
+    422 `attachments_too_large`）、空消息且无附件 422。
+  - `runtime_workflows` 表读写：`put_row` 同 `(user_id,kind,id)` 冲突按 `input_digest`
+    （Python `json.dumps(sort_keys,separators=(",",":"),ensure_ascii=False)` 的 sha256）判定
+    同请求重放或 409 `operation_conflict`，creation 非拒绝态时校验并占用 preparation
+    `consumed_by`（`准备已绑定另一创建操作。` 409）；`reject_unreserved_creation` 在事务里
+    回写拒绝结果并释放 preparation；`reservation_rejection` 形状与 Python 一致。
+  - `prepare`：runtime 不存在/未 running（409 `runtime_not_running`）、实时
+    `runtime.capabilities` 需 `runtime.workspace.prepare`（否则 422 `workflow_unsupported`）、
+    项目归属（422 `project_workspace_mismatch`）、`prep_`+fingerprint[:40] 幂等 ID、
+    `workspace.prepare`（20s）→ 存结果 → `WorkflowView`（protocolVersion 1.1/1.2 规则一致）。
+  - `begin`：`workspace.preparation.reserve`；`reserved:false` 需 failure.code/message 否则
+    502 `invalid_runtime_response`，拒绝则 `reject_unreserved_creation`；`reserved:true` 时插入
+    platform 会话行（`model_selection_id`/`permission_selection_id`、标题折叠截断、cwd 取
+    preparation.request.cwd），持久化内联附件（`file_`+fingerprint[:40]，同 ID 幂等），转发
+    `session.creation.begin`（含 `attachments`/`timelineAttachments`）；无 beginning 时
+    `session.creation.get`。
+  - `respond` 对 rejection 返回 409 `not_pending` 并转发 `workspace.preparation.respond` /
+    `session.creation.respond`；`cancel` 对 rejection 直接返回视图，否则转发
+    `workspace.preparation.cancel` / `session.creation.cancel` 并保存结果。
+  - Connector 离线/超时/Remote → 503 `{code,message,queryBeforeRetry:true}`；非对象回包 502
+    `invalid_runtime_response`。
+- 已知差异：Rust 未对回包中的 `catalog` 做 ProtocolModelCatalog schema 校验（Python 会校验并
+  返回 502 `invalid_runtime_response`）；`begin` 的 `save_user_uploaded_file` 未做 session 级
+  写围栏（依赖单文件原子替换）。
+- 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test -p aa-server -- --test-threads=1` 单元 **46 passed**、PostgreSQL 集成
+  **49 passed**（新增 1 项：prepare → get → creation reserve/附件落盘/session 行 → respond →
+  cancel，以及 reserve 拒绝 202、拒绝后 responses 409 `not_pending`、同 ID 异体 409
+  `operation_conflict`、未知字段/kind 422）。
+
+## Phase 3 切片：用量导入、历史定价回填与 tokens-anywhere profile（2026-12-16）
+
+- 新增 `repo/usage_import.rs`：按 Python `services/model_usage_import.py` 移植
+  dsh-ledger / splitrail / synthetic 三解析器；确定性记录 ID（Python 同口径排序紧凑 JSON +
+  ASCII 转义 sha256 + 出现序号）；严格计数/日期/时区/时间戳校验与通知文本；单元测试断言
+  与 Python 实算 ID 完全一致。
+- `routes/usage.rs` 新增 `POST /usage/import/{format}`：Bearer 用户鉴权、32 MiB JSON 上限、
+  Content-Type 415、format/时区/解析错误 422、重复导入幂等；`repo/usage_ingest.rs` 抽出
+  `ingest_for_user(historical)`，历史导入取最新价格版本；`usage_settings.rs` 首次定价时
+  回填无价格的既有事实（`price_id`/`price_period`/`cost_cny`），并修正价格生效时间文本解析。
+- OAuth：`repo/oauth.rs` 支持 env 配置的 `tokens-anywhere` 机密客户端（强密钥 + 精确 HTTPS
+  回调校验）、授权码不建公开客户端行、重放删除授权码撤销 profile token；`routes/oauth_flows.rs`
+  支持同意页跳转、scope/state 校验、client_secret 常量时间校验与 5 分钟 `oauth_userinfo`
+  资料 token 签发；新增 `GET /oauth/userinfo`（401 + `WWW-Authenticate`）。
+- 个人自用范围决定：终端/Shell 25 条、邮件/外部 IdP 4 条、S3 后端、多段 Range、
+  `create-and-start` 内联附件/MIME 策略、`UsageRecorder` 等未继续迁移。
+- 验证：`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+  `cargo test -p aa-server -- --test-threads=1` 单元 **53 passed**、PostgreSQL 集成
+  **51 passed**（新增 2 项：用量导入/回填/历史定价；tokens-anywhere 授权→token→userinfo→
+  重放撤销）。
+
+## 个人自用精简：删除冗余功能与 Rust 对齐（2026-12-16）
+
+- **终端/Shell 整体删除**：Python `api/{connector_terminal,sessions_terminal,connector_shell}.py`、
+  terminal/shell 服务与 broker、Connector 本地终端/Shell 后端与 relay、相关测试与 Redis 状态；
+  释放 `connector_terminal_roots` 写入逻辑（表定义保留避免迁移变更）。
+- **邮件/外部 IdP/tokens-anywhere 删除**：删除 `/auth/email-code`、`/auth/oauth/*`、
+  `/oauth/userinfo`、Resend 与外部 OAuth 服务、tokens-anywhere 客户端与 profile token；Rust 同步
+  移除对应实现；Android 删除发码/验证码绑定 UI，仅保留邮箱绑定。
+- **管理员用量与 UsageRecorder 删除**：删除 `/admin/usage/*`、`UsageRecorder`、usage_events/hourly
+  写入与清理；用户模型用量报表/导出/导入保留；Rust 删除 admin usage 路由与聚合代码。
+- **Rust 静态登录页**：复制单文件登录页到 `rust/aa-server/web/index.html`，新增 `GET /`、`GET /login`，
+  单元测试校验 plugin-oauth/mobile-oauth 入口；Rust auth/admin 同步去掉邮件验证码与外部 OAuth 设置。
+- **仓库清理**：删除根目录 AI Studio React 原型、`DESIGN.md`、Vite/TS/package 配置、`CHANGELOG.md`、
+  空的 `antigravity-bridge/`；更新 AGENTS/PROJECT/API 文档并刷新插件打包 Connector 快照。
+- 验证：Rust 单元 54、PostgreSQL 集成 50；Connector 1440 passed/2 skipped；Android 单测与 Debug 构建
+  通过；Server 测试分组全量通过（1158 条收集，backend-mvp 219 passed/14 skipped）。

@@ -18,6 +18,8 @@ pub struct TicketScope {
     pub session_id: Option<String>,
     #[serde(default)]
     pub dashboard: bool,
+    #[serde(default)]
+    pub control: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,8 +35,12 @@ pub async fn create_ws_ticket(
     Json(payload): Json<TicketRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
-    let scope = match (payload.scope.session_id.as_deref(), payload.scope.dashboard) {
-        (Some(session_id), false) => {
+    let scope = match (
+        payload.scope.session_id.as_deref(),
+        payload.scope.dashboard,
+        payload.scope.control,
+    ) {
+        (Some(session_id), false, false) => {
             if crate::repo::sessions::get_session(&state.pool, &user_id, session_id)
                 .await?
                 .is_none()
@@ -43,7 +49,8 @@ pub async fn create_ws_ticket(
             }
             session_id.to_string()
         }
-        (None, true) => "dashboard".to_string(),
+        (None, true, false) => "dashboard".to_string(),
+        (None, false, true) => "control".to_string(),
         _ => {
             return Err(ApiError::unprocessable(
                 "exactly one WebSocket ticket scope is required",

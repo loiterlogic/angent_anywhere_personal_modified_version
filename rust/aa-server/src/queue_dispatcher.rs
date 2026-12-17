@@ -1,47 +1,107 @@
 //! Background dispatcher for the server-owned session message queue.
 //!
-//! When a session becomes idle, the head queued message is claimed
-//! (`queued` → `sending`) and sent through the Connector WebSocket as a normal
-//! `session.send_message`. Failures mark the row `failed` with the error; the
-//! user decides whether to retry. A message whose dispatcher vanished is turned
-//! into a failure by the sweep instead of being resent.
+//! Leadership is a PostgreSQL session advisory lock so multiple aa-server
+//! processes never race to dispatch the same queue. Enqueue and session-idle
+//! events call [`AppState::wake_queue`] for immediate dispatch; the periodic
+//! tick is only a recovery sweep for missed wakes and stale `sending` rows.
+//! The row-level `queued -> sending` transition remains the final guard.
 
 use crate::state::AppState;
+use sqlx::{Connection, PgConnection};
 use std::time::Duration;
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const STALE_SEND_SECONDS: i64 = 120;
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
+const QUEUE_LEADER_LOCK_ID: i64 = 0x4141_5155_4555_4501;
 
-/// Spawn the periodic sweep and wake loop. Returns the join handle for tests.
+/// Spawn the leader loop. Returns the join handle for tests.
 pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(SWEEP_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut leader: Option<PgConnection> = None;
         loop {
-            interval.tick().await;
-            let sessions =
-                match crate::repo::queue::list_sessions_with_queue(&state.pool, 500).await {
-                    Ok(sessions) => sessions,
-                    Err(error) => {
-                        tracing::warn!(%error, "queue sweep failed to list sessions");
+            if leader.is_none() {
+                match acquire_leadership(&state).await {
+                    Ok(Some(connection)) => {
+                        tracing::info!("queue dispatcher acquired PostgreSQL leadership lock");
+                        leader = Some(connection);
+                        sweep(&state).await;
+                        interval.reset();
+                    }
+                    Ok(None) => {
+                        // Another instance owns dispatch; retry after a short pause.
+                        tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
-                };
-            if let Ok(failed) =
-                crate::repo::queue::fail_stale_sends(&state.pool, STALE_SEND_SECONDS).await
-            {
-                for session_id in failed {
-                    publish_queue(&state, &session_id).await;
+                    Err(error) => {
+                        tracing::warn!(%error, "queue dispatcher leadership acquisition failed");
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
                 }
             }
-            for session_id in sessions {
-                if let Err(error) = drain_once(&state, &session_id).await {
-                    tracing::debug!(%session_id, %error, "queue drain failed");
+            tokio::select! {
+                _ = state.queue_wake.notified() => {}
+                _ = interval.tick() => {
+                    // The advisory lock lives on this connection. Verify it is
+                    // still alive before using leadership after an idle period.
+                    let alive = match leader.as_mut() {
+                        Some(connection) => {
+                            sqlx::query_scalar::<_, i32>("SELECT 1")
+                                .fetch_one(&mut *connection)
+                                .await
+                                .is_ok()
+                        }
+                        None => false,
+                    };
+                    if !alive {
+                        tracing::warn!("queue dispatcher lost PostgreSQL leadership connection");
+                        leader = None;
+                        continue;
+                    }
                 }
+            }
+            if leader.is_some() {
+                sweep(&state).await;
             }
         }
     })
+}
+
+async fn acquire_leadership(state: &AppState) -> Result<Option<PgConnection>, sqlx::Error> {
+    let mut connection = PgConnection::connect(&state.config.database_url).await?;
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(QUEUE_LEADER_LOCK_ID)
+        .fetch_one(&mut connection)
+        .await?;
+    if locked {
+        Ok(Some(connection))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn sweep(state: &AppState) {
+    if let Ok(failed) = crate::repo::queue::fail_stale_sends(&state.pool, STALE_SEND_SECONDS).await
+    {
+        for session_id in failed {
+            publish_queue(state, &session_id).await;
+        }
+    }
+    let sessions = match crate::repo::queue::list_sessions_with_queue(&state.pool, 500).await {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            tracing::warn!(%error, "queue sweep failed to list sessions");
+            return;
+        }
+    };
+    for session_id in sessions {
+        if let Err(error) = drain_once(state, &session_id).await {
+            tracing::debug!(%session_id, %error, "queue drain failed");
+        }
+    }
 }
 
 /// One dispatch attempt for a session: send the head when the session is idle.
@@ -58,6 +118,9 @@ pub async fn drain_once(state: &AppState, session_id: &str) -> Result<bool, Stri
         .ok_or_else(|| "session not found".to_string())?;
     if session.archived {
         let _ = crate::repo::queue::clear_queue_unowned(&state.pool, session_id).await;
+        return Ok(false);
+    }
+    if head.status != "queued" {
         return Ok(false);
     }
     if !state.connectors.is_online(&session.connector_id).await {
@@ -140,6 +203,16 @@ pub async fn drain_once(state: &AppState, session_id: &str) -> Result<bool, Stri
             let _ =
                 crate::repo::queue::finish_item(&state.pool, session_id, &head.message_id, &owner)
                     .await;
+            // Mark the session busy immediately; the connector's authoritative
+            // session.state.updated can refine the status while the turn runs.
+            let _ = sqlx::query(
+                "UPDATE sessions SET status = 'running', updated_at = $2 \
+                 WHERE id = $1 AND status IN ('idle', 'error')",
+            )
+            .bind(session_id)
+            .bind(crate::time::utc_now())
+            .execute(&state.pool)
+            .await;
             publish_queue(state, session_id).await;
             Ok(true)
         }

@@ -11,6 +11,49 @@ Apache-2.0 项目，已经裁剪成**单人自用的自托管部署**：一台 G
 
 **我们不是上游开发者，不向上游提 PR，也不跟随上游更新。**
 
+## 3.0 重构收口状态（2026-12-17）
+
+**已完成**
+
+- `aa-server`：内嵌迁移 `0000_baseline_v2_64` + `0001_v3_expand` + `0002_v3_experience`，空库直接建全量 schema，已有 Alembic `v2_64` 库无重放接管；队列改为 PostgreSQL advisory 领导锁 + 入队/空闲即时唤醒；新增 `aa-server backup|restore|backup-verify`、`/api/v2/search`、`/api/v2/usage/budget`、`/api/v2/admin/diagnostics`、`/api/v2/realtime/v3`。
+- 部署：`docker/Dockerfile`、Compose、`local-up.sh`、`scripts/run-aa-server-tests.sh` 均切到 Rust + PostgreSQL，默认不再启动 Redis。
+- **Phase 8 删除 Python 参考实现（2026-12-17）**：历史 Python `server/` 与 `connector/` 目录
+  （含 `connector/.venv`）整体从仓库删除；只服务 Python 包的 `docker/Dockerfile.connector-*.`、
+  `docker/connector*-entrypoint.sh` 和根目录 `agents-anywhere-start.sh`（写死 `connector/.venv`）一并删除。
+  `rust/aa-connector/tests/transport_control.rs` 里依赖 `connector/.venv` 的 Python worker 测试同时移除。
+  `contracts/v3/fixtures` 保留（Rust 黄金测试在用）。文档里出现的 `server/...`、`connector/...`
+  路径仅作历史记录。
+- `aa-connector`：原生本地 RPC（文件、系统指标、电源、应用；含 transfer 后台上传）、原生 ACP runtime（小浣熊 / Antigravity 的 session/new、prompt、state、catalog、interrupt 与 ingest 通知）、原生 DSH MeshCall 桥（`aa.dsh.v2.Sync` / `aa.local.v2.Logs` 服务、rendezvous 发布、DSH Bridge 会话代理与能力/目录上报）；Rust 二进制和 DSH 插件不再启动受管 Python worker，插件构建不再打包 Python 源码。
+- **2026-12-17 修复用量消失（今天为 0、昨晚也没了）**：Python worker 删除后，Rust Connector 的
+  `rpc` 后台循环漏掉了用量扫描与上传（只剩 CLI 手动 `scan-usage`）。已在 `rust/aa-connector/src/usage/`
+  补回原生实现：`sources.rs`（DSH/Codex/小浣熊/Antigravity 本地日志发现，含 DSH `.zst`/`.zstd`）、
+  `parsers.rs` 新增 Codex 与 Antigravity 解析器、`sync.rs`（60s 扫描 + 分批上传
+  `POST /api/v2/connector/usage`，失败保留队列并指数退避）。历史用量库路径沿用 Python 的
+  `usage/<sha256(serverUrl,connectorId)>.sqlite3`，旧待发记录不丢。验证：生产
+  `model_usage_records` 恢复实时入库，2026-12-17 当天 DSH/Codex 记录均出现。
+- **2026-12-17 修复手机端看不到 DSH 新回复**：原因是生产 Server 镜像缺少 `session.inventory.begin` 处理导致 Sync 批次被拒、Rust MeshCall 客户端没有 keepalive ping 被 Router 45s 空闲断开、以及插件仍带已废弃的 uv/Python 设置；三处均已修复并部署（Rust 全文编译测试通过、生产 DB `sessions`/`timeline_items` 实时更新、DSH runtime 状态 running 且无错误）。
+- Android：新增 v3 多路复用进程级连接 `RealtimeV3Broker`（Dashboard、会话、前台服务共享一条控制 WS，v2 自动回退）；离线发件箱扩展到 queue/interrupt、待上传附件的持久化与重试；版本号 3.0.0。
+- **Android 收尾（2026-12-17）**：离线发件箱迁移到 Room（`OutboxDatabase`，旧 `SQLiteOpenHelper` 数据库首次打开时事务导入后替换，待发动作不丢）；新增全局搜索 UI（`AppDestination.Search` + `SearchController`/`SearchScreen`，接 `/api/v2/search`）与用量预算 UI（`UsageBudgetCard`/编辑器，接 `GET/PUT /api/v2/usage/budget`）；新增 `:macrobenchmark` 模块（冷启动基准，`./gradlew :macrobenchmark:pixel6Api34BenchmarkAndroidTest` 需真机/模拟器）；Android 单测 317 通过。
+- **2026-12-17 修复新建会话卡在准备阶段（小浣熊 / Antigravity）**：Rust Connector 此前在
+  `runtime.capabilities` 里声明了未实现的 `runtime.workspace.prepare`、`runtime.session.async_create`、
+  `session.recover`、`session.telemetry`，App 因此走 `/runtime-workflows/preparations`，Server 转发
+  `workspace.prepare` 时被 Connector 以 `unsupported_method` 拒绝，新建会话停在准备阶段无法提交。
+  现在只声明已实现的能力，ACP 运行时描述符的 `workspacePreparation` / `asyncCreation` 改为 false，
+  App 回退到直连 `session.create`；新增 `runtime::tests::only_implemented_capabilities_are_advertised`。
+  生产实测 raccoon / codex 的 `runtime.capabilities` 已不再包含这四个能力。
+- 版本：Server / Connector / Android / DSH 插件统一为 `3.0.0`（Android versionCode 21）。
+
+**仍未完成（如实记录）**
+
+- Codex 的 Rust native runtime adapter 仅完成发现、配置与生命周期（`runtime.start/stop`），
+  会话执行 RPC（`session.create`/`send_message` 等）仍返回 `runtime_unavailable`；
+  历史 Python Connector 的 `runtimes/codex/`（`codex app-server` IPC）已随 `connector/` 目录
+  一起删除（Phase 8），不再作为对照，Rust 侧尚未迁移。
+  DSH 运行时已由 Rust 原生 MeshCall 桥完整实现（2026-12-17 生产验证实时同步）。
+- Android 已接入 Room、全局搜索与用量预算 UI，`:macrobenchmark` 模块可编译；**未做** Baseline Profile 生成（Gradle 插件在当前网络不可达）与真机/模拟器上的前后台、杀进程、飞行模式验收（本机无设备）。
+- 2026-12-16 已先升级东京 VM 的 Server 到 3.0.0（备份 `~/aa-before-3.0-20261216-131105.dump`，旧 Compose 备份 `~/agents-anywhere/docker-compose.postgres.yml.pre-3.0-20261216-131105`；Redis 容器已停止但保留卷便于回滚；Connector / DSH 插件未升级）。未做真实 DSH GUI 端到端和 72h soak。
+
+
 ## 线上服务
 
 | 项 | 值 |
@@ -20,7 +63,7 @@ Apache-2.0 项目，已经裁剪成**单人自用的自托管部署**：一台 G
 | 管理员密码 | `<已移除，见服务器上的 deploy.env>` |
 | 健康检查 | `GET /api/v2/health/ready` → `{"status":"ready"}` |
 | 数据库 | PostgreSQL 17（Docker 卷 `agents-anywhere-pg-next`） |
-| 缓存 | Redis 8（Docker 卷 `agents-anywhere-redis-next`） |
+| 缓存 | 不再使用 Redis（3.0 起无 Redis 依赖；旧卷 `agents-anywhere-redis-next` 仅保留用于回滚） |
 
 GCP 实例 `origin-tokyo`（`project-dca2fb27-3f4d-439c-882` / `asia-northeast1-a` / `e2-medium`），
 静态 IP `34.180.83.53`。US 原实例 `origin` 与旧静态 IP `aaip` 已删除，
@@ -33,18 +76,17 @@ SSH：`ssh -i ~/.ssh/google_compute_engine chen@34.180.83.53`。
 
 | 目录 | 作用 |
 | --- | --- |
-| `server/` | 后端，部署在 VM 上；同时提供插件登录页 |
-| `server/agent_server/web/` | 单文件登录/授权页（无构建步骤），Server 同源提供 |
-| `connector/` | 工作设备侧进程 |
+| `rust/` | 生产 Server（`aa-server`）与 Connector（`aa-connector`），部署在 VM 上的后端 |
+| `rust/aa-server/web/index.html` | 单文件插件登录/授权页（无构建步骤，`include_str!` 编译进 `aa-server`，Server 同源提供） |
+| `dsh-plugin/` | DSH 插件源码（登录、Connector 二进制管理与用量）；不随包 Python 源码 |
 | `android/` | Android 客户端，日常主入口 |
-| `contracts/` | 跨端契约 |
-| `dsh-plugin/` | DSH 插件源码（登录 + Connector 管理 + 用量），装进 profile 后使用 |
-| `docker/` | 部署用 compose 和 Dockerfile |
+| `contracts/` | 跨端契约，含 `contracts/v3/fixtures` 黄金记录（Rust 测试使用） |
+| `docker/` | 部署用 compose 和 Dockerfile（Rust `aa-server` 镜像） |
 | `logo/` | 图标资产 |
 
-已删除：`web-next/`（Web 控制台）、`desktop-workbench/`（Electron 桌面端）、`devtools/`、
-`desktop-local-up.sh`、`dev-control.sh`，以及更早的 `ios/`、`web-v3/`、`desktop-v3/`、
-`connector-v3/`、`desktop-next/`、`dsh-bridge/`、
+已删除：历史 Python `server/`、`connector/`（2026-12-17 Phase 8 整体删除）、`web-next/`（Web 控制台）、
+`desktop-workbench/`（Electron 桌面端）、`devtools/`、`desktop-local-up.sh`、`dev-control.sh`，
+以及更早的 `ios/`、`web-v3/`、`desktop-v3/`、`connector-v3/`、`desktop-next/`、`dsh-bridge/`、
 `vendor/`、`_deprecated/`、`_reference/`、`.github/`、`docs/releases/` 等。
 
 **不要**试图恢复它们，也不要按上游文档去找这些目录。
@@ -56,10 +98,11 @@ SSH：`ssh -i ~/.ssh/google_compute_engine chen@34.180.83.53`。
 
 ### 1. DSH 必须靠插件，没有替代方案
 
-`connector/connector/runtimes/dsh/runtime.py` 只有一条入口：`BridgeClient` 通过 MeshCall
-连本机 Router 上的 `DSH_BRIDGE_SERVICE`，**只有 DSH 插件注册这个服务**。
+DSH 运行时只有一条入口：Rust Connector 的 `rust/aa-connector/src/runtime/dsh.rs` 提供
+`aa.dsh.v2.Sync` / `aa.local.v2.Logs` 与 MeshCall 桥，DSH 插件（`dsh-plugin/src/host/dsh-runtime/`）
+注册并连本机 Router 上的 `DSH_BRIDGE_SERVICE`，**只有 DSH 插件注册这个服务**。
 
-这和 Codex/Claude 不同——那两个由 Connector 直接起 CLI 子进程，不需要插件。
+这和 ACP Runtime（小浣熊/Antigravity）不同——那两个由 Connector 直接用 ACP stdio 子进程，不需要插件。
 DSH 是已运行的 GUI，AA 只能作为插件挂进去读它的会话存储。
 
 插件装 DSH 里，配置文件在 `~/.dsh/profiles/desktop/desktop-next.cordis.patch.json`。
@@ -69,8 +112,8 @@ DSH 是已运行的 GUI，AA 只能作为插件挂进去读它的会话存储。
 桌面端已删除，不再有“桌面端和插件互斥接管”那套。现在只有：
 
 ```
-只开 DSH      → 插件自己起打包好的 Connector（日常）
-手动 CLI      → connector/.venv/bin/anywhere-cli start
+只开 DSH      → 插件自己起随包/已安装的 aa-connector 二进制（日常）
+手动 CLI      → rust/target/debug/anywhere-cli start --config ~/.agents-anywhere/connector.json
 ```
 
 两者共用**同一个 connector 身份** `conn_-hxrAnWXxP_t9w`，所以手机端看到的是同一台设备。
@@ -98,7 +141,8 @@ bridge 端点：`~/.agents-anywhere/dsh-bridge/connector.json`，记录当前持
 
 ## 插件登录页
 
-Web 控制台已删除，**唯一保留的网页**是 `server/agent_server/web/index.html`：
+Web 控制台已删除，**唯一保留的网页**是 `rust/aa-server/web/index.html`（编译时内嵌进
+`aa-server`，`GET /`、`GET /login` 提供）：
 
 - 插件打开 `http://<server>/#/plugin-oauth?...`（PKCE + loopback 回调
   `http://127.0.0.1:<端口>/oauth/callback`）。
@@ -114,6 +158,31 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 插件应能拿到 token。
 
 ## 已做的改造
+
+> **历史说明**：以下按日期倒序记录当时的改动；2026-12-17 Phase 8 之前提到的 Python `server/`、
+> `connector/` 源码路径、`uv run`/`pytest` 命令、`lib/bundled-connector` 快照与 uv/Python 设置
+> 都只描述当时状态，相关目录和脚本现已删除（见开头「3.0 重构收口状态」）。
+
+### 个人自用精简（2026-12-16）
+
+以单人自用为口径做一次删除优先的收口：
+
+- **删除终端/Shell**：Python Server 的 25 条路由与 `TerminalBroker`/`TerminalStreamHub`/ShellTask
+  服务、Connector 本地终端/Shell 后端与 relay、Android 早已删除的入口、相关测试与文档一并移除。
+- **删除邮件验证码 / 外部 OAuth IdP / tokens-anywhere**：去掉 `/auth/email-code`、
+  `/auth/oauth/start|callback|finalize`、`/oauth/userinfo`、Resend 发送器、外部 IdP 服务与
+  tokens-anywhere 客户端；保留 mobile/dsh-plugin 两个公开客户端的 PKCE 流程。Android 移除验证码
+  绑定 UI 与 API 调用（仍可绑定邮箱）。
+- **删除管理员用量统计**：去掉 `/admin/usage/report|live`、`UsageRecorder` 与 `usage_events`/
+  hourly 写入；用户模型用量报表、导出、会话明细与历史导入保留。Python/Rust 同步删除。
+- **Rust 补齐**：内嵌插件登录页 `GET /`、`GET /login`（`rust/aa-server/web/index.html`），
+  去掉 Rust 侧邮件验证码与 tokens-anywhere/userinfo 实现；移除管理员用量路由。
+- **仓库清理**：删除根目录 AI Studio React 原型（`src/`、`index.html`、Vite/TS 配置、`DESIGN.md`、
+  `package.json`）、空的 `antigravity-bridge/` 与上游 `CHANGELOG.md`；刷新 DSH 插件打包的
+  Connector 快照（无终端/Shell）。
+- **验证**：Rust 单元 54 passed / PostgreSQL 集成 50 passed；Connector 1440 passed、2 skipped；
+  Android 单元测试与 Debug 构建通过；Server 测试分组全量通过（1158 条收集，含 backend-mvp
+  219 passed/14 skipped）。Python → Rust 路由对比无缺失方法（3 条 WebSocket 以 `get()` 注册）。
 
 ### 3.0 重构进行中：Phase 0 与 Phase 1 基座（2026-12-15）
 
@@ -174,16 +243,23 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   `session.create` 转发与 active run 跟踪，未含内联附件与 runtimeOptions）也已迁移。
   第一方 OAuth 授权码流程（`GET/POST /oauth/authorize`、`POST /oauth/token`，仅
   mobile/dsh-plugin 两个公开客户端；`agents-anywhere-desktop` 已删除）也已迁移。
-  用量报表/会话明细/导出与管理员用量查询（`/usage/report|session|export`、
-  `/admin/usage/report|live`）也已迁移（报表缓存/预热未做；管理员统计依赖的
-  `usage_events`/`usage_hourly_*` 写入仍只有 Python 侧）。仍缺：`/oauth/userinfo` 与可选机密
-  客户端 `tokens-anywhere`、邮件发送接口（Resend）与 `/auth/email-code`、用量导入
-  `/usage/import/{format}` 与首次定价历史回填、`UsageRecorder` 事件记录、分享附件下载、
-  `/runtime-workflows` 的 preparations/creations、`create-and-start` 的内联附件与
-  runtimeOptions、Runtime 目录持久化与队列的 Redis 跨进程租约/即时唤醒；本轮仍不能删
-  Python Server 或 Redis。
-  交接用的当前进度、剩余待办、验证命令与已知坑汇总在
-  [docs/performance/refactor-handoff.md](docs/performance/refactor-handoff.md)。
+  用量报表/会话明细/导出（`/usage/report|session|export`）与用量导入
+  `/usage/import/{format}`（首次定价历史回填、历史版本定价）已迁移；用量报表缓存/预热已接入。
+  文件与附件整组 17 条（会话附件上传/下载/open/thumb、本地签名 URL、公开分享附件、
+  Connector 附件内容、`/connectors/{id}/fs/*` 预览令牌与 transfer 中继）也已迁移：Rust 新增
+  本地 blob 存储（`files.rs`）、WebP 缩略图（`thumbnails.rs`）、内存 transfer 中继
+  （`fs_transfers.rs`）与 `routes/connector_files.rs`（仅 local 后端、无多段 Range）。
+  runtime-workflows 剩余 5 条（`/preparations`、`/creations`、`GET /{kind}/{identifier}`、
+  `/responses`、`/cancel`，含附件落盘与预留拒绝）同样已迁移（`repo/runtime_workflows.rs`）。
+  **个人自用精简（2026-12-16）**：按“删除优先”删除终端/Shell 25 条（Python Server、Connector
+  本地终端/Shell 与 redis 状态）、邮件验证码/外部 OAuth IdP 4 条、tokens-anywhere/userinfo、
+  管理员用量 `/admin/usage/*` 与 `UsageRecorder`、根目录 React 前端原型和上游 `CHANGELOG.md`；
+  Rust 侧同步移除对应的无用实现并内嵌登录页（`GET /`、`GET /login`）。按最新代码核对，
+  Python 与 Rust 的 API 方法/路径已无缺口（WebSocket 在 Rust 以 `get()` 注册）。验证基线：
+  Rust 单元 54 passed、PostgreSQL 集成 50 passed；Connector 1440 passed/2 skipped；Android
+  单元测试与 Debug 构建通过；Server 测试按文件分组全量通过。
+  剩余不能直接删 Python/Redis 的收尾：Alembic 迁移器替换（Rust 要求 `v2_64` 基线）、Redis
+  退场（Python 队列租约/即时唤醒/实时广播仍在用）、Connector Python worker（Phase 4/6）。
 - **Phase 4 `aa-connector` 本地核心切片**（`rust/aa-connector`）：SQLite WAL `state.db` 与事务
   检查点；旧四文件（settings/account/bindings/connector.json 及 connector-state/kv）先备份后
   单事务导入、坏 JSON 不改库；持久发件箱支持幂等键、字节预算背压、租约过期回收与
@@ -381,9 +457,9 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 ### Android、Connector 和 Server 性能优化（2.4.2）
 
 - **Android**：按普通应用堆和低内存标志分档；高档最多缓存 28 个只读会话快照（32 MiB 预算）和 1,024 份已完成 Markdown 解析结果（12 MiB 预算）。内存压力下缩容或清理，流式内容仍即时解析，缓存不保留旧权限。320 条已完成消息重挂 4 次的测试中，解析次数从 1,280 降到 320；未测真机耗时。
-- **Connector**：用量扫描复用写队列连接，大日志去重按需外溢到临时 SQLite，按文件提交记录和游标。归档库存跳过 rollout 和历史 SQLite 探测；事件运行时的周期刷新与断线恢复分开。[合成基准](connector/scripts/CONNECTOR_SCAN_BENCHMARKS.md)中 65,500 条用量输出完全一致，进程峰值 RSS 约 195 → 42 MiB，冷扫 5.63 → 6.56 秒；1,000 条库存的文件签名读取 3,000 → 1,000 次。
+- **Connector**：用量扫描复用写队列连接，大日志去重按需外溢到临时 SQLite，按文件提交记录和游标。归档库存跳过 rollout 和历史 SQLite 探测；事件运行时的周期刷新与断线恢复分开。合成基准（原 `connector/scripts/CONNECTOR_SCAN_BENCHMARKS.md`，已随 Python 目录删除）中 65,500 条用量输出完全一致，进程峰值 RSS 约 195 → 42 MiB，冷扫 5.63 → 6.56 秒；1,000 条库存的文件签名读取 3,000 → 1,000 次。
 - **Server**：新版 App 协商 [Dashboard 增量](docs/api/realtime.md#dashboard-wire-modes)，已持久化的时间线更新按会话 ID 查询并推送。首连、撤权及无法确认范围的变更仍走权威快照；旧端不变。同条件用量报表并发合并，每个 Store 最多同时做两个报表聚合，写入后失效。
-- **本地混合压测**：PostgreSQL 17 容器限 2 CPU / 1 GiB，500 个会话、1 万条用量、每轮 8 个同条件报表请求，与历史读、时间线写、Dashboard 投影并发，共 30 轮。恢复后正反顺序各跑一遍：SQL 2,100 → 540 条，Dashboard 载荷约 11.84 MB → 27.5 kB，Dashboard P95 122–145 → 4.7–5.3 ms，写入 P95 140–170 → 21–24 ms，报表 P95 203–205 → 43–54 ms。历史读取 P95 未稳定改善。这是[本地合成基准](server/scripts/bench_dashboard_mixed.py)，不含公网和生产负载；仅可用一次性测试库运行。
+- **本地混合压测**：PostgreSQL 17 容器限 2 CPU / 1 GiB，500 个会话、1 万条用量、每轮 8 个同条件报表请求，与历史读、时间线写、Dashboard 投影并发，共 30 轮。恢复后正反顺序各跑一遍：SQL 2,100 → 540 条，Dashboard 载荷约 11.84 MB → 27.5 kB，Dashboard P95 122–145 → 4.7–5.3 ms，写入 P95 140–170 → 21–24 ms，报表 P95 203–205 → 43–54 ms。历史读取 P95 未稳定改善。这是本地合成基准（原 `server/scripts/bench_dashboard_mixed.py`，已随 Python 目录删除），不含公网和生产负载；仅可用一次性测试库运行。
 - **验证与发布**：恢复后 Android 单测 278、Connector 定向 119、Server 定向 57 项通过，Debug 和仪器测试 APK 均构建成功。三端版本 `2.4.2`（Android versionCode 15），本轮无数据库迁移。未部署、未安装；真机及东京 VM 未做性能测量。建议先更新 Server，再更新 Android；工作机另更新 Connector。
 - **部署状态（2026-12-11）**：Server 已同步并只重启应用容器，公网 `/health/live` 返回 `2.4.2`、`ready` 为 200（schema `2.61`）；本机 DSH 的 Connector 已切到 `2.4.2`（materialized `affbd5522bf08df1`），Redis presence `ready:true`。Android `2.4.2` APK 已构建，待安装。Server 回滚源码在 VM `~/aa-server-rollback-2.4.2`（仅应用源码，不含数据库）。
 
@@ -627,11 +703,16 @@ DSH 插件面板第一个按钮「登录 Agents Anywhere Cloud」**写死**指�
 
 ## 官方定价与每日汇率（2026-12-10）
 
+> **历史说明（2026-12-17）**：本节记录 Python Server 时期的价目表脚本与 `UsageRateLoop`；
+> Python `server/` 目录已删除，Rust `aa-server` 只保留了用量定价/汇率相关的数据表与
+> `/usage/*` 路由，**没有迁移**自动汇率刷新后台任务与 `scripts.price_official` 脚本。
+> 手动改价经 `PUT /api/v2/usage/price` 仍可用。
+
 28 个用过模型全部按官方刊例价定价，历史记录一次性回填。总额 **¥29,348.24**
 （167.6 万次调用、298 亿 token）。榜单前三：gpt-6.2-sol ¥12,305、deepseek-v4.1-flash
 ¥10,513、gemini-4-neon-high ¥5,033。
 
-价目表在 `server/agent_server/core/usage_pricing.py`，是**静态快照**（`CHECKED_ON`
+价目表在 `server/agent_server/core/usage_pricing.py`（已删除，历史路径），是**静态快照**（`CHECKED_ON`
 记录核对日期），不联网。规则：
 
 - OpenAI、Google、Anthropic、MiniMax、Moonshot、阿里按**美元**刊例价，乘当日汇率折人民币。
@@ -641,9 +722,9 @@ DSH 插件面板第一个按钮「登录 Agents Anywhere Cloud」**写死**指�
 - 没有单独 cache write 报价的厂商按输入价计（Gemini、MiniMax、Moonshot、Qwen），
   这是厂商自己的计费方式，不是估算。
 
-### 汇率怎么来
+### 汇率怎么来（历史，Python Server 时期）
 
-`server/agent_server/services/usage_rates.py` 里的 `UsageRateLoop`，随 Server 启动：
+`server/agent_server/services/usage_rates.py`（已删除）里的 `UsageRateLoop`，随 Python Server 启动：
 
 1. 每个自然日（Asia/Shanghai）最多取一次 `open.er-api.com`，存进
    `model_usage_rates`（schema `v2_60`）。取不到就沿用昨天的汇率，6 小时后重试。
@@ -701,23 +782,16 @@ DSH 插件面板第一个按钮「登录 Agents Anywhere Cloud」**写死**指�
 ### 本机改 → 同步到 VM
 
 ```bash
-./sync-to-vm.sh          # 只同步（server 的 .py 改动会自动热重载）
-./sync-to-vm.sh --dev    # 同步 + 重启（开发模式，源码挂载）
-./sync-to-vm.sh --prod   # 同步 + 重建镜像（改了 Dockerfile / 登录页 / 依赖）
+./sync-to-vm.sh          # 只同步（不重启服务）
+./sync-to-vm.sh --dev    # 同步 + 重启 VM 上的 ~/agents-anywhere/dev.sh
+./sync-to-vm.sh --prod   # 同步 + 重建镜像（改了 rust/ 源码或 Dockerfile 时用）
 ```
 
-VM 上是**开发模式**：`server/agent_server` 挂进容器，uvicorn 开 `--reload`。
-改一行 `.py` 约 5 秒后自动重启；**登录页是挂载目录里的静态文件，刷新浏览器即可**。
-
-VM 上的脚本：
-
-| 脚本 | 用途 |
-| --- | --- |
-| `~/agents-anywhere/dev.sh` | 源码挂载 + 热重载，日常改后端 |
-| `~/agents-anywhere/prod.sh` | 用镜像内代码重建，改了 Dockerfile/依赖后用 |
-| `~/agents-anywhere/docker-compose.vm-dev.yml` | 开发覆盖（挂载源码、指定登录页目录） |
-
-配置在 `~/agents-anywhere/deploy.env`（含密码，**不要提交**）。
+VM 上运行的是 **Rust `aa-server` 镜像**（`docker/Dockerfile` 多阶段构建，运行镜像只有
+`/usr/local/bin/aa-server`）；源码没有热重载，改 Rust 代码需重建镜像并重启 `server-next`
+容器，改登录页（`rust/aa-server/web/index.html`）也需重新编译镜像因为它用 `include_str!` 内嵌。
+VM 上的 `~/agents-anywhere/dev.sh`、`prod.sh` 是部署机残留脚本；`deploy.env` 含密码，
+**不要提交**。
 
 ### 构建 Android APK
 
@@ -740,43 +814,23 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew assembleDebug
 **登录页必须用插件打开的地址**：插件生成的是 `http://<server>/#/plugin-oauth?...`。
 手工只打开 `/` 会看到「请在插件里重新打开」的提示，这是正常的。
 
-**VM 开发模式的静态目录**：镜像里的 `AGENT_SERVER_STATIC_DIR` 指向镜像内旧路径时，
-override 要把它改成 `/app/server/agent_server/web`，否则会继续服务旧的 Web 构建。
-VM 上的 `docker-compose.vm-dev.yml` 已包含该环境变量（备份在同目录 `.bak`）。
+**登录页已内嵌进 Rust 二进制**：`rust/aa-server/web/index.html` 用 `include_str!` 编译进
+`aa-server`，`AGENT_SERVER_STATIC_DIR` 已不存在；改页面后必须重新 `cargo build` 并重建镜像。
 
-**插件自带的 Connector 现在由仓库 `connector/` 打包**：`dsh-plugin/scripts/bundle-connector.ts`
-每次构建都会把仓库源码复制进 `lib/bundled-connector`。
+**插件打包的 Connector 是 Rust 二进制**：`dsh-plugin/scripts/bundle-connector.ts` 从
+`rust/target/release`（或 `AA_CONNECTOR_BINARY`）复制 `aa-connector` 到
+`lib/connector-bin/<platform>/` 并写 `connector-binary-manifest.json`（含 SHA-256），不再复制
+Python 源码，`lib/bundled-connector` 已不存在。插件启动时使用随包二进制，不再需要 uv/venv。
 
-⚠️ **`desktop-next.cordis.patch.json` 里的 `connectorSourceDir` 会被 DSH 在启动时按默认值
-重写回安装目录**（`/opt/DSH NEXT/.../dsh-bridge-next/lib/bundled-connector`，那是 2.2.0）。
-只删掉这个字段不够，下次启动又会写回来。要指向仓库版本，必须显式写成
-`/mnt/shared/20_Study/project/agentanywhere/dsh-plugin/lib/bundled-connector`。
+**（历史，2026-12-17 之前）** 插件曾把 `connector/` 的 Python 源码复制进 `lib/bundled-connector`、
+用 uv 建 `connector-venv`，并因 `connectorSourceDir` 被 DSH 重写而踩坑；Python `connector/`
+目录、uv 设置与相关迁移逻辑都已删除。若旧 `connector-settings.json` 仍带 `uvPath` 等字段，
+加载时会被自动移除。
 
-**换源码后 venv 不会自动重建**：`UV_PROJECT_ENVIRONMENT` 固定为
-`~/.agents-anywhere/dsh-bridge-next/connector-venv`，不按内容寻址。2.2.0 时期建的 venv
-没有 `zstandard`（DSH 会话日志是 zstd 压缩，没它 DSH 采集器直接不可用）。`uv run` 会在
-启动时按新 `pyproject.toml` 同步依赖，所以换源码后重启 DSH 即可，不必手工重建；
-实在异常时用插件面板的「重装依赖环境」。
-
-**（历史）插件自带的 Connector 比仓库旧，缺 `system.metrics`**：手机点开设备指标时 Server 返回
-502 `unsupported connector method: system.metrics`，UI 显示「返回的指标无法解析」。
-插件会把 `lib/bundled-connector` 复制到
-`~/.agents-anywhere/dsh-bridge-next/connector-source/<digest>/` 再运行，且按 digest 复用、
-不会每次重建。已在该 materialized 副本里补了三处（原文件备份为 `*.bak-metrics`）：
-`connector/local/system_metrics.py`、`local/ops.py` 的 sampler 接线、
-`server/local_rpc.py` 的 `system.metrics` 分派。插件包自带的源在
-`/opt/DSH NEXT/.../lib/bundled-connector`（root 所有，未改），**DSH 插件重新安装/升级
-导致 materialized 目录重建后，这个补丁会丢**，需要重新同步仓库 `connector/` 的代码。
-当前 Connector 是用其 control RPC 手工拉起的（`connector-manual.log`），不是插件子进程；
-重启 DSH 后插件会自己拉起同一份已打补丁的代码。
-
-**桌面端会抢走 Connector 凭据**：2026-12-08 18:04 桌面端 AppImage 启动后把
+**桌面端会抢走 Connector 凭据（历史，桌面端已删除）**：2026-12-08 桌面端 AppImage 启动后把
 `conn_-hxrAnWXxP_t9w` 的 token 轮换成桌面自己的，插件的 binding 随即失效
-（日志里 `connector.start_failed`，`/connector/auth` 返回 401）。桌面端已从仓库删除，
-但本机 `~/Applications/AgentsAnywhere.AppImage` 还在；只要它再启动就会再抢一次。
-已把桌面 `~/.config/Agents Anywhere/connector/connector.json` 里的有效 token 回填到
-插件的 `bindings/<hash>.json` 和 `connector/connector.json`（原文件备份为 `*.bak-cred`），
-`/connector/auth` 恢复 200。彻底避免的办法是删掉那个 AppImage，或以后只让插件启动
+（`/connector/auth` 返回 401）。桌面端已从仓库删除，但本机 `~/Applications/AgentsAnywhere.AppImage`
+可能还在；只要它再启动就会再抢一次。避免的办法是删掉那个 AppImage，或以后只让插件启动
 Connector。
 
 ## 验证过什么、没验证什么

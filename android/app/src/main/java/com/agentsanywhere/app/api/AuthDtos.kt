@@ -60,8 +60,3 @@ data class MobileLoginExchangeResponse(
     val expiresAt: String,
     val serverTime: String,
 )
-
-data class EmailCodeResponse(
-    val expiresIn: Int,
-    val retryAfter: Int,
-)

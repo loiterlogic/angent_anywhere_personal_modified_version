@@ -2,6 +2,8 @@
 
 use crate::auth::AuthConfig;
 use crate::config::ServerConfig;
+use crate::files::FileStore;
+use crate::fs_transfers::FsTransferManager;
 use crate::hub::{Hub, HubEvent};
 use crate::metrics::ServerMetrics;
 use crate::repo::connector_rpc::ConnectorRegistry;
@@ -9,6 +11,7 @@ use crate::setup_token::SetupToken;
 use crate::tickets::TicketManager;
 use sqlx::PgPool;
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -25,6 +28,12 @@ pub struct AppState {
     pub started_at: chrono::DateTime<chrono::Utc>,
     /// Per-process instance identity (`AGENT_SERVER_INSTANCE_ID` or random).
     pub instance_id: Arc<String>,
+    /// Local attachment blob storage (`AGENT_SERVER_FILES_LOCAL_ROOT`).
+    pub files: Arc<FileStore>,
+    /// Ephemeral connector-to-client file download relay.
+    pub fs_transfers: Arc<FsTransferManager>,
+    /// Wakes the queue dispatcher immediately after enqueue/idle events.
+    pub queue_wake: Arc<Notify>,
 }
 
 impl AppState {
@@ -34,6 +43,8 @@ impl AppState {
             config.password_iterations,
         ));
         let connectors = Arc::new(ConnectorRegistry::new(config.heartbeat_timeout));
+        let files = Arc::new(FileStore::new(config.files_local_root.clone()));
+        let fs_transfers = Arc::new(FsTransferManager::new());
         Self {
             pool,
             config: Arc::new(config),
@@ -46,11 +57,21 @@ impl AppState {
             version: env!("CARGO_PKG_VERSION"),
             started_at: chrono::Utc::now(),
             instance_id: Arc::new(instance_id_from_env()),
+            files,
+            fs_transfers,
+            queue_wake: Arc::new(Notify::new()),
         }
     }
 
     pub fn publish(&self, event: HubEvent) {
         self.hub.publish(event);
+    }
+
+    /// Ask the leader dispatcher to sweep immediately instead of waiting for
+    /// the periodic tick. A stored permit makes this safe before the dispatcher
+    /// task has started or while it is busy.
+    pub fn wake_queue(&self) {
+        self.queue_wake.notify_one();
     }
 }
 

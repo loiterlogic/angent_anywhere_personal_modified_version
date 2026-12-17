@@ -17,12 +17,12 @@ Native Android client for Agents Anywhere.
 4. Connect an Android phone with USB debugging enabled.
 5. Run the `app` configuration.
 
-## Install 2.0.0
+## Install
 
-Download the Android APK from the [release download table](../README.md#下载与入口).
-The client supports Android 8.0+ (API 26), sessions, devices, runtime configuration,
-approvals, files and terminals through the v2 API. Cloud is the default service;
-a self-hosted address can be selected in the login flow.
+Build and install the debug APK from this directory; the project does not publish
+downloads. The client supports Android 8.0+ (API 26), sessions, devices, runtime
+configuration, approvals and files through the v2 API. A self-hosted address can
+be selected in the login flow.
 
 QR sign-in stores a mobile refresh token valid for 30 days. Authenticated JSON
 and file-upload requests that return 401 refresh the access token through
@@ -32,8 +32,6 @@ one refresh. A missing or rejected refresh token, or a retry that still returns
 saved session. Refreshing does not extend the original refresh-token expiry.
 Project loading tracks the saved login independently of the access token, so a
 successful refresh keeps the request's results and clears its loading state.
-Terminal connections and reconnects validate the session before opening their
-WebSocket and use the current access token while preserving the replay cursor.
 
 ## Build from the command line
 

@@ -5,8 +5,8 @@ use crate::repo::idempotency::{request_hash, IdempotencyGuard};
 use crate::routes::require_connector;
 use crate::state::AppState;
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
@@ -99,12 +99,13 @@ pub async fn ingest(
         }
     }
 
-    let result = crate::repo::ingest::ingest_notifications(
+    let result = crate::repo::ingest::ingest_notifications_with_wake(
         &state.pool,
         &state.hub,
         &connector_id,
         &owner_user_id,
         &payload.notifications,
+        Some(state.queue_wake.as_ref()),
     )
     .await;
 
@@ -141,4 +142,91 @@ pub fn empty_ingest_response() -> IngestResponse {
         rejected: Vec::new(),
         server_time: crate::time::utc_now(),
     }
+}
+
+/// `GET /api/v2/connector/sessions/{session_id}/attachments/{file_id}/content`
+/// — connector-side download of a user-uploaded attachment.
+pub async fn attachment_content(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((session_id, file_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let (connector_id, _owner) = require_connector(&state, &headers).await?;
+    let now = crate::time::utc_now();
+    let _ = sqlx::query("UPDATE connectors SET last_seen_at = $2, updated_at = $2 WHERE id = $1")
+        .bind(&connector_id)
+        .bind(&now)
+        .execute(&state.pool)
+        .await;
+    let owned: Option<String> = sqlx::query_scalar(
+        "SELECT s.id FROM sessions s JOIN connectors c ON c.id = s.connector_id \
+         WHERE s.id = $1 AND s.connector_id = $2 AND c.revoked = 0 LIMIT 1",
+    )
+    .bind(&session_id)
+    .bind(&connector_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if owned.is_none() {
+        return Err(ApiError::not_found("file not found"));
+    }
+    if file_id.contains('/') || file_id.contains('\\') || !file_id.starts_with("file_") {
+        return Err(ApiError::not_found("file not found"));
+    }
+    let metadata = match state.files.metadata(&session_id, &file_id).await {
+        Ok(metadata) => metadata,
+        Err(crate::files::FileError::NotFound) => {
+            return Err(ApiError::not_found("file not found"))
+        }
+        Err(other) => return Err(ApiError::internal(other.to_string())),
+    };
+    let blob = match state.files.local_path(&session_id, &file_id).await {
+        Ok(blob) => blob,
+        Err(crate::files::FileError::NotFound) => {
+            return Err(ApiError::not_found("file not found"))
+        }
+        Err(other) => return Err(ApiError::internal(other.to_string())),
+    };
+    crate::routes::session_files::verify_local_file(&blob, &metadata).await?;
+
+    let name = metadata
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&file_id)
+        .to_string();
+    let sha256 = metadata
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let body = crate::routes::session_files::file_body(&blob).await?;
+    let mut response = Response::new(body);
+    let response_headers = response.headers_mut();
+    let media_type = metadata
+        .get("mediaType")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("application/octet-stream");
+    if let Ok(value) = HeaderValue::from_str(media_type) {
+        response_headers.insert(header::CONTENT_TYPE, value);
+    }
+    response_headers.insert(
+        "x-file-name",
+        HeaderValue::from_bytes(crate::routes::session_files::latin1_safe(&name).as_bytes())
+            .unwrap_or_else(|_| HeaderValue::from_static("")),
+    );
+    response_headers.insert(
+        "x-file-sha256",
+        HeaderValue::from_str(&sha256).unwrap_or_else(|_| HeaderValue::from_static("")),
+    );
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    if !sha256.is_empty() {
+        if let Ok(value) = HeaderValue::from_str(&format!("\"{sha256}\"")) {
+            response_headers.insert(header::ETAG, value);
+        }
+    }
+    Ok(response)
 }

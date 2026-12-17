@@ -15,4 +15,5 @@ enum class AppDestination(val title: String) {
     ArchivedSessions("Archived Sessions"),
     DeviceSetup("Device Setup"),
     Usage("Usage"),
+    Search("Search"),
 }

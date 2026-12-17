@@ -1,5 +1,11 @@
 # Phase 3 剩余迁移核对清单
 
+> **历史文档说明（2026-12-17 Phase 8）**：Python 参考实现 `server/`、`connector/` 已从仓库删除；
+> 下文中的 `server/...`、`connector/...`、`uv run`、`pytest` 等路径与命令仅作历史记录，
+> 当前生产实现是 `rust/aa-server`、`rust/aa-connector` 与 `dsh-plugin/`（见 PROJECT.md）。
+
+> **2026-12-16 最终说明**：本清单为旧基线盘点。其后终端/Shell、邮件/外部 IdP、tokens-anywhere/userinfo、管理员用量与 `UsageRecorder` 已按个人自用直接删除（非迁移），根目录 React 原型也已删除；当前 Python 与 Rust 没有缺失 API 方法，剩余收尾见 `refactor-handoff.md` §2。
+
 > 本清单由审计子代理重新生成，基线 master @ ffbb305 + 后续并发提交（runtime config 校验/脱敏切片）已迁移项请以最新代码为准。
 
 - 核对日期：2026-12-15（Asia/Shanghai）

@@ -390,6 +390,7 @@ pub async fn save_price(pool: &PgPool, user_id: &str, price: &Value) -> Result<V
             return Ok(version);
         }
     }
+    let is_first = previous.is_none();
     let now = chrono::Utc::now();
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
@@ -404,6 +405,62 @@ pub async fn save_price(pool: &PgPool, user_id: &str, price: &Value) -> Result<V
     .bind((!peak.is_null()).then_some(&peak))
     .execute(&mut *tx)
     .await?;
+    if is_first {
+        fill_unpriced_usage(&mut tx, user_id, model, &id, &rates, &peak).await?;
+    }
     tx.commit().await?;
     Ok(json!({"id": id, "effectiveAt": crate::time::format_utc(now), "rates": rates, "peak": peak}))
+}
+
+/// First configured price owns earlier unpriced facts, matching Python
+/// `_fill_unpriced_usage`: repricing rewrites price id, period and charge in
+/// place without touching the fact's identity or counts.
+async fn fill_unpriced_usage(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: &str,
+    model: &str,
+    price_id: &str,
+    rates: &Value,
+    peak: &Value,
+) -> Result<(), ApiError> {
+    let rows = sqlx::query(
+        "SELECT tool, origin, event_id, precision, input_tokens, output_tokens, \
+         cache_read_tokens, cache_write_tokens, \
+         to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at \
+         FROM model_usage_records \
+         WHERE user_id = $1 AND model = $2 AND price_id IS NULL",
+    )
+    .bind(user_id)
+    .bind(model)
+    .fetch_all(&mut **tx)
+    .await?;
+    let version = json!({"rates": rates, "peak": peak});
+    for row in rows {
+        let occurred_at: String = row.get("occurred_at");
+        let at = chrono::DateTime::parse_from_rfc3339(&occurred_at)
+            .map(|value| value.with_timezone(&chrono::Utc))
+            .unwrap_or_else(|_| chrono::Utc::now());
+        let precision: String = row.get("precision");
+        let mut counts = [None; 11];
+        counts[0] = row.get("input_tokens");
+        counts[1] = row.get("output_tokens");
+        counts[2] = row.get("cache_read_tokens");
+        counts[3] = row.get("cache_write_tokens");
+        let (cost, period) =
+            crate::repo::usage_ingest::charge_for(&precision, at, &counts, &version);
+        sqlx::query(
+            "UPDATE model_usage_records SET price_id = $1, price_period = $2, cost_cny = $3::numeric \
+             WHERE user_id = $4 AND tool = $5 AND origin = $6 AND event_id = $7",
+        )
+        .bind(price_id)
+        .bind(&period)
+        .bind(cost.to_string())
+        .bind(user_id)
+        .bind(row.get::<String, _>("tool"))
+        .bind(row.get::<String, _>("origin"))
+        .bind(row.get::<String, _>("event_id"))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }

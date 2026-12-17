@@ -217,4 +217,19 @@
     <string name="usage_composer_tokens">%1$s Token</string>
     <string name="usage_turn_output">输出 %1$s Token</string>
     <string name="usage_session_empty">这个会话还没有用量记录</string>
+    <string name="usage_budget_title">预算</string>
+    <string name="usage_budget_none">尚未设置预算。设置上限后可随时查看支出进度。</string>
+    <string name="usage_budget_set">设置预算</string>
+    <string name="usage_budget_edit">编辑预算</string>
+    <string name="usage_budget_load_error">无法加载预算。</string>
+    <string name="usage_budget_limit_detail">上限 %1$s · 已用 %2$s</string>
+    <string name="usage_budget_reached">已达到 %1$d%% 提醒阈值</string>
+    <string name="usage_budget_off">预算提醒已关闭。</string>
+    <string name="usage_budget_period">统计周期</string>
+    <string name="usage_budget_limit">预算上限（元）</string>
+    <string name="usage_budget_limit_invalid">请输入大于 0 且不超过 1,000,000,000 的上限。</string>
+    <string name="usage_budget_thresholds">提醒阈值（%）</string>
+    <string name="usage_budget_thresholds_hint">逗号分隔的整数百分比，1 至 10 个，取值 1 至 1000。</string>
+    <string name="usage_budget_thresholds_invalid">请输入 1 至 10 个 1 到 1000 的整数百分比。</string>
+    <string name="usage_budget_alert">启用预算提醒</string>
 </resources>

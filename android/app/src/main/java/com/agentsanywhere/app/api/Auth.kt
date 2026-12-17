@@ -158,19 +158,6 @@ class AuthApi(
         ).toAuthMeResponse()
     }
 
-    fun sendEmailCode(serverUrl: String, token: String, email: String): EmailCodeResponse {
-        val response = client.postJson(
-            serverUrl = serverUrl,
-            path = "/auth/email-code",
-            body = JSONObject().put("email", email.trim()).put("purpose", "bind"),
-            authorizationToken = token,
-        )
-        return EmailCodeResponse(
-            expiresIn = response.getInt("expiresIn"),
-            retryAfter = response.getInt("retryAfter"),
-        )
-    }
-
     fun bindEmail(serverUrl: String, token: String, email: String, code: String?): AuthMeResponse {
         val body = JSONObject().put("email", email.trim())
         if (!code.isNullOrBlank()) body.put("code", code.trim())

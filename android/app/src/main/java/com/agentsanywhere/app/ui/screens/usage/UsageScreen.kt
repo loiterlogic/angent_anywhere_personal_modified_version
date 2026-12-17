@@ -37,6 +37,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentsanywhere.app.R
+import com.agentsanywhere.app.api.UsageBudgetState
 import com.agentsanywhere.app.api.UsageDimension
 import com.agentsanywhere.app.api.UsageDisplay
 import com.agentsanywhere.app.api.UsagePeriod
@@ -60,6 +61,7 @@ import com.agentsanywhere.app.ui.designsystem.BackIconButton
 import com.agentsanywhere.app.ui.designsystem.LocalAAColors
 import com.composables.icons.lucide.Coins
 import com.composables.icons.lucide.Ellipsis
+import com.composables.icons.lucide.Gauge
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.RefreshCw
 import com.composables.icons.lucide.SlidersHorizontal
@@ -71,7 +73,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-private enum class UsagePanel { Date, Filters, Manage, Prices, Display, Channels, Transfer }
+private enum class UsagePanel { Date, Filters, Manage, Prices, Display, Channels, Transfer, Budget }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -90,6 +92,8 @@ internal fun UsageScreen(controller: UsageController, onBack: () -> Unit) {
     var busy by remember(controller) { mutableStateOf(false) }
     var mutationFailed by remember(controller) { mutableStateOf(false) }
     var display by remember(controller) { mutableStateOf(UsageDisplay()) }
+    var budget by remember(controller) { mutableStateOf<UsageBudgetState?>(null) }
+    var budgetError by remember(controller) { mutableStateOf(false) }
     val timeZone = display.timeZone
     var report by remember(controller, query, timeZone) { mutableStateOf<UsageReport?>(null) }
     var loading by remember(controller, query, timeZone) { mutableStateOf(true) }
@@ -113,6 +117,12 @@ internal fun UsageScreen(controller: UsageController, onBack: () -> Unit) {
         result.onSuccess { settings = it; display = it.display }.onFailure { settingsError = true }
         // Only use the default zone for a cold read when settings really are unavailable.
         settingsReady = true
+    }
+    LaunchedEffect(controller, revision, refreshTick) {
+        budgetError = false
+        controller.budget()
+            .onSuccess { budget = it }
+            .onFailure { budgetError = true }
     }
     // The Connector uploads usage about once a minute; keep the open page in
     // step with it instead of requiring the user to tap refresh.
@@ -305,6 +315,16 @@ internal fun UsageScreen(controller: UsageController, onBack: () -> Unit) {
                         }
                     }
                 }
+                item("budget") {
+                    UsageBudgetCard(
+                        state = budget,
+                        loading = budget == null && !budgetError,
+                        error = budgetError,
+                        busy = busy,
+                        onEdit = { panel = UsagePanel.Budget; mutationFailed = false },
+                        onRetry = { revision++ },
+                    )
+                }
                 val current = report
                 if (current != null) {
                     usageDashboard(
@@ -338,6 +358,12 @@ internal fun UsageScreen(controller: UsageController, onBack: () -> Unit) {
         UsagePanel.Date -> UsageDates(query, display, close) { query = it; close() }
         UsagePanel.Filters -> report?.let { UsageFilters(it.options, query, close) { query = it; close() } }
         UsagePanel.Manage -> AABottomSheet(stringResource(R.string.usage_manage), close) {
+            AABottomSheetItem(
+                text = stringResource(R.string.usage_budget_title),
+                onClick = { open(UsagePanel.Budget) },
+                icon = Lucide.Gauge,
+                showChevron = true,
+            )
             AABottomSheetItem(
                 text = stringResource(R.string.usage_prices),
                 onClick = { open(UsagePanel.Prices) },
@@ -394,6 +420,9 @@ internal fun UsageScreen(controller: UsageController, onBack: () -> Unit) {
             }
         }
         UsagePanel.Transfer -> UsageDocuments(controller, query, display.timeZone, close, manage, onImported = { revision++ })
+        UsagePanel.Budget -> UsageBudgetEditor(budget?.budget, busy, mutationFailed, onClose = close) { draft ->
+            mutate({ controller.saveBudget(draft) }) { close() }
+        }
         null -> Unit
     }
 }

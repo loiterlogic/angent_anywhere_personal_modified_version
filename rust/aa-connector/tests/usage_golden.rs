@@ -22,6 +22,7 @@ fn dsh_and_raccoon_projection_matches_python_golden_records() {
     for (tool, fixture, key) in [
         ("dsh", "usage-dsh-golden.jsonl", "dsh"),
         ("raccoon", "usage-raccoon-golden.jsonl", "raccoon"),
+        ("codex", "usage-codex-golden.jsonl", "codex"),
     ] {
         let records = scan::parse_file_records(tool, &dir.join(fixture)).unwrap();
         let actual = serde_json::to_value(&records).unwrap();
@@ -30,6 +31,19 @@ fn dsh_and_raccoon_projection_matches_python_golden_records() {
             "tool={tool} records differ from Python"
         );
     }
+    let antigravity = dir.join("usage-antigravity-golden.jsonl");
+    let records = scan::parse_file_records_with_context(
+        "antigravity",
+        &antigravity,
+        Some("session-uuid"),
+        Some("/work/a"),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&records).unwrap(),
+        golden["antigravity"],
+        "tool=antigravity records differ from Python"
+    );
 }
 
 #[test]

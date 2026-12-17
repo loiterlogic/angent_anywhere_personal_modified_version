@@ -45,18 +45,33 @@ class DashboardRealtimeController(
         onSnapshot: suspend (RemoteDashboardSnapshot) -> Unit,
         onSnapshotUnavailable: suspend () -> Unit = {},
         onAccessDenied: suspend (ApiException) -> Unit = {},
-    ): Job = DashboardConnectionBroker.subscribe(
-        owner = this,
-        scope = scope,
-        transport = transport,
-        sessionStore = sessionStore,
-        clientId = clientId,
-        retryDelay = retryDelay,
-        firstSnapshotTimeoutMillis = firstSnapshotTimeoutMillis,
-        onSnapshot = onSnapshot,
-        onSnapshotUnavailable = onSnapshotUnavailable,
-        onAccessDenied = onAccessDenied,
-    )
+    ): Job {
+        if (transport.supportsRealtimeV3) {
+            return RealtimeV3Broker.subscribeDashboard(
+                owner = this,
+                scope = scope,
+                transport = transport,
+                sessionStore = sessionStore,
+                clientId = clientId,
+                retryDelay = retryDelay,
+                onSnapshot = onSnapshot,
+                onSnapshotUnavailable = onSnapshotUnavailable,
+                onAccessDenied = onAccessDenied,
+            )
+        }
+        return DashboardConnectionBroker.subscribe(
+            owner = this,
+            scope = scope,
+            transport = transport,
+            sessionStore = sessionStore,
+            clientId = clientId,
+            retryDelay = retryDelay,
+            firstSnapshotTimeoutMillis = firstSnapshotTimeoutMillis,
+            onSnapshot = onSnapshot,
+            onSnapshotUnavailable = onSnapshotUnavailable,
+            onAccessDenied = onAccessDenied,
+        )
+    }
 }
 
 internal class DashboardStreamRunner(

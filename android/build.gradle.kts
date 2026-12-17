@@ -12,6 +12,7 @@ plugins {
     alias(libs.plugins.android.application) apply false
     alias(libs.plugins.kotlin.android) apply false
     alias(libs.plugins.kotlin.compose) apply false
+    alias(libs.plugins.ksp) apply false
 }
 
 abstract class LegacyRoutesTask : DefaultTask() {
@@ -326,8 +327,10 @@ abstract class AndroidV2ReleaseGateTask : DefaultTask() {
 
     companion object {
         private val ACP_RUNTIME_LITERAL = Regex("[\\\"'](?:ACP|acp)[\\\"']")
+        // The removed protocol named turn start/end events. Usage reports still
+        // group records by their native turnId, which is data, not ownership.
         private val SERVER_TURN_OWNERSHIP = Regex(
-            "\\bturnId\\b|[\\\"']turn[._](?:start|end)[\\\"']",
+            "[\\\"']turn[._](?:start|end)[\\\"']",
         )
         private val NAMESPACE = Regex("/api/v2")
     }

@@ -149,4 +149,53 @@ class OutboxStoreTest {
             reopened.close()
         }
     }
+
+    @Test
+    fun legacySqliteOutboxIsImportedOnceIntoRoom() {
+        val legacyName = "legacy-outbox-${UUID.randomUUID()}.db"
+        val context = RuntimeEnvironment.getApplication()
+        val path = context.getDatabasePath(legacyName)
+        path.parentFile?.mkdirs()
+        val legacy = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(path, null)
+        legacy.execSQL(
+            "CREATE TABLE outbox_actions (id TEXT PRIMARY KEY NOT NULL, scope TEXT NOT NULL, " +
+                "session_id TEXT NOT NULL, kind TEXT NOT NULL, idempotency_key TEXT NOT NULL, " +
+                "payload TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, " +
+                "next_attempt_at INTEGER NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0, " +
+                "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_error TEXT, " +
+                "UNIQUE(scope, kind, idempotency_key))",
+        )
+        legacy.execSQL("CREATE INDEX outbox_due ON outbox_actions(scope, state, next_attempt_at)")
+        legacy.execSQL(
+            "CREATE TABLE outbox_revoked (scope TEXT NOT NULL, session_id TEXT NOT NULL, " +
+                "revoked_at INTEGER NOT NULL, PRIMARY KEY(scope, session_id))",
+        )
+        legacy.execSQL(
+            "INSERT INTO outbox_actions VALUES ('legacy-1','account-a','session-1','message'," +
+                "'client-legacy','{\"content\":\"pending\"}','pending',2,1000,0,500,600,NULL)",
+        )
+        legacy.close()
+        try {
+            val store = OutboxStore(
+                context = context,
+                name = legacyName,
+                now = { 2_000L },
+                idFactory = { "new-id" },
+            )
+            try {
+                val pending = store.pending("account-a")
+                assertEquals(1, pending.size)
+                assertEquals("legacy-1", pending[0].id)
+                assertEquals("pending", org.json.JSONObject(pending[0].payload).getString("content"))
+                assertEquals(OutboxKind.Message, pending[0].kind)
+                assertEquals(2, pending[0].attempts)
+                assertEquals(500L, pending[0].createdAt)
+                assertEquals(1, store.counts("account-a").pending)
+            } finally {
+                store.close()
+            }
+        } finally {
+            context.deleteDatabase(legacyName)
+        }
+    }
 }

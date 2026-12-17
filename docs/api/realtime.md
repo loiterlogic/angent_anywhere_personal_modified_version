@@ -7,7 +7,6 @@ Agents Anywhere uses realtime channels for three different lifecycles:
 - session detail updates;
 - dashboard connector/session list updates;
 - connector RPC/ingest presence;
-- terminal streams.
 
 Connector channel endpoint names stay stable. Session and dashboard realtime
 semantics should be tightened around the new session model:
@@ -42,7 +41,7 @@ POST /api/v2/ws-ticket
 
 Returning to a cached session reuses its applied event cursor before subscribing
 and reconciling. Cache lifetime, reading restoration and invalidation rules for
-Web, Desktop and Android are defined in [会话访问缓存](../session-cache.md).
+Android are defined in `android/app/src/main/java/com/agentsanywhere/app/feature/realtime/`.
 
 ```text
 GET /sessions/{sessionId}/snapshot
@@ -102,7 +101,7 @@ Use `runtime.state.updated`, `runtime.capability.updated`,
   recovery is explicitly impossible.
 - Client pulls snapshot only for initial load or `snapshotRequired=true`.
 - Runtime state and catalogs are not recovered from Server DB. After the
-  initial session subscription and reconnect, Web and Desktop read
+  initial session subscription and reconnect, the Android client reads
   `GET /sessions/{sessionId}/runtime/state` after successful event recovery.
   This read also runs when the connector is offline, using the endpoint's
   cached/persisted fallback. Older runtime-state revisions are ignored; events
@@ -114,13 +113,13 @@ Use `runtime.state.updated`, `runtime.capability.updated`,
   Session meta and the latest persisted effective capability projection are
   also returned when recovery starts at the current cursor, because presence
   and capabilities can change without advancing the durable session sequence.
-  When the connector is online, Web reads the live session capability endpoint
+  When the connector is online, Android reads the live session capability endpoint
   after recovery and keeps that Runtime result authoritative.
 - `runtime.capability.updated` carries effective capabilities. On a session
   WebSocket, it is session-scoped and controls current session actions. On a
   dashboard/runtime WebSocket, it is runtime-scoped and controls setup,
   create-session, catalog, and feature entry points.
-- Web should not derive action availability from `runtime.state.updated` when a
+- Android should not derive action availability from `runtime.state.updated` when a
   matching effective capability exists.
 
 ## Dashboard realtime
@@ -140,7 +139,7 @@ GET /api/v2/sessions/events/dashboard?token=...
 Do not add new clients for this route. Dashboard lifecycle updates use
 `/dashboard/ws`.
 
-The Web client should prefer dashboard WebSocket and stop fixed-interval polling of:
+The Android client should prefer dashboard WebSocket and stop fixed-interval polling of:
 
 ```text
 GET /api/v2/connectors
@@ -355,18 +354,3 @@ treating them as durable session truth.
 The connector application layer bridges `RuntimeHostClient` calls to these
 server-facing notification payloads. Runtime adapters should never call
 connector HTTP/WS transports directly.
-
-## Terminal realtime
-
-Current terminal channels include:
-
-```text
-WS /api/v2/sessions/{sessionId}/terminals/{terminalId}/stream
-WS /api/v2/connectors/{connectorId}/terminals/{terminalId}/stream
-WS /api/v2/connectors/{connectorId}/terminals-v2/{terminalId}/stream
-WS /api/v2/connector/terminals/{terminalId}/relay
-```
-
-Terminal APIs are local capability APIs, not Agent Runtime Protocol session APIs. They can be cleaned up later as a separate local-capabilities interface pass.
-
-Do not block the runtime protocol migration on terminal endpoint consolidation.

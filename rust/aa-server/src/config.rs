@@ -1,6 +1,7 @@
 //! Environment-driven configuration, matching the Python server's variable names.
 
 use std::env;
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -14,6 +15,7 @@ pub struct ServerConfig {
     pub max_dashboard_delta_bytes: usize,
     pub max_ws_message_bytes: usize,
     pub heartbeat_timeout: Duration,
+    pub files_local_root: PathBuf,
 }
 
 impl ServerConfig {
@@ -49,6 +51,19 @@ impl ServerConfig {
             90,
             env_source,
         )?);
+        let backend = env_source
+            .get("AGENT_SERVER_FILES_BACKEND")
+            .unwrap_or_else(|| "local".to_string())
+            .to_lowercase();
+        if backend != "local" {
+            return Err(format!(
+                "AGENT_SERVER_FILES_BACKEND={backend} is not supported by aa-server (only local)"
+            ));
+        }
+        let files_local_root = env_source
+            .get("AGENT_SERVER_FILES_LOCAL_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_files_root(&normalized));
         Ok(Self {
             database_url: normalized,
             host,
@@ -59,6 +74,7 @@ impl ServerConfig {
             max_dashboard_delta_bytes,
             max_ws_message_bytes,
             heartbeat_timeout,
+            files_local_root,
         })
     }
 }
@@ -87,6 +103,23 @@ impl ConfigSource for std::collections::HashMap<String, String> {
             .cloned()
             .filter(|value| !value.is_empty())
     }
+}
+
+/// Mirrors Python `_default_files_root`: `agent-server-<db name>.files` in cwd.
+pub fn default_files_root(database_url: &str) -> PathBuf {
+    let path_part = database_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("db")
+        .split('?')
+        .next()
+        .unwrap_or("db");
+    let name = if path_part.is_empty() {
+        "db"
+    } else {
+        path_part
+    };
+    PathBuf::from(format!("agent-server-{name}.files"))
 }
 
 pub fn normalize_database_url(url: &str) -> String {

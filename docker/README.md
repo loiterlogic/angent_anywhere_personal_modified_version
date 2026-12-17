@@ -1,26 +1,26 @@
 # Docker
 
-自托管部署只需要一个镜像：FastAPI Server 同时提供 API、WebSocket，以及 DSH 插件用的
-网页登录页（`server/agent_server/web/index.html`）。没有独立的 Web 前端构建，
-也没有 Electron 桌面端。
+自托管部署只需要一个镜像：Rust `aa-server` 同时提供 API、WebSocket，以及 DSH 插件用的
+网页登录页（`rust/aa-server/web/index.html`，编译时用 `include_str!` 内嵌进二进制）。
+没有独立的 Web 前端构建，也没有 Electron 桌面端，不再包含 Python Server、uvicorn 或 Redis。
+历史 Python `server/`、`connector/` 参考实现已删除（2026-12-17 Phase 8）。
 
 ## 镜像
 
-`docker/Dockerfile` 构建生产镜像：安装 `server/` 依赖，把登录页一起打进去。
+`docker/Dockerfile` 是多阶段构建：`rust:1.90-slim-bookworm` 里 `cargo build --release -p aa-server --bin aa-server`，
+运行时镜像只拷贝该二进制到 `/usr/local/bin/aa-server`。
 
 ```bash
-docker build -f docker/Dockerfile -t agents-anywhere-server:latest .
+docker build -f docker/Dockerfile -t agents-anywhere-server:3.0 .
 ```
 
-`docker/Dockerfile.dev` 额外安装开发依赖，启动时先跑数据库迁移，再以
-`0.0.0.0:8000` 启动 uvicorn（不挂载源码，源码改动需要重建镜像；VM 上的开发模式
-另用 Compose override 挂载源码，见仓库根目录的 `sync-to-vm.sh`）。
+`docker/Dockerfile.dev` 构建后先跑 `aa-server migrate`，再以 `0.0.0.0:8000` 启动 `aa-server`
+（不挂载源码，源码改动需要重建镜像）。
 
 ```bash
 docker build -f docker/Dockerfile.dev -t agents-anywhere:dev .
 docker run --rm -it -p 5174:8000 -v agents-anywhere-data:/data \
-  -e AGENT_SERVER_DB_URL=postgresql+asyncpg://agents:password@host.docker.internal:5432/agents_anywhere \
-  -e AGENT_SERVER_REDIS_URL=redis://host.docker.internal:6379/0 \
+  -e AGENT_SERVER_DB_URL=postgresql://agents:password@host.docker.internal:5432/agents_anywhere \
   -e AGENT_SERVER_SECRET=change-me-before-production \
   agents-anywhere:dev
 ```
@@ -29,7 +29,7 @@ docker run --rm -it -p 5174:8000 -v agents-anywhere-data:/data \
 
 ## Compose
 
-`docker/docker-compose.postgres.yml` 跑 PostgreSQL 17、Redis 8 和 Server：
+`docker/docker-compose.postgres.yml` 跑 PostgreSQL 17、迁移和 Rust Server（不再有 Redis）：
 
 ```bash
 POSTGRES_PASSWORD=change-me \
@@ -40,19 +40,24 @@ docker compose -f docker/docker-compose.postgres.yml up --build
 服务：
 
 - `postgres-next`：PostgreSQL 17
-- `redis-next`：跨实例协调、Pub/Sub、Timeline 序列号与写缓冲
-- `migrate-next`：启动前跑一次数据库迁移
-- `server-next`：FastAPI 后端 + 插件登录页，对外端口 `${AGENTS_ANYWHERE_WEB_PORT:-5174}`
+- `migrate-next`：启动前跑 `aa-server migrate`（内嵌迁移，含 v2_64 基线接管）
+- `server-next`：Rust `aa-server`（API + 实时通道 + 内嵌插件登录页），对外端口 `${AGENTS_ANYWHERE_WEB_PORT:-5174}`
 
 常用变量：
 
+- `AGENT_SERVER_DB_URL`：PostgreSQL 连接串（必填）
+- `AGENT_SERVER_SECRET`：至少 32 字符的随机密钥
 - `AGENT_SERVER_PUBLIC_ORIGIN`：反向代理后的公网地址，OAuth 回调会用它
-- `AGENT_SERVER_FILES_BACKEND` / `AGENT_SERVER_FILES_S3_*`：文件存储，默认本地 `/data/agent-server.files`
-- `REDIS_MAXMEMORY`（默认 `256mb`）、`REDIS_MAXMEMORY_POLICY=noeviction`
-- `AGENT_SERVER_TIMELINE_REVISION_LEASE_SIZE`（默认 `4096`）
-- `AGENT_SERVER_WORKERS` / `AGENT_SERVER_EVENT_WORKERS`：默认 1 / 2，单机不需要调大
+- `AGENT_SERVER_HOST` / `AGENT_SERVER_PORT`：监听地址与端口（默认 `0.0.0.0:8000`）
+- `AGENT_SERVER_FILES_BACKEND` / `AGENT_SERVER_FILES_LOCAL_ROOT`：文件存储，目前仅支持本地后端，默认 `/data/agent-server.files`
+- `AGENT_SERVER_DB_POOL_SIZE`：数据库连接池大小（默认 10）
+- `RUST_LOG`：日志级别（默认 `info`）
+
+`docker/docker-compose.8cpu.yml` 在基础配置之上放大连接池（`POSTGRES_MAX_CONNECTIONS`、`AGENT_SERVER_DB_POOL_SIZE`）。
 
 ## 本地
 
-根目录的 `./local-up.sh` 会起 PostgreSQL/Redis 容器（`docker/docker-compose.local.yml`）
-和源码里的 Server，登录页由 Server 自己提供：`http://127.0.0.1:8000/`。
+根目录的 `./local-up.sh` 会起 PostgreSQL 容器（`docker/docker-compose.local.yml`）
+并编译运行 `rust/target/debug/aa-server`，加 `--with-connector` 还会编译并启动
+`rust/target/debug/anywhere-cli`（Rust Connector）。登录页由 `aa-server` 内嵌提供：
+`http://127.0.0.1:8000/`。不要加 `--reset-data`，除非明确要清空本地数据库。

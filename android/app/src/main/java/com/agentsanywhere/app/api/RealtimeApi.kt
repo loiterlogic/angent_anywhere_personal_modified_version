@@ -29,6 +29,13 @@ interface RealtimeTransport {
         parseDashboardMessage(text)?.let { RemoteDashboardFrame.Snapshot(it, revision = null) }
     fun parseSessionMessage(text: String): RemoteSessionEventEnvelope?
     fun openWebSocket(url: String, listener: WebSocketListener): WebSocket
+    /** Whether the server supports the multiplexed v3 control socket. */
+    val supportsRealtimeV3: Boolean get() = false
+    fun createControlTicket(serverUrl: String, authorizationToken: String, clientId: String): RemoteWsTicket =
+        throw UnsupportedOperationException("realtime v3 is not available")
+    fun controlWebSocketUrl(serverUrl: String, ticket: String, clientId: String): String =
+        throw UnsupportedOperationException("realtime v3 is not available")
+    fun parseRealtimeFrame(text: String): RemoteRealtimeFrame? = null
 }
 
 class RealtimeApi(
@@ -72,6 +79,54 @@ class RealtimeApi(
         serverUrl,
         "/sessions/${sessionId.urlEncode()}/ws?ticket=${ticket.urlEncode()}",
     )
+
+    override val supportsRealtimeV3: Boolean = true
+
+    override fun createControlTicket(
+        serverUrl: String,
+        authorizationToken: String,
+        clientId: String,
+    ): RemoteWsTicket = createTicket(
+        serverUrl = serverUrl,
+        authorizationToken = authorizationToken,
+        clientId = clientId,
+        scope = JSONObject().put("control", true),
+    )
+
+    override fun controlWebSocketUrl(serverUrl: String, ticket: String, clientId: String): String =
+        webSocketApiUrl(
+            serverUrl,
+            "/realtime/v3?ticket=${ticket.urlEncode()}&clientId=${clientId.urlEncode()}",
+        )
+
+    override fun parseRealtimeFrame(text: String): RemoteRealtimeFrame? {
+        val message = runCatching { JSONObject(text) }.getOrNull() ?: return null
+        return when (message.optString("type")) {
+            "realtime.ready" -> RemoteRealtimeFrame.Ready
+            "keepalive", "pong" -> RemoteRealtimeFrame.Keepalive
+            "snapshot", "delta" -> {
+                val payload = message.optJSONObject("payload") ?: return null
+                val frame = parseDashboardFrame(payload.toString()) ?: return null
+                RemoteRealtimeFrame.Dashboard(frame)
+            }
+            "event" -> {
+                val channel = message.optString("channel")
+                val sessionId = channel.removePrefix("session:")
+                val payload = message.optJSONObject("payload") ?: return null
+                val event = parseSessionMessage(payload.toString()) ?: return null
+                RemoteRealtimeFrame.SessionEvent(sessionId, event)
+            }
+            "error" -> {
+                val payload = message.optJSONObject("payload")
+                RemoteRealtimeFrame.ChannelError(
+                    channel = message.optNullableString("channel"),
+                    code = payload?.optString("code")?.takeIf { it.isNotBlank() } ?: "channel_error",
+                    message = payload?.optString("message")?.takeIf { it.isNotBlank() } ?: "channel error",
+                )
+            }
+            else -> null
+        }
+    }
 
     override fun recoverSessionEvents(
         serverUrl: String,

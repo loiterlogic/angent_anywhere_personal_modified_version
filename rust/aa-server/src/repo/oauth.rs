@@ -7,9 +7,7 @@
 //! - `agents-anywhere-mobile` (`agents-anywhere://oauth/callback`)
 //! - `agents-anywhere-dsh-plugin` (`http://127.0.0.1:<port>/oauth/callback`)
 //!
-//! `agents-anywhere-desktop` was removed from the product. `tokens-anywhere`
-//! is the optional confidential integration and is not migrated: it resolves
-//! to "unknown client" (404) here.
+//! `agents-anywhere-desktop` was removed from the product.
 
 use crate::repo::auth::{sha256_hex, UserRow};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -21,7 +19,7 @@ const DSH_PLUGIN_CLIENT_ID: &str = "agents-anywhere-dsh-plugin";
 const MOBILE_REDIRECT_URI: &str = "agents-anywhere://oauth/callback";
 const DSH_PLUGIN_REDIRECT_URI: &str = "http://127.0.0.1:{port}/oauth/callback";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FirstPartyOAuthClient {
     pub client_id: &'static str,
     pub name: &'static str,
@@ -57,24 +55,28 @@ impl FirstPartyOAuthClient {
     }
 }
 
-pub const MOBILE_OAUTH_CLIENT: FirstPartyOAuthClient = FirstPartyOAuthClient {
-    client_id: "agents-anywhere-mobile",
-    name: "Agents Anywhere Mobile",
-    redirect_uri: MOBILE_REDIRECT_URI,
-};
+pub fn mobile_oauth_client() -> FirstPartyOAuthClient {
+    FirstPartyOAuthClient {
+        client_id: "agents-anywhere-mobile",
+        name: "Agents Anywhere Mobile",
+        redirect_uri: MOBILE_REDIRECT_URI,
+    }
+}
 
-pub const DSH_PLUGIN_OAUTH_CLIENT: FirstPartyOAuthClient = FirstPartyOAuthClient {
-    client_id: DSH_PLUGIN_CLIENT_ID,
-    name: "Agents Anywhere DSH Plugin",
-    redirect_uri: DSH_PLUGIN_REDIRECT_URI,
-};
+pub fn dsh_plugin_oauth_client() -> FirstPartyOAuthClient {
+    FirstPartyOAuthClient {
+        client_id: DSH_PLUGIN_CLIENT_ID,
+        name: "Agents Anywhere DSH Plugin",
+        redirect_uri: DSH_PLUGIN_REDIRECT_URI,
+    }
+}
 
-/// Resolve a public first-party client. Unknown ids, `agents-anywhere-desktop`
-/// and the unmigrated `tokens-anywhere` confidential client return `None`.
+/// Resolve a public first-party client. Unknown ids and
+/// `agents-anywhere-desktop` return `None`.
 pub fn first_party_oauth_client(client_id: &str) -> Option<FirstPartyOAuthClient> {
     match client_id {
-        "agents-anywhere-mobile" => Some(MOBILE_OAUTH_CLIENT),
-        DSH_PLUGIN_CLIENT_ID => Some(DSH_PLUGIN_OAUTH_CLIENT),
+        "agents-anywhere-mobile" => Some(mobile_oauth_client()),
+        DSH_PLUGIN_CLIENT_ID => Some(dsh_plugin_oauth_client()),
         _ => None,
     }
 }
@@ -185,8 +187,7 @@ pub async fn create_oauth_authorization_code(
 
     let mut tx = pool.begin().await?;
     // Public first-party clients are registered lazily so the client table
-    // stays inspectable. The stored redirect list is the client template,
-    // matching Python `first_party_client.redirect_uri`.
+    // stays inspectable.
     sqlx::query(
         "INSERT INTO oauth_clients (id, name, redirect_uris_json, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $4) ON CONFLICT (id) DO NOTHING",
@@ -238,8 +239,7 @@ impl From<sqlx::Error> for ConsumeCodeError {
 /// Mirrors Python `OAuthRepositoryMixin.consume_oauth_authorization_code`:
 /// lookup by hash + client, exact normalized redirect match, S256 challenge
 /// check, one-time consumption marked in a transaction, five-minute expiry.
-/// Replays always fail; public first-party clients keep the consumed row
-/// (only the unmigrated confidential `tokens-anywhere` client deletes it).
+/// Replays always fail; the consumed row is kept.
 pub async fn consume_oauth_authorization_code(
     pool: &PgPool,
     code: &str,
@@ -279,8 +279,9 @@ pub async fn consume_oauth_authorization_code(
         return Err(ConsumeCodeError::InvalidGrant);
     }
     let consumed_at: Option<String> = row.get("consumed_at");
-    let mut replayed = consumed_at.is_some();
-    if !replayed {
+    let replayed = if consumed_at.is_some() {
+        true
+    } else {
         let expires_text: String = row.get("expires_at");
         let expired = match chrono::DateTime::parse_from_rfc3339(&expires_text) {
             Ok(expires) => expires.with_timezone(&chrono::Utc) <= now_dt,
@@ -298,11 +299,10 @@ pub async fn consume_oauth_authorization_code(
         .bind(&now)
         .execute(&mut *tx)
         .await?;
-        replayed = consumed.rows_affected() != 1;
-    }
+        consumed.rows_affected() != 1
+    };
     let user_id: String = row.get("user_id");
     let scope: String = row.get("scope");
-    // Public first-party clients do not delete the consumed row on replay.
     tx.commit().await?;
     if replayed {
         return Err(ConsumeCodeError::InvalidGrant);
@@ -322,13 +322,12 @@ mod tests {
         assert!(first_party_oauth_client("agents-anywhere-mobile").is_some());
         assert!(first_party_oauth_client("agents-anywhere-dsh-plugin").is_some());
         assert!(first_party_oauth_client("agents-anywhere-desktop").is_none());
-        assert!(first_party_oauth_client("tokens-anywhere").is_none());
         assert!(first_party_oauth_client("unknown").is_none());
     }
 
     #[test]
     fn mobile_redirect_must_match_exactly() {
-        let client = MOBILE_OAUTH_CLIENT;
+        let client = mobile_oauth_client();
         assert!(client.allows_redirect("agents-anywhere://oauth/callback"));
         assert!(!client.allows_redirect("agents-anywhere://oauth/callback?x=1"));
         assert!(!client.allows_redirect("agents-anywhere://oauth/callback#fragment"));
@@ -338,7 +337,7 @@ mod tests {
 
     #[test]
     fn plugin_redirect_has_exact_loopback_boundary() {
-        let client = DSH_PLUGIN_OAUTH_CLIENT;
+        let client = dsh_plugin_oauth_client();
         assert!(client.allows_redirect("http://127.0.0.1:1024/oauth/callback"));
         assert!(client.allows_redirect("http://127.0.0.1:42189/oauth/callback"));
         assert!(client.allows_redirect("http://127.0.0.1:65535/oauth/callback"));

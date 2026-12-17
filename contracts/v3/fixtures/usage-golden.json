@@ -75,5 +75,57 @@
       "turnId": null
     }
   ],
-  "source": "connector/connector/usage/{dsh,raccoon}.py"
+  "source": "connector/connector/usage/{dsh,raccoon}.py",
+  "codex": [
+    {
+      "id": "1322f417ee5aa67819dea70cd2707854bac0dd779693296125119b90f605f88b",
+      "tool": "codex",
+      "origin": "native",
+      "at": "2026-01-01T00:00:02Z",
+      "precision": "call",
+      "model": "gpt-5",
+      "project": "/work/c",
+      "sessionId": "codex-1",
+      "turnId": "turn-1",
+      "channel": "openai",
+      "group": null,
+      "inputTokens": 70,
+      "outputTokens": 20,
+      "cacheReadTokens": 30,
+      "cacheWriteTokens": 5,
+      "reasoningTokens": 7,
+      "replies": null,
+      "calls": 1,
+      "toolCalls": null,
+      "fileReads": null,
+      "fileEdits": null,
+      "shellCommands": null
+    }
+  ],
+  "antigravity": [
+    {
+      "id": "21ecd91a6156ac2c5da9b7fb19e7bc540364d531e7f4af989f6013132d2cbd2b",
+      "tool": "antigravity",
+      "origin": "native",
+      "at": "2026-01-01T00:00:05Z",
+      "precision": "call",
+      "model": null,
+      "project": "/work/a",
+      "sessionId": "session-uuid",
+      "turnId": "turn-1",
+      "channel": null,
+      "group": null,
+      "inputTokens": 11,
+      "outputTokens": 4,
+      "cacheReadTokens": 2,
+      "cacheWriteTokens": null,
+      "reasoningTokens": null,
+      "replies": 1,
+      "calls": 1,
+      "toolCalls": 1,
+      "fileReads": 1,
+      "fileEdits": 0,
+      "shellCommands": 0
+    }
+  ]
 }

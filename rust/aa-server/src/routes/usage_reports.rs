@@ -1,12 +1,10 @@
-//! `/api/v2/usage/{report,session,export}` and `/api/v2/admin/usage/*`.
+//! `/api/v2/usage/{report,session,export}`.
 //!
 //! Mirrors the Python query validation in `api/model_usage_reports.py`
-//! (bounded raw query, repeated scalar rejection, strict field whitelist) and
-//! `api/admin_usage.py`.
+//! (bounded raw query, repeated scalar rejection, strict field whitelist).
 
 use crate::error::ApiError;
 use crate::repo::usage_report::{self, ReportQuery};
-use crate::routes::admin::require_admin;
 use crate::routes::require_user;
 use crate::state::AppState;
 use axum::extract::{RawQuery, State};
@@ -467,41 +465,4 @@ fn scalar_last<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> 
         .rev()
         .find(|(name, _)| name == key)
         .map(|(_, value)| value.as_str())
-}
-
-pub async fn admin_usage_report(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(raw): RawQuery,
-) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers).await?;
-    let pairs = parse_pairs(raw.as_deref());
-    let from = match scalar_last(&pairs, "from") {
-        Some(text) => Some(
-            chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
-                .map_err(|_| unprocessable("invalid from date"))?,
-        ),
-        None => None,
-    };
-    let to = match scalar_last(&pairs, "to") {
-        Some(text) => Some(
-            chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
-                .map_err(|_| unprocessable("invalid to date"))?,
-        ),
-        None => None,
-    };
-    let timezone = scalar_last(&pairs, "tz").unwrap_or("UTC");
-    Ok(Json(
-        usage_report::admin_report(&state.pool, from, to, timezone).await?,
-    ))
-}
-
-pub async fn admin_usage_live(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
-    require_admin(&state, &headers).await?;
-    Ok(Json(
-        usage_report::admin_live(&state.pool, &state.connectors).await?,
-    ))
 }

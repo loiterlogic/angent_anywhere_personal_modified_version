@@ -1,28 +1,32 @@
 //! `aa-connector`: Rust implementation of the connector's local data plane.
 //!
-//! Implemented in this slice (Phase 4):
+//! Implemented here:
 //! - SQLite WAL state store + transactional checkpoints
 //! - legacy JSON credential/state migration with backups
 //! - persistent outbox with byte-budget backpressure and lease recovery
 //! - streaming DSH/Raccoon usage scanner with file fingerprints and cursors
-//! - runtime adapter subprocess supervisor with restart backoff
+//! - native runtime adapters (ACP for raccoon/antigravity, local MeshCall
+//!   bridge for DSH) with restart backoff
+//! - local MeshCall Router plus the `aa.local.v2.Logs` and `aa.dsh.v2.Sync`
+//!   services the DSH plugin calls
 //!
-//! Still on the Python connector: runtime adapters, local file/terminal/metrics/
-//! power actions and the Codex/Claude/Antigravity usage parsers. The Rust
-//! connector starts those through the managed Python worker (`worker.rs`).
+//! There is no Python worker: the connector is a self-contained Rust binary.
 
 pub mod cli;
 pub mod config;
 pub mod control;
 pub mod error;
+pub mod ingest;
 pub mod legacy_migration;
+pub mod local;
+pub mod mesh;
 pub mod queue;
+pub mod runtime;
 pub mod state;
 pub mod supervisor;
 pub mod time;
 pub mod transport;
 pub mod usage;
-pub mod worker;
 
 /// Local control contract implemented by this binary; the plugin manifest must match.
 pub const CONNECTOR_CONTRACT_VERSION: u32 = 1;

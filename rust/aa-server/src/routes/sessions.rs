@@ -668,6 +668,7 @@ pub async fn runtime_message(
             at_head,
         )
         .await?;
+        state.wake_queue();
         return Ok(Json(json!({
             "ok": true,
             "result": {

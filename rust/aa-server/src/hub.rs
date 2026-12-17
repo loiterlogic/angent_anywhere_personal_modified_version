@@ -60,10 +60,11 @@ impl Hub {
         self.ws_connections.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[allow(deprecated)]
     pub fn remove_connection(&self) {
         let _ = self
             .ws_connections
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 Some(value.saturating_sub(1))
             });
     }

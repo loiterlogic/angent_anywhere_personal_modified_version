@@ -261,7 +261,13 @@ async fn rpc_control_starts_authenticated_websocket_rpc_and_updates_state() {
     }
     let discovery = discovery_response.expect("discover response");
     assert_eq!(discovery["ok"], true);
-    assert_eq!(discovery["result"]["runtimeTypes"], json!([]));
+    let types: Vec<&str> = discovery["result"]["runtimeTypes"]
+        .as_array()
+        .expect("runtimeTypes array")
+        .iter()
+        .filter_map(|item| item["runtimeType"].as_str())
+        .collect();
+    assert_eq!(types, vec!["codex", "dsh", "antigravity", "raccoon"]);
 
     // Wait for the device settings request to be answered and reflected in state.
     let mut applied = false;
@@ -366,178 +372,5 @@ async fn invalid_connector_credential_is_reported_as_expired() {
     let _ = harness.request("shutdown", "shutdown", Value::Null).await;
     drop(harness.stdin);
     let _ = tokio::time::timeout(Duration::from_secs(5), harness.child.wait()).await;
-    server.abort();
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn worker_forwards_runtime_discover_over_websocket() {
-    let state = Arc::new(MockState::default());
-    *state.auth_status.lock().unwrap() = 200;
-    let app = Router::new()
-        .route("/api/v2/connector/auth", post(auth_handler))
-        .route("/api/v2/connector/ws", get(ws_handler))
-        .with_state(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    let directory = tempfile::tempdir().unwrap();
-    let script = directory.path().join("worker.py");
-    std::fs::write(
-        &script,
-        r#"import json, sys
-print(json.dumps({"type":"ready","protocol":"aa-worker-v1","version":1}), flush=True)
-for line in sys.stdin:
-    request = json.loads(line)
-    if request.get("type") != "request":
-        continue
-    method = request["method"]
-    if method == "runtime.call":
-        rpc = request["params"]["method"]
-        if rpc == "runtime.discover":
-            result = {"runtimeTypes": [{"runtimeType": "codex"}], "features": []}
-        else:
-            result = {"echo": rpc}
-        print(json.dumps({"type":"response","id":request["id"],"ok":True,"result":result}), flush=True)
-    elif method == "sync.reconnect":
-        print(json.dumps({"type":"response","id":request["id"],"ok":True,"result":{"reconnected":True}}), flush=True)
-    elif method == "shutdown":
-        print(json.dumps({"type":"response","id":request["id"],"ok":True,"result":None}), flush=True)
-        break
-"#,
-    )
-    .unwrap();
-    let config_path = directory.path().join("connector.json");
-    let log_dir = directory.path().join("logs");
-    std::fs::write(
-        &config_path,
-        serde_json::to_string_pretty(&json!({
-            "serverUrl": format!("http://{addr}"),
-            "connectorId": "conn_1",
-            "connectorToken": "connector-token",
-            "heartbeatSeconds": 0.2,
-            "reconnectSeconds": 0.1,
-            "worker": { "program": "python3", "args": [script.to_string_lossy()] },
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let mut harness = Harness::spawn(&config_path, &log_dir).await;
-    let _ready = harness.next().await;
-    let start = harness.request("1", "start", Value::Null).await;
-    assert_eq!(start["ok"], true);
-
-    let mut discovery_response = None;
-    for _ in 0..80 {
-        {
-            let frames = state.frames.lock().unwrap();
-            discovery_response = frames
-                .iter()
-                .find(|frame| frame.get("id") == Some(&json!("req-discover")))
-                .cloned();
-            if discovery_response.is_some() {
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let discovery = discovery_response.expect("discover response");
-    assert_eq!(discovery["ok"], true);
-    assert_eq!(
-        discovery["result"]["runtimeTypes"][0]["runtimeType"],
-        json!("codex")
-    );
-
-    let _ = harness.request("2", "shutdown", Value::Null).await;
-    drop(harness.stdin);
-    let _ = tokio::time::timeout(Duration::from_secs(5), harness.child.wait()).await;
-    server.abort();
-}
-
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn worker_runs_real_python_connector_when_configured() {
-    // Requires the repository connector package + its venv; skipped when absent.
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let python = repo.join("connector/.venv/bin/python");
-    if !python.exists() {
-        return;
-    }
-    let state = Arc::new(MockState::default());
-    *state.auth_status.lock().unwrap() = 200;
-    let app = Router::new()
-        .route("/api/v2/connector/auth", post(auth_handler))
-        .route("/api/v2/connector/ws", get(ws_handler))
-        .with_state(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    let directory = tempfile::tempdir().unwrap();
-    let config_path = directory.path().join("connector.json");
-    let log_dir = directory.path().join("logs");
-    std::fs::write(
-        &config_path,
-        serde_json::to_string_pretty(&json!({
-            "serverUrl": format!("http://{addr}"),
-            "connectorId": "conn_1",
-            "connectorToken": "connector-token",
-            "heartbeatSeconds": 0.2,
-            "reconnectSeconds": 0.1,
-            "syncExistingOnConnect": false,
-            "statePath": directory.path().join("conn_1.sqlite3").to_string_lossy(),
-            "worker": {
-                "program": python.to_string_lossy(),
-                "args": ["-m", "connector.worker"],
-                "env": { "PYTHONPATH": repo.join("connector").to_string_lossy(), "PYTHONUNBUFFERED": "1", "AGENT_CONNECTOR_USAGE_ENABLED": "0" },
-                "cwd": repo.join("connector").to_string_lossy(),
-            },
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
-    let mut harness = Harness::spawn(&config_path, &log_dir).await;
-    let _ready = harness.next().await;
-    let start = harness.request("1", "start", Value::Null).await;
-    assert_eq!(start["ok"], true);
-
-    let mut discovery_response = None;
-    for _ in 0..300 {
-        {
-            let frames = state.frames.lock().unwrap();
-            discovery_response = frames
-                .iter()
-                .find(|frame| frame.get("id") == Some(&json!("req-discover")))
-                .cloned();
-            if discovery_response.is_some() {
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let discovery = discovery_response.expect("discover response");
-    assert_eq!(
-        discovery["ok"], true,
-        "runtime discover failed: {discovery}"
-    );
-    let runtimes = discovery["result"]["runtimeTypes"]
-        .as_array()
-        .expect("runtime types");
-    assert!(
-        runtimes
-            .iter()
-            .any(|item| item["runtimeType"] == json!("dsh")),
-        "dsh runtime missing: {discovery}"
-    );
-
-    let _ = harness.request("2", "shutdown", Value::Null).await;
-    drop(harness.stdin);
-    let _ = tokio::time::timeout(Duration::from_secs(10), harness.child.wait()).await;
     server.abort();
 }

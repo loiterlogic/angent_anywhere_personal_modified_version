@@ -7,14 +7,13 @@
 
 | 目标 | 文档 |
 | --- | --- |
-| 部署自己的服务 | [Docker](../docker/README.md)、[Server 架构](server-architecture.md) |
-| 升级已有数据库 | [升级指南](upgrading.md) |
+| 部署自己的服务 | [Docker](../docker/README.md) |
 | Connector 走哪条网络、代理与证书排查 | [Connector 网络](connector-network.md) |
 | Android 构建 | [Android](../android/README.md) |
 | API | [API 索引](api/README.md)、[命名空间](api/namespace.md) |
-| Runtime 和本机协议 | [Runtime protocol](runtime-protocol/README.md)、[Timeline 工具身份](runtime-protocol/timeline-identity.md)、[本机协议](../contracts/local-machine/2.0/README.md) |
 | Plan 与 Goal | [Plan API](api/planning.md)、[Goal API](api/goals.md) |
 | 设备指标 | [device-metrics](api/device-metrics.md) |
-| 内存占用 | [worker-memory-466](worker-memory-466.md) |
+| 用量与费用 | [功能规格](usage-feature-spec.md)、[移动端设计](usage-ui-design.md) |
+| 性能与重构记录 | [performance/](performance/) |
 
 API 路径使用 `/api/v2`，数据库修订号独立管理。

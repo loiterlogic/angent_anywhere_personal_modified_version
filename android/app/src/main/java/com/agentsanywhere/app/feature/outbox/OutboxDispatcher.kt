@@ -4,6 +4,7 @@ import com.agentsanywhere.app.api.ApiException
 import com.agentsanywhere.app.api.RemoteAttachmentRef
 import com.agentsanywhere.app.api.RemoteRpcResponse
 import com.agentsanywhere.app.api.SessionsApi
+import com.agentsanywhere.app.api.UploadFilePart
 import com.agentsanywhere.app.feature.auth.AuthSessionReader
 import com.agentsanywhere.app.feature.cache.offlineAccountScope
 import kotlinx.coroutines.CancellationException
@@ -30,6 +31,19 @@ interface OutboxTransport {
         actionId: String,
         input: Map<String, Any?>?,
     ): RemoteRpcResponse
+
+    suspend fun interruptSession(
+        serverUrl: String,
+        token: String,
+        sessionId: String,
+    ): RemoteRpcResponse = RemoteRpcResponse(ok = true, errorCode = null, errorMessage = null)
+
+    suspend fun uploadPendingAttachments(
+        serverUrl: String,
+        token: String,
+        sessionId: String,
+        attachments: List<OutboxAttachment>,
+    ): List<OutboxAttachment> = attachments
 }
 
 class SessionsOutboxTransport(private val api: SessionsApi = SessionsApi()) : OutboxTransport {
@@ -81,6 +95,46 @@ class SessionsOutboxTransport(private val api: SessionsApi = SessionsApi()) : Ou
         actionId = actionId,
         input = input,
     )
+
+    override suspend fun interruptSession(
+        serverUrl: String,
+        token: String,
+        sessionId: String,
+    ): RemoteRpcResponse = api.interruptSession(serverUrl, token, sessionId)
+
+    override suspend fun uploadPendingAttachments(
+        serverUrl: String,
+        token: String,
+        sessionId: String,
+        attachments: List<OutboxAttachment>,
+    ): List<OutboxAttachment> {
+        val pending = attachments.filter { it.dataBase64 != null }
+        if (pending.isEmpty()) return attachments
+        val parts = pending.map { item ->
+            val data = item.dataBase64 ?: error("pending attachment lost its bytes")
+            UploadFilePart(
+                name = item.name,
+                mediaType = item.mediaType,
+                bytes = java.util.Base64.getDecoder().decode(data),
+            )
+        }
+        val uploaded = api.uploadSessionAttachments(serverUrl, token, sessionId, parts)
+            .associateBy { it.name }
+        return attachments.map { item ->
+            if (item.dataBase64 == null) {
+                item
+            } else {
+                val remote = uploaded[item.name]
+                if (remote == null) item else OutboxAttachment(
+                    fileId = remote.fileId,
+                    name = remote.name,
+                    mediaType = remote.mediaType,
+                    size = remote.size,
+                    sha256 = remote.sha256,
+                )
+            }
+        }
+    }
 }
 
 data class OutboxFlushSummary(
@@ -146,16 +200,27 @@ class OutboxDispatcher(
         return try {
             val payload = JSONObject(action.payload)
             val response = when (action.kind) {
-                OutboxKind.Message -> transport.sendMessage(
-                    serverUrl = serverUrl,
-                    token = token,
-                    sessionId = action.sessionId,
-                    content = payload.getString("content"),
-                    clientMessageId = payload.optString("clientMessageId").ifBlank { action.idempotencyKey },
-                    attachments = OutboxPayloads.parseAttachments(action.payload),
-                    delivery = payload.optString("delivery", "send"),
-                    queue = payload.optString("queue").takeIf { it.isNotBlank() && it != "null" },
-                )
+                OutboxKind.Message -> {
+                    val attachments = transport.uploadPendingAttachments(
+                        serverUrl = serverUrl,
+                        token = token,
+                        sessionId = action.sessionId,
+                        attachments = OutboxPayloads.parseAttachments(action.payload),
+                    )
+                    if (attachments.any { it.fileId.isBlank() }) {
+                        throw IllegalStateException("attachment upload did not return a file id")
+                    }
+                    transport.sendMessage(
+                        serverUrl = serverUrl,
+                        token = token,
+                        sessionId = action.sessionId,
+                        content = payload.getString("content"),
+                        clientMessageId = payload.optString("clientMessageId").ifBlank { action.idempotencyKey },
+                        attachments = attachments,
+                        delivery = payload.optString("delivery", "send"),
+                        queue = payload.optString("queue").takeIf { it.isNotBlank() && it != "null" },
+                    )
+                }
                 OutboxKind.NoticeResponse -> transport.respondNotice(
                     serverUrl = serverUrl,
                     token = token,
@@ -163,6 +228,11 @@ class OutboxDispatcher(
                     noticeId = payload.getString("noticeId"),
                     actionId = payload.getString("actionId"),
                     input = payload.optJSONObject("input")?.let(::jsonObjectToMap),
+                )
+                OutboxKind.Interrupt -> transport.interruptSession(
+                    serverUrl = serverUrl,
+                    token = token,
+                    sessionId = action.sessionId,
                 )
             }
             if (response.ok && response.resultOk != false) {

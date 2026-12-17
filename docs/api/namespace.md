@@ -40,7 +40,6 @@ Do not store `/api/v2` in `serverUrl`.
 - `WS /api/v2/connector/ws`
 - `GET /api/v2/connector/sessions/{session_id}/attachments/{file_id}/content`
 - `PUT /api/v2/connector/fs/transfers/{transfer_id}`
-- `WS /api/v2/connector/terminals/{terminal_id}/relay`
 
 Connector health probes use `/api/v2/health`.
 

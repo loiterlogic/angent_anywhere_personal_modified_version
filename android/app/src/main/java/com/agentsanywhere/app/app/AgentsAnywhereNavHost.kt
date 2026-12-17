@@ -50,6 +50,7 @@ import com.agentsanywhere.app.feature.devices.DeviceSetupCredential
 import com.agentsanywhere.app.feature.devices.DeviceSettingsOperations
 import com.agentsanywhere.app.feature.files.FilesController
 import com.agentsanywhere.app.feature.realtime.SessionRealtimeController
+import com.agentsanywhere.app.feature.search.SearchController
 import com.agentsanywhere.app.feature.sessiondetail.SessionDetailController
 import com.agentsanywhere.app.feature.tasks.TasksController
 import com.agentsanywhere.app.feature.sessions.NewSessionCreateDraft
@@ -88,6 +89,7 @@ import com.agentsanywhere.app.ui.screens.home.HomeTab
 import com.agentsanywhere.app.ui.screens.home.NewSessionScreen
 import com.agentsanywhere.app.ui.screens.tasks.TasksScreen
 import com.agentsanywhere.app.ui.screens.profile.ProfileSettingsDrawer
+import com.agentsanywhere.app.ui.screens.search.SearchScreen
 import com.agentsanywhere.app.ui.screens.sessiondetail.SessionComposerDraftStore
 import com.agentsanywhere.app.ui.screens.sessiondetail.SessionDetailScreen
 import kotlinx.coroutines.launch
@@ -119,6 +121,7 @@ internal fun AgentsAnywhereNavHost(
     initialNewSessionProjectId: String?,
     sessionDetailController: SessionDetailController,
     tasksController: TasksController? = null,
+    searchController: SearchController? = null,
     sessionRealtimeController: SessionRealtimeController,
     filesController: FilesController,
     pendingMobileLoginQr: MobileLoginQrPayload?,
@@ -134,9 +137,7 @@ internal fun AgentsAnywhereNavHost(
     notificationsEnabled: Boolean = true,
     onNotificationsEnabledChange: (Boolean) -> Unit = {},
     onLoadAccount: suspend () -> Result<com.agentsanywhere.app.api.AuthMeResponse>,
-    onLoadAccountAuthConfig: suspend () -> Result<com.agentsanywhere.app.api.AuthConfigResponse>,
     onUpdateDisplayName: suspend (String) -> Result<com.agentsanywhere.app.api.AuthMeResponse>,
-    onSendEmailCode: suspend (String) -> Result<com.agentsanywhere.app.api.EmailCodeResponse>,
     onBindEmail: suspend (String, String?) -> Result<com.agentsanywhere.app.api.AuthMeResponse>,
     onUpdateAvatar: suspend (String) -> Result<com.agentsanywhere.app.api.AuthMeResponse>,
     onClearAvatar: suspend () -> Result<com.agentsanywhere.app.api.AuthMeResponse>,
@@ -484,6 +485,19 @@ internal fun AgentsAnywhereNavHost(
                                 com.agentsanywhere.app.ui.screens.usage.UsageScreen(usageController, onBack = closeUsage)
                             }
                         }
+                        AppDestination.Search -> {
+                            val controller = searchController
+                            if (controller == null) {
+                                Text(stringResource(R.string.search_unavailable))
+                            } else {
+                                SearchScreen(
+                                    controller = controller,
+                                    onBack = { navigate(AppDestination.Sessions) },
+                                    onOpenSession = onOpenSessionId,
+                                    onOpenTasks = { navigate(AppDestination.Tasks) },
+                                )
+                            }
+                        }
                         AppDestination.ArchivedSessions -> androidx.compose.runtime.key(serverUrl, userId) {
                             ArchivedSessionsScreen(
                                 projects = sessionsState.projects,
@@ -505,9 +519,7 @@ internal fun AgentsAnywhereNavHost(
                     notificationsEnabled = notificationsEnabled,
                     onNotificationsEnabledChange = onNotificationsEnabledChange,
                     onLoadAccount = onLoadAccount,
-                    onLoadAccountAuthConfig = onLoadAccountAuthConfig,
                     onUpdateDisplayName = onUpdateDisplayName,
-                    onSendEmailCode = onSendEmailCode,
                     onBindEmail = onBindEmail,
                     onUpdateAvatar = onUpdateAvatar,
                     onClearAvatar = onClearAvatar,

@@ -76,3 +76,14 @@ internal fun eventCursorSequence(cursor: String?): Long? {
     if (value.isBlank() || (value.length > 1 && value.startsWith('0'))) return null
     return value.toLongOrNull()?.takeIf { it >= 0L }
 }
+
+/** One frame on the multiplexed v3 control WebSocket. */
+sealed interface RemoteRealtimeFrame {
+    data object Ready : RemoteRealtimeFrame
+    data object Keepalive : RemoteRealtimeFrame
+    data class Dashboard(val frame: RemoteDashboardFrame) : RemoteRealtimeFrame
+    data class SessionEvent(val sessionId: String, val event: RemoteSessionEventEnvelope) : RemoteRealtimeFrame
+    data class ChannelError(val channel: String?, val code: String, val message: String) : RemoteRealtimeFrame
+}
+
+internal const val REALTIME_V3_PROTOCOL = "v3"

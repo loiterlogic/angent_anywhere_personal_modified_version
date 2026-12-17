@@ -1,8 +1,8 @@
-//! OAuth-facing metadata and the removed connector capability read.
+//! OAuth-facing authorization server metadata.
 //!
-//! This module keeps only `GET /.well-known/oauth-authorization-server`; the
-//! first-party authorize/token flow lives in `routes/oauth_flows.rs`.
-//! `/oauth/userinfo` and the optional `tokens-anywhere` client are not migrated.
+//! - `GET /.well-known/oauth-authorization-server`
+//!
+//! The first-party authorize/token flow lives in `routes/oauth_flows.rs`.
 
 use crate::routes::shares::public_origin_for;
 use crate::state::AppState;

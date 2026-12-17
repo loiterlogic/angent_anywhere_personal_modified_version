@@ -1,5 +1,9 @@
 # Phase 2–4 本轮验证记录（2026-12-15）
 
+> **历史文档说明（2026-12-17 Phase 8）**：Python 参考实现 `server/`、`connector/` 已从仓库删除；
+> 下文中的 `server/...`、`connector/...`、`uv run`、`pytest` 等路径与命令仅作历史记录，
+> 当前生产实现是 `rust/aa-server`、`rust/aa-connector` 与 `dsh-plugin/`（见 PROJECT.md）。
+
 本文件记录本轮 Rust 数据面/Connector 核心切片的可重复验证结果。所有数据来自
 本机一次性 PostgreSQL 17 容器（`127.0.0.1:55432/aa_rust_test`，由现有
 `agents_anywhere_test` 模板复制并执行 `aa-server migrate`）和本机调试构建，

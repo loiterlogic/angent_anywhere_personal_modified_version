@@ -1,5 +1,9 @@
 # 连接端生命周期修复与会话性能验证报告
 
+> **历史文档说明（2026-12-17 Phase 8）**：Python 参考实现 `server/`、`connector/` 已从仓库删除；
+> 下文中的 `server/...`、`connector/...`、`uv run`、`pytest` 等路径与命令仅作历史记录，
+> 当前生产实现是 `rust/aa-server`、`rust/aa-connector` 与 `dsh-plugin/`（见 PROJECT.md）。
+
 本轮修复位于 `codex/session-pipeline-performance` 分支，生命周期问题的对照基线为 `06f1f241`，修复代码和验证材料截至 `20d2c808`。代码已提交并推送，尚未部署线上。前一阶段的连接端、服务端、进程池和网页优化见[会话处理全链路性能报告](session-pipeline.md)。
 
 本轮已修复删除、撤销凭证、运行配置清理和断线恢复中的旧任务问题，并减少未变化会话的重复处理。**这些结果不能证明线上 CPU 问题已经全部解决：空标题会话的逐条补查、工作台全量快照和逐会话能力发布仍有成本。**
@@ -27,7 +31,7 @@
 
 这里准确描述的是**标题字段为空的会话**，不能据此判定它没有聊天记录。
 
-[会话数据访问代码](../../server/agent_server/infra/repositories/sessions.py)中的 `_session_from_row` 遇到空标题，就调用 `_derive_title_from_first_user_message` 查询第一条用户消息。如果取得可用文本，会生成标题并尝试保存；如果没有用户消息或没有可用文本，就继续保留空标题，后续读取时再查一次。
+会话数据访问代码（原 `server/agent_server/infra/repositories/sessions.py`，已随 Python 目录删除）中的 `_session_from_row` 遇到空标题，就调用 `_derive_title_from_first_user_message` 查询第一条用户消息。如果取得可用文本，会生成标题并尝试保存；如果没有用户消息或没有可用文本，就继续保留空标题，后续读取时再查一次。
 
 因此，有消息但尚未生成标题的会话，以及确实还没有用户消息的会话，都可能走这条路径。外部报告中“734 个空标题会话”不能直接改写为“734 个空对话”。具体分布需要查询数据库，本次没有重新统计生产数据。
 

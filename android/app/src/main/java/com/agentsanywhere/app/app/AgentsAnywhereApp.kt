@@ -63,6 +63,7 @@ import com.agentsanywhere.app.api.AuthApi
 import com.agentsanywhere.app.api.DevicesApi
 import com.agentsanywhere.app.api.FilesApi
 import com.agentsanywhere.app.api.RealtimeApi
+import com.agentsanywhere.app.api.SearchApi
 import com.agentsanywhere.app.api.SessionsApi
 import com.agentsanywhere.app.api.TasksApi
 import com.agentsanywhere.app.config.AppConfig
@@ -88,6 +89,7 @@ import com.agentsanywhere.app.feature.outbox.SessionsOutboxTransport
 import com.agentsanywhere.app.feature.realtime.RealtimeClientIdStore
 import com.agentsanywhere.app.feature.realtime.SessionRealtimeController
 import com.agentsanywhere.app.feature.sessions.SessionsController
+import com.agentsanywhere.app.feature.search.SearchController
 import com.agentsanywhere.app.feature.tasks.TasksController
 import com.agentsanywhere.app.feature.sessions.SessionsState
 import com.agentsanywhere.app.feature.sessions.NewSessionCreateOutcome
@@ -226,6 +228,9 @@ fun AgentsAnywhereApp(
             store = sessionStore,
             sessionsController = sessionsController,
         )
+    }
+    val searchController = remember(apiClient, sessionStore) {
+        SearchController(SearchApi(apiClient), sessionStore)
     }
     val devicesController = remember(context, sessionStore, apiClient) {
         DevicesController(
@@ -942,6 +947,7 @@ fun AgentsAnywhereApp(
         initialNewSessionProjectId = initialNewSessionProjectId,
         sessionDetailController = sessionDetailController,
         tasksController = tasksController,
+        searchController = searchController,
         sessionRealtimeController = sessionRealtimeController,
         filesController = filesController,
         pendingMobileLoginQr = pendingMobileLoginQr,
@@ -1008,9 +1014,7 @@ fun AgentsAnywhereApp(
             notificationPreferences.setEnabled(enabled)
         },
         onLoadAccount = { authController.me() },
-        onLoadAccountAuthConfig = { authController.accountAuthConfig() },
         onUpdateDisplayName = { displayName -> authController.updateDisplayName(displayName) },
-        onSendEmailCode = { email -> authController.sendEmailCode(email) },
         onBindEmail = { email, code -> authController.bindEmail(email, code) },
         onUpdateAvatar = { avatar -> authController.updateAvatar(avatar) },
         onClearAvatar = { authController.clearAvatar() },

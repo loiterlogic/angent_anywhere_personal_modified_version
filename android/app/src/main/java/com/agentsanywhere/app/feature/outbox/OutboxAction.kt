@@ -7,6 +7,7 @@ import org.json.JSONObject
 enum class OutboxKind(val wire: String) {
     Message("message"),
     NoticeResponse("notice_response"),
+    Interrupt("interrupt"),
 }
 
 enum class OutboxState(val wire: String) {
@@ -39,6 +40,8 @@ data class OutboxAttachment(
     val mediaType: String = "",
     val size: Long = 0,
     val sha256: String? = null,
+    /** Base64 bytes for an attachment that still has to be uploaded on flush. */
+    val dataBase64: String? = null,
 )
 
 internal fun TimelineAttachment.toOutboxAttachment(): OutboxAttachment = OutboxAttachment(
@@ -76,8 +79,11 @@ object OutboxPayloads {
                 .put("mediaType", attachment.mediaType)
                 .put("size", attachment.size)
                 .put("sha256", attachment.sha256 ?: JSONObject.NULL)
+                .put("dataBase64", attachment.dataBase64 ?: JSONObject.NULL)
         }))
         .toString()
+
+    fun interrupt(): String = JSONObject().toString()
 
     fun noticeResponse(
         noticeId: String,
@@ -94,13 +100,15 @@ object OutboxPayloads {
         return List(array.length()) { index ->
             val item = array.optJSONObject(index) ?: return@List null
             val fileId = item.optString("fileId")
-            if (fileId.isBlank()) return@List null
+            val data = item.optString("dataBase64").takeIf { it.isNotBlank() && it != "null" }
+            if (fileId.isBlank() && data == null) return@List null
             OutboxAttachment(
                 fileId = fileId,
                 name = item.optString("name"),
                 mediaType = item.optString("mediaType"),
                 size = item.optLong("size"),
                 sha256 = item.optString("sha256").takeIf { it.isNotBlank() && it != "null" },
+                dataBase64 = data,
             )
         }.filterNotNull()
     }

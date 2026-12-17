@@ -17,10 +17,6 @@
 python3 scripts/sync-runtime-error-messages.py
 ```
 
-它会更新：
-
-- Web 与 Desktop：`messages/{zh-CN,en}.json` 的 `runtimeErrors` 段；
-- Android：`res/values{,-zh-rCN}/runtime_error_strings.xml` 与 `ui/designsystem/RuntimeErrorText.kt`；
-- iOS：`Localizable.xcstrings` 中的对应词条与 `Models/RuntimeErrorText.swift`。
+它会更新 Android 的 `res/values{,-zh-rCN}/runtime_error_strings.xml` 与 `ui/designsystem/RuntimeErrorText.kt`。Web、Desktop 与 iOS 客户端已从仓库删除，不再生成对应资源。
 
 `--check` 只检查生成结果是否最新，可加入 CI 防止漏跑。

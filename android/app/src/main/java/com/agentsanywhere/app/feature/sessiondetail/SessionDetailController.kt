@@ -744,15 +744,16 @@ class SessionDetailController(
             runCatching {
                 awaitSelectionWrite(sessionId)
                 val auth = authSession()
-                val uploaded = if (uploadedAttachments.isNotEmpty()) {
-                    uploadedAttachments
-                } else if (attachments.isEmpty()) {
-                    emptyList()
-                } else {
-                    attachmentTransfer.upload(auth.serverUrl, auth.accessToken, sessionId, attachments)
-                }
-                val refs = uploaded.map { it.toRemoteAttachmentRef() }
+                var uploaded: List<TimelineAttachment> = emptyList()
                 try {
+                    uploaded = if (uploadedAttachments.isNotEmpty()) {
+                        uploadedAttachments
+                    } else if (attachments.isEmpty()) {
+                        emptyList()
+                    } else {
+                        attachmentTransfer.upload(auth.serverUrl, auth.accessToken, sessionId, attachments)
+                    }
+                    val refs = uploaded.map { it.toRemoteAttachmentRef() }
                     if (delivery == MessageDelivery.Steer) {
                         val response = sessionsApi.steerSession(
                             serverUrl = auth.serverUrl,
@@ -796,6 +797,7 @@ class SessionDetailController(
                             content = content,
                             clientMessageId = clientMessageId,
                             uploaded = uploaded,
+                            pending = if (uploadedAttachments.isEmpty()) attachments else emptyList(),
                             delivery = delivery,
                             error = error,
                         )
@@ -823,21 +825,29 @@ class SessionDetailController(
         uploaded: List<TimelineAttachment>,
         delivery: MessageDelivery,
         error: Throwable,
+        pending: List<com.agentsanywhere.app.api.UploadFilePart> = emptyList(),
     ): Boolean {
-        // Queue/interrupt delivery is a server-side queue feature and keeps its existing error path.
-        if (delivery == MessageDelivery.Queue || delivery == MessageDelivery.Interrupt) return false
         val store = outboxStore ?: return false
         val scope = offlineAccountScope(serverUrl, sessionStore.readUserId()) ?: return false
         if ((error as? ApiException)?.isTransientOutboxFailure() != true) {
             store.completeByKey(scope, OutboxKind.Message, clientMessageId)
             return false
         }
+        val pendingAttachments = pending.map { part ->
+            com.agentsanywhere.app.feature.outbox.OutboxAttachment(
+                fileId = "",
+                name = part.name,
+                mediaType = part.mediaType,
+                size = part.bytes.size.toLong(),
+                dataBase64 = java.util.Base64.getEncoder().encodeToString(part.bytes),
+            )
+        }
         val payload = OutboxPayloads.message(
             content = content,
             clientMessageId = clientMessageId,
             delivery = if (delivery == MessageDelivery.Steer) "steer" else "send",
             queue = delivery.queueField,
-            attachments = uploaded.map { it.toOutboxAttachment() },
+            attachments = uploaded.map { it.toOutboxAttachment() } + pendingAttachments,
         )
         return store.enqueue(scope, sessionId, OutboxKind.Message, clientMessageId, payload) != null
     }
@@ -974,9 +984,28 @@ class SessionDetailController(
         return withContext(Dispatchers.IO) {
             runCatching {
                 val auth = authSession()
-                val response = sessionsApi.interruptSession(auth.serverUrl, auth.accessToken, sessionId)
-                if (!response.ok) {
-                    throw IllegalStateException(response.failureMessage("Runtime rejected the interrupt."))
+                try {
+                    val response = sessionsApi.interruptSession(auth.serverUrl, auth.accessToken, sessionId)
+                    if (!response.ok) {
+                        throw IllegalStateException(response.failureMessage("Runtime rejected the interrupt."))
+                    }
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    val store = outboxStore
+                    val scope = offlineAccountScope(auth.serverUrl, sessionStore.readUserId())
+                    if (store != null && scope != null &&
+                        (error as? ApiException)?.isTransientOutboxFailure() == true
+                    ) {
+                        store.enqueue(
+                            scope = scope,
+                            sessionId = sessionId,
+                            kind = OutboxKind.Interrupt,
+                            idempotencyKey = "interrupt:$sessionId",
+                            payload = OutboxPayloads.interrupt(),
+                        )
+                    } else {
+                        throw error
+                    }
                 }
                 Unit
             }

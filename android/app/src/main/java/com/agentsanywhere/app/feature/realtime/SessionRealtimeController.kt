@@ -63,33 +63,64 @@ class SessionRealtimeController(
             sessionId = sessionId,
         )
         binding.set(currentBinding)
-        val job = SessionRealtimeBroker.subscribe(
-            owner = this,
-            scope = scope,
-            transport = transport,
-            sessionStore = sessionStore,
-            clientId = clientId,
-            sessionId = sessionId,
-            retryDelay = retryDelay,
-            cursor = cursor,
-            onEvents = onEvents,
-            onCursorAdvanced = onCursorAdvanced,
-            onSnapshotRequired = onSnapshotRequired,
-            onRuntimeRefreshRequired = { connection, refresh ->
-                connectionGeneration.set(connection)
-                runtimeRefreshGeneration.set(refresh)
-                onRuntimeRefreshRequired(connection, refresh)
-            },
-            onConnectionChanged = { connected, recovering, attempt, error ->
-                if (!connected) {
-                    connectionGeneration.set(0)
-                    runtimeRefreshGeneration.set(0)
-                }
-                onConnectionChanged(connected, recovering, attempt, error)
-            },
-            onAccessRevoked = onAccessRevoked,
-            onConnectionGeneration = { generation -> connectionGeneration.set(generation) },
-        )
+        val job = if (transport.supportsRealtimeV3) {
+            RealtimeV3Broker.subscribeSession(
+                owner = this,
+                scope = scope,
+                transport = transport,
+                sessionStore = sessionStore,
+                clientId = clientId,
+                sessionId = sessionId,
+                retryDelay = retryDelay,
+                cursor = cursor,
+                onEvents = onEvents,
+                onCursorAdvanced = onCursorAdvanced,
+                onSnapshotRequired = onSnapshotRequired,
+                onRuntimeRefreshRequired = { connection, refresh ->
+                    connectionGeneration.set(connection)
+                    runtimeRefreshGeneration.set(refresh)
+                    onRuntimeRefreshRequired(connection, refresh)
+                },
+                onConnectionChanged = { connected, recovering, attempt, error ->
+                    if (connected) {
+                        connectionGeneration.set(1)
+                    } else {
+                        connectionGeneration.set(0)
+                        runtimeRefreshGeneration.set(0)
+                    }
+                    onConnectionChanged(connected, recovering, attempt, error)
+                },
+                onAccessRevoked = onAccessRevoked,
+            )
+        } else {
+            SessionRealtimeBroker.subscribe(
+                owner = this,
+                scope = scope,
+                transport = transport,
+                sessionStore = sessionStore,
+                clientId = clientId,
+                sessionId = sessionId,
+                retryDelay = retryDelay,
+                cursor = cursor,
+                onEvents = onEvents,
+                onCursorAdvanced = onCursorAdvanced,
+                onSnapshotRequired = onSnapshotRequired,
+                onRuntimeRefreshRequired = { connection, refresh ->
+                    connectionGeneration.set(connection)
+                    runtimeRefreshGeneration.set(refresh)
+                    onRuntimeRefreshRequired(connection, refresh)
+                },
+                onConnectionChanged = { connected, recovering, attempt, error ->
+                    if (!connected) {
+                        connectionGeneration.set(0)
+                        runtimeRefreshGeneration.set(0)
+                    }
+                    onConnectionChanged(connected, recovering, attempt, error)
+                },
+                onAccessRevoked = onAccessRevoked,
+                onConnectionGeneration = { generation -> connectionGeneration.set(generation) },
+            )
+        }
         activeJob.set(job)
         job.invokeOnCompletion {
             activeJob.compareAndSet(job, null)

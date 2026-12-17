@@ -7,10 +7,13 @@ pub mod admin;
 pub mod agents;
 pub mod announcements;
 pub mod auth;
+pub mod budget;
 pub mod connector;
+pub mod connector_files;
 pub mod connector_ws;
 pub mod connectors;
 pub mod device_tools;
+pub mod diagnostics;
 pub mod goals;
 pub mod health;
 pub mod oauth;
@@ -20,15 +23,19 @@ pub mod planning;
 pub mod projects;
 pub mod queue;
 pub mod realtime;
+pub mod realtime_v3;
 pub mod runtime_control;
 pub mod runtime_types;
 pub mod runtime_workflows;
 pub mod runtimes;
+pub mod search;
+pub mod session_files;
 pub mod sessions;
 pub mod shares;
 pub mod tasks;
 pub mod usage;
 pub mod usage_reports;
+pub mod web;
 
 pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let value = headers

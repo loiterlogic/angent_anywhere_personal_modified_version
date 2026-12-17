@@ -3,7 +3,11 @@
 use crate::config::ConnectorConfig;
 use crate::control::ConnectorShared;
 use crate::error::ConnectorError;
-use crate::worker::{Worker, WorkerConfig, WorkerError};
+use crate::ingest::IngestReporter;
+use crate::local;
+use crate::runtime::{RuntimeFailure, RuntimeManager};
+use crate::state::StateStore;
+use crate::usage::sync::UsageSync;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -226,79 +230,152 @@ struct RpcError {
 }
 
 impl RpcError {
-    fn unsupported(method: &str) -> Self {
+    fn from_connector(error: ConnectorError) -> Self {
+        let message = error.to_string();
         Self {
-            code: "unsupported_method".to_string(),
-            message: format!("Rust connector does not implement {method} yet"),
-        }
-    }
-
-    fn from_worker(error: WorkerError) -> Self {
-        match error {
-            WorkerError::Remote { code, message } => Self { code, message },
-            other => Self {
-                code: "runtime_unavailable".to_string(),
-                message: other.to_string(),
+            code: if message.contains("stale") {
+                "stale".to_string()
+            } else {
+                "connector_error".to_string()
             },
+            message,
         }
     }
 }
 
-fn worker_config_for(config: &ConnectorConfig) -> Option<WorkerConfig> {
-    WorkerConfig::resolve(config.worker.as_ref())
-}
-
-fn worker_env(
-    config: &ConnectorConfig,
-    config_path: Option<&std::path::Path>,
-) -> std::collections::HashMap<String, String> {
-    let mut env = std::collections::HashMap::new();
-    if let Some(path) = config_path {
-        env.insert(
-            "AGENT_CONNECTOR_CONFIG".to_string(),
-            path.display().to_string(),
-        );
-    }
-    if let Some(state_path) = &config.state_path {
-        if let Some(parent) = std::path::Path::new(state_path).parent() {
-            env.insert(
-                "AGENT_CONNECTOR_DATA_DIR".to_string(),
-                parent.display().to_string(),
-            );
+impl From<RuntimeFailure> for RpcError {
+    fn from(error: RuntimeFailure) -> Self {
+        Self {
+            code: error.code,
+            message: error.message,
         }
     }
-    env
 }
 
 async fn dispatch_request(
     method: &str,
     params: &Value,
     shared: &Arc<ConnectorShared>,
-    worker: Option<&Arc<Worker>>,
+    runtime: &Arc<RuntimeManager>,
+    config: &ConnectorConfig,
+    access_token: &str,
 ) -> Result<Value, RpcError> {
     match method {
-        "runtime.discover" if worker.is_none() => Ok(json!({ "runtimeTypes": [], "features": [] })),
         "connector.deviceSettings.apply" => {
             let settings = params.get("settings").cloned().unwrap_or(Value::Null);
             shared
                 .update_device_settings(settings)
-                .map_err(|error| RpcError {
-                    code: "connector_error".to_string(),
-                    message: error.to_string(),
-                })?;
+                .map_err(RpcError::from_connector)?;
             Ok(json!({ "applied": true }))
         }
-        method => match worker {
-            Some(worker) => worker
-                .request(
-                    "runtime.call",
-                    json!({ "method": method, "params": params }),
-                )
-                .await
-                .map_err(RpcError::from_worker),
-            None => Err(RpcError::unsupported(method)),
-        },
+        "fs.uploadPreparedDownload" => {
+            let transfer_id = params.get("transferId").cloned().unwrap_or(Value::Null);
+            let server_url = config.server_url.clone();
+            let token = access_token.to_string();
+            let upload_params = params.clone();
+            tokio::spawn(async move {
+                if let Err(error) =
+                    upload_prepared_download(&server_url, &token, &upload_params).await
+                {
+                    tracing::warn!(%error, "prepared download upload failed");
+                }
+            });
+            Ok(json!({"transferId": transfer_id, "uploadStarted": true}))
+        }
+        method if local::LOCAL_METHODS.contains(&method) => local::dispatch(method, params)
+            .await
+            .map_err(RpcError::from_connector),
+        method => runtime
+            .dispatch(method, params)
+            .await
+            .map_err(RpcError::from),
     }
+}
+
+async fn upload_prepared_download(
+    server_url: &str,
+    access_token: &str,
+    params: &Value,
+) -> Result<(), ConnectorError> {
+    let path = local::prepared_download_path(params)?;
+    let upload_url = params
+        .get("uploadUrl")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ConnectorError::Invalid("uploadUrl is required".to_string()))?;
+    let token = params
+        .get("token")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ConnectorError::Invalid("token is required".to_string()))?;
+    let mut url = Url::parse(server_url)
+        .map_err(|error| ConnectorError::Invalid(format!("invalid server URL: {error}")))?;
+    let base = url.path().trim_end_matches('/');
+    let suffix = if upload_url.starts_with('/') {
+        upload_url.to_string()
+    } else {
+        format!("/{upload_url}")
+    };
+    let full_path = if base.is_empty() || base == "/" {
+        suffix
+    } else {
+        format!("{base}{suffix}")
+    };
+    url.set_path(&full_path);
+    url.set_query(Some(&format!("token={}", token)));
+    let body = std::fs::read(&path)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| ConnectorError::Invalid("server URL has no host".to_string()))?;
+    let port = url
+        .port_or_known_default()
+        .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
+    let tcp = TcpStream::connect((host, port)).await?;
+    let stream: Box<dyn IoStream> = if url.scheme() == "https" {
+        ensure_crypto_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = tls_config(roots);
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+            .map_err(|error| ConnectorError::Invalid(format!("invalid TLS host: {error}")))?;
+        let tls = connector.connect(server_name, tcp).await?;
+        Box::new(tls)
+    } else {
+        Box::new(tcp)
+    };
+    let request = format!(
+        "PUT {}?token={} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: Bearer {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        url.path(),
+        token,
+        host_header(&url),
+        access_token,
+        body.len()
+    );
+    let exchange = async move {
+        let mut stream = stream;
+        stream.write_all(request.as_bytes()).await?;
+        stream.write_all(&body).await?;
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await?;
+        Ok::<Vec<u8>, ConnectorError>(response)
+    };
+    let response = tokio::time::timeout(Duration::from_secs(300), exchange)
+        .await
+        .map_err(|_| ConnectorError::Invalid("prepared download upload timed out".to_string()))??;
+    let text = String::from_utf8_lossy(&response);
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err(ConnectorError::Invalid(format!(
+            "prepared download upload returned HTTP {status}"
+        )));
+    }
+    Ok(())
 }
 
 fn response_for(id: &str, result: Result<Value, RpcError>) -> Value {
@@ -321,51 +398,85 @@ fn response_for(id: &str, result: Result<Value, RpcError>) -> Value {
 /// Runs the authenticated backend transport, reconnecting until a fatal error
 /// or process shutdown.
 pub async fn run_backend(config: ConnectorConfig, shared: Arc<ConnectorShared>) -> BackendExit {
-    let worker = match worker_config_for(&config) {
-        Some(mut worker_config) => {
-            // The worker runs with the same connector identity and state
-            // location as this process.
-            let config_path = shared.config_path().to_path_buf();
-            worker_config.env.retain(|key, _| {
-                !matches!(
-                    key.as_str(),
-                    "AGENT_CONNECTOR_CONFIG" | "AGENT_CONNECTOR_DATA_DIR"
-                )
-            });
-            worker_config
-                .env
-                .extend(worker_env(&config, Some(config_path.as_path())));
-            match Worker::spawn(&worker_config).await {
-                Ok(worker) => {
-                    shared.log("info", "runtime worker started", None);
-                    Some(worker)
-                }
-                Err(error) => {
-                    shared.log(
-                        "error",
-                        &format!("runtime worker failed to start: {error}"),
-                        None,
-                    );
-                    return BackendExit::Fatal(format!("runtime worker failed to start: {error}"));
-                }
-            }
+    let runtime = Arc::new(RuntimeManager::new());
+    runtime.set_connector_id(&config.connector_id).await;
+    runtime.start_local_services().await;
+    shared.log("info", "native runtime manager ready", None);
+    let usage = match open_usage_state(&config) {
+        Ok(state) => {
+            let usage = Arc::new(UsageSync::new(Arc::new(state)));
+            usage.start().await;
+            Some(usage)
         }
-        None => None,
+        Err(error) => {
+            shared.log(
+                "warn",
+                &format!("usage state database unavailable: {error}"),
+                None,
+            );
+            None
+        }
     };
-    let result = run_backend_loop(&config, &shared, worker.as_ref()).await;
-    if let Some(worker) = worker.as_ref() {
-        let _ = worker.shutdown().await;
+    let exit = run_backend_loop(&config, &shared, &runtime, usage.clone()).await;
+    if let Some(usage) = &usage {
+        usage.stop().await;
     }
-    result
+    runtime.stop_all().await;
+    exit
+}
+
+/// The usage queue lives next to the connector config (`statePath` parent) as
+/// `usage/<sha256(serverUrl, connectorId)>.sqlite3`, matching the Python
+/// connector layout so existing pending records survive the migration.
+fn open_usage_state(config: &ConnectorConfig) -> Result<StateStore, ConnectorError> {
+    let base = config
+        .state_path
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            let path = std::path::PathBuf::from(value);
+            path.parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+        })
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join(".agents-anywhere")
+        });
+    let scope = usage_scope(&config.server_url, &config.connector_id);
+    let path = base.join("usage").join(format!("{scope}.sqlite3"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    StateStore::open(&path)
+}
+
+fn usage_scope(server_url: &str, connector_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let payload = format!(
+        "[{},{}]",
+        crate::usage::record::json_string_ascii(server_url.trim_end_matches('/')),
+        crate::usage::record::json_string_ascii(connector_id)
+    );
+    let digest = Sha256::digest(payload.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 async fn run_backend_loop(
     config: &ConnectorConfig,
     shared: &Arc<ConnectorShared>,
-    worker: Option<&Arc<Worker>>,
+    runtime: &Arc<RuntimeManager>,
+    usage: Option<Arc<UsageSync>>,
 ) -> BackendExit {
     loop {
-        match run_once(config, shared, worker).await {
+        match run_once(config, shared, runtime, usage.clone()).await {
             Ok(()) => {
                 shared.log("info", "connector connection closed; reconnecting", None);
             }
@@ -386,12 +497,78 @@ async fn run_backend_loop(
     }
 }
 
+fn protocol_capabilities(discovery: &Value, revision: u64) -> Value {
+    const MAP: &[(&str, &str)] = &[
+        ("modelCatalog", "catalog.model"),
+        ("modelCatalog", "catalog.effort"),
+        ("permissionCatalog", "catalog.permission"),
+        ("startTurn", "session.send_message"),
+        ("steerTurn", "session.steer"),
+        ("interruptTurn", "session.interrupt"),
+        ("commands", "session.commands"),
+        ("interactions", "session.interaction.approval"),
+        ("attachments", "runtime.attachment"),
+    ];
+    let mut capabilities = Vec::new();
+    if let Some(runtimes) = discovery.get("runtimeTypes").and_then(Value::as_array) {
+        for item in runtimes {
+            let Some(runtime_id) = item.get("runtimeType").and_then(Value::as_str) else {
+                continue;
+            };
+            let raw = item
+                .get("capabilities")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let available = item.get("available").and_then(Value::as_bool) == Some(true);
+            for (inventory_key, protocol_id) in MAP {
+                if raw.get(*inventory_key).is_none() {
+                    continue;
+                }
+                let supported = raw.get(*inventory_key).and_then(Value::as_bool) == Some(true);
+                capabilities.push(json!({
+                    "capabilityId": protocol_id,
+                    "scope": "runtime",
+                    "runtime": runtime_id,
+                    "supported": supported,
+                    "available": supported && available,
+                    "allowed": true,
+                }));
+            }
+            if item
+                .get("configSchema")
+                .is_some_and(|value| !value.is_null())
+            {
+                capabilities.push(json!({
+                    "capabilityId": "runtime.config",
+                    "scope": "runtime",
+                    "runtime": runtime_id,
+                    "supported": true,
+                    "available": available,
+                    "allowed": true,
+                }));
+            }
+        }
+    }
+    json!({"revision": revision, "capabilities": capabilities})
+}
+
 async fn run_once(
     config: &ConnectorConfig,
     shared: &Arc<ConnectorShared>,
-    worker: Option<&Arc<Worker>>,
+    runtime: &Arc<RuntimeManager>,
+    usage: Option<Arc<UsageSync>>,
 ) -> Result<(), BackendError> {
     let access_token = authenticate(config).await?;
+    runtime
+        .set_reporter(IngestReporter::new(&config.server_url, &access_token))
+        .await;
+    // Usage collection shares the freshly authenticated reporter, so a re-auth
+    // always uploads with a valid token.
+    if let Some(usage) = &usage {
+        usage
+            .set_reporter(IngestReporter::new(&config.server_url, &access_token))
+            .await;
+    }
     let ws_url = websocket_url(&config.server_url)
         .map_err(|error| BackendError::Transient(error.to_string()))?;
     ensure_crypto_provider();
@@ -422,15 +599,18 @@ async fn run_once(
                 other => BackendError::Transient(other.to_string()),
             })?;
     shared.log("info", "connector connected to backend websocket", None);
-    if let Some(worker) = worker {
-        // A fresh server connection means event runtimes recover their feeds.
-        if let Err(error) = worker.request("sync.reconnect", json!({})).await {
-            shared.log(
-                "warn",
-                &format!("runtime reconnect notification failed: {error}"),
-                None,
-            );
-        }
+    // Publish protocol capability inventory right after connecting, mirroring
+    // the Python connector's `protocol.capabilitiesUpdated` notification.
+    if let Some(reporter) = runtime.reporter().await {
+        let discovery = runtime.discover().await;
+        let revision = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(1);
+        let payload = protocol_capabilities(&discovery, revision);
+        let _ = reporter
+            .notify("protocol.capabilitiesUpdated", payload)
+            .await;
     }
     let (mut write, mut read) = websocket.split();
     let heartbeat_seconds = config.heartbeat_seconds.max(0.2);
@@ -471,7 +651,15 @@ async fn run_once(
                         let params = value.get("params").cloned().unwrap_or(Value::Null);
                         let response = response_for(
                             &id,
-                            dispatch_request(method, &params, shared, worker).await,
+                            dispatch_request(
+                                method,
+                                &params,
+                                shared,
+                                runtime,
+                                config,
+                                &access_token,
+                            )
+                            .await,
                         );
                         write
                             .send(Message::Text(response.to_string().into()))

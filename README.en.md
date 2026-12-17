@@ -4,18 +4,21 @@ A trimmed self-hosted deployment copied from
 [anywhere-labs/Agents-Anywhere](https://github.com/anywhere-labs/Agents-Anywhere),
 keeping only what this setup actually uses:
 
-- **Server** (`server/`): runs on one VM and serves the API, realtime channels,
+- **Server** (`rust/aa-server`): runs on one VM and serves the API, realtime channels,
   session storage, and the DSH plugin login page.
-- **Connector** (`connector/`): runs on the work machine, started by the DSH
+- **Connector** (`rust/aa-connector`): runs on the work machine, started by the DSH
   plugin (or the CLI), and exposes local Codex / DSH / Antigravity (agy) /
   Raccoon sessions to the Server.
 - **Android** (`android/`): the mobile client used day to day.
+- **DSH plugin** (`dsh-plugin/`): account login, Connector management (bundled Rust
+  binary), and usage.
 - **DSH plugin login page**: served same-origin by the Server
-  (`server/agent_server/web/index.html`). It only handles account login and the
-  OAuth callback; it is not a web console.
+  (`rust/aa-server/web/index.html`, embedded at compile time). It only handles account
+  login and the OAuth callback; it is not a web console.
 
-There is **no** web console and no Electron desktop client; both were removed.
-`contracts/`, `docker/`, and `logo/` hold protocol, deployment, and icon assets.
+There is **no** web console and no Electron desktop client; both were removed. The
+historical Python `server/` and `connector/` reference implementations were removed
+as well. `contracts/`, `docker/`, and `logo/` hold protocol, deployment, and icon assets.
 
 ## Running it
 
@@ -31,8 +34,10 @@ Deployment address, accounts, change log, and environment pitfalls live in
 
 Each subproject installs and checks independently:
 
-- Server: `cd server && uv run ruff check . --exclude .venv && uv run pytest -q`
-- Connector: `cd connector && uv run ruff check connector tests && uv run pytest -q`
+- Rust (Server / Connector / contracts): `cd rust && cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
+  (PostgreSQL integration tests use the disposable database from `scripts/run-aa-server-tests.sh`)
+- DSH plugin: `cd dsh-plugin && node scripts/check-build.ts` (build first); unit tests:
+  `node --import tsx --test tests/unit/*.test.ts`
 - Android: `cd android && JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew assembleDebug`
 
 Sync to the VM with `./sync-to-vm.sh` (`--prod` rebuilds the image).

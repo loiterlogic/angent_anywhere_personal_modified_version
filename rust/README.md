@@ -21,8 +21,8 @@ cargo fmt --all -- --check
 ```
 
 PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚本会启动
-`postgres:17-alpine` 容器、用现有 Python Alembic 迁移建立 v2_64 基线，再运行
-`aa-server migrate` 与 `cargo test -p aa-server --test postgres_data_plane`。
+`postgres:17-alpine` 容器、清空测试库 schema，再运行 `aa-server migrate`（内嵌
+`0000_baseline_v2_64` 基线）与 `cargo test -p aa-server --test postgres_data_plane`。
 
 ## `aa-server` 覆盖范围（Phase 2/3）
 
@@ -44,15 +44,19 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
 - 实时：`/dashboard/ws`（`mode=delta-v1` 时 snapshot + 增量 revision）、
   `/sessions/{id}/ws`（订阅、事件增量、lag/超大窗口时 `session.snapshotRequired`），
   单条消息字节上限与慢消费者兜底。
-- schema：`aa-server migrate` 在 Alembic `v2_64` 基线上执行内嵌 SQL
-  (`migrations/0001_v3_expand.sql`)，启动与 ready 只校验版本，不在请求路径跑 DDL。
+- schema：`aa-server migrate` 内嵌 `migrations/0000_baseline_v2_64.sql`（空库直接建全量）+
+  `0001_v3_expand.sql` + `0002_v3_experience.sql`，已有 Alembic `v2_64` 库无重放接管；
+  启动与 ready 只校验版本，不在请求路径跑 DDL。
 
-尚未迁移（仍在 Python 控制面）：
+当前状态（个人自用精简后）：
 
-- Connector WebSocket RPC 路由、终端/文件流、运行时状态与能力投影、Dashboard
-  runtime 投影、完整 session snapshot 的 capabilities/catalogs/notices/queue。
-- 会话 CRUD/队列/目标/规划、任务、分享、公告、配对/设备管理、用量导入/定价/报表、
-  管理接口与 OAuth 完整流程。因此还不能删 Python Server 或 Redis。
+- 全部业务 API 方法已由 `aa-server` 覆盖或与 Python 一起删除（终端/Shell、邮件外部 IdP、
+  tokens-anywhere/userinfo、管理员用量与 `UsageRecorder` 已整体删除）；`GET /`、`GET /login`
+  由 Rust 内嵌登录页（`web/index.html`，`include_str!`）提供。
+- 已不再依赖 Python 或 Redis：内嵌迁移从 `0000_baseline_v2_64` 起，空库直接建全量 schema，
+  已有 Alembic `v2_64` 库无重放接管；队列用 PostgreSQL advisory 领导锁 + 即时唤醒；
+  Connector 为原生 Rust（无 Python worker）。历史 Python `server/`、`connector/` 已于
+  2026-12-17 Phase 8 从仓库删除。
 
 ## `aa-connector` 覆盖范围（Phase 4）
 
@@ -65,8 +69,8 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
 - 同步发件箱：幂等键去重、字节预算背压、租约过期回收、ack + checkpoint
   同事务提交。
 - 用量扫描：DSH / 小浣熊 JSONL 流式解析、文件指纹跳过、事务内游标、ack 后
-  才推进 `acknowledged`；与 Python `connector/usage/{dsh,raccoon}.py` 的黄金
-  记录逐字段一致；65,500 行扫描已单独测量。
+  才推进 `acknowledged`；与历史 Python 实现逐字段一致（黄金记录在
+  `contracts/v3/fixtures/`）；65,500 行扫描已单独测量。
 - 适配器 supervisor：行分隔 JSON stdio 协议、每个适配器独立进程/任务、
   崩溃仅影响自身、指数退避重启、stop/shutdown。
 - 本地 CLI：`status`、`migrate-state`、`scan-usage`、`supervise`、`config`、`start`、
@@ -74,23 +78,18 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
   `aa-connector` 与 `anywhere-cli` 同一实现。
 - 后端传输（Phase 6 续）：`POST /api/v2/connector/auth` 获取 Connector access token，
   Bearer WebSocket `/api/v2/connector/ws` JSON-RPC、心跳与重连；`connector.deviceSettings.apply`
-  在 Rust 内处理，其余运行时/本地 RPC 转发给受管的 Python worker（`src/worker.rs`）。本地 `rpc`
-  走 stdio `stdio-json-v1`，支持 getState/getPaths/getConfig/saveConfig/acquireOwnership/
-  start/stop/restart/readLogs/events/shutdown。
-- Python runtime worker（`worker.rs`）：`connector.json` 的 `worker` 字段（或
-  `AA_CONNECTOR_WORKER_PROGRAM` / `AA_CONNECTOR_WORKER_ARGS` / `AA_CONNECTOR_WORKER_CWD` 环境变量）
-  指定 `python -m connector.worker`；worker 以行分隔 JSON 在 stdio 上收 `runtime.call`/`sync.reconnect`/
-  `shutdown`，返回 runtime 协议结果。未配置 worker 时 `runtime.discover` 返回空列表（旧行为）。
-  Python 侧 `connector/worker.py` 复用 `BackendRpcClient` 的运行时适配器、HTTP ingest、用量扫描与
-  本地 MeshCall Router（DSH 桥与日志服务），因此 `runtime.discover` 现在返回真实 runtime 列表。
-  worker 崩溃由 Rust 侧 `Worker` 检测（请求返回 `worker is not running`），下一次连接重建。
+  在 Rust 内处理；本地 `rpc` 走 stdio `stdio-json-v1`，支持 getState/getPaths/getConfig/
+  saveConfig/acquireOwnership/start/stop/restart/readLogs/events/shutdown。
+- 原生 runtime（无 Python worker，`worker.rs` 已删）：`runtime/mod.rs`、`runtime/acp.rs`（小浣熊 /
+  Antigravity ACP stdio）、`runtime/dsh.rs`（DSH MeshCall 桥、`aa.dsh.v2.Sync` /
+  `aa.local.v2.Logs` 服务、会话代理与能力/目录上报）、`mesh/`（本机 MeshCall Router + 客户端 keepalive）。
+  插件构建只打包 `aa-connector` 二进制（`lib/connector-bin/` + `connector-binary-manifest.json`），
+  不再复制 Python 源码（`lib/bundled-connector` 不存在）。
+- 本机操作：`local.rs`（文件、系统指标、电源、应用）与 `ingest.rs`（transfer 后台上传）。
 
 尚未迁移：
 
-- 认证 WebSocket 传输、重连/心跳、RPC 方法分发、同步队列上传协议。
-- 文件/终端/指标/电源/应用本机操作与 PTY。
-- Codex / DSH / Antigravity / 小浣熊 解析器与 zstd/tar 归档读取。
-- `anywhere-cli start/pair/configure/rpc` 兼容命令。
-- Phase 6 插件侧已切换为启动 Rust 二进制（stdio 控制），二进制清单校验/下载/原子安装/回滚
-  已接入；但 Rust 运行时适配器（DSH/Codex/Claude/Antigravity）与 session/local RPC 尚未迁移，
-  `runtime.discover` 目前返回空列表，因此 DSH 会话同步仍不可用，不能删除 Python Connector。
+- Codex 的 Rust native runtime adapter 仅完成发现、配置与生命周期（`runtime.start/stop`），
+  会话执行 RPC 仍返回 `runtime_unavailable`；历史 Python `runtimes/codex/` 参考已随
+  `connector/` 删除。
+- 真实 DSH GUI 端到端验收与 72h soak。

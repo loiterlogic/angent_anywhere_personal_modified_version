@@ -30,10 +30,19 @@ pub fn parse_kind(tool: &str) -> Result<ParserKind, ConnectorError> {
     match tool {
         "dsh" => Ok(ParserKind::Dsh),
         "raccoon" => Ok(ParserKind::Raccoon),
+        "codex" => Ok(ParserKind::Codex),
+        "antigravity" => Ok(ParserKind::Antigravity),
         other => Err(ConnectorError::Invalid(format!(
             "unsupported usage parser: {other}"
         ))),
     }
+}
+
+fn is_compressed(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|value| value.to_str()),
+        Some("zst" | "zstd")
+    )
 }
 
 pub fn source_key(tool: &str, path: &Path) -> String {
@@ -73,6 +82,19 @@ pub fn scan_file(
     path: &Path,
     stop: Option<&AtomicBool>,
 ) -> Result<ScanOutcome, ConnectorError> {
+    scan_file_with_context(state, tool, path, stop, None, None)
+}
+
+/// Scan one source with an optional parser context (Antigravity's folder
+/// session id and workspace label).
+pub fn scan_file_with_context(
+    state: &StateStore,
+    tool: &str,
+    path: &Path,
+    stop: Option<&AtomicBool>,
+    session: Option<&str>,
+    project: Option<&str>,
+) -> Result<ScanOutcome, ConnectorError> {
     if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         return Ok(ScanOutcome {
             source: source_key(tool, path),
@@ -103,10 +125,13 @@ pub fn scan_file(
     }
 
     let outcome = state.transaction(|tx| {
-        let file = File::open(path)?;
-        let mut reader = BufReader::new(file);
+        let mut reader = open_reader(path)?;
         let mut line = Vec::new();
-        let mut parser = ParserState::new(parser_kind);
+        let mut parser = ParserState::with_context(
+            parser_kind,
+            session.map(str::to_string),
+            project.map(str::to_string),
+        );
         let mut seen = 0usize;
         let mut inserted = 0usize;
         loop {
@@ -135,22 +160,20 @@ pub fn scan_file(
             if !value.is_object() {
                 continue;
             }
-            let Some(record) = parser.process(&value) else {
-                continue;
-            };
-            seen += 1;
-            let payload = serde_json::to_string(&record)?;
-            let changed = tx.execute(
-                "INSERT OR IGNORE INTO usage_records (tool, id, payload) VALUES (?1, ?2, ?3)",
-                params![record.tool, record.id, payload],
-            )?;
-            inserted += changed;
+            if let Some(record) = parser.process(&value) {
+                insert_record(tx, &record, &mut seen, &mut inserted)?;
+            }
         }
-        // Like the Python scanner: if the file changed during the read, keep
-        // the observed rows but leave the scan cursor unset for a later pass.
-        let unchanged = fingerprint(path)
-            .map(|current| current == initial_fingerprint)
-            .unwrap_or(false);
+        for record in parser.take_mirror_records() {
+            insert_record(tx, &record, &mut seen, &mut inserted)?;
+        }
+        Ok((seen, inserted))
+    })?;
+    let (seen, inserted) = outcome;
+    let unchanged = fingerprint(path)
+        .map(|current| current == initial_fingerprint)
+        .unwrap_or(false);
+    let outcome = state.transaction(|tx| {
         let scanned = if unchanged {
             Some(initial_fingerprint.as_str())
         } else {
@@ -170,6 +193,33 @@ pub fn scan_file(
     })?;
     acknowledge_files(state)?;
     Ok(outcome)
+}
+
+fn insert_record(
+    tx: &rusqlite::Transaction<'_>,
+    record: &UsageRecord,
+    seen: &mut usize,
+    inserted: &mut usize,
+) -> Result<(), ConnectorError> {
+    *seen += 1;
+    let payload = serde_json::to_string(record)?;
+    let changed = tx.execute(
+        "INSERT OR IGNORE INTO usage_records (tool, id, payload) VALUES (?1, ?2, ?3)",
+        params![record.tool, record.id, payload],
+    )?;
+    *inserted += changed;
+    Ok(())
+}
+
+/// Line reader over a plain or zstd-compressed JSONL usage log.
+fn open_reader(path: &Path) -> Result<Box<dyn BufRead>, ConnectorError> {
+    let file = File::open(path)?;
+    if is_compressed(path) {
+        let decoder = zstd::stream::read::Decoder::new(file)?;
+        Ok(Box::new(BufReader::new(decoder)))
+    } else {
+        Ok(Box::new(BufReader::new(file)))
+    }
 }
 
 fn trim_line(line: &[u8]) -> &[u8] {
@@ -244,10 +294,22 @@ fn acknowledge_files_tx(tx: &rusqlite::Transaction<'_>) -> Result<(), ConnectorE
 /// Count duplicate-free record IDs in a file without touching the state store.
 /// Used by the 65,500-line benchmark and golden-vector tests.
 pub fn parse_file_records(tool: &str, path: &Path) -> Result<Vec<UsageRecord>, ConnectorError> {
+    parse_file_records_with_context(tool, path, None, None)
+}
+
+pub fn parse_file_records_with_context(
+    tool: &str,
+    path: &Path,
+    session: Option<&str>,
+    project: Option<&str>,
+) -> Result<Vec<UsageRecord>, ConnectorError> {
     let parser_kind = parse_kind(tool)?;
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    let mut parser = ParserState::new(parser_kind);
+    let reader = open_reader(path)?;
+    let mut parser = ParserState::with_context(
+        parser_kind,
+        session.map(str::to_string),
+        project.map(str::to_string),
+    );
     let mut out = Vec::new();
     for line in reader.lines() {
         let Ok(line) = line else { continue };
@@ -258,6 +320,7 @@ pub fn parse_file_records(tool: &str, path: &Path) -> Result<Vec<UsageRecord>, C
             out.push(record);
         }
     }
+    out.extend(parser.take_mirror_records());
     Ok(out)
 }
 
@@ -290,6 +353,25 @@ mod tests {
             }));
         }
         rows
+    }
+
+    #[test]
+    fn scan_reads_zstd_compressed_dsh_logs() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session.v4.jsonl.zstd");
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        for row in dsh_rows(4) {
+            writeln!(encoder, "{}", serde_json::to_string(&row).unwrap()).unwrap();
+        }
+        let compressed = encoder.finish().unwrap();
+        std::fs::write(&path, compressed).unwrap();
+        let store = StateStore::open_in_memory().unwrap();
+        let outcome = super::scan_file(&store, "dsh", &path, None).unwrap();
+        assert!(!outcome.skipped);
+        assert_eq!(outcome.records_seen, 4);
+        assert_eq!(outcome.records_inserted, 4);
+        let second = super::scan_file(&store, "dsh", &path, None).unwrap();
+        assert!(second.skipped);
     }
 
     #[test]

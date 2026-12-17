@@ -1,36 +1,29 @@
-FROM python:3.12-slim AS server
+FROM rust:1.90-slim-bookworm AS builder
 
-ARG APT_MIRROR=
-ARG PIP_INDEX_URL=
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    UV_PROJECT_ENVIRONMENT=/opt/venv \
-    PYTHONPATH=/app/server \
-    AGENT_SERVER_HOST=0.0.0.0 \
-    AGENT_SERVER_STATIC_DIR=/app/server/agent_server/web
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential pkg-config ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+COPY rust ./rust
+WORKDIR /app/rust
+RUN cargo build --release -p aa-server --bin aa-server
 
-RUN if [ -n "$APT_MIRROR" ]; then \
-        sed -i "s|http://deb.debian.org/debian|$APT_MIRROR|g; s|http://deb.debian.org/debian-security|$APT_MIRROR-security|g" /etc/apt/sources.list.d/debian.sources; \
-    fi \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tini git \
-    && rm -rf /var/lib/apt/lists/* \
-    && if [ -n "$PIP_INDEX_URL" ]; then pip config set global.index-url "$PIP_INDEX_URL"; fi \
-    && pip install --no-cache-dir uv
+FROM debian:bookworm-slim AS server
 
-COPY server/pyproject.toml ./server/
-RUN if [ -n "$PIP_INDEX_URL" ]; then export UV_INDEX_URL="$PIP_INDEX_URL"; fi \
-    && cd server && uv sync --no-dev --no-install-project
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tini \
+    && rm -rf /var/lib/apt/lists/*
 
-COPY server ./server
-
+COPY --from=builder /app/rust/target/release/aa-server /usr/local/bin/aa-server
 RUN mkdir -p /data
 VOLUME ["/data"]
-
 EXPOSE 8000
-WORKDIR /app/server
+
+ENV AGENT_SERVER_HOST=0.0.0.0 \
+    AGENT_SERVER_PORT=8000 \
+    AGENT_SERVER_FILES_BACKEND=local \
+    AGENT_SERVER_FILES_LOCAL_ROOT=/data/agent-server.files
+
 ENTRYPOINT ["tini", "--"]
-CMD ["uv", "run", "--no-sync", "python", "-m", "agent_server.main"]
+CMD ["aa-server"]

@@ -98,6 +98,7 @@ import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Monitor
 import com.composables.icons.lucide.PanelLeftClose
 import com.composables.icons.lucide.Plus
+import com.composables.icons.lucide.Search
 import com.composables.icons.lucide.UserRound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -235,6 +236,7 @@ fun HomeScreen(
                 onLoadMore = onLoadMore,
                 onTabSelected = onTabSelected,
                 onProfile = { onProfileOpenChange(true) },
+                onSearch = { navigate(AppDestination.Search) },
                 onSessionLongPress = { session, bounds ->
                     actionMenu = HomeSessionActionMenu(
                         session = session,
@@ -483,6 +485,7 @@ private fun HomeContent(
     onLoadMore: (HomeTab) -> Unit,
     onTabSelected: (HomeTab) -> Unit,
     onProfile: () -> Unit,
+    onSearch: () -> Unit,
     onSessionLongPress: (AgentSession, Rect) -> Unit,
     onProjectMenu: (HomeProjectActionMenu) -> Unit,
     onProjectExpandedChange: (AgentProject, Boolean) -> Unit,
@@ -517,6 +520,7 @@ private fun HomeContent(
         HomeHeader(
             onProfile = onProfile,
             onDevices = { navigate(AppDestination.Devices) },
+            onSearch = onSearch,
             compact = compact,
             onCollapseSidebar = onCollapseSidebar,
             userInitial = "",
@@ -762,6 +766,7 @@ private fun HomeProjectModeList(
 private fun HomeHeader(
     onProfile: () -> Unit,
     onDevices: () -> Unit,
+    onSearch: () -> Unit,
     compact: Boolean,
     onCollapseSidebar: (() -> Unit)?,
     userInitial: String = "",
@@ -787,6 +792,12 @@ private fun HomeHeader(
                     icon = Lucide.UserRound,
                     contentDescription = stringResource(R.string.profile_settings),
                     onClick = onProfile,
+                    tint = colors.inkSoft,
+                )
+                AAIconButton(
+                    icon = Lucide.Search,
+                    contentDescription = stringResource(R.string.search_title),
+                    onClick = onSearch,
                     tint = colors.inkSoft,
                 )
                 AAIconButton(
@@ -847,6 +858,13 @@ private fun HomeHeader(
             color = colors.ink,
             textAlign = TextAlign.Center,
             maxLines = 1,
+        )
+
+        AAIconButton(
+            icon = Lucide.Search,
+            contentDescription = stringResource(R.string.search_title),
+            onClick = onSearch,
+            tint = colors.inkSoft,
         )
 
         Box(modifier = Modifier.size(44.dp)) {

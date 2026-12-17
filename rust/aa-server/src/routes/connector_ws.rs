@@ -3,13 +3,16 @@
 //! The Rust server accepts the same access-token Bearer header and
 //! `X-Device-OS` header as the Python server, registers the connection, sends
 //! `runtime.discover` right after the upgrade, persists returned runtime type
-//! descriptors, and routes subsequent server→connector RPC responses back to
-//! their waiting callers.
+//! descriptors, reconciles active runtimes through `runtime.start` /
+//! `runtime.stop`, and routes subsequent server→connector RPC responses back
+//! to their waiting callers.
 
 use crate::error::ApiError;
 use crate::models::Notification;
 use crate::repo::connector_rpc::{ConnectorOutbound, ConnectorRpcError};
+use crate::repo::runtime_types;
 use crate::routes::require_connector;
+use crate::routes::runtime_control;
 use crate::state::AppState;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -94,6 +97,13 @@ async fn handle_connector_socket(
             .await;
         return;
     }
+    // Persisted running state cannot authorize requests to the new connector
+    // process. Mark active, configured runtimes as reconnecting before
+    // discovery so clients never mistake stale running/stopped rows for the
+    // live state; reconciliation replaces this phase after runtime.start.
+    mark_reconnecting(&state, &connector_id, &owner).await;
+    // A connector coming online can drain queued messages immediately.
+    state.wake_queue();
 
     let writer = {
         let mut sink = sink;
@@ -124,10 +134,13 @@ async fn handle_connector_socket(
         })
     };
 
-    // Ask the Connector for its runtime inventory as soon as it is online.
+    // Ask the Connector for its runtime inventory as soon as it is online,
+    // then reconcile active runtimes against the refreshed descriptors.
     let discovery = {
         let state = state.clone();
         let connector_id = connector_id.clone();
+        let owner = owner.clone();
+        let connection_id = connection.connection_id.clone();
         tokio::spawn(async move {
             match state
                 .connectors
@@ -162,6 +175,7 @@ async fn handle_connector_socket(
                     tracing::debug!(connector_id = %connector_id, %error, "runtime discovery failed");
                 }
             }
+            reconcile_active_runtimes(&state, &connector_id, &owner, &connection_id).await;
         })
     };
 
@@ -248,6 +262,140 @@ async fn handle_connector_socket(
     .await;
 }
 
+async fn connection_is_current(state: &AppState, connector_id: &str, connection_id: &str) -> bool {
+    state
+        .connectors
+        .connection_for(connector_id)
+        .await
+        .is_some_and(|connection| connection.connection_id == connection_id)
+}
+
+/// Python `mark_reconnecting`: persisted running state cannot authorize
+/// requests to a new Connector process. Park active, configured instances in
+/// `starting` with the `reconnecting` phase until reconciliation replaces it
+/// after `runtime.start`.
+async fn mark_reconnecting(state: &AppState, connector_id: &str, owner: &str) {
+    let runtimes = match runtime_types::list_runtimes(&state.pool, owner, connector_id).await {
+        Ok(runtimes) => runtimes,
+        Err(error) => {
+            tracing::warn!(connector_id = %connector_id, %error, "listing runtimes for reconnect failed");
+            return;
+        }
+    };
+    for runtime in runtimes {
+        if runtime.get("present").and_then(Value::as_bool) != Some(true)
+            || runtime.get("active").and_then(Value::as_bool) != Some(true)
+            || runtime.get("configured").and_then(Value::as_bool) != Some(true)
+        {
+            continue;
+        }
+        let runtime_id = runtime
+            .get("runtimeId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Err(error) = runtime_control::update_status(
+            state,
+            connector_id,
+            runtime_id,
+            "starting",
+            None,
+            Some(&serde_json::json!({"stage": "reconnecting"})),
+        )
+        .await
+        {
+            tracing::warn!(
+                connector_id = %connector_id,
+                runtime_id = %runtime_id,
+                %error,
+                "marking runtime reconnecting failed"
+            );
+        }
+    }
+}
+
+/// Python `reconcile_active`: after discovery, start every active configured
+/// runtime and stop stale active flags. A failing runtime never aborts the
+/// remaining ones.
+async fn reconcile_active_runtimes(
+    state: &AppState,
+    connector_id: &str,
+    owner: &str,
+    connection_id: &str,
+) {
+    let listed = match runtime_types::list_runtimes(&state.pool, owner, connector_id).await {
+        Ok(listed) => listed,
+        Err(error) => {
+            tracing::warn!(connector_id = %connector_id, %error, "listing runtimes for reconciliation failed");
+            return;
+        }
+    };
+    for listed_runtime in listed {
+        if listed_runtime.get("present").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        if !connection_is_current(state, connector_id, connection_id).await {
+            return;
+        }
+        let runtime_id = listed_runtime
+            .get("runtimeId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let current =
+            match runtime_types::get_runtime(&state.pool, owner, connector_id, runtime_id).await {
+                Ok(current) => current,
+                Err(error) => {
+                    tracing::warn!(
+                        connector_id = %connector_id,
+                        runtime_id = %runtime_id,
+                        %error,
+                        "loading runtime for reconciliation failed"
+                    );
+                    continue;
+                }
+            };
+        if current.get("present").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let active = current.get("active").and_then(Value::as_bool) == Some(true);
+        if !active {
+            let status = current
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if matches!(status, "starting" | "running" | "stopping" | "unknown") {
+                if let Err(error) =
+                    runtime_control::stop_runtime(state, connector_id, runtime_id, &current, true)
+                        .await
+                {
+                    tracing::warn!(
+                        connector_id = %connector_id,
+                        runtime_id = %runtime_id,
+                        %error,
+                        "reconciling inactive runtime stop failed"
+                    );
+                }
+            }
+            continue;
+        }
+        // `{}` is a valid config; only a missing/null config is unconfigured.
+        if current.get("configured").and_then(Value::as_bool) != Some(true)
+            || current.get("config").is_none_or(Value::is_null)
+        {
+            continue;
+        }
+        if let Err(error) =
+            runtime_control::start_runtime(state, owner, connector_id, runtime_id, &current).await
+        {
+            tracing::warn!(
+                connector_id = %connector_id,
+                runtime_id = %runtime_id,
+                %error,
+                "active runtime reconciliation failed"
+            );
+        }
+    }
+}
+
 async fn handle_connector_notification(
     state: &AppState,
     connector_id: &str,
@@ -256,12 +404,13 @@ async fn handle_connector_notification(
     params: Value,
 ) {
     let notification = Notification { method, params };
-    match crate::repo::ingest::ingest_notifications(
+    match crate::repo::ingest::ingest_notifications_with_wake(
         &state.pool,
         &state.hub,
         connector_id,
         owner,
         &[notification],
+        Some(state.queue_wake.as_ref()),
     )
     .await
     {

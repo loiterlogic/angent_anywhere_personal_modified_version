@@ -95,7 +95,7 @@ export async function checkClient(source: string, packageId: string): Promise<vo
       stage: 'idle', message: '登录后连接这台电脑。', account: null,
       connectorId: null, connectorRunning: false, flowId: null,
       deviceRecovery: null,
-      connector: { settings: { ...DEFAULT_CONNECTOR_SETTINGS }, resolvedUvPath: null,
+      connector: { settings: { ...DEFAULT_CONNECTOR_SETTINGS },
         binaryPath: '/example/bin/aa-connector', binaryVersion: '2.6.0',
         dataPath: '/example/connector', logsPath: '/example/logs', canOpenFolders: true, deviceName: '本机', lastError: null },
     }

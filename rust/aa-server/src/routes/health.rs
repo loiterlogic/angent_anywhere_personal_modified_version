@@ -39,9 +39,9 @@ pub async fn ready(State(state): State<AppState>) -> Response {
                         "status": "error",
                         "schemaVersion": status.schema_version,
                         "message": if status.alembic_revision.as_deref() == Some(crate::migrations::BASELINE_REVISION) {
-                            "v3 expand migrations are not applied; run `aa-server migrate`"
+                            "schema migrations are not applied; run `aa-server migrate`"
                         } else {
-                            "database schema baseline is not current"
+                            "database schema baseline is not current; run `aa-server migrate`"
                         },
                     },
                     "redis": {"status": "not_configured"},
@@ -96,7 +96,7 @@ pub async fn admin_service(
         "database": "PostgreSQL",
         "databasePath": database_path(&state.config.database_url),
         "databaseSchemaVersion": status.schema_version,
-        "coordination": "memory",
+        "coordination": "postgres-advisory",
         "instanceId": state.instance_id.as_str(),
         "startedAt": crate::time::format_utc(state.started_at),
         "uptimeSeconds": uptime,

@@ -33,6 +33,7 @@ struct PreparedTimeline {
     method: String,
     source_observed_at: Option<String>,
     complete: bool,
+    snapshot_range: Option<(Option<i64>, Option<i64>)>,
     items: Vec<aa_contract::TimelineItemIn>,
 }
 
@@ -126,9 +127,24 @@ pub async fn ingest_notifications(
     user_id: &str,
     notifications: &[Notification],
 ) -> Result<IngestResponse, ApiError> {
+    ingest_notifications_with_wake(pool, hub, connector_id, user_id, notifications, None).await
+}
+
+/// Same as [`ingest_notifications`], optionally waking the queue dispatcher
+/// when a session leaves a busy status or duplicates are ready to dispatch.
+pub async fn ingest_notifications_with_wake(
+    pool: &PgPool,
+    hub: &Hub,
+    connector_id: &str,
+    user_id: &str,
+    notifications: &[Notification],
+    queue_wake: Option<&tokio::sync::Notify>,
+) -> Result<IngestResponse, ApiError> {
     let mut accepted = 0usize;
     let mut rejected: Vec<RejectedNotification> = Vec::new();
     let mut timeline_groups: BTreeMap<String, Vec<PreparedTimeline>> = BTreeMap::new();
+    let mut immediate_changes: Vec<SessionChange> = Vec::new();
+    let mut queue_wake_needed = false;
 
     for (index, notification) in notifications.iter().enumerate() {
         match notification.method.as_str() {
@@ -190,6 +206,101 @@ pub async fn ingest_notifications(
                     )),
                 }
             }
+            "session.state.updated" => {
+                match apply_session_state_updated(pool, connector_id, &notification.params).await {
+                    Ok((change, should_wake)) => {
+                        queue_wake_needed |= should_wake;
+                        immediate_changes.push(change);
+                        accepted += 1;
+                    }
+                    Err(error) => rejected.push(rejection(
+                        index,
+                        "session.state.updated",
+                        "session_state_failed",
+                        &error,
+                        true,
+                    )),
+                }
+            }
+            "session.turnEnded" => {
+                match apply_turn_ended(pool, connector_id, &notification.params).await {
+                    Ok((change, should_wake)) => {
+                        queue_wake_needed |= should_wake;
+                        immediate_changes.push(change);
+                        accepted += 1;
+                    }
+                    Err(error) => rejected.push(rejection(
+                        index,
+                        "session.turnEnded",
+                        "session_turn_end_failed",
+                        &error,
+                        true,
+                    )),
+                }
+            }
+            "session.meta.upsert" | "session.updated" => {
+                match apply_session_meta_upsert(pool, connector_id, &notification.params).await {
+                    Ok(change) => {
+                        immediate_changes.push(change);
+                        accepted += 1;
+                    }
+                    Err(error) => rejected.push(rejection(
+                        index,
+                        &notification.method,
+                        "session_meta_failed",
+                        &error,
+                        true,
+                    )),
+                }
+            }
+            "session.source.updated" => {
+                match apply_session_source_updated(pool, connector_id, &notification.params).await {
+                    Ok(change) => {
+                        immediate_changes.push(change);
+                        accepted += 1;
+                    }
+                    Err(error) => rejected.push(rejection(
+                        index,
+                        "session.source.updated",
+                        "session_source_failed",
+                        &error,
+                        true,
+                    )),
+                }
+            }
+            "session.inventory.begin" => {
+                accepted += 1;
+            }
+            "session.inventory.complete" => {
+                match apply_session_inventory_complete(pool, connector_id, &notification.params)
+                    .await
+                {
+                    Ok(changes) => {
+                        immediate_changes.extend(changes);
+                        accepted += 1;
+                    }
+                    Err(error) => rejected.push(rejection(
+                        index,
+                        "session.inventory.complete",
+                        "session_inventory_failed",
+                        &error,
+                        true,
+                    )),
+                }
+            }
+            "notice.upsert"
+            | "runtime.capability.updated"
+            | "session.capability.updated"
+            | "runtime.catalog.updated"
+            | "catalog.model.update"
+            | "catalog.permission.update"
+            | "planning.observed"
+            | "session.planning.updated"
+            | "session.goal.updated" => {
+                // The Rust server reads these live over Connector RPC; accepting
+                // them keeps older Connector sync batches from being rejected.
+                accepted += 1;
+            }
             "timeline.sync" | "timeline.itemUpsert" => {
                 match prepare_timeline_notification(
                     pool,
@@ -243,13 +354,19 @@ pub async fn ingest_notifications(
     rejected.sort_by_key(|entry| entry.index);
 
     // Wake subscribers only after the transaction committed.
-    for change in &changes {
+    for change in immediate_changes.iter().chain(changes.iter()) {
         hub.publish(HubEvent::SessionCommitted {
             user_id: user_id.to_string(),
             session_id: change.session_id.clone(),
             seq: change.seq,
             item_ids: change.item_ids.clone(),
         });
+    }
+
+    if queue_wake_needed {
+        if let Some(wake) = queue_wake {
+            wake.notify_one();
+        }
     }
 
     Ok(IngestResponse {
@@ -279,18 +396,61 @@ async fn prepare_timeline_notification(
                 false,
             )
         })?;
-    if params
-        .get("snapshotRange")
-        .is_some_and(|value| !value.is_null())
-    {
-        return Err(rejection(
-            index,
-            method,
-            "unsupported_snapshot_range",
-            "paged snapshotRange is not migrated to aa-server yet",
-            false,
-        ));
-    }
+    let snapshot_range = match params.get("snapshotRange") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(range)) => {
+            let bound = |key: &str| -> Result<Option<i64>, RejectedNotification> {
+                match range.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Number(number)) => number
+                        .as_i64()
+                        .filter(|value| {
+                            *value >= -9_007_199_254_740_991 && *value <= 9_007_199_254_740_991
+                        })
+                        .map(Some)
+                        .ok_or_else(|| {
+                            rejection(
+                                index,
+                                method,
+                                "invalid_snapshot_range",
+                                &format!("snapshotRange.{key} must be a safe integer or null"),
+                                false,
+                            )
+                        }),
+                    Some(_) => Err(rejection(
+                        index,
+                        method,
+                        "invalid_snapshot_range",
+                        &format!("snapshotRange.{key} must be an integer or null"),
+                        false,
+                    )),
+                }
+            };
+            let after = bound("afterOrderSeq")?;
+            let through = bound("throughOrderSeq")?;
+            if let (Some(after), Some(through)) = (after, through) {
+                if after > through {
+                    return Err(rejection(
+                        index,
+                        method,
+                        "invalid_snapshot_range",
+                        "snapshotRange.afterOrderSeq must not exceed throughOrderSeq",
+                        false,
+                    ));
+                }
+            }
+            Some((after, through))
+        }
+        Some(_) => {
+            return Err(rejection(
+                index,
+                method,
+                "invalid_snapshot_range",
+                "snapshotRange must be an object",
+                false,
+            ))
+        }
+    };
     let source_observed_at = params
         .get("sourceObservedAt")
         .and_then(Value::as_str)
@@ -365,6 +525,7 @@ async fn prepare_timeline_notification(
         source_observed_at,
         complete: method == "timeline.sync"
             && params.get("complete").and_then(Value::as_bool) == Some(true),
+        snapshot_range,
         items,
     })
 }
@@ -775,6 +936,104 @@ async fn apply_session_group(
                     item_ids: vec![item.id.clone()],
                 });
             }
+            "timeline.sync" if prepared.snapshot_range.is_some() => {
+                let (after, through) = prepared.snapshot_range.unwrap_or((None, None));
+                let current_items = read_all_timeline(&mut tx, session_id).await?;
+                let current_by_id: HashMap<&str, &TimelineItem> = current_items
+                    .iter()
+                    .map(|item| (item.id.as_str(), item))
+                    .collect();
+                let incoming = latest_by_id_ordered(prepared.items.clone());
+                let incoming_ids: HashSet<&str> =
+                    incoming.iter().map(|item| item.id.as_str()).collect();
+                let removed: Vec<String> = current_items
+                    .iter()
+                    .filter(|item| {
+                        after.is_none_or(|value| i64::from(item.order_seq) > value)
+                            && through.is_none_or(|value| i64::from(item.order_seq) <= value)
+                            && !incoming_ids.contains(item.id.as_str())
+                    })
+                    .map(|item| item.id.clone())
+                    .collect();
+                let changed_inputs: Vec<aa_contract::TimelineItemIn> = incoming
+                    .iter()
+                    .filter(|item| {
+                        current_by_id
+                            .get(item.id.as_str())
+                            .map(|existing| {
+                                existing.content_hash != item.content_hash
+                                    || existing.order_seq != item.order_seq
+                            })
+                            .unwrap_or(true)
+                    })
+                    .cloned()
+                    .collect();
+                touch_source_observed_at(
+                    &mut tx,
+                    session_id,
+                    prepared.source_observed_at.as_deref(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                if changed_inputs.is_empty() && removed.is_empty() {
+                    continue;
+                }
+                let reset = !removed.is_empty()
+                    || changed_inputs.iter().any(|item| {
+                        current_by_id
+                            .get(item.id.as_str())
+                            .is_some_and(|existing| existing.order_seq != item.order_seq)
+                    });
+                let count = changed_inputs.len().max(1) as i64;
+                let first_updated = reserve_revisions(
+                    &mut tx,
+                    session_id,
+                    &mut session,
+                    count,
+                    prepared.source_observed_at.as_deref(),
+                )
+                .await?;
+                if reset {
+                    let reset_seq = first_updated + count - 1;
+                    sqlx::query("UPDATE sessions SET timeline_reset_seq = $2 WHERE id = $1")
+                        .bind(session_id)
+                        .bind(reset_seq)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                let now = crate::time::utc_now();
+                let mut normalized = Vec::with_capacity(changed_inputs.len());
+                for (offset, item) in changed_inputs.iter().enumerate() {
+                    let existing = current_by_id.get(item.id.as_str()).copied();
+                    let row = normalize_item(
+                        item,
+                        existing,
+                        item.order_seq,
+                        first_updated + offset as i64,
+                        &now,
+                    );
+                    upsert_item(&mut tx, &row).await?;
+                    normalized.push(row);
+                }
+                for id in &removed {
+                    sqlx::query("DELETE FROM timeline_items WHERE session_id = $1 AND id = $2")
+                        .bind(session_id)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                project_title_if_blank(&mut tx, &mut session, session_id, &normalized)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                refresh_session_latest(&mut tx, session_id).await?;
+                changes.push(SessionChange {
+                    session_id: session_id.to_string(),
+                    seq: session.seq,
+                    item_ids: normalized.into_iter().map(|item| item.id).collect(),
+                });
+            }
             "timeline.sync" if prepared.complete => {
                 let current_items = read_all_timeline(&mut tx, session_id).await?;
                 let current_by_id: HashMap<&str, &TimelineItem> = current_items
@@ -936,6 +1195,554 @@ async fn apply_session_group(
 
     tx.commit().await.map_err(|error| error.to_string())?;
     Ok(changes)
+}
+
+fn notification_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn session_runtime_identity(params: &Value) -> (String, String) {
+    let runtime = notification_str(params, "runtime")
+        .unwrap_or("codex")
+        .to_string();
+    let runtime_id = notification_str(params, "runtimeId")
+        .unwrap_or(&runtime)
+        .to_string();
+    (runtime, runtime_id)
+}
+
+fn session_meta_kind(params: &Value) -> (Option<&'static str>, Option<&str>) {
+    let metadata = params.get("metadata");
+    let subagent = metadata
+        .and_then(|value| value.get("subagent"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || params
+            .get("sourceState")
+            .and_then(|value| value.get("reason"))
+            .and_then(Value::as_str)
+            == Some("subagent");
+    let parent = metadata
+        .and_then(|value| value.get("parentSession"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    (subagent.then_some("subagent"), parent)
+}
+
+/// Resolve the server session id for a connector notification, creating a
+/// minimal imported row when the connector announces a session the server has
+/// not seen yet. Existing rows owned by another connector are rejected.
+async fn resolve_or_create_connector_session(
+    pool: &PgPool,
+    connector_id: &str,
+    params: &Value,
+) -> Result<String, String> {
+    let requested_id = notification_str(params, "sessionId")
+        .ok_or_else(|| "session notification requires sessionId".to_string())?;
+    let external = notification_str(params, "externalSessionId");
+    let (runtime, runtime_id) = session_runtime_identity(params);
+
+    let existing: Option<(String, String)> =
+        sqlx::query_as("SELECT id, connector_id FROM sessions WHERE id = $1")
+            .bind(requested_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    if let Some((id, owner)) = existing {
+        if owner != connector_id {
+            return Err("session belongs to another connector".to_string());
+        }
+        return Ok(id);
+    }
+    if let Some(external_id) = external {
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM sessions WHERE connector_id = $1 AND runtime_id = $2 \
+             AND external_session_id = $3 ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(connector_id)
+        .bind(&runtime_id)
+        .bind(external_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        if let Some(id) = found {
+            return Ok(id);
+        }
+    }
+
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT user_id FROM connectors WHERE id = $1 AND revoked = 0 LIMIT 1")
+            .bind(connector_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    if owner.is_none() {
+        return Err("connector is not active".to_string());
+    }
+
+    let (kind, parent) = session_meta_kind(params);
+    let now = crate::time::utc_now();
+    let title = notification_str(params, "title");
+    let cwd = notification_str(params, "cwd");
+    sqlx::query(
+        "INSERT INTO sessions (id, connector_id, runtime, runtime_id, origin, \
+         external_session_id, title, cwd, status, sort_at, seq, seq_allocated_high, \
+         updated_seq, created_at, updated_at, kind, parent_external_session_id) \
+         VALUES ($1, $2, $3, $4, 'connector_import', $5, $6, $7, 'idle', $8, 0, 0, 0, \
+         $8, $8, $9, $10)",
+    )
+    .bind(requested_id)
+    .bind(connector_id)
+    .bind(&runtime)
+    .bind(&runtime_id)
+    .bind(external)
+    .bind(title)
+    .bind(cwd)
+    .bind(&now)
+    .bind(kind.unwrap_or("chat"))
+    .bind(parent)
+    .execute(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(requested_id.to_string())
+}
+
+async fn apply_session_meta_upsert(
+    pool: &PgPool,
+    connector_id: &str,
+    params: &Value,
+) -> Result<SessionChange, String> {
+    let session_id = resolve_or_create_connector_session(pool, connector_id, params).await?;
+    let (runtime, _) = session_runtime_identity(params);
+    let metadata = params.get("metadata").cloned().unwrap_or(Value::Null);
+    let (kind, parent) = session_meta_kind(params);
+    let availability = params
+        .get("sourceState")
+        .and_then(|value| value.get("availability"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            if runtime == "dsh" {
+                let hidden = metadata.get("hidden").and_then(Value::as_bool) == Some(true)
+                    || metadata.get("localArchived").and_then(Value::as_bool) == Some(true)
+                    || metadata.get("local_deleted").and_then(Value::as_bool) == Some(true)
+                    || params.get("resumable").and_then(Value::as_bool) == Some(false);
+                Some(if hidden { "hidden" } else { "visible" }.to_string())
+            } else if metadata.get("localDeleted").and_then(Value::as_bool) == Some(true) {
+                Some("deleted".to_string())
+            } else if metadata.get("hidden").and_then(Value::as_bool) == Some(true)
+                || metadata.get("localArchived").and_then(Value::as_bool) == Some(true)
+            {
+                Some("archived".to_string())
+            } else {
+                None
+            }
+        });
+    let title = notification_str(params, "title");
+    let cwd = notification_str(params, "cwd");
+    let external = notification_str(params, "externalSessionId");
+    let last_synced = notification_str(params, "lastSyncedAt");
+    let source_observed = notification_str(params, "sourceObservedAt");
+    let last_activity = notification_str(params, "lastActivityAt");
+    let now = crate::time::utc_now();
+    sqlx::query(
+        "UPDATE sessions SET \
+         title = CASE WHEN $2::text IS NOT NULL AND COALESCE(title_source, '') <> 'user' \
+           THEN $2 ELSE title END, \
+         title_source = CASE WHEN $2::text IS NOT NULL AND COALESCE(title_source, '') <> 'user' \
+           THEN 'connector' ELSE title_source END, \
+         cwd = COALESCE($3, cwd), external_session_id = COALESCE($4, external_session_id), \
+         last_synced_at = COALESCE($5, last_synced_at), \
+         source_observed_at = COALESCE($6, source_observed_at), \
+         last_activity_at = COALESCE($7, last_activity_at), \
+         sort_at = COALESCE($7, sort_at), \
+         kind = COALESCE($8, kind), \
+         parent_external_session_id = COALESCE($9, parent_external_session_id), \
+         source_state = COALESCE($10, source_state), \
+         source_state_at = CASE WHEN $10::text IS NOT NULL THEN $11 ELSE source_state_at END, \
+         source_changed_seq = CASE WHEN $10::text IS NOT NULL \
+           THEN nextval('session_source_change_seq') ELSE source_changed_seq END, \
+         archived = CASE WHEN $10::text IN ('archived', 'deleted', 'missing') \
+           AND COALESCE($8, kind) <> 'subagent' THEN 1 ELSE archived END, \
+         updated_at = $11 WHERE id = $1",
+    )
+    .bind(&session_id)
+    .bind(title)
+    .bind(cwd)
+    .bind(external)
+    .bind(last_synced)
+    .bind(source_observed)
+    .bind(last_activity)
+    .bind(kind)
+    .bind(parent)
+    .bind(availability)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let seq: i64 = sqlx::query_scalar("SELECT updated_seq FROM sessions WHERE id = $1")
+        .bind(&session_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(SessionChange {
+        session_id,
+        seq,
+        item_ids: Vec::new(),
+    })
+}
+
+const SESSION_SOURCE_STATES: &[&str] = &[
+    "available",
+    "archived",
+    "unavailable",
+    "deleted",
+    "missing",
+    "unknown",
+    "visible",
+    "hidden",
+];
+
+async fn update_session_source_state(
+    pool: &PgPool,
+    connector_id: &str,
+    session_id: &str,
+    availability: &str,
+    reason: Option<&str>,
+    observed_at: Option<&str>,
+    origin: &str,
+) -> Result<i64, String> {
+    if !SESSION_SOURCE_STATES.contains(&availability) {
+        return Err("invalid session source availability".to_string());
+    }
+    let now = crate::time::utc_now();
+    sqlx::query(
+        "UPDATE sessions SET source_state = $2, source_state_reason = $3, \
+         source_state_at = COALESCE($4, $7), source_observation_origin = $5, \
+         source_observed_at = COALESCE($4, source_observed_at), \
+         source_changed_seq = nextval('session_source_change_seq'), \
+         archived = CASE WHEN $2 = 'archived' \
+           AND COALESCE(source_state, '') IN ('', 'visible', 'available') \
+           AND archived = 0 THEN 1 ELSE archived END, \
+         archived_at = CASE WHEN $2 = 'archived' \
+           AND COALESCE(source_state, '') IN ('', 'visible', 'available') \
+           AND archived = 0 THEN COALESCE($4, $7) ELSE archived_at END, \
+         updated_at = $7 \
+         WHERE id = $1 AND connector_id = $6 AND kind <> 'subagent'",
+    )
+    .bind(session_id)
+    .bind(availability)
+    .bind(reason)
+    .bind(observed_at)
+    .bind(origin)
+    .bind(connector_id)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let seq: i64 = sqlx::query_scalar("SELECT updated_seq FROM sessions WHERE id = $1")
+        .bind(session_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| error.to_string())?
+        .unwrap_or(0);
+    Ok(seq)
+}
+
+async fn apply_session_source_updated(
+    pool: &PgPool,
+    connector_id: &str,
+    params: &Value,
+) -> Result<SessionChange, String> {
+    let session_id = resolve_or_create_connector_session(pool, connector_id, params).await?;
+    let availability = notification_str(params, "availability")
+        .ok_or_else(|| "session.source.updated requires availability".to_string())?;
+    let reason = notification_str(params, "reason");
+    let observed_at = notification_str(params, "observedAt");
+    let origin = notification_str(params, "observationOrigin").unwrap_or("event");
+    let seq = update_session_source_state(
+        pool,
+        connector_id,
+        &session_id,
+        availability,
+        reason,
+        observed_at,
+        origin,
+    )
+    .await?;
+    Ok(SessionChange {
+        session_id,
+        seq,
+        item_ids: Vec::new(),
+    })
+}
+
+async fn apply_session_inventory_complete(
+    pool: &PgPool,
+    connector_id: &str,
+    params: &Value,
+) -> Result<Vec<SessionChange>, String> {
+    let (_, runtime_id) = session_runtime_identity(params);
+    let sessions = params
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "session.inventory.complete requires sessions".to_string())?;
+    if sessions.len() > 10_000 {
+        return Err("too many session inventory entries".to_string());
+    }
+    let mut changes = Vec::new();
+    for entry in sessions {
+        let Some(entry) = entry.as_object() else {
+            continue;
+        };
+        let entry_session_id = entry
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let external = entry
+            .get("externalSessionId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        if entry_session_id.is_none() && external.is_none() {
+            continue;
+        }
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM sessions WHERE connector_id = $1 AND \
+             (id = COALESCE($2, '') OR ($3::text IS NOT NULL AND \
+               external_session_id = $3 AND runtime_id = $4)) \
+             ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(connector_id)
+        .bind(entry_session_id)
+        .bind(external)
+        .bind(&runtime_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        let Some(session_id) = found else {
+            continue;
+        };
+        let source = entry.get("sourceState");
+        let (availability, reason, observed_at) =
+            if let Some(value) = source.and_then(Value::as_str) {
+                (Some(value), None, None)
+            } else {
+                let object = source.and_then(Value::as_object);
+                (
+                    object
+                        .and_then(|map| map.get("availability"))
+                        .and_then(Value::as_str),
+                    object
+                        .and_then(|map| map.get("reason"))
+                        .and_then(Value::as_str),
+                    object
+                        .and_then(|map| map.get("observedAt"))
+                        .and_then(Value::as_str),
+                )
+            };
+        let Some(availability) = availability else {
+            continue;
+        };
+        let seq = update_session_source_state(
+            pool,
+            connector_id,
+            &session_id,
+            availability,
+            reason,
+            observed_at,
+            "inventory",
+        )
+        .await?;
+        changes.push(SessionChange {
+            session_id,
+            seq,
+            item_ids: Vec::new(),
+        });
+    }
+    Ok(changes)
+}
+
+async fn apply_session_state_updated(
+    pool: &PgPool,
+    connector_id: &str,
+    params: &Value,
+) -> Result<(SessionChange, bool), String> {
+    let session_id = resolve_or_create_connector_session(pool, connector_id, params).await?;
+    let status = match notification_str(params, "status") {
+        Some(
+            value @ ("idle" | "waiting" | "pending" | "running" | "stopping" | "waiting_approval"
+            | "error" | "blocked"),
+        ) => value,
+        Some(_) => "idle",
+        None => "idle",
+    };
+    let (runtime, runtime_id) = session_runtime_identity(params);
+    let external = notification_str(params, "externalSessionId");
+    let now = crate::time::utc_now();
+    let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
+    sqlx::query("UPDATE sessions SET status = $2, updated_at = $3 WHERE id = $1")
+        .bind(&session_id)
+        .bind(status)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    if status == "running" {
+        sqlx::query(
+            "INSERT INTO session_active_runs (session_id, runtime, runtime_id, \
+             external_session_id, status, started_at, updated_at) \
+             VALUES ($1, $2, $3, $4, 'running', $5, $5) \
+             ON CONFLICT (session_id) DO UPDATE SET runtime = EXCLUDED.runtime, \
+             runtime_id = EXCLUDED.runtime_id, \
+             external_session_id = EXCLUDED.external_session_id, \
+             status = EXCLUDED.status, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(&session_id)
+        .bind(&runtime)
+        .bind(&runtime_id)
+        .bind(external)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    } else if status == "idle" || status == "error" {
+        sqlx::query("DELETE FROM session_active_runs WHERE session_id = $1")
+            .bind(&session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let seq: i64 = sqlx::query_scalar("SELECT updated_seq FROM sessions WHERE id = $1")
+        .bind(&session_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok((
+        SessionChange {
+            session_id,
+            seq,
+            item_ids: Vec::new(),
+        },
+        status == "idle" || status == "error",
+    ))
+}
+
+async fn apply_turn_ended(
+    pool: &PgPool,
+    connector_id: &str,
+    params: &Value,
+) -> Result<(SessionChange, bool), String> {
+    let session_id = resolve_or_create_connector_session(pool, connector_id, params).await?;
+    let outcome = notification_str(params, "outcome")
+        .ok_or_else(|| "session.turnEnded requires outcome".to_string())?;
+    if !matches!(
+        outcome,
+        "completed" | "interrupted" | "cancelled" | "failed"
+    ) {
+        return Err(
+            "session.turnEnded outcome must be completed, interrupted, cancelled, or failed"
+                .to_string(),
+        );
+    }
+    let source_event_id = notification_str(params, "sourceEventId");
+    let source_observed = notification_str(params, "sourceObservedAt");
+    let now = crate::time::utc_now();
+    let mut tx = pool.begin().await.map_err(|error| error.to_string())?;
+
+    if let Some(event_id) = source_event_id {
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_string(&serde_json::json!([outcome, source_observed]))
+                    .unwrap_or_default()
+                    .as_bytes()
+            )
+        );
+        let inserted = sqlx::query(
+            "INSERT INTO session_runtime_event_receipts \
+             (session_id, source_event_id, event_digest) VALUES ($1, $2, $3) \
+             ON CONFLICT (session_id, source_event_id) DO NOTHING",
+        )
+        .bind(&session_id)
+        .bind(event_id)
+        .bind(&digest)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+        if inserted.rows_affected() == 0 {
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT event_digest FROM session_runtime_event_receipts \
+                 WHERE session_id = $1 AND source_event_id = $2",
+            )
+            .bind(&session_id)
+            .bind(event_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+            if existing.as_deref() != Some(digest.as_str()) {
+                return Err("source event identity conflict".to_string());
+            }
+            let seq: i64 = sqlx::query_scalar("SELECT updated_seq FROM sessions WHERE id = $1")
+                .bind(&session_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+            tx.commit().await.map_err(|error| error.to_string())?;
+            return Ok((
+                SessionChange {
+                    session_id,
+                    seq,
+                    item_ids: Vec::new(),
+                },
+                false,
+            ));
+        }
+    }
+
+    let row: Option<(i64, i64)> =
+        sqlx::query_as("SELECT seq, seq_allocated_high FROM sessions WHERE id = $1 FOR UPDATE")
+            .bind(&session_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+    let Some((seq, allocated_high)) = row else {
+        return Err("session not found".to_string());
+    };
+    let next_seq = seq.max(allocated_high) + 1;
+    let status = if outcome == "failed" { "error" } else { "idle" };
+    sqlx::query(
+        "UPDATE sessions SET seq = $2, updated_seq = $2, seq_allocated_high = $2, \
+         latest_turn_end_seq = $2, status = $3, \
+         source_observed_at = COALESCE($4, source_observed_at), updated_at = $5 \
+         WHERE id = $1",
+    )
+    .bind(&session_id)
+    .bind(next_seq)
+    .bind(status)
+    .bind(source_observed)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| error.to_string())?;
+    sqlx::query("DELETE FROM session_active_runs WHERE session_id = $1")
+        .bind(&session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok((
+        SessionChange {
+            session_id,
+            seq: next_seq,
+            item_ids: Vec::new(),
+        },
+        true,
+    ))
 }
 
 async fn apply_runtime_status(
