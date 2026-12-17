@@ -1481,6 +1481,14 @@ async fn apply_session_source_updated(
     })
 }
 
+/// One `session.inventory.complete` entry that needs a row written.
+struct InventoryObservation {
+    session_id: String,
+    availability: String,
+    reason: Option<String>,
+    observed_at: Option<String>,
+}
+
 async fn apply_session_inventory_complete(
     pool: &PgPool,
     connector_id: &str,
@@ -1494,7 +1502,34 @@ async fn apply_session_inventory_complete(
     if sessions.len() > 10_000 {
         return Err("too many session inventory entries".to_string());
     }
-    let mut changes = Vec::new();
+    // One read for the whole scan: the previous per-entry lookup issued two
+    // statements per session, which made a full DSH inventory (hundreds of
+    // rows) outlast the reverse proxy's request timeout.
+    let rows = sqlx::query(
+        "SELECT id, external_session_id, source_state, source_state_reason, \
+         source_observation_origin FROM sessions \
+         WHERE connector_id = $1 AND runtime_id = $2",
+    )
+    .bind(connector_id)
+    .bind(&runtime_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let mut by_id: HashMap<String, (String, Option<String>, Option<String>)> = HashMap::new();
+    let mut by_external: HashMap<String, String> = HashMap::new();
+    for row in &rows {
+        let id: String = row.get("id");
+        let external: Option<String> = row.get("external_session_id");
+        let state: String = row.get("source_state");
+        let reason: Option<String> = row.get("source_state_reason");
+        let origin: Option<String> = row.get("source_observation_origin");
+        if let Some(external) = external.filter(|value| !value.is_empty()) {
+            by_external.entry(external).or_insert_with(|| id.clone());
+        }
+        by_id.insert(id, (state, reason, origin));
+    }
+
+    let mut observations: Vec<InventoryObservation> = Vec::new();
     for entry in sessions {
         let Some(entry) = entry.as_object() else {
             continue;
@@ -1507,23 +1542,10 @@ async fn apply_session_inventory_complete(
             .get("externalSessionId")
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty());
-        if entry_session_id.is_none() && external.is_none() {
-            continue;
-        }
-        let found: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM sessions WHERE connector_id = $1 AND \
-             (id = COALESCE($2, '') OR ($3::text IS NOT NULL AND \
-               external_session_id = $3 AND runtime_id = $4)) \
-             ORDER BY created_at ASC LIMIT 1",
-        )
-        .bind(connector_id)
-        .bind(entry_session_id)
-        .bind(external)
-        .bind(&runtime_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| error.to_string())?;
-        let Some(session_id) = found else {
+        let session_id = entry_session_id
+            .and_then(|value| by_id.contains_key(value).then(|| value.to_string()))
+            .or_else(|| external.and_then(|value| by_external.get(value).cloned()));
+        let Some(session_id) = session_id else {
             continue;
         };
         let source = entry.get("sourceState");
@@ -1547,23 +1569,85 @@ async fn apply_session_inventory_complete(
         let Some(availability) = availability else {
             continue;
         };
-        let seq = update_session_source_state(
-            pool,
-            connector_id,
-            &session_id,
-            availability,
-            reason,
-            observed_at,
-            "inventory",
-        )
-        .await?;
-        changes.push(SessionChange {
+        if !SESSION_SOURCE_STATES.contains(&availability) {
+            return Err("invalid session source availability".to_string());
+        }
+        // An observation that matches the stored row writes nothing, so
+        // source_state_at keeps recording the last real change instead of the
+        // last scan that confirmed it.
+        if let Some((state, stored_reason, origin)) = by_id.get(&session_id) {
+            if state == availability
+                && stored_reason.as_deref() == reason
+                && origin.as_deref() == Some("inventory")
+            {
+                continue;
+            }
+        }
+        observations.push(InventoryObservation {
             session_id,
-            seq,
-            item_ids: Vec::new(),
+            availability: availability.to_string(),
+            reason: reason.map(str::to_string),
+            observed_at: observed_at.map(str::to_string),
         });
     }
-    Ok(changes)
+    if observations.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let now = crate::time::utc_now();
+    let ids: Vec<String> = observations
+        .iter()
+        .map(|entry| entry.session_id.clone())
+        .collect();
+    let availabilities: Vec<String> = observations
+        .iter()
+        .map(|entry| entry.availability.clone())
+        .collect();
+    let reasons: Vec<Option<String>> = observations
+        .iter()
+        .map(|entry| entry.reason.clone())
+        .collect();
+    let observed_ats: Vec<Option<String>> = observations
+        .iter()
+        .map(|entry| entry.observed_at.clone())
+        .collect();
+    let updated = sqlx::query(
+        "UPDATE sessions s SET \
+           source_state = u.availability, \
+           source_state_reason = u.reason, \
+           source_state_at = COALESCE(u.observed_at, $4), \
+           source_observation_origin = 'inventory', \
+           source_observed_at = COALESCE(u.observed_at, s.source_observed_at), \
+           source_changed_seq = nextval('session_source_change_seq'), \
+           archived = CASE WHEN u.availability = 'archived' \
+             AND COALESCE(s.source_state, '') IN ('', 'visible', 'available') \
+             AND s.archived = 0 THEN 1 ELSE s.archived END, \
+           archived_at = CASE WHEN u.availability = 'archived' \
+             AND COALESCE(s.source_state, '') IN ('', 'visible', 'available') \
+             AND s.archived = 0 THEN COALESCE(u.observed_at, $4) ELSE s.archived_at END, \
+           updated_at = $4 \
+         FROM UNNEST($1::text[], $2::text[], $3::text[], $5::text[]) \
+           AS u(session_id, availability, reason, observed_at) \
+         WHERE s.id = u.session_id AND s.connector_id = $6 AND s.kind <> 'subagent' \
+         RETURNING s.id, s.updated_seq",
+    )
+    .bind(&ids)
+    .bind(&availabilities)
+    .bind(&reasons)
+    .bind(&now)
+    .bind(&observed_ats)
+    .bind(connector_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(updated
+        .into_iter()
+        .map(|row| SessionChange {
+            session_id: row.get("id"),
+            seq: row.get("updated_seq"),
+            item_ids: Vec::new(),
+        })
+        .collect())
 }
 
 async fn apply_session_state_updated(

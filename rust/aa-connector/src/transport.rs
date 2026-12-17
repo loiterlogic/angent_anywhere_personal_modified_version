@@ -3,7 +3,7 @@
 use crate::config::ConnectorConfig;
 use crate::control::ConnectorShared;
 use crate::error::ConnectorError;
-use crate::ingest::IngestReporter;
+use crate::ingest::{host_header, IngestReporter, TokenError, TokenSource};
 use crate::local;
 use crate::runtime::{RuntimeFailure, RuntimeManager};
 use crate::state::StateStore;
@@ -89,135 +89,12 @@ fn websocket_url(server_url: &str) -> Result<String, ConnectorError> {
     Ok(url.to_string())
 }
 
-fn host_header(url: &Url) -> String {
-    match (url.host_str(), url.port()) {
-        (Some(host), Some(port)) if Some(port) != url.port_or_known_default() => {
-            format!("{host}:{port}")
-        }
-        (Some(host), _) => host.to_string(),
-        _ => "localhost".to_string(),
+async fn authenticate(tokens: &Arc<TokenSource>) -> Result<String, BackendError> {
+    match tokens.token(true).await {
+        Ok(token) => Ok(token),
+        Err(TokenError::Unauthorized(message)) => Err(BackendError::AuthFailed(message)),
+        Err(TokenError::Unavailable(message)) => Err(BackendError::Transient(message)),
     }
-}
-
-async fn http_post_json(url: &Url, authorization: &str) -> Result<(u16, String), ConnectorError> {
-    let host = url
-        .host_str()
-        .ok_or_else(|| ConnectorError::Invalid("server URL has no host".to_string()))?
-        .to_string();
-    let port = url
-        .port_or_known_default()
-        .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-    let tcp = TcpStream::connect((host.as_str(), port)).await?;
-    let stream: Box<dyn IoStream> = if url.scheme() == "https" {
-        ensure_crypto_provider();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = tls_config(roots);
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-            .map_err(|error| ConnectorError::Invalid(format!("invalid TLS host: {error}")))?;
-        let tls = connector.connect(server_name, tcp).await?;
-        Box::new(tls)
-    } else {
-        Box::new(tcp)
-    };
-    let mut request = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        url.path(),
-        host_header(url),
-        authorization,
-    );
-    if let Some(query) = url.query() {
-        request = format!(
-            "POST {}?{} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            url.path(),
-            query,
-            host_header(url),
-            authorization,
-        );
-    }
-    let exchange = async move {
-        let mut stream = stream;
-        stream.write_all(request.as_bytes()).await?;
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await?;
-        Ok::<Vec<u8>, ConnectorError>(response)
-    };
-    let response = tokio::time::timeout(Duration::from_secs(30), exchange)
-        .await
-        .map_err(|_| ConnectorError::Invalid("authentication request timed out".to_string()))??;
-    let text = String::from_utf8_lossy(&response);
-    let (head, raw_body) = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))
-        .unwrap_or((text.as_ref(), ""));
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(0);
-    let chunked = head
-        .to_ascii_lowercase()
-        .lines()
-        .any(|line| line.starts_with("transfer-encoding:") && line.contains("chunked"));
-    let body = if chunked {
-        decode_chunked(raw_body)
-    } else {
-        raw_body.to_string()
-    };
-    Ok((status, body))
-}
-
-fn decode_chunked(input: &str) -> String {
-    let mut output = String::new();
-    let mut remaining = input;
-    while let Some((size_line, rest)) = remaining.split_once("\r\n") {
-        let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or(""), 16)
-            .unwrap_or(0);
-        if size == 0 || rest.len() < size {
-            break;
-        }
-        output.push_str(&rest[..size]);
-        remaining = rest
-            .get(size + 2..)
-            .or_else(|| rest.get(size..))
-            .unwrap_or("");
-        if remaining.is_empty() {
-            break;
-        }
-    }
-    output
-}
-
-async fn authenticate(config: &ConnectorConfig) -> Result<String, BackendError> {
-    let url = api_url(&config.server_url, "/connector/auth")
-        .map_err(|error| BackendError::Transient(error.to_string()))?;
-    let parsed = Url::parse(&url).map_err(|error| BackendError::Transient(error.to_string()))?;
-    let authorization = format!(
-        "Connector {}:{}",
-        config.connector_id, config.connector_token
-    );
-    let (status, body) = http_post_json(&parsed, &authorization)
-        .await
-        .map_err(|error| BackendError::Transient(error.to_string()))?;
-    if status == 401 || status == 403 {
-        return Err(BackendError::AuthFailed(
-            "invalid connector credential".to_string(),
-        ));
-    }
-    if !(200..300).contains(&status) {
-        return Err(BackendError::Transient(format!(
-            "connector authentication returned HTTP {status}"
-        )));
-    }
-    let value: Value = serde_json::from_str(&body)
-        .map_err(|error| BackendError::Transient(format!("invalid auth response: {error}")))?;
-    let token = value
-        .get("accessToken")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BackendError::Transient("auth response missing accessToken".to_string()))?;
-    Ok(token.to_string())
 }
 
 fn device_os() -> &'static str {
@@ -258,7 +135,7 @@ async fn dispatch_request(
     shared: &Arc<ConnectorShared>,
     runtime: &Arc<RuntimeManager>,
     config: &ConnectorConfig,
-    access_token: &str,
+    tokens: &Arc<TokenSource>,
 ) -> Result<Value, RpcError> {
     match method {
         "connector.deviceSettings.apply" => {
@@ -271,11 +148,11 @@ async fn dispatch_request(
         "fs.uploadPreparedDownload" => {
             let transfer_id = params.get("transferId").cloned().unwrap_or(Value::Null);
             let server_url = config.server_url.clone();
-            let token = access_token.to_string();
+            let tokens = tokens.clone();
             let upload_params = params.clone();
             tokio::spawn(async move {
                 if let Err(error) =
-                    upload_prepared_download(&server_url, &token, &upload_params).await
+                    upload_prepared_download(&server_url, &tokens, &upload_params).await
                 {
                     tracing::warn!(%error, "prepared download upload failed");
                 }
@@ -294,7 +171,7 @@ async fn dispatch_request(
 
 async fn upload_prepared_download(
     server_url: &str,
-    access_token: &str,
+    tokens: &Arc<TokenSource>,
     params: &Value,
 ) -> Result<(), ConnectorError> {
     let path = local::prepared_download_path(params)?;
@@ -323,6 +200,10 @@ async fn upload_prepared_download(
     };
     url.set_path(&full_path);
     url.set_query(Some(&format!("token={}", token)));
+    let access_token = tokens
+        .token(false)
+        .await
+        .map_err(|error| ConnectorError::Invalid(error.to_string()))?;
     let body = std::fs::read(&path)?;
     let host = url
         .host_str()
@@ -558,15 +439,20 @@ async fn run_once(
     runtime: &Arc<RuntimeManager>,
     usage: Option<Arc<UsageSync>>,
 ) -> Result<(), BackendError> {
-    let access_token = authenticate(config).await?;
+    // One token source per connection: the reporter refreshes on its own, so a
+    // connection that outlives the 900 s access token keeps uploading.
+    let tokens = TokenSource::new(
+        &config.server_url,
+        &config.connector_id,
+        &config.connector_token,
+    );
+    let access_token = authenticate(&tokens).await?;
     runtime
-        .set_reporter(IngestReporter::new(&config.server_url, &access_token))
+        .set_reporter(IngestReporter::new(tokens.clone()))
         .await;
-    // Usage collection shares the freshly authenticated reporter, so a re-auth
-    // always uploads with a valid token.
     if let Some(usage) = &usage {
         usage
-            .set_reporter(IngestReporter::new(&config.server_url, &access_token))
+            .set_reporter(IngestReporter::new(tokens.clone()))
             .await;
     }
     let ws_url = websocket_url(&config.server_url)
@@ -657,7 +543,7 @@ async fn run_once(
                                 shared,
                                 runtime,
                                 config,
-                                &access_token,
+                                &tokens,
                             )
                             .await,
                         );

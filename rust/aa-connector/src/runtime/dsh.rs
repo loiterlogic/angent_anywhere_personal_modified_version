@@ -587,8 +587,12 @@ impl DshHarness {
             .iter()
             .map(|notification| strip_turn_data(notification.clone()))
             .collect();
+        // The Server applies a whole inventory scan in one statement, but a
+        // large snapshot page can still take minutes on a busy database. A
+        // 60 s budget turned those into permanent `backend_unavailable`
+        // retries, so keep the wait generous; the plugin retries on its own.
         match reporter
-            .post_notifications(&body, Duration::from_secs(60))
+            .post_notifications(&body, Duration::from_secs(180))
             .await
         {
             Ok(()) => Ok(()),
@@ -1198,7 +1202,7 @@ async fn ingest_snapshot(
             .map(|notice| strip_turn_data(notice.clone()))
             .collect();
         match reporter
-            .post_notifications(&body, Duration::from_secs(120))
+            .post_notifications(&body, Duration::from_secs(300))
             .await
         {
             Ok(()) => {}

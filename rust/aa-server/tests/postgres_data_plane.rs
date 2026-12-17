@@ -10218,3 +10218,141 @@ async fn usage_import_route_and_historical_pricing() {
     }
     fixture.cleanup().await;
 }
+
+#[tokio::test]
+async fn session_inventory_complete_batches_and_skips_unchanged_rows() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool.clone()).await;
+    let now = aa_server::time::utc_now();
+    // 300 sessions of this runtime: the old per-entry path issued 600
+    // statements, which outlasted the reverse proxy's request timeout.
+    let total = 300usize;
+    for index in 0..total {
+        sqlx::query(
+            "INSERT INTO sessions (id, connector_id, runtime, runtime_id, external_session_id, \
+             status, seq, updated_seq, source_state, source_state_reason, \
+             source_observation_origin, created_at, updated_at) \
+             VALUES ($1, $2, 'dsh', 'rti_dsh', $3, 'idle', 0, 0, 'available', NULL, 'inventory', $4, $4)",
+        )
+        .bind(format!("sess_inv_{index}"))
+        .bind(&fixture.connector_id)
+        .bind(format!("ext_inv_{index}"))
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .expect("insert inventory session");
+    }
+
+    let entry = |index: usize, availability: &str| {
+        json!({
+            "sessionId": format!("sess_inv_{index}"),
+            "externalSessionId": format!("ext_inv_{index}"),
+            "sourceState": {"availability": availability, "reason": null, "observedAt": now},
+        })
+    };
+    let unchanged = vec![entry(0, "available"), entry(1, "available")];
+    let notification = |sessions: Vec<Value>| -> Notification {
+        serde_json::from_value(json!({
+            "method": "session.inventory.complete",
+            "params": {
+                "runtime": "dsh",
+                "runtimeId": "rti_dsh",
+                "scanToken": "scan-token-0123456789",
+                "complete": true,
+                "sessions": sessions,
+            }
+        }))
+        .expect("notification")
+    };
+
+    let before: i64 =
+        sqlx::query_scalar("SELECT source_changed_seq FROM sessions WHERE id = 'sess_inv_0'")
+            .fetch_one(&pool)
+            .await
+            .expect("read before");
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[notification(unchanged)],
+    )
+    .await
+    .expect("ingest unchanged");
+    assert_eq!(response.accepted, 1);
+    let after: i64 =
+        sqlx::query_scalar("SELECT source_changed_seq FROM sessions WHERE id = 'sess_inv_0'")
+            .fetch_one(&pool)
+            .await
+            .expect("read after");
+    assert_eq!(before, after, "an unchanged observation must not write");
+    let state: String =
+        sqlx::query_scalar("SELECT source_state FROM sessions WHERE id = 'sess_inv_1'")
+            .fetch_one(&pool)
+            .await
+            .expect("state");
+    assert_eq!(state, "available");
+
+    // One changed row plus one unknown row: only the changed row is written.
+    let mixed = vec![
+        entry(2, "archived"),
+        json!({"sessionId": "sess_inv_missing", "externalSessionId": "ext_missing", "sourceState": {"availability": "available"}}),
+    ];
+    let started = std::time::Instant::now();
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[notification(mixed)],
+    )
+    .await
+    .expect("ingest mixed");
+    assert_eq!(response.accepted, 1);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "inventory batch took {:?}",
+        started.elapsed()
+    );
+    let (state, archived, origin): (String, i32, String) = sqlx::query_as(
+        "SELECT source_state, archived, source_observation_origin FROM sessions WHERE id = 'sess_inv_2'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("archived row");
+    assert_eq!(state, "archived");
+    assert_eq!(archived, 1);
+    assert_eq!(origin, "inventory");
+
+    // A full 300-entry scan stays one batch instead of 600 statements.
+    let full: Vec<Value> = (0..total).map(|index| entry(index, "archived")).collect();
+    let started = std::time::Instant::now();
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[notification(full)],
+    )
+    .await
+    .expect("ingest full");
+    assert_eq!(response.accepted, 1);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "full inventory took {:?}",
+        started.elapsed()
+    );
+    let archived: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions WHERE connector_id = $1 AND source_state = 'archived'",
+    )
+    .bind(&fixture.connector_id)
+    .fetch_one(&pool)
+    .await
+    .expect("archived count");
+    assert_eq!(archived, total as i64);
+
+    fixture.cleanup().await;
+}
