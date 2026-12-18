@@ -46,6 +46,22 @@ class DeviceRuntimeStateTest {
     }
 
     @Test
+    fun antigravityDesktopSortsWithLegacyAntigravity() {
+        val legacy = runtime("antigravity").copy(type = "antigravity", displayName = "Antigravity")
+        val desktop = runtime("antigravity-desktop").copy(type = "antigravity-desktop", displayName = "Antigravity")
+        assertEquals(0, deviceRuntimeComparator.compare(legacy, desktop))
+
+        val sorted = listOf(
+            runtime("raccoon").copy(type = "raccoon", displayName = "Raccoon"),
+            runtime("codex").copy(type = "codex", displayName = "Codex"),
+            runtime("dsh").copy(type = "dsh", displayName = "DSH"),
+            legacy,
+            desktop,
+        ).sortedWith(deviceRuntimeComparator).map { it.type }
+        assertEquals(listOf("codex", "dsh", "antigravity", "antigravity-desktop", "raccoon"), sorted)
+    }
+
+    @Test
     fun savingLeavesOutABlankGatewayKeySoTheServerKeepsIt() {
         val draft = runtime("pi").copy(
             schema = mapOf("properties" to mapOf("modelGateway" to emptyMap<String, Any?>())),

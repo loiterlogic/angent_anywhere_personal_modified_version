@@ -5,7 +5,7 @@
   "description": "Runtime Control 2.0 scope. runtime is always the provider type; runtimeId selects one immutable instance of that provider.",
   "properties": {
     "runtime": {
-      "description": "Stable provider type such as codex, dsh, antigravity, or raccoon.",
+      "description": "Stable provider type such as codex, dsh, antigravity-desktop, or raccoon.",
       "maxLength": 64,
       "pattern": "^(?!rti_)[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$",
       "type": "string"

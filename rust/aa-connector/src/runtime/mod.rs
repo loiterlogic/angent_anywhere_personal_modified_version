@@ -3,7 +3,9 @@
 //! Replaces the Python runtime worker. The manager owns configured runtime
 //! instances and routes the connector RPC surface to native adapters:
 //!
-//! * `raccoon` and `antigravity` speak ACP over stdio directly;
+//! * `raccoon` speaks ACP over stdio directly;
+//! * `antigravity-desktop` drives the running Antigravity desktop through its
+//!   official sidecar bridge (`antigravity_desktop`);
 //! * `codex` and `dsh` expose discovery/config and lifecycle, with their
 //!   session operations delegated to installed native processes when present.
 //!
@@ -11,9 +13,11 @@
 //! and existing clients do not need a compatibility branch.
 
 pub mod acp;
+pub mod antigravity_desktop;
 pub mod codex;
 pub mod codex_ipc;
 pub mod dsh;
+pub mod http;
 
 use crate::ingest::IngestReporter;
 use crate::local;
@@ -57,6 +61,7 @@ struct Instance {
     acp: Option<Arc<AcpClient>>,
     dsh: Option<Arc<dsh::DshRuntime>>,
     codex: Option<Arc<codex::CodexRuntime>>,
+    desktop: Option<Arc<antigravity_desktop::DesktopBridge>>,
     sessions: HashMap<String, SessionRecord>,
 }
 
@@ -147,12 +152,7 @@ fn config_schema(runtime_type: &str) -> Value {
             1,
             json!(["cliPath", "raccoonHome"]),
         ),
-        "antigravity" => (
-            json!({"cliPath": {"type": "string", "title": "本机 agy 路径（可选）", "maxLength": 4096}}),
-            json!({}),
-            1,
-            json!(["cliPath"]),
-        ),
+        "antigravity-desktop" => (json!({}), json!({}), 1, json!([])),
         "codex" => (
             json!({
                 "useSystemCodex": {"type": "boolean"},
@@ -299,24 +299,24 @@ fn descriptor(runtime_type: &str) -> Value {
             "instancePolicy": "single",
             "maxInstances": 1
         }),
-        "antigravity" => {
-            let binary = find_executable(&json!({}), "cliPath", "agy", &["~/.local/bin/agy"]);
+        "antigravity-desktop" => {
+            let available = antigravity_desktop::sidecar_reachable();
             json!({
-                "runtimeType": "antigravity",
-                "displayName": "Google Antigravity",
-                "description": "Google Antigravity's installed CLI, using its native ACP entry point.",
-                "available": binary.is_some(),
-                "reason": if binary.is_some() { Value::Null } else { json!("agy CLI was not found on this device") },
-                "implementationType": "acp-stdio",
+                "runtimeType": "antigravity-desktop",
+                "displayName": "Antigravity Desktop (Bridge)",
+                "description": "Drive the running Google Antigravity desktop through its official Agents Anywhere bridge plugin. Never launches Antigravity.",
+                "available": available,
+                "reason": if available { Value::Null } else { json!("Antigravity 桌面未运行，或 Agents Anywhere Bridge 插件未启用") },
+                "implementationType": "local-http-bridge",
                 "configSchema": {
                     "revision": 1,
-                    "schema": config_schema("antigravity")["schema"],
-                    "uiSchema": config_schema("antigravity")["uiSchema"],
-                    "defaults": config_schema("antigravity")["defaults"],
+                    "schema": config_schema("antigravity-desktop")["schema"],
+                    "uiSchema": config_schema("antigravity-desktop")["uiSchema"],
+                    "defaults": config_schema("antigravity-desktop")["defaults"],
                     "metadata": {}
                 },
-                "capabilities": {"workspacePreparation": false, "asyncCreation": false, "attachments": true},
-                "metadata": {"runtimeBinary": binary.map(|path| json!({"path": path.display().to_string()}))},
+                "capabilities": {"workspacePreparation": false, "asyncCreation": false, "attachments": false},
+                "metadata": {"bridge": "antigravity-bridge", "protocol": "agentapi-http", "launchesDesktop": false},
                 "instancePolicy": "multiple",
                 "maxInstances": null
             })
@@ -475,6 +475,10 @@ impl RuntimeManager {
             if let Some(codex) = codex {
                 codex.stop().await;
             }
+            let bridge = instance.lock().await.desktop.take();
+            if let Some(bridge) = bridge {
+                bridge.stop().await;
+            }
         }
         self.harness.stop().await;
     }
@@ -488,7 +492,7 @@ impl RuntimeManager {
             "runtimeTypes": [
                 descriptor("codex"),
                 descriptor("dsh"),
-                descriptor("antigravity"),
+                descriptor("antigravity-desktop"),
                 descriptor("raccoon"),
             ],
             "features": []
@@ -507,6 +511,7 @@ impl RuntimeManager {
                     acp: None,
                     dsh: None,
                     codex: None,
+                    desktop: None,
                     sessions: HashMap::new(),
                 }))
             })
@@ -554,16 +559,6 @@ impl RuntimeManager {
                 );
                 (program, Vec::new(), env)
             }
-            "antigravity" => {
-                let program = find_executable(&config, "cliPath", "agy", &["~/.local/bin/agy"])
-                    .ok_or_else(|| {
-                        RuntimeFailure::new(
-                            "runtime_unavailable",
-                            "agy CLI was not found on this device",
-                        )
-                    })?;
-                (program, vec!["acp".to_string()], HashMap::new())
-            }
             other => {
                 return Err(RuntimeFailure::new(
                     "runtime_unsupported",
@@ -596,6 +591,9 @@ impl RuntimeManager {
     }
 
     pub async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RuntimeFailure> {
+        if let Some(result) = self.dispatch_desktop(method, params).await {
+            return result;
+        }
         if let Some(result) = self.dispatch_codex(method, params).await {
             return result;
         }
@@ -940,6 +938,9 @@ impl RuntimeManager {
         if runtime_type == "codex" {
             return self.start_codex(&runtime_id, &config).await;
         }
+        if runtime_type == "antigravity-desktop" {
+            return self.start_desktop(&runtime_id, &config).await;
+        }
         if runtime_type == "raccoon"
             && find_executable(
                 &config,
@@ -957,14 +958,6 @@ impl RuntimeManager {
                 "box-agent-acp was not found on this device",
             ));
         }
-        if runtime_type == "antigravity"
-            && find_executable(&config, "cliPath", "agy", &["~/.local/bin/agy"]).is_none()
-        {
-            return Err(RuntimeFailure::new(
-                "runtime_unavailable",
-                "agy CLI was not found on this device",
-            ));
-        }
         let instance = self.instance(&runtime_type, &runtime_id).await;
         let mut guard = instance.lock().await;
         guard.runtime_type = runtime_type.clone();
@@ -979,43 +972,6 @@ impl RuntimeManager {
             "runtime": runtime_type,
             "status": "running",
             "instanceId": format!("native-{runtime_id}")
-        }))
-    }
-
-    async fn start_codex(&self, runtime_id: &str, config: &Value) -> Result<Value, RuntimeFailure> {
-        let instance = self.instance("codex", runtime_id).await;
-        let existing = instance.lock().await.codex.clone();
-        if let Some(existing) = existing {
-            if existing.running().await {
-                return Ok(json!({
-                    "runtimeId": runtime_id,
-                    "runtime": "codex",
-                    "status": "running",
-                    "instanceId": format!("native-{runtime_id}"),
-                }));
-            }
-        }
-        let runtime = codex::CodexRuntime::new(self.reporter.clone());
-        runtime
-            .start(&self.connector_id.read().await.clone(), runtime_id, config)
-            .await?;
-        {
-            let mut guard = instance.lock().await;
-            guard.runtime_type = "codex".to_string();
-            guard.config = if config.is_object() {
-                config.clone()
-            } else {
-                json!({})
-            };
-            guard.running = true;
-            guard.codex = Some(runtime);
-        }
-        Ok(json!({
-            "runtimeId": runtime_id,
-            "runtime": "codex",
-            "status": "running",
-            "phase": {"code": "ready", "message": "Codex 已连接", "retryable": false},
-            "instanceId": format!("native-{runtime_id}"),
         }))
     }
 
@@ -1058,6 +1014,190 @@ impl RuntimeManager {
         }))
     }
 
+    async fn start_codex(&self, runtime_id: &str, config: &Value) -> Result<Value, RuntimeFailure> {
+        let instance = self.instance("codex", runtime_id).await;
+        let existing = instance.lock().await.codex.clone();
+        if let Some(existing) = existing {
+            if existing.running().await {
+                return Ok(json!({
+                    "runtimeId": runtime_id,
+                    "runtime": "codex",
+                    "status": "running",
+                    "instanceId": format!("native-{runtime_id}"),
+                }));
+            }
+        }
+        let runtime = codex::CodexRuntime::new(self.reporter.clone());
+        runtime
+            .start(&self.connector_id.read().await.clone(), runtime_id, config)
+            .await?;
+        {
+            let mut guard = instance.lock().await;
+            guard.runtime_type = "codex".to_string();
+            guard.config = if config.is_object() {
+                config.clone()
+            } else {
+                json!({})
+            };
+            guard.running = true;
+            guard.codex = Some(runtime);
+        }
+        Ok(json!({
+            "runtimeId": runtime_id,
+            "runtime": "codex",
+            "status": "running",
+            "phase": {"code": "ready", "message": "Codex 已连接", "retryable": false},
+            "instanceId": format!("native-{runtime_id}"),
+        }))
+    }
+
+    async fn start_desktop(
+        &self,
+        runtime_id: &str,
+        config: &Value,
+    ) -> Result<Value, RuntimeFailure> {
+        antigravity_desktop::ping().await?;
+        let instance = self.instance("antigravity-desktop", runtime_id).await;
+        let existing = instance.lock().await.desktop.clone();
+        let bridge = match existing {
+            Some(existing) => existing,
+            None => {
+                let bridge = antigravity_desktop::DesktopBridge::new(self.reporter.clone());
+                bridge
+                    .start(&self.connector_id.read().await.clone(), runtime_id)
+                    .await?;
+                instance.lock().await.desktop = Some(bridge.clone());
+                bridge
+            }
+        };
+        bridge
+            .start(&self.connector_id.read().await.clone(), runtime_id)
+            .await?;
+        {
+            let mut guard = instance.lock().await;
+            guard.runtime_type = "antigravity-desktop".to_string();
+            guard.config = if config.is_object() {
+                config.clone()
+            } else {
+                json!({})
+            };
+            guard.running = true;
+        }
+        Ok(json!({
+            "runtimeId": runtime_id,
+            "runtime": "antigravity-desktop",
+            "status": "running",
+            "instanceId": format!("native-{runtime_id}"),
+        }))
+    }
+
+    /// Route antigravity-desktop RPCs to the sidecar bridge. Lifecycle and
+    /// config RPCs stay in the generic path.
+    async fn dispatch_desktop(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> Option<Result<Value, RuntimeFailure>> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        if runtime_type != antigravity_desktop::RUNTIME_DESKTOP {
+            return None;
+        }
+        match method {
+            "runtime.start"
+            | "runtime.stop"
+            | "runtime.configSchema"
+            | "runtime.validateConfig"
+            | "runtime.config"
+            | "runtime.discover" => return None,
+            _ => {}
+        }
+        let instance = self.instance(&runtime_type, &runtime_id).await;
+        let bridge = instance.lock().await.desktop.clone();
+        let Some(bridge) = bridge else {
+            return Some(match method {
+                "session.state" => Ok(json!({"state": null})),
+                "session.notices" => Ok(json!({"notices": []})),
+                "session.discover" => Ok(json!({"sessions": [], "nextCursor": null})),
+                "session.sync" => Ok(json!({
+                    "accepted": true,
+                    "background": true,
+                    "sessionId": params.get("sessionId").cloned().unwrap_or(Value::Null),
+                    "externalSessionId": params.get("externalSessionId").cloned().unwrap_or(Value::Null)
+                })),
+                "runtime.capabilities" | "session.capabilities" => Ok(json!({
+                    "capabilitySet": antigravity_desktop::capability_set(
+                        &runtime_id,
+                        params.get("sessionId").and_then(Value::as_str),
+                        Some(true),
+                    ),
+                    "runtime": runtime_type,
+                    "runtimeId": runtime_id,
+                })),
+                "runtime.modelCatalog" => Ok(json!({
+                    "catalog": {"runtime": runtime_type, "runtimeId": runtime_id, "revision": 1, "models": []},
+                    "runtime": runtime_type,
+                    "runtimeId": runtime_id,
+                })),
+                "runtime.permissionCatalog" => Ok(json!({
+                    "catalog": {"runtime": runtime_type, "runtimeId": runtime_id, "revision": 1, "permissions": []},
+                    "runtime": runtime_type,
+                    "runtimeId": runtime_id,
+                })),
+                "runtime.commands" | "session.commands" => {
+                    Ok(json!({"commands": [], "runtime": runtime_type, "runtimeId": runtime_id}))
+                }
+                _ => Err(RuntimeFailure::new(
+                    "runtime_unavailable",
+                    "请打开 Antigravity 桌面，并启用 Agents Anywhere Bridge 插件。",
+                )),
+            });
+        };
+        let result = match method {
+            "runtime.capabilities" => Ok(bridge.runtime_capabilities(params).await),
+            "runtime.modelCatalog" => Ok(bridge.model_catalog(params).await),
+            "runtime.permissionCatalog" => Ok(json!({
+                "catalog": {"runtime": runtime_type, "runtimeId": runtime_id, "revision": 1, "permissions": []},
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            })),
+            "runtime.commands" | "session.commands" => {
+                Ok(json!({"commands": [], "runtime": runtime_type, "runtimeId": runtime_id}))
+            }
+            "session.discover" => bridge.session_discover().await,
+            "session.create" => bridge.session_create(params).await,
+            "session.send_message" => bridge.session_send_message(params).await,
+            "session.state" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Ok(bridge.session_state(params, session_id).await)
+            }
+            "session.capabilities" => Ok(bridge.session_capabilities(params).await),
+            "session.selections.update" => bridge.session_selections_update(params).await,
+            "session.sync" => bridge.session_sync(params).await,
+            "session.close" => Ok(bridge.session_close(params).await),
+            "session.notices" => Ok(json!({"notices": []})),
+            "interaction.respond" => Err(RuntimeFailure::new(
+                "agent_capability_unsupported",
+                "Antigravity 桌面桥接没有待处理的审批或提问。",
+            )),
+            "session.steer" => Err(RuntimeFailure::new(
+                "agent_capability_unsupported",
+                "这个 Agent 不支持运行中追加指令",
+            )),
+            "session.interrupt" => Err(RuntimeFailure::new(
+                "agent_capability_unsupported",
+                "Antigravity 桌面侧不提供中断接口；任务仍会在桌面继续运行。",
+            )),
+            other => Err(RuntimeFailure::new(
+                "unsupported_method",
+                format!("native connector does not implement {other}"),
+            )),
+        };
+        Some(result)
+    }
+
     async fn stop(&self, params: &Value) -> Result<Value, RuntimeFailure> {
         let (runtime_type, runtime_id) = runtime_identity(params);
         let instance = self.instance(&runtime_type, &runtime_id).await;
@@ -1070,6 +1210,9 @@ impl RuntimeManager {
         }
         if let Some(client) = guard.acp.take() {
             client.shutdown().await;
+        }
+        if let Some(bridge) = guard.desktop.take() {
+            bridge.stop().await;
         }
         guard.running = false;
         guard.sessions.clear();
@@ -1150,7 +1293,7 @@ impl RuntimeManager {
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        if !matches!(runtime_type.as_str(), "raccoon" | "antigravity") {
+        if runtime_type != "raccoon" {
             return Err(RuntimeFailure::new(
                 "runtime_unavailable",
                 format!("{runtime_type} native session adapter is not available in this build"),
@@ -1785,7 +1928,10 @@ mod tests {
             .iter()
             .map(|item| item["runtimeType"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["codex", "dsh", "antigravity", "raccoon"]);
+        assert_eq!(
+            names,
+            vec!["codex", "dsh", "antigravity-desktop", "raccoon"]
+        );
         for item in value["runtimeTypes"].as_array().unwrap() {
             assert!(item["available"].is_boolean());
             if item["instancePolicy"] == "single" {
@@ -1810,7 +1956,7 @@ mod tests {
     fn only_implemented_capabilities_are_advertised() {
         // These RPCs have no native implementation; advertising them makes the
         // client choose the workspace-preparation workflow and stall creation.
-        for runtime in ["raccoon", "antigravity"] {
+        for runtime in ["raccoon"] {
             let set = capability_set(runtime, runtime, None);
             let ids: Vec<&str> = set["capabilities"]
                 .as_array()
@@ -1834,7 +1980,7 @@ mod tests {
         for item in discovery["runtimeTypes"].as_array().unwrap() {
             if matches!(
                 item["runtimeType"].as_str(),
-                Some("codex" | "raccoon" | "antigravity")
+                Some("codex" | "raccoon" | "antigravity-desktop")
             ) {
                 assert_eq!(item["capabilities"]["workspacePreparation"], json!(false));
                 assert_eq!(item["capabilities"]["asyncCreation"], json!(false));

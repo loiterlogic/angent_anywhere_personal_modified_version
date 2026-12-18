@@ -19,7 +19,7 @@ and must not be changed to implement named runtime instances.
 Runtime Control 2.1 keeps provider and instance identity separate:
 
 - `runtimeType` is the immutable provider key on type and instance records,
-  such as `codex`, `dsh`, `antigravity`, or `raccoon`.
+  such as `codex`, `dsh`, `antigravity-desktop`, or `raccoon`.
 - `runtime` has the same provider-type meaning in every scoped RPC payload.
 - `runtimeId` is the immutable identity of one configured instance.
 - `name` is user-editable and is never used as an identity or source key.

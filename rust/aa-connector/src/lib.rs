@@ -5,8 +5,9 @@
 //! - legacy JSON credential/state migration with backups
 //! - persistent outbox with byte-budget backpressure and lease recovery
 //! - streaming DSH/Raccoon usage scanner with file fingerprints and cursors
-//! - native runtime adapters (ACP for raccoon/antigravity, local MeshCall
-//!   bridge for DSH) with restart backoff
+//! - native runtime adapters (native Codex app-server/IPC, ACP for raccoon,
+//!   Antigravity desktop bridge, local MeshCall bridge for DSH) with restart
+//!   backoff
 //! - local MeshCall Router plus the `aa.local.v2.Logs` and `aa.dsh.v2.Sync`
 //!   services the DSH plugin calls
 //!

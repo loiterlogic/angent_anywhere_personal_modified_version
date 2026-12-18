@@ -258,7 +258,7 @@ internal val deviceRuntimeComparator = compareBy<DeviceRuntime> {
     when (it.type) {
         "codex" -> 0
         "dsh" -> 1
-        "antigravity" -> 2
+        "antigravity", "antigravity-desktop" -> 2
         "raccoon" -> 3
         else -> 99
     }

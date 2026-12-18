@@ -15,7 +15,7 @@ class NewSessionModelCatalogTest {
                         capabilityId = MODEL_CATALOG_CAPABILITY,
                         version = "1",
                         scope = "runtime",
-                        runtime = "antigravity",
+                        runtime = "antigravity-desktop",
                         sessionId = null,
                         supported = usable,
                         available = usable,
@@ -23,7 +23,7 @@ class NewSessionModelCatalogTest {
                         unavailableReason = null,
                         parameters = emptyMap(),
                         runtimeId = "rti_x",
-                        runtimeType = "antigravity",
+                        runtimeType = "antigravity-desktop",
                     )
                 },
             ),
@@ -53,12 +53,12 @@ class NewSessionModelCatalogTest {
         val applied = prepared.applyModelCatalog(
             NewSessionRuntimeRequestKey("device", "rti_x", 1),
             NewSessionModelCatalog(
-                runtime = "antigravity",
+                runtime = "antigravity-desktop",
                 revision = 1,
                 models = emptyList(),
                 serverTime = null,
                 runtimeId = "rti_x",
-                runtimeType = "antigravity",
+                runtimeType = "antigravity-desktop",
             ),
         )
         assertNull(applied.modelCatalog.data)

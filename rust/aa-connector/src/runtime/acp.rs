@@ -1,8 +1,8 @@
 //! Native ACP (Agent Client Protocol) client over stdio.
 //!
-//! Used by the `raccoon` and `antigravity` runtime adapters. ACP messages are
-//! newline-delimited JSON-RPC; the client owns one child process per runtime
-//! instance and routes concurrent requests by id.
+//! Used by the `raccoon` runtime adapter. ACP messages are newline-delimited
+//! JSON-RPC; the client owns one child process per runtime instance and routes
+//! concurrent requests by id.
 
 use serde_json::{json, Value};
 use std::collections::HashMap;

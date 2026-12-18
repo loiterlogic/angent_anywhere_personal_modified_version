@@ -1,6 +1,6 @@
 # 统一原生 Plan
 
-Android 客户端使用以下规划规则；2026-12-15 起仅保留 Codex、DSH、agy、小浣熊，其余运行时（Claude Code、Pi 等）已删除，Web/Desktop/iOS 客户端已从仓库删除。模式切换、计划正文、用户审阅和实施进度分别记录。
+Android 客户端使用以下规划规则；2026-12-15 起仅保留 Codex、DSH、Antigravity 桌面桥接（antigravity-desktop）、小浣熊，其余运行时（Claude Code、Pi 等）已删除，Web/Desktop/iOS 客户端已从仓库删除。模式切换、计划正文、用户审阅和实施进度分别记录。
 
 ## 使用方式
 

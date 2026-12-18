@@ -1,0 +1,2121 @@
+//! Native adapter for the running Antigravity desktop through its official
+//! plugin bridge (`antigravity-bridge` sidecar).
+//!
+//! Compliance boundary: this adapter never launches Antigravity, never reads
+//! OAuth material and never calls model endpoints. Every turn is executed by
+//! the unmodified desktop runtime through the official sidecar `agentapi`
+//! (`startConversation` / `sendMessage`); history is read from the official
+//! per-conversation transcript. The sidecar is reached over its loopback
+//! server, located by `~/.agents-anywhere/antigravity-bridge.json`.
+//!
+//! Sessions, timeline items and running state are pushed to the Server
+//! through `IngestReporter`; session RPCs are answered from in-memory state
+//! plus live transcript reads.
+
+use super::http;
+use crate::ingest::IngestReporter;
+use crate::runtime::RuntimeFailure;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, RwLock};
+
+pub const RUNTIME_DESKTOP: &str = "antigravity-desktop";
+const DISCOVERY_ENV: &str = "AA_ANTIGRAVITY_DISCOVERY";
+const DEFAULT_MODEL: &str = "gemini-4-neon-high";
+const FALLBACK_MODELS: &[(&str, &str, &str)] = &[
+    (
+        "gemini-4-neon-high",
+        "Gemini 4 Neon · 高",
+        "Gemini 4 Neon, high thinking",
+    ),
+    (
+        "gemini-4-neon-xhigh",
+        "Gemini 4 Neon · 超高",
+        "Gemini 4 Neon, extra-high thinking",
+    ),
+    (
+        "gemini-4-carbon-medium",
+        "Gemini 4 Carbon · 中",
+        "Gemini 4 Carbon, medium thinking",
+    ),
+    (
+        "gemini-4-carbon-high",
+        "Gemini 4 Carbon · 高",
+        "Gemini 4 Carbon, high thinking",
+    ),
+    (
+        "gemini-4-hydrogen-medium",
+        "Gemini 4 Hydrogen · 中",
+        "Gemini 4 Hydrogen, medium thinking",
+    ),
+    (
+        "gemini-4-hydrogen-high",
+        "Gemini 4 Hydrogen · 高",
+        "Gemini 4 Hydrogen, high thinking",
+    ),
+    (
+        "claude-opus-5-5-medium",
+        "Claude Opus 5.5 · 中",
+        "Claude Opus 5.5, medium thinking",
+    ),
+    (
+        "claude-opus-5-5-high",
+        "Claude Opus 5.5 · 高",
+        "Claude Opus 5.5, high thinking",
+    ),
+    (
+        "claude-sonnet-5-5-medium",
+        "Claude Sonnet 5.5 · 中",
+        "Claude Sonnet 5.5, medium thinking",
+    ),
+    (
+        "claude-sonnet-5-5-high",
+        "Claude Sonnet 5.5 · 高",
+        "Claude Sonnet 5.5, high thinking",
+    ),
+];
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(60);
+/// Consecutive transient bridge errors tolerated before failing a live turn.
+const POLL_ERROR_LIMIT: u32 = 20;
+
+fn sha256_hex(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Serialize JSON with sorted keys and compact separators, matching Python's
+/// `json.dumps(..., sort_keys=True, separators=(",", ":"))`.
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let body = keys
+                .into_iter()
+                .map(|key| format!("{}:{}", json_string(key), canonical_json(&map[key])))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{body}}}")
+        }
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(canonical_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        other => other.to_string(),
+    }
+}
+
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn fingerprint(value: &Value) -> String {
+    sha256_hex(&canonical_json(value))
+}
+
+/// Canonical platform session id for a desktop conversation. Matches the old
+/// bridge (`acp_native_<fingerprint([runtimeId, conversationId])[:40]>`) so
+/// previously imported sessions are reused instead of duplicated.
+pub fn native_session_id(runtime_id: &str, conversation_id: &str) -> String {
+    let digest = fingerprint(&json!([runtime_id, conversation_id]));
+    format!("acp_native_{}", &digest[..40])
+}
+
+struct Discovery {
+    url: String,
+    token: String,
+}
+
+fn discovery_path() -> PathBuf {
+    std::env::var(DISCOVERY_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".agents-anywhere")
+                .join("antigravity-bridge.json")
+        })
+}
+
+fn read_discovery() -> Option<Discovery> {
+    let text = std::fs::read_to_string(discovery_path()).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let url = value.get("url").and_then(Value::as_str)?;
+    if !url.starts_with("http://127.0.0.1:") {
+        return None;
+    }
+    Some(Discovery {
+        url: url.trim_end_matches('/').to_string(),
+        token: value
+            .get("token")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+    })
+}
+
+fn host_port(url: &str) -> Option<(String, u16)> {
+    let rest = url.strip_prefix("http://")?;
+    let (host, port) = rest.rsplit_once(':')?;
+    Some((host.to_string(), port.parse::<u16>().ok()?))
+}
+
+/// Synchronous read-only reachability probe used by `runtime.discover`, where
+/// the RPC surface is synchronous. Never starts the desktop or the sidecar.
+pub fn sidecar_reachable() -> bool {
+    let Some(discovery) = read_discovery() else {
+        return false;
+    };
+    let Some((host, port)) = host_port(&discovery.url) else {
+        return false;
+    };
+    let Ok(address) = format!("{host}:{port}").parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok()
+}
+
+async fn bridge_call(path: &str, body: Value, timeout: Duration) -> Result<Value, RuntimeFailure> {
+    let discovery = read_discovery().ok_or_else(|| {
+        RuntimeFailure::new(
+            "runtime_unavailable",
+            "Antigravity desktop bridge is not running; open Antigravity and enable the Agents Anywhere Bridge plugin.",
+        )
+    })?;
+    let (host, port) = host_port(&discovery.url)
+        .ok_or_else(|| RuntimeFailure::new("runtime_unavailable", "invalid bridge url"))?;
+    http::post_json(&host, port, path, &discovery.token, &body, timeout)
+        .await
+        .map_err(|error| RuntimeFailure::new("runtime_unavailable", error.message))
+}
+
+/// Whether the sidecar discovery file points at a live bridge.
+pub async fn ping() -> Result<Value, RuntimeFailure> {
+    let result = bridge_call("/aa/ping", json!({}), Duration::from_secs(5)).await?;
+    if result.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(RuntimeFailure::new(
+            "runtime_unavailable",
+            "Antigravity desktop bridge did not confirm readiness.",
+        ));
+    }
+    Ok(result)
+}
+
+#[derive(Debug, Clone, Default)]
+struct SessionState {
+    external_session_id: Option<String>,
+    model: String,
+    status: String,
+    /// Native read-only conversation imported from desktop history.
+    read_only: bool,
+    /// Whether this session has an in-flight turn poller.
+    active: bool,
+}
+
+/// Incremental projection over transcript steps, mirroring the old bridge's
+/// ACP projection identities so existing imported timeline items are updated in
+/// place rather than duplicated.
+struct StepProjector<'a> {
+    session_id: &'a str,
+    epoch: String,
+    message_index: i64,
+    current_kind: Option<&'static str>,
+    current_message_id: Option<String>,
+}
+
+impl<'a> StepProjector<'a> {
+    fn new(session_id: &'a str, external_id: &'a str) -> Self {
+        Self {
+            session_id,
+            epoch: format!("native:{external_id}"),
+            message_index: 0,
+            current_kind: None,
+            current_message_id: None,
+        }
+    }
+
+    fn reset_segment(&mut self) {
+        self.current_kind = None;
+        self.current_message_id = None;
+    }
+
+    fn message_key(&mut self, kind: &'static str, message_id: &str) -> String {
+        let changed = self.current_kind != Some(kind)
+            || self.current_message_id.as_deref() != Some(message_id);
+        if changed {
+            self.message_index += 1;
+            self.current_kind = Some(kind);
+            self.current_message_id = Some(message_id.to_string());
+        }
+        fingerprint(&json!([
+            self.session_id,
+            self.epoch,
+            kind,
+            self.message_index
+        ]))
+    }
+
+    fn tool_key(&mut self, tool_id: &str) -> String {
+        self.reset_segment();
+        fingerprint(&json!([self.session_id, self.epoch, "tool", tool_id]))
+    }
+}
+
+pub struct DesktopBridge {
+    reporter: Arc<RwLock<Option<IngestReporter>>>,
+    connector_id: RwLock<String>,
+    runtime_id: RwLock<String>,
+    sessions: Mutex<HashMap<String, SessionState>>,
+    /// meta already reported per conversation, to keep inventory scans quiet.
+    reported_meta: Mutex<HashMap<String, String>>,
+    /// native digest cache for imported history timelines
+    native_digest: Mutex<HashMap<String, String>>,
+    /// published live item hashes per session
+    published: Mutex<HashMap<String, HashMap<String, String>>>,
+    /// live pollers: session id -> abort handle
+    pollers: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    inventory_task: Mutex<Option<tokio::task::AbortHandle>>,
+    stopping: AtomicBool,
+}
+
+impl DesktopBridge {
+    pub fn new(reporter: Arc<RwLock<Option<IngestReporter>>>) -> Arc<Self> {
+        Arc::new(Self {
+            reporter,
+            connector_id: RwLock::new(String::new()),
+            runtime_id: RwLock::new(RUNTIME_DESKTOP.to_string()),
+            sessions: Mutex::new(HashMap::new()),
+            reported_meta: Mutex::new(HashMap::new()),
+            native_digest: Mutex::new(HashMap::new()),
+            published: Mutex::new(HashMap::new()),
+            pollers: Mutex::new(HashMap::new()),
+            inventory_task: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+        })
+    }
+
+    pub async fn start(
+        self: &Arc<Self>,
+        connector_id: &str,
+        runtime_id: &str,
+    ) -> Result<(), RuntimeFailure> {
+        *self.connector_id.write().await = connector_id.to_string();
+        *self.runtime_id.write().await = runtime_id.to_string();
+        self.stopping.store(false, Ordering::SeqCst);
+        ping().await?;
+        let mut guard = self.inventory_task.lock().await;
+        if guard.as_ref().is_some_and(|task| !task.is_finished()) {
+            return Ok(());
+        }
+        let bridge = self.clone();
+        *guard = Some(
+            tokio::spawn(async move {
+                bridge.inventory_loop().await;
+            })
+            .abort_handle(),
+        );
+        Ok(())
+    }
+
+    pub async fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        if let Some(task) = self.inventory_task.lock().await.take() {
+            task.abort();
+        }
+        for (_, task) in self.pollers.lock().await.drain() {
+            task.abort();
+        }
+    }
+
+    async fn reporter(&self) -> Option<IngestReporter> {
+        self.reporter.read().await.clone()
+    }
+
+    async fn runtime_id(&self) -> String {
+        self.runtime_id.read().await.clone()
+    }
+
+    async fn notify_many(&self, notifications: &[Value]) {
+        if notifications.is_empty() {
+            return;
+        }
+        if let Some(reporter) = self.reporter().await {
+            if let Err(error) = reporter
+                .post_notifications(notifications, Duration::from_secs(120))
+                .await
+            {
+                tracing::warn!(%error, "antigravity-desktop ingest failed");
+            }
+        }
+    }
+
+    async fn notify(&self, method: &str, params: Value) {
+        self.notify_many(&[json!({"method": method, "params": params})])
+            .await;
+    }
+
+    // -- inventory ---------------------------------------------------------
+
+    async fn inventory_loop(self: Arc<Self>) {
+        loop {
+            if self.stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Err(error) = self.publish_inventory().await {
+                tracing::debug!(%error.message, "antigravity-desktop inventory scan failed");
+            }
+            tokio::time::sleep(INVENTORY_INTERVAL).await;
+        }
+    }
+
+    /// Report every desktop conversation to the Server. New or changed
+    /// conversations also get their read-only timeline uploaded.
+    async fn publish_inventory(&self) -> Result<(), RuntimeFailure> {
+        let result = bridge_call("/aa/conversations", json!({}), Duration::from_secs(20)).await?;
+        let conversations = result
+            .get("conversations")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let runtime_id = self.runtime_id().await;
+        let now = crate::time::utc_now();
+        let mut meta_notifications: Vec<Value> = Vec::new();
+        let mut timeline_syncs: Vec<Value> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        {
+            let mut reported = self.reported_meta.lock().await;
+            for conversation in conversations {
+                let Some(conversation_id) = conversation
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                let session_id = native_session_id(&runtime_id, conversation_id);
+                seen.insert(conversation_id.to_string());
+                let parent = conversation
+                    .get("parentConversationId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty());
+                let is_subagent = parent.is_some()
+                    || conversation
+                        .get("nestingDepth")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        > 0;
+                let title = conversation
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if is_subagent {
+                            conversation
+                                .get("agentName")
+                                .and_then(Value::as_str)
+                                .map(|name| format!("子代理 · {name}"))
+                                .or_else(|| Some("子代理".to_string()))
+                        } else {
+                            None
+                        }
+                    });
+                let workspace = conversation
+                    .get("workspace")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                let meta_key = fingerprint(&json!([title, workspace, parent, is_subagent]));
+                let previously = reported.get(&session_id).cloned();
+                {
+                    let mut sessions = self.sessions.lock().await;
+                    let entry = sessions.entry(session_id.clone()).or_default();
+                    entry.read_only = true;
+                    entry.external_session_id = Some(conversation_id.to_string());
+                }
+                if previously.as_deref() != Some(meta_key.as_str()) {
+                    let mut metadata = Map::new();
+                    metadata.insert("readOnly".into(), json!(true));
+                    metadata.insert("origin".into(), json!("acp_native_history"));
+                    let mut source_state = Map::new();
+                    if is_subagent {
+                        source_state.insert("availability".into(), json!("archived"));
+                        source_state.insert("reason".into(), json!("subagent"));
+                        metadata.insert("subagent".into(), json!(true));
+                        if let Some(parent) = parent {
+                            metadata.insert("parentSession".into(), json!(parent));
+                        }
+                    } else {
+                        source_state.insert("availability".into(), json!("available"));
+                    }
+                    source_state.insert("observedAt".into(), json!(now));
+                    source_state.insert("observationOrigin".into(), json!("inventory"));
+                    meta_notifications.push(json!({
+                        "method": "session.meta.upsert",
+                        "params": {
+                            "sessionId": session_id,
+                            "runtime": RUNTIME_DESKTOP,
+                            "runtimeId": runtime_id,
+                            "externalSessionId": conversation_id,
+                            "title": title,
+                            "cwd": workspace,
+                            "sourceObservedAt": now,
+                            "metadata": metadata,
+                            "sourceState": source_state,
+                        }
+                    }));
+                    reported.insert(session_id.clone(), meta_key);
+                }
+
+                if let Ok(steps) = bridge_call(
+                    "/aa/steps",
+                    json!({"conversationId": conversation_id, "after": -1, "limit": 5000}),
+                    Duration::from_secs(30),
+                )
+                .await
+                {
+                    let raw_steps = steps
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let items = steps_to_items(&session_id, conversation_id, &raw_steps, true);
+                    let digest = fingerprint(&json!([
+                        title,
+                        workspace,
+                        items
+                            .iter()
+                            .map(|item| json!([
+                                item.get("id").cloned().unwrap_or(Value::Null),
+                                item.get("contentHash").cloned().unwrap_or(Value::Null),
+                            ]))
+                            .collect::<Vec<_>>()
+                    ]));
+                    let changed = {
+                        let mut cache = self.native_digest.lock().await;
+                        if cache.get(&session_id).map(String::as_str) == Some(digest.as_str()) {
+                            false
+                        } else {
+                            cache.insert(session_id.clone(), digest);
+                            true
+                        }
+                    };
+                    if changed && !items.is_empty() {
+                        timeline_syncs.push(json!({
+                            "method": "timeline.sync",
+                            "params": {
+                                "sessionId": session_id,
+                                "runtime": RUNTIME_DESKTOP,
+                                "runtimeId": runtime_id,
+                                "externalSessionId": conversation_id,
+                                "complete": false,
+                                "items": items,
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+        // Desktop conversations a user deleted should become unavailable.
+        let mut gone: Vec<String> = Vec::new();
+        {
+            let mut reported = self.reported_meta.lock().await;
+            let sessions = self.sessions.lock().await;
+            for (session_id, state) in sessions.iter() {
+                if state.read_only
+                    && state
+                        .external_session_id
+                        .as_deref()
+                        .is_some_and(|external| !seen.contains(external))
+                    && reported.remove(session_id).is_some()
+                {
+                    gone.push(session_id.clone());
+                }
+            }
+        }
+        for session_id in gone {
+            self.notify(
+                "session.source.updated",
+                json!({
+                    "sessionId": session_id,
+                    "runtime": RUNTIME_DESKTOP,
+                    "runtimeId": runtime_id,
+                    "sourceState": {"availability": "deleted", "reason": "desktop conversation removed", "observedAt": now, "observationOrigin": "inventory"},
+                }),
+            )
+            .await;
+        }
+        let mut batch = meta_notifications;
+        batch.extend(timeline_syncs);
+        self.notify_many(&batch).await;
+        Ok(())
+    }
+
+    // -- live polling ------------------------------------------------------
+
+    /// Publish changed timeline items for the session's live transcript.
+    async fn publish_live_steps(&self, session_id: &str, conversation_id: &str, steps: &[Value]) {
+        let items = steps_to_items(session_id, conversation_id, steps, false);
+        let mut changed: Vec<Value> = Vec::new();
+        let hash_key = |item: &Value| -> String {
+            item.get("contentHash")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let mut published = self.published.lock().await;
+        let entry = published.entry(session_id.to_string()).or_default();
+        for item in items {
+            let Some(id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let hash = hash_key(&item);
+            if entry.get(id).is_some_and(|current| current == &hash) {
+                continue;
+            }
+            entry.insert(id.to_string(), hash);
+            changed.push(item);
+        }
+        drop(published);
+        if changed.is_empty() {
+            return;
+        }
+        let runtime_id = self.runtime_id().await;
+        self.notify(
+            "timeline.sync",
+            json!({
+                "sessionId": session_id,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": runtime_id,
+                "externalSessionId": conversation_id,
+                "complete": false,
+                "items": changed,
+            }),
+        )
+        .await;
+    }
+
+    /// Whether the transcript shows a finished planner answer newer than
+    /// `baseline` (the highest step index at the time the prompt was sent).
+    fn turn_finished(steps: &[Value], baseline: i64) -> bool {
+        steps.iter().any(|step| {
+            let index = step_index(step);
+            step.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
+                && step.get("status").and_then(Value::as_str) == Some("DONE")
+                && step
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_none_or(|calls| calls.is_empty())
+                && step
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|content| !content.trim().is_empty())
+                && index > baseline
+        })
+    }
+
+    /// Poll one live turn until the desktop's planner finishes.
+    async fn poll_turn(
+        &self,
+        session_id: &str,
+        conversation_id: &str,
+        baseline: i64,
+        client_message_id: Option<String>,
+    ) {
+        let deadline = tokio::time::Instant::now() + TURN_TIMEOUT;
+        let mut finished = false;
+        let mut errors = 0u32;
+        let mut last_error: Option<String> = None;
+        loop {
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            match bridge_call(
+                "/aa/steps",
+                json!({"conversationId": conversation_id, "after": -1, "limit": 5000}),
+                Duration::from_secs(20),
+            )
+            .await
+            {
+                Ok(value) => {
+                    errors = 0;
+                    let steps = value
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.publish_live_steps(session_id, conversation_id, &steps)
+                        .await;
+                    if Self::turn_finished(&steps, baseline) {
+                        finished = true;
+                        break;
+                    }
+                }
+                Err(error) => {
+                    errors += 1;
+                    last_error = Some(error.message.clone());
+                    if errors >= POLL_ERROR_LIMIT {
+                        break;
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        let status = if finished { "idle" } else { "error" };
+        {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(state) = sessions.get_mut(session_id) {
+                state.status = status.to_string();
+                state.active = false;
+            }
+        }
+        self.publish_state(session_id, conversation_id, status)
+            .await;
+        if finished {
+            self.publish_turn_ended(session_id, conversation_id, "completed", client_message_id)
+                .await;
+        } else {
+            let message = last_error.unwrap_or_else(|| {
+                "等待 Antigravity 完成超时；任务可能仍在桌面继续运行。".to_string()
+            });
+            self.publish_notice(
+                session_id,
+                conversation_id,
+                &format!("ag_bridge_error_{}", &sha256_hex(&message)[..16]),
+                &message,
+            )
+            .await;
+            self.publish_turn_ended(session_id, conversation_id, "failed", client_message_id)
+                .await;
+        }
+    }
+
+    async fn publish_notice(
+        &self,
+        session_id: &str,
+        external: &str,
+        business_id: &str,
+        text: &str,
+    ) {
+        let item = make_item(
+            session_id,
+            external,
+            business_id,
+            "system",
+            "failed",
+            Some("system"),
+            json!({"kind": "error", "text": text}),
+            -1,
+            None,
+        );
+        let runtime_id = self.runtime_id().await;
+        self.notify(
+            "timeline.sync",
+            json!({
+                "sessionId": session_id,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": runtime_id,
+                "externalSessionId": external,
+                "complete": false,
+                "items": [item],
+            }),
+        )
+        .await;
+    }
+
+    async fn publish_state(&self, session_id: &str, external: &str, status: &str) {
+        self.notify(
+            "session.state.updated",
+            json!({
+                "sessionId": session_id,
+                "externalSessionId": external,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": self.runtime_id().await,
+                "status": status,
+            }),
+        )
+        .await;
+    }
+
+    async fn publish_turn_ended(
+        &self,
+        session_id: &str,
+        external: &str,
+        outcome: &str,
+        client_message_id: Option<String>,
+    ) {
+        let mut params = json!({
+            "sessionId": session_id,
+            "externalSessionId": external,
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": self.runtime_id().await,
+            "outcome": outcome,
+            "sourceEventId": format!("{session_id}:{}:turnEnd", &sha256_hex(external)[..16]),
+        });
+        if let Some(client_message_id) = &client_message_id {
+            params["sourceEventId"] = json!(format!("{session_id}:{client_message_id}:turnEnd"));
+        }
+        self.notify("session.turnEnded", params).await;
+    }
+
+    async fn publish_session_meta(
+        &self,
+        session_id: &str,
+        external: &str,
+        cwd: Option<&str>,
+        title: Option<&str>,
+    ) {
+        self.notify(
+            "session.meta.upsert",
+            json!({
+                "sessionId": session_id,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": self.runtime_id().await,
+                "externalSessionId": external,
+                "cwd": cwd,
+                "title": title,
+                "sourceObservedAt": crate::time::utc_now(),
+                "metadata": {},
+                "sourceState": {"availability": "available", "observedAt": crate::time::utc_now(), "observationOrigin": "operation"},
+            }),
+        )
+        .await;
+    }
+
+    async fn publish_user_message(
+        &self,
+        session_id: &str,
+        external: Option<&str>,
+        text: &str,
+        client_message_id: Option<&str>,
+    ) {
+        let business = client_message_id
+            .map(|id| format!("client-{id}"))
+            .unwrap_or_else(crate::time::utc_now);
+        let mut item = make_item(
+            session_id,
+            external.unwrap_or(""),
+            &business,
+            "message",
+            "done",
+            Some("user"),
+            json!({"kind": "markdown", "format": "markdown", "text": text}),
+            0,
+            None,
+        );
+        if let Some(client_message_id) = client_message_id {
+            item["source"]["clientMessageId"] = json!(client_message_id);
+        }
+        let runtime_id = self.runtime_id().await;
+        self.notify(
+            "timeline.itemUpsert",
+            json!({
+                "sessionId": session_id,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": runtime_id,
+                "externalSessionId": external,
+                "item": item,
+            }),
+        )
+        .await;
+    }
+
+    // -- RPC ---------------------------------------------------------------
+
+    pub async fn models(&self) -> (Vec<Value>, String) {
+        match bridge_call("/aa/models", json!({}), Duration::from_secs(8)).await {
+            Ok(result) => {
+                let rows: Vec<Value> = result
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|item| item.get("id").and_then(Value::as_str).is_some())
+                    .collect();
+                let default = result
+                    .get("default")
+                    .and_then(Value::as_str)
+                    .unwrap_or(DEFAULT_MODEL)
+                    .to_string();
+                if rows.is_empty() {
+                    (fallback_models(), default)
+                } else {
+                    (rows, default)
+                }
+            }
+            Err(_) => (fallback_models(), DEFAULT_MODEL.to_string()),
+        }
+    }
+
+    pub async fn runtime_capabilities(&self, params: &Value) -> Value {
+        let runtime_id = self.runtime_id().await;
+        let session_id = params.get("sessionId").and_then(Value::as_str);
+        let session_read_only = match session_id {
+            Some(session_id) => self
+                .sessions
+                .lock()
+                .await
+                .get(session_id)
+                .map(|state| state.read_only),
+            None => None,
+        };
+        let set = capability_set(&runtime_id, session_id, session_read_only);
+        json!({
+            "capabilitySet": set,
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": runtime_id
+        })
+    }
+
+    pub async fn model_catalog(&self, params: &Value) -> Value {
+        let runtime_id = self.runtime_id().await;
+        let (rows, default) = self.models().await;
+        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+        let models: Vec<Value> = rows
+            .into_iter()
+            .take(limit)
+            .map(|row| {
+                let id = row.get("id").and_then(Value::as_str).unwrap_or("");
+                let name = row
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_string();
+                json!({
+                    "id": id,
+                    "displayName": name,
+                    "selectionId": selection_id("model", &json!({"model_id": id})),
+                    "description": row.get("description").cloned().unwrap_or(Value::Null),
+                    "default": id == default,
+                    "reasoningItems": [],
+                    "metadata": {"source": "antigravity.sidecar-models"}
+                })
+            })
+            .collect();
+        json!({
+            "catalog": {
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": runtime_id,
+                "revision": 1,
+                "models": models
+            },
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": runtime_id
+        })
+    }
+
+    pub async fn session_discover(&self) -> Result<Value, RuntimeFailure> {
+        let result = bridge_call("/aa/conversations", json!({}), Duration::from_secs(20)).await?;
+        let runtime_id = self.runtime_id().await;
+        let sessions: Vec<Value> = result
+            .get("conversations")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|conversation| {
+                let conversation_id = conversation.get("conversationId")?.as_str()?;
+                let mut item = json!({
+                    "sessionId": native_session_id(&runtime_id, conversation_id),
+                    "externalSessionId": conversation_id,
+                    "runtime": RUNTIME_DESKTOP,
+                    "runtimeId": runtime_id,
+                    "cwd": conversation.get("workspace").cloned().unwrap_or(Value::Null),
+                    "title": conversation.get("title").cloned().unwrap_or(Value::Null),
+                    "metadata": {"readOnly": true},
+                });
+                if let Some(parent) = conversation
+                    .get("parentConversationId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    item["metadata"]["subagent"] = json!(true);
+                    item["metadata"]["parentSession"] = json!(parent);
+                }
+                Some(item)
+            })
+            .collect();
+        Ok(json!({"sessions": sessions, "nextCursor": null}))
+    }
+
+    pub async fn session_state(&self, params: &Value, session_id: &str) -> Value {
+        let runtime_id = self.runtime_id().await;
+        let state = self.sessions.lock().await.get(session_id).cloned();
+        let external = state
+            .as_ref()
+            .and_then(|state| state.external_session_id.clone())
+            .or_else(|| {
+                params
+                    .get("externalSessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        let Some(external) = external else {
+            return json!({"state": null});
+        };
+        let read_only = state
+            .as_ref()
+            .map(|state| state.read_only)
+            .unwrap_or_else(|| native_session_id(&runtime_id, &external) == session_id);
+        let mut status = state
+            .as_ref()
+            .map(|state| state.status.clone())
+            .filter(|status| !status.is_empty())
+            .unwrap_or_else(|| "idle".to_string());
+        if state.as_ref().is_none_or(|state| !state.active) {
+            if let Ok(result) = bridge_call(
+                "/aa/steps",
+                json!({"conversationId": external, "after": -1, "limit": 3}),
+                Duration::from_secs(10),
+            )
+            .await
+            {
+                let steps = result
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if steps
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .any(|step| step.get("status").and_then(Value::as_str) == Some("RUNNING"))
+                {
+                    status = "running".to_string();
+                }
+            }
+        }
+        let mut selections = Map::new();
+        if !read_only {
+            if let Some(model) = state.as_ref().map(|state| state.model.clone()) {
+                if !model.is_empty() {
+                    selections.insert("model".into(), json!(model));
+                }
+            }
+        }
+        json!({
+            "state": {
+                "sessionId": session_id,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": runtime_id,
+                "externalSessionId": external,
+                "status": status,
+                "statusReason": if read_only { json!("native_attach_required") } else { Value::Null },
+                "error": null,
+                "selections": Value::Object(selections),
+                "metadata": {"readOnly": read_only},
+            }
+        })
+    }
+
+    pub async fn session_capabilities(&self, params: &Value) -> Value {
+        let runtime_id = self.runtime_id().await;
+        let session_id = params.get("sessionId").and_then(Value::as_str);
+        let session_read_only = match session_id {
+            Some(session_id) => self
+                .sessions
+                .lock()
+                .await
+                .get(session_id)
+                .map(|state| state.read_only),
+            None => None,
+        };
+        json!({
+            "capabilitySet": capability_set(&runtime_id, session_id, session_read_only),
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": runtime_id
+        })
+    }
+
+    pub async fn session_create(self: &Arc<Self>, params: &Value) -> Result<Value, RuntimeFailure> {
+        let runtime_id = self.runtime_id().await;
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| RuntimeFailure::new("invalid_request", "sessionId is required"))?
+            .to_string();
+        let content = params
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let title = params
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string);
+        let (rows, default) = self.models().await;
+        let requested = params
+            .get("selections")
+            .and_then(|value| value.get("model"))
+            .and_then(Value::as_str);
+        let model = requested
+            .filter(|value| {
+                rows.iter()
+                    .any(|row| row.get("id").and_then(Value::as_str) == Some(*value))
+            })
+            .unwrap_or(&default)
+            .to_string();
+        {
+            let mut sessions = self.sessions.lock().await;
+            sessions.insert(
+                session_id.clone(),
+                SessionState {
+                    model: model.clone(),
+                    status: "idle".to_string(),
+                    ..SessionState::default()
+                },
+            );
+        }
+        self.notify(
+            "session.meta.upsert",
+            json!({
+                "sessionId": session_id,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": runtime_id,
+                "cwd": cwd,
+                "title": title,
+                "sourceObservedAt": crate::time::utc_now(),
+                "metadata": {},
+            }),
+        )
+        .await;
+        let mut payload = json!({
+            "ok": true,
+            "created": true,
+            "phase": if content.trim().is_empty() { "created" } else { "accepted" },
+            "sessionId": session_id,
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": runtime_id,
+        });
+        if !content.trim().is_empty() {
+            payload["messageAccepted"] = json!(true);
+            let client_message_id = params
+                .get("clientMessageId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            self.publish_user_message(&session_id, None, &content, client_message_id.as_deref())
+                .await;
+            self.start_conversation_turn(
+                session_id.clone(),
+                model,
+                content,
+                cwd,
+                title,
+                client_message_id,
+            )
+            .await;
+        } else {
+            payload["messageAccepted"] = json!(false);
+        }
+        Ok(payload)
+    }
+
+    /// Start the first desktop conversation for a session. The conversation
+    /// id is attached asynchronously; `session.meta.upsert` carries it to the
+    /// Server once the desktop answers.
+    async fn start_conversation_turn(
+        self: &Arc<Self>,
+        session_id: String,
+        model: String,
+        content: String,
+        cwd: Option<String>,
+        title: Option<String>,
+        client_message_id: Option<String>,
+    ) {
+        {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(state) = sessions.get_mut(&session_id) {
+                state.status = "running".to_string();
+                state.active = true;
+            }
+        }
+        self.publish_state_raw(&session_id, "running").await;
+        let bridge = self.clone();
+        let sid_for_task = session_id.clone();
+        let task = tokio::spawn(async move {
+            let sid = sid_for_task;
+            let mut body = json!({"message": content, "model": model});
+            if let Some(cwd) = &cwd {
+                body["workspace"] = json!(cwd);
+            }
+            let result =
+                match bridge_call("/aa/new-conversation", body, Duration::from_secs(180)).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        bridge
+                            .fail_turn(&sid, None, &error.message, client_message_id.as_deref())
+                            .await;
+                        return;
+                    }
+                };
+            let Some(conversation_id) = conversation_id(&result) else {
+                bridge
+                    .fail_turn(
+                        &sid,
+                        None,
+                        "sidecar did not return a conversation id",
+                        client_message_id.as_deref(),
+                    )
+                    .await;
+                return;
+            };
+            {
+                let mut sessions = bridge.sessions.lock().await;
+                if let Some(state) = sessions.get_mut(&sid) {
+                    state.external_session_id = Some(conversation_id.clone());
+                } else {
+                    sessions.insert(
+                        sid.clone(),
+                        SessionState {
+                            external_session_id: Some(conversation_id.clone()),
+                            model: model.clone(),
+                            status: "running".to_string(),
+                            ..SessionState::default()
+                        },
+                    );
+                }
+            }
+            bridge
+                .publish_session_meta(&sid, &conversation_id, cwd.as_deref(), title.as_deref())
+                .await;
+            bridge
+                .poll_turn(&sid, &conversation_id, -1, client_message_id)
+                .await;
+        });
+        let handle = task.abort_handle();
+        let previous = self.pollers.lock().await.insert(session_id.clone(), handle);
+        if let Some(previous) = previous {
+            previous.abort();
+        }
+    }
+
+    async fn publish_state_raw(&self, session_id: &str, status: &str) {
+        self.notify(
+            "session.state.updated",
+            json!({
+                "sessionId": session_id,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": self.runtime_id().await,
+                "status": status,
+            }),
+        )
+        .await;
+    }
+
+    async fn fail_turn(
+        &self,
+        session_id: &str,
+        external: Option<&str>,
+        message: &str,
+        client_message_id: Option<&str>,
+    ) {
+        let runtime_id = self.runtime_id().await;
+        let external = external.map(str::to_string);
+        {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(state) = sessions.get_mut(session_id) {
+                state.status = "error".to_string();
+                state.active = false;
+            }
+        }
+        let business = format!("ag_bridge_error_{}", &sha256_hex(message)[..16]);
+        let item = make_item(
+            session_id,
+            external.as_deref().unwrap_or(""),
+            &business,
+            "system",
+            "failed",
+            Some("system"),
+            json!({"kind": "error", "text": message}),
+            -1,
+            None,
+        );
+        self.notify(
+            "timeline.sync",
+            json!({
+                "sessionId": session_id,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": runtime_id,
+                "externalSessionId": external,
+                "complete": false,
+                "items": [item],
+            }),
+        )
+        .await;
+        self.notify(
+            "session.state.updated",
+            json!({
+                "sessionId": session_id,
+                "externalSessionId": external,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": runtime_id,
+                "status": "error",
+            }),
+        )
+        .await;
+        let mut ended = json!({
+            "sessionId": session_id,
+            "externalSessionId": external,
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": runtime_id,
+            "outcome": "failed",
+        });
+        if let Some(client_message_id) = client_message_id {
+            ended["sourceEventId"] = json!(format!("{session_id}:{client_message_id}:turnEnd"));
+        }
+        self.notify("session.turnEnded", ended).await;
+    }
+
+    pub async fn session_send_message(
+        self: &Arc<Self>,
+        params: &Value,
+    ) -> Result<Value, RuntimeFailure> {
+        let runtime_id = self.runtime_id().await;
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| RuntimeFailure::new("invalid_request", "sessionId is required"))?
+            .to_string();
+        let content = params
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if content.trim().is_empty() {
+            return Err(RuntimeFailure::new(
+                "invalid_request",
+                "content is required",
+            ));
+        }
+        let cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let client_message_id = params
+            .get("clientMessageId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let (external, model, read_only, active) = {
+            let mut sessions = self.sessions.lock().await;
+            match sessions.get_mut(&session_id) {
+                Some(state) => (
+                    state.external_session_id.clone(),
+                    state.model.clone(),
+                    state.read_only,
+                    state.active,
+                ),
+                None => (
+                    params
+                        .get("externalSessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    DEFAULT_MODEL.to_string(),
+                    true,
+                    false,
+                ),
+            }
+        };
+        if read_only {
+            return Err(RuntimeFailure::new(
+                "agent_capability_unsupported",
+                "这是桌面端的历史会话，只能查看；请在手机端新建会话继续对话。",
+            ));
+        }
+        if active {
+            return Err(RuntimeFailure::new(
+                "session_conflict",
+                "Antigravity 正在处理上一条消息；请稍候再发送。",
+            ));
+        }
+        let model = if model.is_empty() {
+            DEFAULT_MODEL.to_string()
+        } else {
+            model
+        };
+        self.publish_user_message(
+            &session_id,
+            external.as_deref(),
+            &content,
+            client_message_id.as_deref(),
+        )
+        .await;
+        let Some(external) = external else {
+            // The session has no desktop conversation yet.
+            {
+                let mut sessions = self.sessions.lock().await;
+                let state = sessions.entry(session_id.clone()).or_default();
+                state.model = model.clone();
+                state.read_only = false;
+            }
+            self.start_conversation_turn(
+                session_id.clone(),
+                model,
+                content,
+                cwd,
+                None,
+                client_message_id.clone(),
+            )
+            .await;
+            return Ok(json!({
+                "ok": true,
+                "accepted": true,
+                "messageAccepted": true,
+                "phase": "accepted",
+                "clientMessageId": client_message_id,
+                "sessionId": session_id,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": runtime_id,
+            }));
+        };
+        // Baseline: the highest step index before this message, so an older
+        // finished answer is not mistaken for the new turn.
+        let baseline = bridge_call(
+            "/aa/steps",
+            json!({"conversationId": external, "after": -1, "limit": 5000}),
+            Duration::from_secs(20),
+        )
+        .await
+        .ok()
+        .and_then(|value| {
+            value
+                .get("steps")
+                .and_then(Value::as_array)
+                .map(|steps| steps.iter().map(step_index).max().unwrap_or(-1))
+        })
+        .unwrap_or(-1);
+        {
+            let mut sessions = self.sessions.lock().await;
+            let state = sessions.entry(session_id.clone()).or_default();
+            state.external_session_id = Some(external.clone());
+            state.status = "running".to_string();
+            state.active = true;
+            state.read_only = false;
+        }
+        self.publish_state(&session_id, &external, "running").await;
+        let bridge = self.clone();
+        let sid = session_id.clone();
+        let ext = external.clone();
+        let client_message_id_for_task = client_message_id.clone();
+        let task = tokio::spawn(async move {
+            match bridge_call(
+                "/aa/send-message",
+                json!({"conversationId": ext, "message": content}),
+                Duration::from_secs(180),
+            )
+            .await
+            {
+                Ok(_) => {
+                    bridge
+                        .poll_turn(&sid, &ext, baseline, client_message_id_for_task)
+                        .await;
+                }
+                Err(error) => {
+                    bridge
+                        .fail_turn(
+                            &sid,
+                            Some(&ext),
+                            &error.message,
+                            client_message_id_for_task.as_deref(),
+                        )
+                        .await;
+                }
+            }
+        });
+        let previous = self
+            .pollers
+            .lock()
+            .await
+            .insert(session_id.clone(), task.abort_handle());
+        if let Some(previous) = previous {
+            previous.abort();
+        }
+        Ok(json!({
+            "ok": true,
+            "accepted": true,
+            "messageAccepted": true,
+            "phase": "accepted",
+            "clientMessageId": client_message_id,
+            "sessionId": session_id,
+            "externalSessionId": external,
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    pub async fn session_selections_update(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let runtime_id = self.runtime_id().await;
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let selections = params
+            .get("selections")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut sessions = self.sessions.lock().await;
+        let Some(state) = sessions.get_mut(session_id) else {
+            return Err(RuntimeFailure::new(
+                "session_not_found",
+                "session not found",
+            ));
+        };
+        if state.read_only {
+            return Err(RuntimeFailure::new(
+                "agent_capability_unsupported",
+                "桌面端历史会话是只读的，不能修改配置。",
+            ));
+        }
+        if let Some(model) = selections.get("model") {
+            let Some(model) = model.as_str() else {
+                return Err(RuntimeFailure::new(
+                    "invalid_request",
+                    "model must be a string",
+                ));
+            };
+            if state.external_session_id.is_some() && state.model != model {
+                return Err(RuntimeFailure::new(
+                    "model_locked",
+                    "模型只能在新建会话时选择；当前桌面会话已经创建。",
+                ));
+            }
+            state.model = model.to_string();
+        }
+        let external = state.external_session_id.clone().unwrap_or_default();
+        let mut selections_map = Map::new();
+        if !state.model.is_empty() {
+            selections_map.insert("model".into(), json!(state.model));
+        }
+        let state_view = json!({
+            "sessionId": session_id,
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": runtime_id,
+            "externalSessionId": external,
+            "status": state.status,
+            "selections": Value::Object(selections_map),
+            "statusReason": null,
+            "error": null,
+            "metadata": {"readOnly": false},
+        });
+        Ok(json!({
+            "ok": true,
+            "state": state_view,
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": runtime_id
+        }))
+    }
+
+    pub async fn session_sync(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let runtime_id = self.runtime_id().await;
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let state = self.sessions.lock().await.get(session_id).cloned();
+        let external = state
+            .as_ref()
+            .and_then(|state| state.external_session_id.clone())
+            .or_else(|| {
+                params
+                    .get("externalSessionId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .ok_or_else(|| {
+                RuntimeFailure::new("session_not_found", "session has no desktop conversation")
+            })?;
+        let read_only = state.as_ref().map(|state| state.read_only).unwrap_or(true);
+        let steps = bridge_call(
+            "/aa/steps",
+            json!({"conversationId": external, "after": -1, "limit": 5000}),
+            Duration::from_secs(30),
+        )
+        .await?;
+        let raw_steps = steps
+            .get("steps")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        // Live sessions already published their user messages from the send
+        // path; only read-only history imports include transcript user steps.
+        let items = steps_to_items(session_id, &external, &raw_steps, read_only);
+        if !read_only {
+            let mut published = self.published.lock().await;
+            let entry = published.entry(session_id.to_string()).or_default();
+            for item in &items {
+                if let (Some(id), Some(hash)) = (
+                    item.get("id").and_then(Value::as_str),
+                    item.get("contentHash").and_then(Value::as_str),
+                ) {
+                    entry.insert(id.to_string(), hash.to_string());
+                }
+            }
+        }
+        self.notify(
+            "timeline.sync",
+            json!({
+                "sessionId": session_id,
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": runtime_id,
+                "externalSessionId": external,
+                "complete": false,
+                "items": items,
+            }),
+        )
+        .await;
+        Ok(json!({
+            "accepted": true,
+            "background": true,
+            "sessionId": session_id,
+            "externalSessionId": external,
+            "items": 0,
+            "complete": false,
+            "pending": true,
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    pub async fn session_close(&self, params: &Value) -> Value {
+        let runtime_id = self.runtime_id().await;
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(task) = self.pollers.lock().await.remove(session_id) {
+            task.abort();
+        }
+        self.sessions.lock().await.remove(session_id);
+        self.native_digest.lock().await.remove(session_id);
+        self.published.lock().await.remove(session_id);
+        json!({
+            "sessionId": session_id,
+            "ownerGeneration": params.get("ownerGeneration").cloned().unwrap_or(json!(1)),
+            "phase": "closed",
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": runtime_id,
+        })
+    }
+}
+
+fn conversation_id(result: &Value) -> Option<String> {
+    let candidates = [
+        result.get("conversationId"),
+        result.get("conversation_id"),
+        result
+            .get("response")
+            .and_then(|response| response.get("conversationId")),
+        result
+            .get("response")
+            .and_then(|response| response.get("newConversation"))
+            .and_then(|value| value.get("conversationId")),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .find_map(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn fallback_models() -> Vec<Value> {
+    FALLBACK_MODELS
+        .iter()
+        .map(|(id, name, description)| json!({"id": id, "name": name, "description": description}))
+        .collect()
+}
+
+fn step_index(step: &Value) -> i64 {
+    match step.get("step_index") {
+        Some(Value::Number(number)) => number.as_i64().unwrap_or(-1),
+        Some(Value::String(text)) => text.trim().parse::<i64>().unwrap_or(-1),
+        _ => -1,
+    }
+}
+
+fn step_status(status: Option<&str>) -> &'static str {
+    match status {
+        Some("RUNNING" | "PENDING" | "STREAMING") => "running",
+        Some("ERROR") => "failed",
+        Some("CANCELLED") => "cancelled",
+        _ => "done",
+    }
+}
+
+/// Extract the user's own words from the official `<USER_REQUEST>` wrapper.
+fn user_request_text(content: &str) -> Option<String> {
+    let body = match content.find("<USER_REQUEST>") {
+        Some(start) => {
+            let rest = &content[start + "<USER_REQUEST>".len()..];
+            match rest.find("</USER_REQUEST>") {
+                Some(end) => &rest[..end],
+                None => rest,
+            }
+        }
+        None => content,
+    };
+    let value = body.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn first_arg(args: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        let Some(value) = args.get(*key).and_then(Value::as_str) else {
+            continue;
+        };
+        let trimmed = value.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn content_hash(item: &Value) -> String {
+    let mut parts = Map::new();
+    for key in ["type", "status", "role", "content"] {
+        parts.insert(key.into(), item.get(key).cloned().unwrap_or(Value::Null));
+    }
+    format!("sha256:{}", fingerprint(&Value::Object(parts)))
+}
+
+/// Build one timeline item with an explicit id. `business_id` feeds the
+/// fallback identity when the caller has no legacy id.
+#[allow(clippy::too_many_arguments)]
+fn make_item(
+    session_id: &str,
+    external_id: &str,
+    business_id: &str,
+    item_type: &str,
+    status: &str,
+    role: Option<&str>,
+    content: Value,
+    order_seq: i64,
+    created_at: Option<&str>,
+) -> Value {
+    let id = fingerprint(&json!([external_id, item_type, business_id]));
+    make_item_with_id(
+        &id,
+        session_id,
+        external_id,
+        business_id,
+        item_type,
+        status,
+        role,
+        content,
+        order_seq,
+        created_at,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_item_with_id(
+    id: &str,
+    session_id: &str,
+    external_id: &str,
+    business_id: &str,
+    item_type: &str,
+    status: &str,
+    role: Option<&str>,
+    content: Value,
+    order_seq: i64,
+    created_at: Option<&str>,
+) -> Value {
+    let now = crate::time::utc_now();
+    let stamp = created_at.unwrap_or(&now);
+    let mut item = json!({
+        "id": id,
+        "sessionId": session_id,
+        "type": item_type,
+        "status": status,
+        "role": role,
+        "content": content,
+        "source": {
+            "runtime": RUNTIME_DESKTOP,
+            "epoch": format!("native:{external_id}"),
+            "sessionId": external_id,
+            "itemId": business_id,
+        },
+        "orderSeq": order_seq,
+        "revision": 1,
+        "contentHash": "",
+        "createdAt": stamp,
+        "updatedAt": stamp,
+    });
+    if status != "running" {
+        item["completedAt"] = json!(stamp);
+    }
+    item["contentHash"] = json!(content_hash(&item));
+    item
+}
+
+/// Translate transcript steps into timeline items. Identities replicate the
+/// old bridge's ACP projection so existing imported rows are updated in place.
+fn steps_to_items(
+    session_id: &str,
+    conversation_id: &str,
+    steps: &[Value],
+    include_user: bool,
+) -> Vec<Value> {
+    let mut projector = StepProjector::new(session_id, conversation_id);
+    let mut items: Vec<Value> = Vec::new();
+    let mut pending_tools: Vec<(String, usize)> = Vec::new();
+    for step in steps {
+        let index = step_index(step);
+        if index < 0 {
+            continue;
+        }
+        let kind = step.get("type").and_then(Value::as_str).unwrap_or("");
+        let status = step_status(step.get("status").and_then(Value::as_str));
+        let created = step
+            .get("created_at")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut order = index * 100;
+        match kind {
+            "USER_INPUT" if include_user => {
+                let content = step.get("content").and_then(Value::as_str).unwrap_or("");
+                if let Some(text) = user_request_text(content) {
+                    let id = projector.message_key("user_message_chunk", &format!("user-{index}"));
+                    items.push(make_item_with_id(
+                        &id,
+                        session_id,
+                        conversation_id,
+                        &format!("user-{index}"),
+                        "message",
+                        "done",
+                        Some("user"),
+                        json!({"kind": "markdown", "format": "markdown", "text": text}),
+                        order,
+                        created.as_deref(),
+                    ));
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                order += 1;
+                if let Some(thinking) = step
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    let id =
+                        projector.message_key("agent_thought_chunk", &format!("thought-{index}"));
+                    items.push(make_item_with_id(
+                        &id,
+                        session_id,
+                        conversation_id,
+                        &format!("thought-{index}"),
+                        "system",
+                        status,
+                        Some("system"),
+                        json!({"kind": "reasoning", "format": "markdown", "text": thinking}),
+                        order,
+                        created.as_deref(),
+                    ));
+                    order += 1;
+                }
+                for (call_index, call) in step
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .enumerate()
+                {
+                    let Some(name) = call.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let call_id = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{index}-{call_index}-{name}"));
+                    let raw = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let mut content = Map::new();
+                    content.insert("kind".into(), json!("tool_call"));
+                    content.insert("title".into(), json!(name));
+                    content.insert("toolName".into(), json!(name));
+                    content.insert("toolCallId".into(), json!(call_id));
+                    content.insert("toolKind".into(), json!("other"));
+                    content.insert("input".into(), raw.clone());
+                    content.insert("rawInput".into(), raw.clone());
+                    content.insert("status".into(), json!(status));
+                    let command = first_arg(&raw, &["CommandLine", "command", "Command"]);
+                    if name == "invoke_subagent" {
+                        let role = first_arg(&raw, &["Role", "role"])
+                            .unwrap_or_else(|| "Sub-agent".to_string());
+                        content.insert("kind".into(), json!("agent_call"));
+                        content.insert("action".into(), json!("invoke"));
+                        content.insert("description".into(), json!(role));
+                        content.insert("title".into(), json!(role));
+                        if let Some(agent_type) = first_arg(&raw, &["TypeName", "typeName", "Type"])
+                        {
+                            content.insert("agentType".into(), json!(agent_type));
+                        }
+                        if let Some(prompt) = first_arg(&raw, &["Prompt", "prompt"]) {
+                            content.insert("prompt".into(), json!(prompt));
+                        }
+                        content.insert("parentItemId".into(), json!(format!("step-{index}")));
+                    } else if let Some(command) = command {
+                        content.insert("kind".into(), json!("command"));
+                        content.insert("command".into(), json!(command));
+                        content.insert("title".into(), json!(command));
+                        content.insert("toolKind".into(), json!("execute"));
+                        if let Some(object) =
+                            content.get_mut("rawInput").and_then(Value::as_object_mut)
+                        {
+                            object.insert("command".into(), json!(command));
+                        }
+                    } else if let Some(path) = first_arg(
+                        &raw,
+                        &["Path", "path", "AbsolutePath", "TargetFile", "file_path"],
+                    ) {
+                        content.insert("path".into(), json!(path));
+                        content.insert("title".into(), json!(path));
+                        if let Some(object) =
+                            content.get_mut("rawInput").and_then(Value::as_object_mut)
+                        {
+                            object.insert("path".into(), json!(path));
+                        }
+                    }
+                    let id = projector.tool_key(&call_id);
+                    pending_tools.push((call_id.clone(), items.len()));
+                    items.push(make_item_with_id(
+                        &id,
+                        session_id,
+                        conversation_id,
+                        &call_id,
+                        "tool",
+                        status,
+                        Some("tool"),
+                        Value::Object(content),
+                        order,
+                        created.as_deref(),
+                    ));
+                    order += 1;
+                }
+                if let Some(content) = step
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    let id = projector.message_key("agent_message_chunk", &format!("step-{index}"));
+                    items.push(make_item_with_id(
+                        &id,
+                        session_id,
+                        conversation_id,
+                        &format!("step-{index}"),
+                        "message",
+                        status,
+                        Some("assistant"),
+                        json!({"kind": "markdown", "format": "markdown", "text": content}),
+                        order,
+                        created.as_deref(),
+                    ));
+                }
+            }
+            "GENERIC" => {
+                let content = step
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty());
+                if let (Some(content), Some((_call_id, position))) =
+                    (content, pending_tools.first().cloned())
+                {
+                    pending_tools.remove(0);
+                    if let Some(item) = items.get_mut(position) {
+                        if let Some(item_content) =
+                            item.get_mut("content").and_then(Value::as_object_mut)
+                        {
+                            item_content.insert("output".into(), json!(content));
+                            if matches!(status, "failed" | "cancelled") {
+                                item_content.insert("isError".into(), json!(true));
+                                item_content.insert("error".into(), json!(content));
+                            }
+                        }
+                        item["status"] = json!(status);
+                        let now = crate::time::utc_now();
+                        let stamp = created.as_deref().unwrap_or(now.as_str());
+                        item["updatedAt"] = json!(stamp);
+                        if status != "running" {
+                            item["completedAt"] = json!(stamp);
+                        }
+                        item["contentHash"] = json!(content_hash(item));
+                    }
+                }
+            }
+            "ERROR_MESSAGE" => {
+                if let Some(error) = step.get("error").and_then(Value::as_str) {
+                    let business = format!("step-{index}-error");
+                    items.push(make_item(
+                        session_id,
+                        conversation_id,
+                        &business,
+                        "system",
+                        "failed",
+                        Some("system"),
+                        json!({"kind": "error", "text": error}),
+                        order + 1,
+                        created.as_deref(),
+                    ));
+                }
+            }
+            "SYSTEM_MESSAGE" => {
+                if let Some(content) = step
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    let business = format!("step-{index}-system");
+                    items.push(make_item(
+                        session_id,
+                        conversation_id,
+                        &business,
+                        "system",
+                        "done",
+                        Some("system"),
+                        json!({"kind": "notice", "text": content}),
+                        order + 1,
+                        created.as_deref(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
+/// Capability set for the desktop runtime. Read-only imported conversations
+/// only support viewing; writable sessions can also choose a model for a new
+/// desktop conversation. Interrupt and approvals are not offered because the
+/// official `agentapi` does not expose them.
+pub fn capability_set(
+    runtime_id: &str,
+    session_id: Option<&str>,
+    session_read_only: Option<bool>,
+) -> Value {
+    let scope = if session_id.is_some() {
+        "session"
+    } else {
+        "runtime"
+    };
+    let mut ids: Vec<&str> = vec!["session.send_message", "session.close"];
+    if session_read_only != Some(true) {
+        ids.push("catalog.model");
+    }
+    let capabilities: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            let mut object = Map::new();
+            object.insert("capabilityId".into(), json!(id));
+            object.insert("version".into(), json!("1"));
+            object.insert("scope".into(), json!(scope));
+            object.insert("runtime".into(), json!(RUNTIME_DESKTOP));
+            object.insert("runtimeId".into(), json!(runtime_id));
+            if let Some(session_id) = session_id {
+                object.insert("sessionId".into(), json!(session_id));
+            }
+            object.insert("supported".into(), json!(true));
+            object.insert("available".into(), json!(true));
+            object.insert("allowed".into(), json!(true));
+            object.insert("metadata".into(), json!({}));
+            Value::Object(object)
+        })
+        .collect();
+    let mut set = json!({
+        "runtime": RUNTIME_DESKTOP,
+        "runtimeId": runtime_id,
+        "revision": 1,
+        "capabilities": capabilities,
+        "metadata": {}
+    });
+    if let Some(session_id) = session_id {
+        set["sessionId"] = json!(session_id);
+    }
+    set
+}
+
+/// Protocol selection id: `sel_model_<urlsafe base64(sha256("1:runtime:catalog:identity"))[:24]>`.
+fn selection_id(catalog_type: &str, identity: &Value) -> String {
+    use base64::Engine;
+    let raw = format!(
+        "1:{RUNTIME_DESKTOP}:{catalog_type}:{}",
+        canonical_json(identity)
+    );
+    let digest = Sha256::digest(raw.as_bytes());
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+    format!("sel_{catalog_type}_{}", &encoded[..24])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_session_ids_match_old_bridge() {
+        assert_eq!(
+            native_session_id(
+                "rti_RTIY8gi8lkw2h-TQ",
+                "0b412dd7-f085-4656-8c7b-9a32dac6130f"
+            ),
+            "acp_native_f5e4ff31be884c365da3af74b13b4bb4d46776cd"
+        );
+    }
+
+    #[test]
+    fn steps_become_messages_tools_and_results() {
+        let steps = vec![
+            json!({"step_index": "0", "type": "USER_INPUT", "status": "DONE", "content": "<USER_REQUEST>\nhello\n</USER_REQUEST>", "created_at": "2026-12-13T12:00:00Z"}),
+            json!({"step_index": "1", "type": "PLANNER_RESPONSE", "status": "DONE", "thinking": "plan", "content": "answer", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "\"ls\""}}], "created_at": "2026-12-13T12:00:01Z"}),
+            json!({"step_index": "2", "type": "GENERIC", "status": "DONE", "content": "output", "created_at": "2026-12-13T12:00:02Z"}),
+        ];
+        let items = steps_to_items("sess", "conv", &steps, true);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["role"], json!("user"));
+        assert_eq!(items[0]["content"]["text"], json!("hello"));
+        assert_eq!(items[1]["content"]["kind"], json!("reasoning"));
+        assert_eq!(items[2]["content"]["kind"], json!("command"));
+        assert_eq!(items[2]["content"]["command"], json!("ls"));
+        assert_eq!(items[2]["content"]["output"], json!("output"));
+        assert_eq!(items[2]["status"], json!("done"));
+        let live = steps_to_items("sess", "conv", &steps, false);
+        assert_eq!(live.len(), 3);
+    }
+
+    #[test]
+    fn model_selection_id_is_stable_and_urlsafe() {
+        let id = selection_id("model", &json!({"model_id": "gemini-4-neon-high"}));
+        assert!(id.starts_with("sel_model_"));
+        assert_eq!(id.len(), "sel_model_".len() + 24);
+        assert!(!id.contains('='));
+    }
+}

@@ -23,7 +23,7 @@ internal fun SessionAgentIcon(
     val drawable = when (type) {
         "codex" -> R.drawable.ic_session_agent_codex
         "dsh", "deepseek", "deepseekharness" -> R.drawable.ic_session_agent_deepseek
-        "antigravity", "agy" -> R.drawable.ic_session_agent_antigravity
+        "antigravity", "antigravitydesktop", "agy" -> R.drawable.ic_session_agent_antigravity
         "raccoon", "sensetime", "sensetimeraccoon" -> R.drawable.ic_session_agent_raccoon
         else -> null
     }

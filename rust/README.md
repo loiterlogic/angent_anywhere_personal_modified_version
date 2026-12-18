@@ -80,16 +80,16 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
   Bearer WebSocket `/api/v2/connector/ws` JSON-RPC、心跳与重连；`connector.deviceSettings.apply`
   在 Rust 内处理；本地 `rpc` 走 stdio `stdio-json-v1`，支持 getState/getPaths/getConfig/
   saveConfig/acquireOwnership/start/stop/restart/readLogs/events/shutdown。
-- 原生 runtime（无 Python worker，`worker.rs` 已删）：`runtime/mod.rs`、`runtime/acp.rs`（小浣熊 /
-  Antigravity ACP stdio）、`runtime/dsh.rs`（DSH MeshCall 桥、`aa.dsh.v2.Sync` /
-  `aa.local.v2.Logs` 服务、会话代理与能力/目录上报）、`mesh/`（本机 MeshCall Router + 客户端 keepalive）。
+- 原生 runtime（无 Python worker，`worker.rs` 已删）：`runtime/mod.rs`、`runtime/codex.rs` +
+  `runtime/codex_ipc.rs`（Codex 原生 adapter，app-server JSON-RPC / IPC，已实现会话执行）、
+  `runtime/acp.rs`（小浣熊 ACP stdio）、`runtime/antigravity_desktop.rs`（Antigravity 桌面桥接
+  `antigravity-desktop`，通过本机 sidecar 驱动正在运行的 Antigravity 桌面）、`runtime/dsh.rs`
+  （DSH MeshCall 桥、`aa.dsh.v2.Sync` / `aa.local.v2.Logs` 服务、会话代理与能力/目录上报）、
+  `mesh/`（本机 MeshCall Router + 客户端 keepalive）。
   插件构建只打包 `aa-connector` 二进制（`lib/connector-bin/` + `connector-binary-manifest.json`），
   不再复制 Python 源码（`lib/bundled-connector` 不存在）。
 - 本机操作：`local.rs`（文件、系统指标、电源、应用）与 `ingest.rs`（transfer 后台上传）。
 
 尚未迁移：
 
-- Codex 的 Rust native runtime adapter 仅完成发现、配置与生命周期（`runtime.start/stop`），
-  会话执行 RPC 仍返回 `runtime_unavailable`；历史 Python `runtimes/codex/` 参考已随
-  `connector/` 删除。
 - 真实 DSH GUI 端到端验收与 72h soak。

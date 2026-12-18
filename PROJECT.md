@@ -11,7 +11,7 @@ Apache-2.0 项目，已经裁剪成**单人自用的自托管部署**：一台 G
 
 **我们不是上游开发者，不向上游提 PR，也不跟随上游更新。**
 
-## 3.0 重构收口状态（2026-12-17）
+## 3.0 重构收口状态（2026-12-17，2026-12-18 更新）
 
 **已完成**
 
@@ -23,7 +23,7 @@ Apache-2.0 项目，已经裁剪成**单人自用的自托管部署**：一台 G
   `rust/aa-connector/tests/transport_control.rs` 里依赖 `connector/.venv` 的 Python worker 测试同时移除。
   `contracts/v3/fixtures` 保留（Rust 黄金测试在用）。文档里出现的 `server/...`、`connector/...`
   路径仅作历史记录。
-- `aa-connector`：原生本地 RPC（文件、系统指标、电源、应用；含 transfer 后台上传）、原生 ACP runtime（小浣熊 / Antigravity 的 session/new、prompt、state、catalog、interrupt 与 ingest 通知）、原生 DSH MeshCall 桥（`aa.dsh.v2.Sync` / `aa.local.v2.Logs` 服务、rendezvous 发布、DSH Bridge 会话代理与能力/目录上报）；Rust 二进制和 DSH 插件不再启动受管 Python worker，插件构建不再打包 Python 源码。
+- `aa-connector`：原生本地 RPC（文件、系统指标、电源、应用；含 transfer 后台上传）、原生运行时适配（Codex 会话执行：`codex app-server` / Codex IPC 的 session.create、send_message、steer、interrupt、state、capabilities、selections.update、close、interaction.respond 与 ingest 通知；小浣熊 ACP stdio 的 session/new、prompt、state、catalog、interrupt 与 ingest 通知；Antigravity 桌面桥接 `antigravity-desktop`，经本机 sidecar bridge 驱动运行中的 Antigravity 桌面）、原生 DSH MeshCall 桥（`aa.dsh.v2.Sync` / `aa.local.v2.Logs` 服务、rendezvous 发布、DSH Bridge 会话代理与能力/目录上报）；Rust 二进制和 DSH 插件不再启动受管 Python worker，插件构建不再打包 Python 源码。
 - **2026-12-17 修复用量消失（今天为 0、昨晚也没了）**：Python worker 删除后，Rust Connector 的
   `rpc` 后台循环漏掉了用量扫描与上传（只剩 CLI 手动 `scan-usage`）。已在 `rust/aa-connector/src/usage/`
   补回原生实现：`sources.rs`（DSH/Codex/小浣熊/Antigravity 本地日志发现，含 DSH `.zst`/`.zstd`）、
@@ -54,15 +54,12 @@ Apache-2.0 项目，已经裁剪成**单人自用的自托管部署**：一台 G
   现在只声明已实现的能力，ACP 运行时描述符的 `workspacePreparation` / `asyncCreation` 改为 false，
   App 回退到直连 `session.create`；新增 `runtime::tests::only_implemented_capabilities_are_advertised`。
   生产实测 raccoon / codex 的 `runtime.capabilities` 已不再包含这四个能力。
+- **2026-12-18 原生 Codex 会话执行与 Antigravity 桌面桥接**：Connector 通过 `codex app-server` / Codex IPC 实现原生 Codex 会话执行；Antigravity 从 `agy` CLI 切换为 `antigravity-desktop` 桌面桥接（取代 2026-12-15 的删除决定），Server / Android / 契约 / README 同步；详见「已做的改造」。
 - 版本：Server / Connector / Android / DSH 插件统一为 `3.0.0`（Android versionCode 21）。
 
 **仍未完成（如实记录）**
 
-- Codex 的 Rust native runtime adapter 仅完成发现、配置与生命周期（`runtime.start/stop`），
-  会话执行 RPC（`session.create`/`send_message` 等）仍返回 `runtime_unavailable`；
-  历史 Python Connector 的 `runtimes/codex/`（`codex app-server` IPC）已随 `connector/` 目录
-  一起删除（Phase 8），不再作为对照，Rust 侧尚未迁移。
-  DSH 运行时已由 Rust 原生 MeshCall 桥完整实现（2026-12-17 生产验证实时同步）。
+- Antigravity 桌面桥接与 Codex 原生会话执行已实现（2026-12-18，见「已做的改造」），但**未做真机端到端验证**：手机端新建 Codex 会话并收发消息、以及 Antigravity 桌面桥接的会话闭环均待验证。DSH 运行时已由 Rust 原生 MeshCall 桥完整实现（2026-12-17 生产验证实时同步）。
 - Android 已接入 Room、全局搜索与用量预算 UI，`:macrobenchmark` 模块可编译；**未做** Baseline Profile 生成（Gradle 插件在当前网络不可达）与真机/模拟器上的前后台、杀进程、飞行模式验收（本机无设备）。
 - 2026-12-16 已先升级东京 VM 的 Server 到 3.0.0（备份 `~/aa-before-3.0-20261216-131105.dump`，旧 Compose 备份 `~/agents-anywhere/docker-compose.postgres.yml.pre-3.0-20261216-131105`；Redis 容器已停止但保留卷便于回滚；Connector / DSH 插件未升级）。未做真实 DSH GUI 端到端和 72h soak。
 
@@ -115,7 +112,7 @@ DSH 运行时只有一条入口：Rust Connector 的 `rust/aa-connector/src/runt
 `aa.dsh.v2.Sync` / `aa.local.v2.Logs` 与 MeshCall 桥，DSH 插件（`dsh-plugin/src/host/dsh-runtime/`）
 注册并连本机 Router 上的 `DSH_BRIDGE_SERVICE`，**只有 DSH 插件注册这个服务**。
 
-这和 ACP Runtime（小浣熊/Antigravity）不同——那两个由 Connector 直接用 ACP stdio 子进程，不需要插件。
+小浣熊由 Connector 直接走 ACP stdio 子进程，Antigravity 由 Connector 走本机桌面桥接，都不需要 DSH 插件；只有 DSH 需要插件。
 DSH 是已运行的 GUI，AA 只能作为插件挂进去读它的会话存储。
 
 插件装 DSH 里，配置文件在 `~/.dsh/profiles/desktop/desktop-next.cordis.patch.json`。
@@ -175,6 +172,14 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 > **历史说明**：以下按日期倒序记录当时的改动；2026-12-17 Phase 8 之前提到的 Python `server/`、
 > `connector/` 源码路径、`uv run`/`pytest` 命令、`lib/bundled-connector` 快照与 uv/Python 设置
 > 都只描述当时状态，相关目录和脚本现已删除（见开头「3.0 重构收口状态」）。
+
+### 原生 Codex 会话执行与 Antigravity 桌面桥接（2026-12-18）
+
+- **Connector 原生 Codex 会话执行**：`rust/aa-connector/src/runtime/codex.rs` 与 `codex_ipc.rs` 补齐 `session.create`、`session.send_message`、`session.steer`、`session.interrupt`、`session.state`、`session.capabilities`、`session.selections.update`、`session.close`、`interaction.respond` 等会话 RPC；有已安装的 `codex` 时启动 `codex app-server`，线程被 Codex Desktop / IDE 持有时改用 `$CODEX_HOME/ipc/ipc.sock` 的 owner/follower 协议跟随（`thread-follower-start-turn` / `steer-turn` / `interrupt-turn` 等），把回复与轮次事件投影为时间线 ingest；不再固定返回 `runtime_unavailable`（仅未启动或不可用时提示）。
+- **Antigravity 改为 `antigravity-desktop` 桌面桥接**：`runtime/antigravity_desktop.rs` 与 `runtime/http.rs` 通过本机 sidecar bridge（`~/.agents-anywhere/antigravity-bridge.json`）驱动正在运行的 Antigravity 桌面（`startConversation` / `sendMessage`、官方 transcript 轮询、ingest 与历史会话导入），不启动桌面、不读取 OAuth 凭据；`runtime.discover` 依次上报 `codex`、`dsh`、`antigravity-desktop`、`raccoon`，移除 `antigravity`（`agy` CLI ACP）分支。**取代 2026-12-15「只保留 agy、删除 antigravity-desktop」的决定**（下方 2026-12-15 相关记录已加历史标注）。
+- **三端同步**：Server 运行时类型走动态发现（`connector_runtime_types`），补充 `antigravity-desktop` 描述符/会话测试；Android 新增标签「Antigravity Desktop (Bridge)」、Antigravity 图标别名 `antigravitydesktop` 与排序槽位（保留旧 `antigravity` 映射兼容存量数据）；契约与 README 运行时列表同步。
+- **质量与交付**：清理 `aa-connector` 22 个编译警告，修复 `rust/aa-connector/tests/transport_control.rs` 运行时列表测试为 `codex, dsh, antigravity-desktop, raccoon`；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通过。Codex 与 Antigravity 分两次提交（`feat(connector): 原生 Codex 会话执行`、`feat(connector): Antigravity 桌面桥接与三端同步`）；release `aa-connector` 已通过 `bundle-connector.ts` 打包给 DSH 插件（需重新加载 Connector 或重启 DSH 生效）。手机端新建 Codex 会话并收发消息的真机端到端验证**待用户执行**（本次未操作真机）。
+- 版本：无接口版本变化，Server / Connector / DSH 插件 / Android 仍为 `3.0.0`。
 
 ### 个人自用精简（2026-12-16）
 
@@ -368,7 +373,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 - **Rust `aa-server`**：legacy agents 目录 410 路由仅接受 codex/acp/dsh；测试同步。
 - **原型/契约/文档**：`src/` 原型运行时类型与种子数据同步；`contracts/runtime-errors` 删除
   `pi_*` 与 `claude_resume_no_response` 并重新生成 Android 资源；删除 `docs/api/pi-native-history.md`、
-  `antigravity-bridge/`；README 三份同步运行时列表。`antigravity-desktop` 与 `claude` 不再受支持。
+  `antigravity-bridge/`；README 三份同步运行时列表。`antigravity-desktop` 与 `claude` 不再受支持。（2026-12-18 已改为 `antigravity-desktop` 桌面桥接，见上方记录。）
 - **验证**：Connector `uv run pytest -q` 1455 passed / 2 skipped；Android
   `:app:testDebugUnitTest --offline` 306 passed；Server 定向测试 `test_runtime_identity.py`、
   `test_session_runtime_identity.py`、`test_runtime_instance_routing.py`、`test_session_archiving.py`、
@@ -550,7 +555,7 @@ JWT 到期（本机为 2026-12-31）后必须重开桌面端重新登录，AA �
 `agents-anywhere-2.4.0-ui-optimized-debug.apk`（16:02 打包）早于这些改动，dex 里没有
 `raccoon` 字符串。装 `android/app/build/outputs/apk/debug/app-debug.apk` 后，
 设备页「Agents 管理 → 添加」里才会出现「商汤小浣熊」。装完还需要**在该设备上添加一次
-raccoon 实例**（`device_runtimes` 目前只有 codex / dsh / antigravity 三条；`antigravity-desktop` 已删除），
+raccoon 实例**（当时 `device_runtimes` 只有 codex / dsh / antigravity 三条；`antigravity-desktop` 已删除；2026-12-18 已改为 `antigravity-desktop` 桌面桥接，见上方记录），
 添加后它才会出现在新建会话的运行时候选里。
 
 **一个连带影响**：`UsageTool` 是闭集，Server 不认识 `raccoon` 时会返回 422，而
@@ -568,7 +573,7 @@ Connector 把整批当失败重试 —— **一条小浣熊记录会让同批的
 
 ### Antigravity 桌面桥接手机端增强（2026-12-09，2026-12-15 已删除）
 
-> 2026-12-15 按用户要求只保留 dsh/codex/agy/小浣熊，`antigravity-desktop` runtime、`antigravity-bridge/` 与相关 Android/Server 支持已整体删除；下文仅作历史记录。
+> 2026-12-15 按用户要求只保留 dsh/codex/agy/小浣熊，`antigravity-desktop` runtime、`antigravity-bridge/` 与相关 Android/Server 支持已整体删除；2026-12-18 已改为 `antigravity-desktop` 桌面桥接（见上方记录）；下文仅作历史记录。
 
 手机端可以直接操作本机正在运行的 Antigravity 桌面版（`antigravity-desktop` runtime），
 不需要安装 `agy` CLI：
@@ -589,6 +594,7 @@ Connector 把整批当失败重试 —— **一条小浣熊记录会让同批的
 相关源码原在 `antigravity-bridge/`（现已随该 runtime 删除）。Connector 的
 `antigravity`（官方 `agy acp`）profile 声明了
 `catalog.model`，新的准备流程会把 ACP `session/new` 返回的模型目录传给手机。
+（2026-12-18 已改为 `antigravity-desktop` 桌面桥接，`antigravity`（`agy` CLI ACP）已移除，见上方记录。）
 
 ### 用量与费用（2026-12-10，v2.4.0）
 

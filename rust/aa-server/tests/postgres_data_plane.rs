@@ -916,13 +916,37 @@ async fn connector_websocket_discovers_runtime_types() {
         "instancePolicy": "single",
         "maxInstances": 1
     });
+    let desktop_descriptor = json!({
+        "runtimeType": "antigravity-desktop",
+        "displayName": "Antigravity Desktop (Bridge)",
+        "description": "test desktop bridge runtime",
+        "available": true,
+        "reason": null,
+        "recommended": false,
+        "recommendationRank": null,
+        "implementationType": "local",
+        "configSchema": {
+            "revision": 1,
+            "schema": {"type": "object"},
+            "uiSchema": null,
+            "defaults": {},
+            "metadata": {}
+        },
+        "capabilities": {},
+        "metadata": {"source": "rust-test"},
+        "instancePolicy": "multiple",
+        "maxInstances": null
+    });
     socket
         .send(tokio_tungstenite::tungstenite::Message::Text(
             json!({
                 "type": "response",
                 "id": discover["id"],
                 "ok": true,
-                "result": {"runtimeTypes": [descriptor], "features": []}
+                "result": {
+                    "runtimeTypes": [descriptor, desktop_descriptor],
+                    "features": []
+                }
             })
             .to_string()
             .into(),
@@ -943,9 +967,23 @@ async fn connector_websocket_discovers_runtime_types() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(stored.len(), 1, "runtime types were not persisted");
-    assert_eq!(stored[0]["runtimeType"], json!("codex"));
-    assert_eq!(stored[0]["available"], json!(true));
+    assert_eq!(stored.len(), 2, "runtime types were not persisted");
+    let codex = stored
+        .iter()
+        .find(|item| item["runtimeType"] == json!("codex"))
+        .expect("codex runtime type was not persisted");
+    assert_eq!(codex["available"], json!(true));
+    let desktop = stored
+        .iter()
+        .find(|item| item["runtimeType"] == json!("antigravity-desktop"))
+        .expect("antigravity-desktop runtime type was not persisted");
+    assert_eq!(
+        desktop["displayName"],
+        json!("Antigravity Desktop (Bridge)")
+    );
+    assert_eq!(desktop["available"], json!(true));
+    assert_eq!(desktop["instancePolicy"], json!("multiple"));
+    assert_eq!(desktop["maxInstances"], Value::Null);
 
     let online: Option<Option<String>> =
         sqlx::query_scalar("SELECT presence_connection_id FROM connectors WHERE id = $1")

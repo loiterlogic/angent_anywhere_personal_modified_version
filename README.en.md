@@ -7,7 +7,7 @@ keeping only what this setup actually uses:
 - **Server** (`rust/aa-server`): runs on one VM and serves the API, realtime channels,
   session storage, and the DSH plugin login page.
 - **Connector** (`rust/aa-connector`): runs on the work machine, started by the DSH
-  plugin (or the CLI), and exposes local Codex / DSH / Antigravity (agy) /
+  plugin (or the CLI), and exposes local Codex / DSH / Antigravity Desktop (Bridge) /
   Raccoon sessions to the Server.
 - **Android** (`android/`): the mobile client used day to day.
 - **DSH plugin** (`dsh-plugin/`): account login, Connector management (bundled Rust

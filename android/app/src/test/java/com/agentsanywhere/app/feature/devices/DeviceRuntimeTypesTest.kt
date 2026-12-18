@@ -1,5 +1,6 @@
 package com.agentsanywhere.app.feature.devices
 
+import com.agentsanywhere.app.model.runtimeTypeLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -24,6 +25,12 @@ class DeviceRuntimeTypesTest {
 
         assertTrue(one.canAdd(pi))
         assertFalse(two.canAdd(pi))
+    }
+
+    @Test
+    fun antigravityDesktopHasItsOwnLabelAndLegacyAntigravityIsKept() {
+        assertEquals("Antigravity Desktop (Bridge)", "antigravity-desktop".runtimeTypeLabel())
+        assertEquals("Google Antigravity", "antigravity".runtimeTypeLabel())
     }
 
     @Test

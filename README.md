@@ -4,7 +4,7 @@
 复制并裁剪而来的自托管部署，只保留自己实际使用的部分：
 
 - **Server**（`rust/aa-server`）：部署在一台 VM 上，提供 API、实时通道、会话存储，以及 DSH 插件登录页。
-- **Connector**（`rust/aa-connector`）：跑在工作电脑上，由 DSH 插件启动（或单独用 CLI 启动），把本机的 Codex / DSH / Antigravity（agy）/ 小浣熊会话提供给 Server。
+- **Connector**（`rust/aa-connector`）：跑在工作电脑上，由 DSH 插件启动（或单独用 CLI 启动），把本机的 Codex / DSH / Antigravity 桌面（Bridge）/ 小浣熊会话提供给 Server。
 - **Android**（`android/`）：日常使用的手机端。
 - **DSH 插件**（`dsh-plugin/`）：账号登录、Connector 管理（随包 Rust 二进制）与用量。
 - **DSH 插件登录页**：由 Server 同源提供（`rust/aa-server/web/index.html`，编译时内嵌），只处理账号登录和授权回调，不是 Web 控制台。
