@@ -11,6 +11,8 @@
 //! and existing clients do not need a compatibility branch.
 
 pub mod acp;
+pub mod codex;
+pub mod codex_ipc;
 pub mod dsh;
 
 use crate::ingest::IngestReporter;
@@ -54,6 +56,7 @@ struct Instance {
     running: bool,
     acp: Option<Arc<AcpClient>>,
     dsh: Option<Arc<dsh::DshRuntime>>,
+    codex: Option<Arc<codex::CodexRuntime>>,
     sessions: HashMap<String, SessionRecord>,
 }
 
@@ -468,6 +471,10 @@ impl RuntimeManager {
             if let Some(dsh) = dsh {
                 dsh.stop().await;
             }
+            let codex = instance.lock().await.codex.take();
+            if let Some(codex) = codex {
+                codex.stop().await;
+            }
         }
         self.harness.stop().await;
     }
@@ -499,6 +506,7 @@ impl RuntimeManager {
                     running: false,
                     acp: None,
                     dsh: None,
+                    codex: None,
                     sessions: HashMap::new(),
                 }))
             })
@@ -588,6 +596,9 @@ impl RuntimeManager {
     }
 
     pub async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RuntimeFailure> {
+        if let Some(result) = self.dispatch_codex(method, params).await {
+            return result;
+        }
         if let Some(result) = self.dispatch_dsh(method, params).await {
             return result;
         }
@@ -656,6 +667,99 @@ impl RuntimeManager {
         }
     }
 
+    /// Codex operations route to the native app-server adapter. Lifecycle and
+    /// config RPCs stay in the generic path.
+    async fn dispatch_codex(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> Option<Result<Value, RuntimeFailure>> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        if runtime_type != "codex" {
+            return None;
+        }
+        match method {
+            "runtime.start"
+            | "runtime.stop"
+            | "runtime.configSchema"
+            | "runtime.validateConfig"
+            | "runtime.config"
+            | "runtime.discover" => return None,
+            _ => {}
+        }
+        let instance = self.instance(&runtime_type, &runtime_id).await;
+        let codex = instance.lock().await.codex.clone();
+        let Some(codex) = codex else {
+            return Some(match method {
+                "runtime.capabilities" | "session.capabilities" => Ok(json!({
+                    "capabilitySet": codex::codex_capability_set(
+                        &runtime_id,
+                        params.get("sessionId").and_then(Value::as_str),
+                        false,
+                        false,
+                        Some(false),
+                        None,
+                    ),
+                    "runtime": runtime_type,
+                    "runtimeId": runtime_id,
+                })),
+                "runtime.modelCatalog" | "runtime.permissionCatalog" => Ok(json!({
+                    "catalog": {"runtime": runtime_type, "runtimeId": runtime_id, "revision": 1, "models": [], "permissions": []},
+                    "runtime": runtime_type,
+                    "runtimeId": runtime_id,
+                })),
+                "runtime.commands" | "session.commands" => {
+                    Ok(json!({"commands": [], "runtime": runtime_type, "runtimeId": runtime_id}))
+                }
+                "session.discover" => Ok(json!({"sessions": [], "nextCursor": null})),
+                "session.notices" => Ok(json!({"notices": []})),
+                "session.state" => Ok(json!({"state": null})),
+                "session.sync" => Ok(json!({
+                    "accepted": true,
+                    "background": true,
+                    "sessionId": params.get("sessionId").cloned().unwrap_or(Value::Null),
+                    "externalSessionId": params.get("externalSessionId").cloned().unwrap_or(Value::Null)
+                })),
+                other => Err(RuntimeFailure::new(
+                    "runtime_unavailable",
+                    format!("Codex 运行时尚未启动（{other}）。请在设备上启动 Codex 运行时。"),
+                )),
+            });
+        };
+        let result = match method {
+            "runtime.capabilities" => codex.runtime_capabilities(params).await,
+            "runtime.modelCatalog" => codex.model_catalog().await,
+            "runtime.permissionCatalog" => codex.permission_catalog().await,
+            "session.create" => codex.session_create(params).await,
+            "session.send_message" => codex.session_send_message(params).await,
+            "session.steer" => codex.session_steer(params).await,
+            "session.interrupt" => codex.session_interrupt(params).await,
+            "session.state" => codex.session_state(params).await,
+            "session.capabilities" => codex.session_capabilities(params).await,
+            "session.selections.update" => codex.session_selections_update(params).await,
+            "session.notices" => codex.session_notices(params).await,
+            "session.close" => codex.session_close(params).await,
+            "session.commands" | "runtime.commands" => Ok(json!({
+                "commands": [], "runtime": runtime_type, "runtimeId": runtime_id,
+            })),
+            "session.sync" => Ok(json!({
+                "accepted": true,
+                "background": false,
+                "sessionId": params.get("sessionId").cloned().unwrap_or(Value::Null),
+                "externalSessionId": params.get("externalSessionId").cloned().unwrap_or(Value::Null),
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            })),
+            "session.discover" => Ok(json!({"sessions": [], "nextCursor": null})),
+            "interaction.respond" => codex.interaction_respond(params).await,
+            other => Err(RuntimeFailure::new(
+                "unsupported_method",
+                format!("native connector does not implement {other}"),
+            )),
+        };
+        Some(result)
+    }
+
     /// DSH operations route to the native bridge instance when the requested
     /// runtime is `dsh`. `runtime.start`/`runtime.stop` stay in the generic path.
     async fn dispatch_dsh(
@@ -672,7 +776,8 @@ impl RuntimeManager {
             | "runtime.stop"
             | "runtime.configSchema"
             | "runtime.validateConfig"
-            | "runtime.config" => return None,
+            | "runtime.config"
+            | "runtime.discover" => return None,
             _ => {}
         }
         let instance = self.instance(&runtime_type, &runtime_id).await;
@@ -832,6 +937,9 @@ impl RuntimeManager {
         if runtime_type == "dsh" {
             return self.start_dsh(params, &runtime_id, &config).await;
         }
+        if runtime_type == "codex" {
+            return self.start_codex(&runtime_id, &config).await;
+        }
         if runtime_type == "raccoon"
             && find_executable(
                 &config,
@@ -871,6 +979,43 @@ impl RuntimeManager {
             "runtime": runtime_type,
             "status": "running",
             "instanceId": format!("native-{runtime_id}")
+        }))
+    }
+
+    async fn start_codex(&self, runtime_id: &str, config: &Value) -> Result<Value, RuntimeFailure> {
+        let instance = self.instance("codex", runtime_id).await;
+        let existing = instance.lock().await.codex.clone();
+        if let Some(existing) = existing {
+            if existing.running().await {
+                return Ok(json!({
+                    "runtimeId": runtime_id,
+                    "runtime": "codex",
+                    "status": "running",
+                    "instanceId": format!("native-{runtime_id}"),
+                }));
+            }
+        }
+        let runtime = codex::CodexRuntime::new(self.reporter.clone());
+        runtime
+            .start(&self.connector_id.read().await.clone(), runtime_id, config)
+            .await?;
+        {
+            let mut guard = instance.lock().await;
+            guard.runtime_type = "codex".to_string();
+            guard.config = if config.is_object() {
+                config.clone()
+            } else {
+                json!({})
+            };
+            guard.running = true;
+            guard.codex = Some(runtime);
+        }
+        Ok(json!({
+            "runtimeId": runtime_id,
+            "runtime": "codex",
+            "status": "running",
+            "phase": {"code": "ready", "message": "Codex 已连接", "retryable": false},
+            "instanceId": format!("native-{runtime_id}"),
         }))
     }
 
@@ -919,6 +1064,9 @@ impl RuntimeManager {
         let mut guard = instance.lock().await;
         if let Some(dsh) = guard.dsh.take() {
             dsh.stop().await;
+        }
+        if let Some(codex) = guard.codex.take() {
+            codex.stop().await;
         }
         if let Some(client) = guard.acp.take() {
             client.shutdown().await;
