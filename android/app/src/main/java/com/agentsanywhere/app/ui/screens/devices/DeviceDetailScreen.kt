@@ -60,7 +60,6 @@ import com.agentsanywhere.app.feature.devices.DevicePowerOperations
 import com.agentsanywhere.app.feature.devices.DevicePowerController
 import com.agentsanywhere.app.feature.devices.DeviceRuntime
 import com.agentsanywhere.app.feature.devices.deviceDetailState
-import com.agentsanywhere.app.feature.devices.DeviceSetupCredential
 import com.agentsanywhere.app.feature.devices.DeviceSettingsOperations
 import com.agentsanywhere.app.feature.devices.DeviceSettingsState
 import com.agentsanywhere.app.feature.devices.hasDeviceSettings
@@ -104,7 +103,6 @@ fun DeviceDetailScreen(
     onOpenSession: (AgentSession) -> Unit,
     onRenameDevice: suspend (String, String) -> Result<AgentDevice>,
     onDeleteDevice: suspend (String) -> Result<Unit>,
-    onPrepareDeviceSetup: suspend (String) -> Result<DeviceSetupCredential>,
     agentOperations: DeviceAgentOperations,
     deviceSettings: DeviceSettingsOperations,
     appsOperations: DeviceAppsOperations? = null,
@@ -223,16 +221,6 @@ fun DeviceDetailScreen(
                         }
                         .onFailure { error ->
                             actionError = error.message ?: context.getString(R.string.device_detail_delete_failed)
-                        }
-                }
-                is DeviceConfirmAction.RevokeDevice -> {
-                    onPrepareDeviceSetup(device.id)
-                        .onSuccess {
-                            confirmAction = null
-                            actionError = null
-                        }
-                        .onFailure { error ->
-                            actionError = error.message ?: context.getString(R.string.device_detail_revoke_failed)
                         }
                 }
                 // The Agent panel confirms its own deletions.
@@ -435,11 +423,6 @@ fun DeviceDetailScreen(
             device = detail.device,
             onDismiss = { actionsSheetOpen = false },
             onRenameDevice = onRenameDevice,
-            onRevokeDevice = {
-                actionsSheetOpen = false
-                actionError = null
-                confirmAction = DeviceConfirmAction.RevokeDevice(detail.device.name)
-            },
             onDeleteDevice = {
                 actionsSheetOpen = false
                 actionError = null

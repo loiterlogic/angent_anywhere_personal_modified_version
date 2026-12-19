@@ -17,4 +17,3 @@ dependencyResolutionManagement {
 
 rootProject.name = "AgentsAnywhereAndroid"
 include(":app")
-include(":macrobenchmark")

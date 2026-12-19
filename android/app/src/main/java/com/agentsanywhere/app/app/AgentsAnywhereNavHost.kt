@@ -44,15 +44,11 @@ import com.agentsanywhere.app.feature.devices.DevicePowerOperations
 import com.agentsanywhere.app.feature.devices.hasConfiguredDeviceAgents
 import com.agentsanywhere.app.feature.devices.observingDeviceChanges
 import com.agentsanywhere.app.feature.devices.DeviceRuntime
-import com.agentsanywhere.app.feature.devices.DevicePairingStatus
 import com.agentsanywhere.app.feature.devices.DeviceRuntimeList
-import com.agentsanywhere.app.feature.devices.DeviceSetupCredential
 import com.agentsanywhere.app.feature.devices.DeviceSettingsOperations
 import com.agentsanywhere.app.feature.files.FilesController
 import com.agentsanywhere.app.feature.realtime.SessionRealtimeController
-import com.agentsanywhere.app.feature.search.SearchController
 import com.agentsanywhere.app.feature.sessiondetail.SessionDetailController
-import com.agentsanywhere.app.feature.tasks.TasksController
 import com.agentsanywhere.app.feature.sessions.NewSessionCreateDraft
 import com.agentsanywhere.app.feature.sessions.NewSessionCreateOutcome
 import com.agentsanywhere.app.feature.sessions.NewSessionDirectory
@@ -78,7 +74,6 @@ import com.agentsanywhere.app.ui.screens.auth.LoginMethodsScreen
 import com.agentsanywhere.app.ui.screens.auth.QrLoginScreen
 import com.agentsanywhere.app.ui.screens.auth.QrWaitingScreen
 import com.agentsanywhere.app.ui.screens.auth.WebLoginHostScreen
-import com.agentsanywhere.app.ui.screens.devices.AddDeviceScreen
 import com.agentsanywhere.app.ui.screens.devices.DeviceAgentSetupSheet
 import com.agentsanywhere.app.ui.screens.devices.DeviceDetailScreen
 import com.agentsanywhere.app.ui.screens.devices.DevicesScreen
@@ -87,9 +82,7 @@ import com.agentsanywhere.app.ui.screens.home.ArchivedSessionsScreen
 import com.agentsanywhere.app.ui.screens.home.HomeScreen
 import com.agentsanywhere.app.ui.screens.home.HomeTab
 import com.agentsanywhere.app.ui.screens.home.NewSessionScreen
-import com.agentsanywhere.app.ui.screens.tasks.TasksScreen
 import com.agentsanywhere.app.ui.screens.profile.ProfileSettingsDrawer
-import com.agentsanywhere.app.ui.screens.search.SearchScreen
 import com.agentsanywhere.app.ui.screens.sessiondetail.SessionComposerDraftStore
 import com.agentsanywhere.app.ui.screens.sessiondetail.SessionDetailScreen
 import kotlinx.coroutines.launch
@@ -109,7 +102,6 @@ internal fun AgentsAnywhereNavHost(
     preparedSessionDraft: NewSessionDraft?,
     selectedDeviceId: String?,
     deviceDetailReturnDestination: AppDestination,
-    deviceSetupReturnDestination: AppDestination,
     selectedHomeTab: HomeTab,
     userId: String,
     role: String,
@@ -120,8 +112,6 @@ internal fun AgentsAnywhereNavHost(
     projectSessionErrors: Map<ProjectSessionLoadKey, String>,
     initialNewSessionProjectId: String?,
     sessionDetailController: SessionDetailController,
-    tasksController: TasksController? = null,
-    searchController: SearchController? = null,
     sessionRealtimeController: SessionRealtimeController,
     filesController: FilesController,
     pendingMobileLoginQr: MobileLoginQrPayload?,
@@ -145,13 +135,6 @@ internal fun AgentsAnywhereNavHost(
     onSignOut: () -> Unit,
     onRenameDevice: suspend (String, String) -> Result<AgentDevice>,
     onDeleteDevice: suspend (String) -> Result<Unit>,
-    onPrepareDeviceSetup: suspend (String) -> Result<DeviceSetupCredential>,
-    onCreateDeviceSetup: suspend (String) -> Result<DeviceSetupCredential>,
-    onClaimDevicePairCode: suspend (DeviceSetupCredential, String) -> Result<AgentDevice>,
-    devicePairingStates: Map<String, DevicePairingStatus>,
-    onWaitForPairingDevice: (String) -> Unit,
-    onClearDevicePairing: (String) -> Unit,
-    onDevicePairingComplete: () -> Unit,
     onListDeviceRuntimes: suspend (String) -> Result<DeviceRuntimeList>,
     deviceAgents: DeviceAgentOperations,
     deviceSettings: DeviceSettingsOperations,
@@ -177,7 +160,6 @@ internal fun AgentsAnywhereNavHost(
     onListDirectory: suspend (String, String, String) -> Result<NewSessionDirectory>,
     onListNewSessionRuntimes: suspend (String) -> Result<DeviceRuntimeList>,
     onLoadNewSessionRuntimeCapabilities: suspend (String, String) -> Result<NewSessionRuntimeCapabilities>,
-    onPrepareRuntimeWorkspace: suspend (String, String, String) -> Result<com.agentsanywhere.app.feature.sessions.PreparedRuntimeWorkspace>,
     onLoadNewSessionModelCatalog: suspend (String, String) -> Result<NewSessionModelCatalog>,
     onLoadNewSessionPermissionCatalog: suspend (String, String) -> Result<NewSessionPermissionCatalog>,
     onSessionChanged: (AgentSession) -> Unit,
@@ -216,7 +198,6 @@ internal fun AgentsAnywhereNavHost(
     var agentReminderChecked by remember(serverUrl, userId) { mutableStateOf(false) }
     var agentReminderOpen by remember(serverUrl, userId) { mutableStateOf(false) }
     LaunchedEffect(currentDestination, sessionsState.hasLoaded, sessionsState.devices, isRefreshingSessions, serverUrl, userId) {
-        if (currentDestination == AppDestination.DeviceSetup) agentReminderChecked = false
         if (currentDestination != AppDestination.Sessions || !sessionsState.hasLoaded ||
             sessionsState.isLoading || isRefreshingSessions || sessionsState.errorMessage != null || agentReminderChecked) return@LaunchedEffect
         try {
@@ -225,14 +206,6 @@ internal fun AgentsAnywhereNavHost(
             agentReminderOpen = !configured
         } catch (error: CancellationException) { throw error }
         catch (_: Exception) { /* Unknown inventory must not be treated as empty. */ }
-    }
-    // A device that came online after its setup page was left is offered Agent setup here.
-    val onlinePairings = devicePairingStates.filterValues { it == DevicePairingStatus.Online }.keys
-    LaunchedEffect(onlinePairings, showsWorkspace, agentSetupDeviceIds) {
-        if (!showsWorkspace || agentSetupDeviceIds.isNotEmpty()) return@LaunchedEffect
-        val id = onlinePairings.firstOrNull() ?: return@LaunchedEffect
-        onClearDevicePairing(id)
-        if (sessionsState.devices.any { it.id == id }) agentSetupDeviceIds = listOf(id)
     }
     if (agentReminderOpen && currentDestination == AppDestination.Sessions && !profileOpen && agentSetupDeviceIds.isEmpty()) {
         DeviceConfirmDialog(
@@ -247,7 +220,7 @@ internal fun AgentsAnywhereNavHost(
                 when {
                     online.isNotEmpty() -> agentSetupDeviceIds = online.map { it.id }
                     sessionsState.devices.isNotEmpty() -> onOpenDevice(sessionsState.devices.first())
-                    else -> navigate(AppDestination.DeviceSetup)
+                    else -> Unit
                 }
             },
         )
@@ -361,7 +334,6 @@ internal fun AgentsAnywhereNavHost(
                                     onOpenSession = onOpenSession,
                                     onOpenDevice = onOpenDevice,
                                     deviceAgentPreviews = deviceAgentPreviews,
-                                    onPairDevice = { navigate(AppDestination.DeviceSetup) },
                                     metricsOperations = deviceMetrics,
                                     selectedSessionId = selectedSessionId.takeIf { currentDestination == AppDestination.SessionDetail },
                                     compact = compact,
@@ -404,7 +376,6 @@ internal fun AgentsAnywhereNavHost(
                             onListDirectory = onListDirectory,
                             onListRuntimes = onListNewSessionRuntimes,
                             onLoadRuntimeCapabilities = onLoadNewSessionRuntimeCapabilities,
-                            onPrepareRuntimeWorkspace = onPrepareRuntimeWorkspace,
                             onLoadModelCatalog = onLoadNewSessionModelCatalog,
                             onLoadPermissionCatalog = onLoadNewSessionPermissionCatalog,
                             onPrepareSession = onPrepareSession,
@@ -423,7 +394,6 @@ internal fun AgentsAnywhereNavHost(
                             onOpenSession = onOpenSession,
                             onRenameDevice = onRenameDevice,
                             onDeleteDevice = onDeleteDevice,
-                            onPrepareDeviceSetup = onPrepareDeviceSetup,
                             agentOperations = agentOperations,
                             deviceSettings = deviceSettings,
                             appsOperations = deviceApps,
@@ -435,20 +405,6 @@ internal fun AgentsAnywhereNavHost(
                             onBulkSetSessionsArchived = onBulkSetSessionsArchived,
                             onArchiveAllDeviceSessions = onArchiveAllDeviceSessions,
                         )
-                        AppDestination.Tasks -> {
-                            val controller = tasksController
-                            if (controller == null) {
-                                Text(stringResource(R.string.tasks_unavailable))
-                            } else {
-                                TasksScreen(
-                                    controller = controller,
-                                    sessionsState = sessionsState,
-                                    onBack = { navigate(AppDestination.Sessions) },
-                                    onOpenSession = onOpenSession,
-                                    onSessionCreated = onOpenSession,
-                                )
-                            }
-                        }
                         AppDestination.Devices -> DevicesScreen(
                             state = sessionsState,
                             isRefreshing = isRefreshingSessions,
@@ -456,26 +412,7 @@ internal fun AgentsAnywhereNavHost(
                             onOpenDevice = onOpenDevice,
                             onBack = { navigate(AppDestination.Sessions) },
                             agentPreviews = deviceAgentPreviews,
-                            onAddDevice = { navigate(AppDestination.DeviceSetup) },
                         )
-                        AppDestination.DeviceSetup -> androidx.compose.runtime.key(serverUrl, userId) {
-                            AddDeviceScreen(
-                                agentOperations = agentOperations,
-                                onCheckAgents = checkAgents,
-                                devices = sessionsState.devices,
-                                pairingStates = devicePairingStates,
-                                onBack = { navigate(deviceSetupReturnDestination) },
-                                onComplete = {
-                                    onDevicePairingComplete()
-                                    navigate(deviceSetupReturnDestination)
-                                },
-                                onCreateCredential = onCreateDeviceSetup,
-                                onRenameDevice = onRenameDevice,
-                                onClaimPairCode = onClaimDevicePairCode,
-                                onWaitForDevice = onWaitForPairingDevice,
-                                onClearPairing = onClearDevicePairing,
-                            )
-                        }
                         AppDestination.Usage -> {
                             val closeUsage = {
                                 navigate(AppDestination.valueOf(usageReturnDestination))
@@ -483,19 +420,6 @@ internal fun AgentsAnywhereNavHost(
                             }
                             if (usageController != null) {
                                 com.agentsanywhere.app.ui.screens.usage.UsageScreen(usageController, onBack = closeUsage)
-                            }
-                        }
-                        AppDestination.Search -> {
-                            val controller = searchController
-                            if (controller == null) {
-                                Text(stringResource(R.string.search_unavailable))
-                            } else {
-                                SearchScreen(
-                                    controller = controller,
-                                    onBack = { navigate(AppDestination.Sessions) },
-                                    onOpenSession = onOpenSessionId,
-                                    onOpenTasks = { navigate(AppDestination.Tasks) },
-                                )
                             }
                         }
                         AppDestination.ArchivedSessions -> androidx.compose.runtime.key(serverUrl, userId) {
@@ -563,5 +487,4 @@ private val workspaceDestinations = AppDestination.entries.toSet() - setOf(
     AppDestination.ServerSetup,
     AppDestination.QrLogin,
     AppDestination.QrWaiting,
-    AppDestination.DeviceSetup,
 )

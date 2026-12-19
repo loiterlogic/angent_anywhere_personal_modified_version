@@ -13,8 +13,8 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 /**
- * One set of number and date formats for every usage surface (usage-ui-design.md
- * §7.3). The session strip and the dashboard must never disagree about a value.
+ * One set of number and date formats for every usage surface. The session strip
+ * and the dashboard must never disagree about a value.
  */
 internal fun moneyText(value: BigDecimal?): String {
     if (value == null) return "—"

@@ -8,7 +8,6 @@ import com.agentsanywhere.app.ui.designsystem.AAConfirmDialog
 
 internal sealed interface DeviceConfirmAction {
     data object DeleteDevice : DeviceConfirmAction
-    data class RevokeDevice(val deviceName: String) : DeviceConfirmAction
     data class DeleteRuntimeConfig(val runtime: DeviceRuntime) : DeviceConfirmAction
     data class ArchiveAllSessions(
         val deviceName: String,
@@ -40,12 +39,6 @@ internal fun DeviceConfirmDialog(
                 errorMessage != null -> stringResource(R.string.device_confirm_retry_delete)
                 else -> stringResource(R.string.common_delete)
             }
-        }
-        is DeviceConfirmAction.RevokeDevice -> {
-            danger = true
-            title = stringResource(R.string.device_confirm_revoke_title)
-            body = stringResource(R.string.device_confirm_revoke_body, action.deviceName)
-            confirmLabel = if (busy) stringResource(R.string.device_confirm_revoking) else stringResource(R.string.common_revoke)
         }
         is DeviceConfirmAction.DeleteRuntimeConfig -> {
             danger = true

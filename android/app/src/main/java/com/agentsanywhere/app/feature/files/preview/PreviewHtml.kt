@@ -101,3 +101,23 @@ fun svgPreviewHtml(darkCanvas: Boolean): String = previewHtmlPage(
     "<div class=\"page\" style=\"padding:10px\"><img src=\"$SVG_PREVIEW_SOURCE\" style=\"width:100%;height:auto\" alt=\"\"></div>",
     darkCanvas,
 )
+
+
+/** Labels used by converted document previews. */
+data class PreviewLabels(
+    val slide: (Int) -> String = { it.toString() },
+    val chart: String = "",
+    val emptyDocument: String = "",
+    val textOnlyNotice: String = "",
+    val simplifiedNotice: String = "",
+    val rowsTruncated: (Int) -> String = { it.toString() },
+    val columnsTruncated: (Int) -> String = { it.toString() },
+    val slidesTruncated: (Int, Int) -> String = { shown, total -> "$shown/$total" },
+)
+
+internal fun String.htmlEscape(): String = this
+    .replace("&", "&amp;")
+    .replace("<", "&lt;")
+    .replace(">", "&gt;")
+    .replace("\"", "&quot;")
+    .replace("'", "&#39;")

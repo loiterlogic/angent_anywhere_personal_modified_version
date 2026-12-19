@@ -63,7 +63,6 @@ import com.agentsanywhere.app.feature.files.RemoteFileFailure
 import com.agentsanywhere.app.feature.files.RemoteFileInfo
 import com.agentsanywhere.app.feature.files.fileExtension
 import com.agentsanywhere.app.feature.files.filePreviewKind
-import com.agentsanywhere.app.feature.files.preview.PreviewLabels
 import com.agentsanywhere.app.feature.files.remoteFileFailure
 import com.agentsanywhere.app.feature.files.remoteRootForPath
 import com.agentsanywhere.app.feature.files.windowsDriveRoot
@@ -259,11 +258,9 @@ private fun RemoteFilePreviewPage(
         downloading = downloading,
         pendingAction = pendingAction,
     )
-    val labels = rememberPreviewLabels()
-    val host = remember(target, current?.path, labels) {
+    val host = remember(target, current?.path) {
         FilePreviewHost(
             remotePath = current?.path ?: target.path,
-            labels = labels,
             loadDocumentImage = { path ->
                 // Called on a WebView worker thread for images inside Markdown.
                 runBlocking {
@@ -682,27 +679,6 @@ private fun FileActionBar(
                 )
             }
         }
-    }
-}
-
-@Composable
-internal fun rememberPreviewLabels(): PreviewLabels {
-    val context = LocalContext.current
-    val chart = stringResource(R.string.file_preview_chart_placeholder)
-    val empty = stringResource(R.string.file_preview_empty_document)
-    val textOnly = stringResource(R.string.file_preview_text_only_notice)
-    val simplified = stringResource(R.string.file_preview_simplified_notice)
-    return remember(context, chart, empty, textOnly, simplified) {
-        PreviewLabels(
-            slide = { context.getString(R.string.file_preview_slide_label, it) },
-            chart = chart,
-            emptyDocument = empty,
-            textOnlyNotice = textOnly,
-            simplifiedNotice = simplified,
-            rowsTruncated = { context.resources.getQuantityString(R.plurals.file_preview_rows_truncated, it, it) },
-            columnsTruncated = { context.resources.getQuantityString(R.plurals.file_preview_columns_truncated, it, it) },
-            slidesTruncated = { shown, total -> context.getString(R.string.file_preview_slides_truncated, shown, total) },
-        )
     }
 }
 

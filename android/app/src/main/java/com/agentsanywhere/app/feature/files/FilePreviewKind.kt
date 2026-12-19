@@ -6,12 +6,7 @@ enum class FilePreviewKind {
     Markdown,
     Html,
     Svg,
-    Docx,
-    Pptx,
-    Xlsx,
     Csv,
-    LegacyWord,
-    LegacyPowerPoint,
     Image,
     Text,
     Unsupported,
@@ -108,12 +103,7 @@ fun filePreviewKind(name: String, mediaType: String? = null): FilePreviewKind {
     val extension = fileExtension(name)
     when (extension) {
         "pdf" -> return FilePreviewKind.Pdf
-        "docx", "docm", "dotx" -> return FilePreviewKind.Docx
-        "pptx", "pptm", "ppsx" -> return FilePreviewKind.Pptx
-        "xlsx", "xlsm" -> return FilePreviewKind.Xlsx
         "csv", "tsv" -> return FilePreviewKind.Csv
-        "doc", "dot" -> return FilePreviewKind.LegacyWord
-        "ppt", "pps" -> return FilePreviewKind.LegacyPowerPoint
         "svg" -> return FilePreviewKind.Svg
     }
     if (extension in MarkdownExtensions) return FilePreviewKind.Markdown

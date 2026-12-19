@@ -28,7 +28,6 @@ import com.agentsanywhere.app.ui.designsystem.AABottomSheet
 import com.agentsanywhere.app.ui.designsystem.AABottomSheetItem
 import com.agentsanywhere.app.ui.designsystem.AATextField
 import com.composables.icons.lucide.AppWindow
-import com.composables.icons.lucide.KeyRound
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Pencil
 import com.composables.icons.lucide.Trash2
@@ -39,7 +38,6 @@ internal fun DeviceActionsSheet(
     device: AgentDevice,
     onDismiss: () -> Unit,
     onRenameDevice: suspend (String, String) -> Result<AgentDevice>,
-    onRevokeDevice: () -> Unit,
     onDeleteDevice: () -> Unit,
     onOpenApps: (() -> Unit)? = null,
 ) {
@@ -128,9 +126,6 @@ internal fun DeviceActionsSheet(
                     AABottomSheetItem(icon = Lucide.AppWindow, text = stringResource(R.string.device_actions_open_apps), onClick = onOpenApps)
                 }
                 AABottomSheetItem(icon = Lucide.Pencil, text = stringResource(R.string.device_actions_rename), onClick = { renaming = true })
-                if (device.online) {
-                    AABottomSheetItem(icon = Lucide.KeyRound, text = stringResource(R.string.common_revoke), onClick = onRevokeDevice)
-                }
                 AABottomSheetItem(icon = Lucide.Trash2, text = stringResource(R.string.common_delete), danger = true, onClick = onDeleteDevice)
             }
         }

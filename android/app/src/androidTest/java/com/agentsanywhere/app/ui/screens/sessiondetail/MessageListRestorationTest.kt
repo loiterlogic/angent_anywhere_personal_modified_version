@@ -246,7 +246,7 @@ class MessageListRestorationTest {
                                         }
                                     },
                                     onPreviewAttachment = {}, onOpenAttachment = {}, onCopyMessage = {},
-                                    onShareReply = {}, onOpenFile = {},
+                                    onOpenFile = {},
                                 )
                             }
                         }

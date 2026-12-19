@@ -58,15 +58,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import com.agentsanywhere.app.api.ApiClient
 import com.agentsanywhere.app.api.ApiException
-import com.agentsanywhere.app.api.AnnouncementsApi
 import com.agentsanywhere.app.api.AuthApi
 import com.agentsanywhere.app.api.DevicesApi
 import com.agentsanywhere.app.api.FilesApi
 import com.agentsanywhere.app.api.RealtimeApi
-import com.agentsanywhere.app.api.SearchApi
 import com.agentsanywhere.app.api.SessionsApi
-import com.agentsanywhere.app.api.TasksApi
-import com.agentsanywhere.app.config.AppConfig
 import com.agentsanywhere.app.feature.auth.AuthController
 import com.agentsanywhere.app.feature.auth.AuthSessionStore
 import com.agentsanywhere.app.feature.auth.MobileAuthSessionRefresher
@@ -75,7 +71,6 @@ import com.agentsanywhere.app.feature.auth.WebLoginViewModel
 import com.agentsanywhere.app.feature.cache.OfflineReadCache
 import com.agentsanywhere.app.feature.cache.offlineAccountScope
 import com.agentsanywhere.app.feature.devices.DevicesController
-import com.agentsanywhere.app.feature.devices.DevicePairingMonitor
 import com.agentsanywhere.app.feature.devices.DeviceRuntime
 import com.agentsanywhere.app.feature.devices.deviceRuntimeInventory
 import com.agentsanywhere.app.feature.files.FilesController
@@ -89,8 +84,6 @@ import com.agentsanywhere.app.feature.outbox.SessionsOutboxTransport
 import com.agentsanywhere.app.feature.realtime.RealtimeClientIdStore
 import com.agentsanywhere.app.feature.realtime.SessionRealtimeController
 import com.agentsanywhere.app.feature.sessions.SessionsController
-import com.agentsanywhere.app.feature.search.SearchController
-import com.agentsanywhere.app.feature.tasks.TasksController
 import com.agentsanywhere.app.feature.sessions.SessionsState
 import com.agentsanywhere.app.feature.sessions.NewSessionCreateOutcome
 import com.agentsanywhere.app.feature.sessions.NewSessionDraft
@@ -122,8 +115,6 @@ import com.agentsanywhere.app.ui.designsystem.AgentsAnywhereTheme
 import com.agentsanywhere.app.ui.designsystem.noRippleClickable
 import com.agentsanywhere.app.ui.designsystem.rememberReducedMotion
 import com.agentsanywhere.app.ui.screens.home.HomeTab
-import com.agentsanywhere.app.ui.screens.announcements.AnnouncementGate
-import com.agentsanywhere.app.ui.screens.announcements.AnnouncementPage
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
@@ -167,7 +158,6 @@ fun AgentsAnywhereApp(
     }
     var selectedDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
     var deviceDetailReturnDestinationName by rememberSaveable { mutableStateOf(AppDestination.Devices.name) }
-    var deviceSetupReturnDestinationName by rememberSaveable { mutableStateOf(AppDestination.Devices.name) }
     var selectedHomeTabName by rememberSaveable { mutableStateOf(HomeTab.Active.name) }
     val unauthorizedTokens = remember { Channel<String>(capacity = Channel.UNLIMITED) }
     val sessionRefresher = remember(sessionStore) { MobileAuthSessionRefresher(sessionStore) }
@@ -198,7 +188,6 @@ fun AgentsAnywhereApp(
     }
     val usageReadScope = rememberCoroutineScope()
     val realtimeApi = remember(apiClient) { RealtimeApi(client = apiClient) }
-    val announcementsApi = remember(apiClient) { AnnouncementsApi(apiClient) }
     val realtimeClientId = remember(context) { RealtimeClientIdStore(context).readOrCreate() }
     val notificationPreferences = remember(context) { SessionNotificationPreferences(context) }
     val sessionNotifier = remember(context) { SessionNotifier(context) }
@@ -215,22 +204,10 @@ fun AgentsAnywhereApp(
         SessionsController(
             labels = SessionLabels.of(context),
             sessionsApi = SessionsApi(apiClient),
-            workflowApi = com.agentsanywhere.app.api.RuntimeWorkflowApi(apiClient),
-            workflowReferences = com.agentsanywhere.app.feature.sessions.RuntimeWorkflowReferenceStore(context),
             devicesApi = DevicesApi(apiClient),
             filesApi = FilesApi(apiClient),
             sessionStore = sessionStore,
         )
-    }
-    val tasksController = remember(context, sessionStore, apiClient, sessionsController) {
-        TasksController(
-            api = TasksApi(apiClient),
-            store = sessionStore,
-            sessionsController = sessionsController,
-        )
-    }
-    val searchController = remember(apiClient, sessionStore) {
-        SearchController(SearchApi(apiClient), sessionStore)
     }
     val devicesController = remember(context, sessionStore, apiClient) {
         DevicesController(
@@ -337,11 +314,6 @@ fun AgentsAnywhereApp(
             kotlinx.coroutines.delay(10 * 60_000L)
         }
     }
-    LaunchedEffect(hasAuthSession, sessionStore.readServerUrl(), sessionStore.readUserId()) { if (hasAuthSession) sessionsController.workflows.restore() else sessionsController.workflows.clear() }
-    val announcementsServerUrl = sessionStore.readServerUrl()
-    val announcementsAllowed = hasAuthSession && announcementsServerUrl.isNotBlank() && currentDestination !in setOf(
-        AppDestination.LoginMethods, AppDestination.ServerSetup, AppDestination.QrLogin, AppDestination.QrWaiting,
-    )
     var sessionsState by remember(sessionsController, authSessionId) {
         mutableStateOf(
             if (hasAuthSession) {
@@ -711,32 +683,9 @@ fun AgentsAnywhereApp(
         if (destination == AppDestination.NewSession || destination == AppDestination.NewProject) {
             initialNewSessionProjectId = null
         }
-        if (
-            destination == AppDestination.DeviceSetup &&
-            destinationName != AppDestination.DeviceSetup.name
-        ) {
-            deviceSetupReturnDestinationName = destinationName
-        }
         destinationName = destination.name
     }
 
-    val realtimeServerUrl = sessionStore.readServerUrl()
-    val realtimeAccessToken = sessionStore.readAccessToken()
-    val devicePairingMonitor = remember(realtimeServerUrl, realtimeAccessToken) { DevicePairingMonitor() }
-    val devicePairingStates by devicePairingMonitor.states.collectAsState()
-    LaunchedEffect(devicePairingMonitor, appVisible, hasAuthSession) {
-        if (!hasAuthSession || !appVisible) return@LaunchedEffect
-        devicePairingMonitor.observe(
-            loadDevice = devicesController::getDevice,
-            onOnline = { device ->
-                if (dashboardAccountIsCurrent()) {
-                    dashboardFence.devicesChanged()
-                    sessionsState = sessionsState.withPatchedDevice(device)
-                    refreshSessions()
-                }
-            },
-        )
-    }
     LaunchedEffect(authSessionId, accountCacheScope) {
         val cacheScope = accountCacheScope ?: return@LaunchedEffect
         val stamp = dashboardFence.stamp()
@@ -757,6 +706,7 @@ fun AgentsAnywhereApp(
         val projection = sessionsState
         dashboardPreviewStore.write(cacheScope, projection) { dashboardAccountIsCurrent() && !dashboardAccessDenied }
     }
+    val realtimeServerUrl = sessionStore.readServerUrl()
     LaunchedEffect(authSessionId, appVisible, realtimeServerUrl, dashboardRealtimeController) {
         if (!dashboardAccountIsCurrent()) return@LaunchedEffect
         if (!appVisible) {
@@ -935,7 +885,6 @@ fun AgentsAnywhereApp(
         preparedSessionDraft = preparedSessionDraft,
         selectedDeviceId = selectedDeviceId,
         deviceDetailReturnDestination = AppDestination.valueOf(deviceDetailReturnDestinationName),
-        deviceSetupReturnDestination = AppDestination.valueOf(deviceSetupReturnDestinationName),
         selectedHomeTab = HomeTab.valueOf(selectedHomeTabName),
         userId = authController.savedUserId(),
         role = authController.savedRole(),
@@ -946,8 +895,6 @@ fun AgentsAnywhereApp(
         projectSessionErrors = projectSessionErrors,
         initialNewSessionProjectId = initialNewSessionProjectId,
         sessionDetailController = sessionDetailController,
-        tasksController = tasksController,
-        searchController = searchController,
         sessionRealtimeController = sessionRealtimeController,
         filesController = filesController,
         pendingMobileLoginQr = pendingMobileLoginQr,
@@ -1052,48 +999,6 @@ fun AgentsAnywhereApp(
                         destinationName = AppDestination.Devices.name
                     }
             }
-        },
-        onPrepareDeviceSetup = { connectorId ->
-            if (!hasAuthSession) {
-                Result.failure(IllegalStateException("Sign in again to set up this device."))
-            } else {
-                devicesController.prepareDeviceSetup(connectorId)
-                    .onSuccess { credential ->
-                        if (!dashboardAccountIsCurrent()) return@onSuccess
-                        dashboardFence.devicesChanged()
-                        sessionsState = sessionsState.withPatchedDevice(credential.device)
-                    }
-            }
-        },
-        onCreateDeviceSetup = { name ->
-            if (!hasAuthSession) {
-                Result.failure(IllegalStateException("Sign in again to pair a new device."))
-            } else {
-                devicesController.createDeviceSetup(name)
-                    .onSuccess { credential ->
-                        if (!dashboardAccountIsCurrent()) return@onSuccess
-                        dashboardFence.devicesChanged()
-                        sessionsState = sessionsState.withPatchedDevice(credential.device)
-                    }
-            }
-        },
-        onClaimDevicePairCode = { credential, code ->
-            if (!hasAuthSession) {
-                Result.failure(IllegalStateException("Sign in again to claim this pair code."))
-            } else {
-                devicesController.claimDevicePairCode(credential, code)
-                    .onSuccess { device ->
-                        if (!dashboardAccountIsCurrent()) return@onSuccess
-                        dashboardFence.devicesChanged()
-                        sessionsState = sessionsState.withPatchedDevice(device)
-                    }
-            }
-        },
-        devicePairingStates = devicePairingStates,
-        onWaitForPairingDevice = devicePairingMonitor::waitForDevice,
-        onClearDevicePairing = devicePairingMonitor::clear,
-        onDevicePairingComplete = {
-            refreshSessions()
         },
         onListDeviceRuntimes = { connectorId ->
             if (!hasAuthSession) {
@@ -1313,7 +1218,6 @@ fun AgentsAnywhereApp(
         onLoadNewSessionRuntimeCapabilities = { connectorId, runtime ->
             sessionsController.loadNewSessionRuntimeCapabilities(connectorId, runtime)
         },
-        onPrepareRuntimeWorkspace = { connector, runtime, project -> sessionsController.prepareRuntimeWorkspace(connector, runtime, project) },
         onLoadNewSessionModelCatalog = { connectorId, runtime ->
             sessionsController.loadNewSessionModelCatalog(connectorId, runtime)
         },
@@ -1328,25 +1232,7 @@ fun AgentsAnywhereApp(
             destinationName = AppDestination.QrWaiting.name
         },
     )
-    com.agentsanywhere.app.ui.screens.home.RuntimeWorkflowDialog(sessionsController.workflows) {
-        sessionsController.openAcceptedWorkflow(sessionsState.devices).onSuccess { session ->
-            applySessionChange { it.withPatchedSession(session) }
-            preparedSessionDraft = null
-            selectedSessionId = session.id
-            destinationName = AppDestination.SessionDetail.name
-        }
-    }
-    AnnouncementGate(
-        api = announcementsApi,
-        serverUrl = announcementsServerUrl.ifBlank { AppConfig.OFFICIAL_SERVER_URL },
-        page = when {
-            currentDestination == AppDestination.LoginMethods -> AnnouncementPage.Login
-            announcementsAllowed -> AnnouncementPage.App
-            else -> null
-        },
-        appVisible = appVisible,
-        blocked = false,
-    )
+
 }
 
 

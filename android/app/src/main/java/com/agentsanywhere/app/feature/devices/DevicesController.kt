@@ -123,81 +123,6 @@ class DevicesController(
         }
     }
 
-    suspend fun createDeviceSetup(name: String): Result<DeviceSetupCredential> {
-        val auth = authSession()
-            ?: return Result.failure(IllegalStateException("Sign in again to pair a new device."))
-        val cleanName = name.trim().ifBlank { "Device" }
-
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                val credential = devicesApi.createDevice(
-                    serverUrl = auth.serverUrl,
-                    authorizationToken = auth.accessToken,
-                    name = cleanName,
-                )
-                DeviceSetupCredential(
-                    device = credential.device.toAgentDevice(),
-                    serverUrl = auth.serverUrl.trimEnd('/'),
-                    connectorToken = credential.deviceToken,
-                )
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not generate connector token.", error)
-            }
-        }
-    }
-
-    suspend fun prepareDeviceSetup(connectorId: String): Result<DeviceSetupCredential> {
-        val auth = authSession()
-            ?: return Result.failure(IllegalStateException("Sign in again to set up this device."))
-
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                val credential = devicesApi.revokeDevice(
-                    serverUrl = auth.serverUrl,
-                    authorizationToken = auth.accessToken,
-                    deviceId = connectorId,
-                )
-                DeviceSetupCredential(
-                    device = credential.device.toAgentDevice(),
-                    serverUrl = auth.serverUrl.trimEnd('/'),
-                    connectorToken = credential.deviceToken,
-                )
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not prepare device setup.", error)
-            }
-        }
-    }
-
-    suspend fun claimDevicePairCode(
-        credential: DeviceSetupCredential,
-        code: String,
-    ): Result<AgentDevice> {
-        val auth = authSession()
-            ?: return Result.failure(IllegalStateException("Sign in again to claim this pair code."))
-        val cleanCode = code.trim().uppercase()
-        if (cleanCode.isBlank()) {
-            return Result.failure(IllegalArgumentException("Enter the code shown by uvx anywhere-cli pair."))
-        }
-
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                devicesApi.claimPairing(
-                    serverUrl = auth.serverUrl,
-                    authorizationToken = auth.accessToken,
-                    code = cleanCode,
-                    name = credential.device.name,
-                    deviceId = credential.device.id,
-                    deviceToken = credential.connectorToken,
-                ).toAgentDevice()
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not claim pairing code.", error)
-            }
-        }
-    }
-
     override suspend fun listDeviceRuntimes(
         connectorId: String,
     ): Result<DeviceRuntimeList> {
@@ -504,12 +429,6 @@ class DevicesController(
     )
 
 }
-
-data class DeviceSetupCredential(
-    val device: AgentDevice,
-    val serverUrl: String,
-    val connectorToken: String,
-)
 
 fun RemoteDevice.toAgentDevice(): AgentDevice {
     return AgentDevice(

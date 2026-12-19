@@ -806,7 +806,6 @@ class MessageListScrollFollowTest {
                                 onPreviewAttachment = {},
                                 onOpenAttachment = {},
                                 onCopyMessage = {},
-                                onShareReply = {},
                                 onOpenFile = {},
                             )
                         }

@@ -85,7 +85,6 @@ fun DevicesScreen(
     onOpenDevice: (AgentDevice) -> Unit,
     onBack: (() -> Unit)? = null,
     agentPreviews: DeviceAgentPreviews,
-    onAddDevice: () -> Unit,
 ) {
     val colors = LocalAAColors.current
     val darkMode = colors.isDark
@@ -135,9 +134,6 @@ fun DevicesScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp),
                     ) {
-                        item("add-device") {
-                            AddDeviceRow(onClick = onAddDevice)
-                        }
                         if (devices.isEmpty()) {
                             item("empty") {
                                 DevicesEmptyState(message = state.errorMessage, onRetry = onRefresh)
@@ -259,63 +255,6 @@ private fun DevicesHeader(onBack: (() -> Unit)?) {
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-@Composable
-private fun AddDeviceRow(onClick: () -> Unit) {
-    val colors = LocalAAColors.current
-    val title = colors.inkSoft
-    val meta = colors.faint
-    val haptic = LocalHapticFeedback.current
-
-    AASurfaceCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .noRippleClickable {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                onClick()
-            },
-        color = colors.raisedSurface,
-        borderColor = colors.border,
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(60.dp)
-                .padding(start = 12.dp, end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(42.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(colors.well),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Lucide.Plus,
-                    contentDescription = null,
-                    tint = title,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
-            Spacer(Modifier.width(11.dp))
-            Text(
-                text = stringResource(R.string.devices_add_new),
-                modifier = Modifier.weight(1f),
-                color = title,
-                style = AAText.cardTitle,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Icon(
-                imageVector = Lucide.ChevronRight,
-                contentDescription = null,
-                tint = meta,
-                modifier = Modifier.size(20.dp),
-            )
-        }
     }
 }
 

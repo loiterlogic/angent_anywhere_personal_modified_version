@@ -74,7 +74,6 @@ import com.composables.icons.lucide.Camera
 import com.composables.icons.lucide.File
 import com.composables.icons.lucide.Image
 import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.Mic
 import kotlinx.coroutines.delay
 
 @Composable
@@ -117,7 +116,6 @@ internal fun MessageComposer(
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
     onOpenCamera: () -> Unit,
-    onVoiceInput: () -> Unit = {},
     onRemoveAttachment: (PendingAttachment) -> Unit,
     onRetryAttachment: (PendingAttachment) -> Unit,
     onPreviewAttachment: (PendingAttachment) -> Unit,
@@ -209,7 +207,6 @@ internal fun MessageComposer(
                 interrupting = interrupting,
                 onOpenRuntimeSettings = onOpenRuntimeSettings,
                 onOpenAttachMenu = { if (attachmentsEnabled) showAttachMenu = true },
-                onVoiceInput = onVoiceInput,
                 onSend = onSend,
                 onInterrupt = onInterrupt,
                 alternativeDeliveries = alternativeDeliveries,
@@ -491,7 +488,6 @@ private fun ComposerActions(
     interrupting: Boolean,
     onOpenRuntimeSettings: () -> Unit,
     onOpenAttachMenu: () -> Unit,
-    onVoiceInput: () -> Unit,
     onSend: () -> Unit,
     onInterrupt: () -> Unit,
     alternativeDeliveries: List<MessageDelivery>,
@@ -543,22 +539,6 @@ private fun ComposerActions(
                 contentAlignment = Alignment.Center,
             ) {
                 PlusMiniGlyph(icon)
-            }
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .background(surface)
-                    .border(1.dp, border, CircleShape)
-                    .noRippleClickable(onClick = onVoiceInput),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Lucide.Mic,
-                    contentDescription = stringResource(R.string.composer_voice_input),
-                    tint = icon,
-                    modifier = Modifier.size(18.dp),
-                )
             }
             Box(
                 modifier = Modifier

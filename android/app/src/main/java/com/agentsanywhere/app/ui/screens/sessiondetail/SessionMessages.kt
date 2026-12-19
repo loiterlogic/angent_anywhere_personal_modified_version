@@ -117,7 +117,6 @@ import com.composables.icons.lucide.FilePenLine
 import com.composables.icons.lucide.Hammer
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Sparkles
-import com.composables.icons.lucide.SquareArrowOutUpRight
 import com.composables.icons.lucide.SquareTerminal
 import com.composables.icons.lucide.WifiOff
 import kotlinx.coroutines.delay
@@ -303,7 +302,6 @@ internal fun MessageList(
     onPreviewAttachment: (TimelineAttachment) -> Unit,
     onOpenAttachment: (TimelineAttachment) -> Unit,
     onCopyMessage: (String) -> Unit,
-    onShareReply: (List<String>) -> Unit,
     onOpenFile: (String) -> Unit,
     onFailedMessage: (TimelineMessage) -> Unit = {},
     onRespondNotice: (RuntimeNotice, RuntimeNoticeAction, Map<String, Any?>?) -> Unit = { _, _, _ -> },
@@ -601,7 +599,6 @@ internal fun MessageList(
                                             darkMode = darkMode,
                                             action = action,
                                             onCopyMessage = onCopyMessage,
-                                            onShareReply = onShareReply,
                                         )
                                     }
                                 }
@@ -660,7 +657,6 @@ private fun AgentReplyActions(
     darkMode: Boolean,
     action: AgentReplyAction,
     onCopyMessage: (String) -> Unit,
-    onShareReply: (List<String>) -> Unit,
 ) {
     val divider = LocalAAColors.current.border.copy(alpha = 0.5f)
     Column(
@@ -683,21 +679,8 @@ private fun AgentReplyActions(
                 darkMode = darkMode,
                 onClick = { onCopyMessage(action.copyText) },
             )
-            MessageShareButton(
-                onClick = { onShareReply(action.itemIds) },
-            )
         }
     }
-}
-
-@Composable
-private fun MessageShareButton(onClick: () -> Unit) {
-    AAIconButton(
-        icon = Lucide.SquareArrowOutUpRight,
-        contentDescription = stringResource(R.string.session_share),
-        onClick = onClick,
-        tint = LocalAAColors.current.muted,
-    )
 }
 
 internal fun groupTimelineMessages(

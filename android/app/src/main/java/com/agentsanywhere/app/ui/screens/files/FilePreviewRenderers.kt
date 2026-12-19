@@ -61,21 +61,13 @@ import com.agentsanywhere.app.R
 import com.agentsanywhere.app.feature.files.FilePreviewKind
 import com.agentsanywhere.app.feature.files.TEXT_PREVIEW_MAX_BYTES
 import com.agentsanywhere.app.feature.files.fileMimeType
-import com.agentsanywhere.app.feature.files.preview.DocxHtmlConverter
-import com.agentsanywhere.app.feature.files.preview.LegacyOfficeConverter
 import com.agentsanywhere.app.feature.files.preview.MarkdownHtmlConverter
-import com.agentsanywhere.app.feature.files.preview.OfficeHtml
 import com.agentsanywhere.app.feature.files.preview.PREVIEW_BASE_URL
 import com.agentsanywhere.app.feature.files.preview.PREVIEW_FILE_PATH
 import com.agentsanywhere.app.feature.files.preview.PREVIEW_HOST
 import com.agentsanywhere.app.feature.files.preview.PREVIEW_OPEN_PATH
-import com.agentsanywhere.app.feature.files.preview.PptxHtmlConverter
-import com.agentsanywhere.app.feature.files.preview.PreviewFailureReason
-import com.agentsanywhere.app.feature.files.preview.PreviewLabels
 import com.agentsanywhere.app.feature.files.preview.PreviewTextContent
-import com.agentsanywhere.app.feature.files.preview.PreviewUnavailableException
 import com.agentsanywhere.app.feature.files.preview.SVG_PREVIEW_SOURCE
-import com.agentsanywhere.app.feature.files.preview.SpreadsheetHtmlConverter
 import com.agentsanywhere.app.feature.files.preview.readPreviewText
 import com.agentsanywhere.app.feature.files.preview.svgPreviewHtml
 import com.agentsanywhere.app.ui.designsystem.AAText
@@ -88,17 +80,15 @@ import com.composables.icons.lucide.X
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.saket.telephoto.zoomable.coil3.ZoomableAsyncImage
-import java.io.ByteArrayInputStream
 import java.io.Closeable
+import java.io.ByteArrayInputStream
 import java.io.File
-import java.util.zip.ZipFile
 import kotlin.math.roundToInt
 
 /** What the preview body needs from the screen around it. */
 internal class FilePreviewHost(
     /** Absolute work-device path of the file being shown, for resolving relative links. */
     val remotePath: String,
-    val labels: PreviewLabels,
     /** Blocking download of an image referenced by a document; called off the main thread. */
     val loadDocumentImage: (remotePath: String) -> File?,
     val onOpenRemotePath: (String) -> Unit,
@@ -124,15 +114,13 @@ internal fun FilePreviewBody(
             modifier = modifier.fillMaxSize().padding(8.dp),
         )
         FilePreviewKind.Text -> TextFilePreview(file = file, darkMode = darkMode, modifier = modifier)
-        FilePreviewKind.Markdown, FilePreviewKind.Html, FilePreviewKind.Svg, FilePreviewKind.Csv ->
+        FilePreviewKind.Csv -> TextFilePreview(file = file, darkMode = darkMode, modifier = modifier)
+        FilePreviewKind.Markdown, FilePreviewKind.Html, FilePreviewKind.Svg ->
             if (showSource) {
                 TextFilePreview(file = file, darkMode = darkMode, modifier = modifier)
             } else {
                 ConvertedWebPreview(file, name, kind, darkMode, host, modifier)
             }
-        FilePreviewKind.Docx, FilePreviewKind.Pptx, FilePreviewKind.Xlsx,
-        FilePreviewKind.LegacyWord, FilePreviewKind.LegacyPowerPoint ->
-            ConvertedWebPreview(file, name, kind, darkMode, host, modifier)
         FilePreviewKind.Unsupported -> Unit
     }
 }
@@ -140,10 +128,9 @@ internal fun FilePreviewBody(
 /** Which kinds offer a "source" toggle next to the rendered preview. */
 internal fun FilePreviewKind.hasSourceView(): Boolean =
     this == FilePreviewKind.Markdown || this == FilePreviewKind.Html ||
-        this == FilePreviewKind.Svg || this == FilePreviewKind.Csv
+        this == FilePreviewKind.Svg
 
 private sealed interface WebContent {
-    data class Office(val document: OfficeHtml) : WebContent
     data class Page(val html: String, val javaScript: Boolean) : WebContent
 }
 
@@ -161,18 +148,6 @@ private fun ConvertedWebPreview(
         content = withContext(Dispatchers.Default) {
             runCatching {
                 when (kind) {
-                    FilePreviewKind.Docx -> WebContent.Office(DocxHtmlConverter.convert(file, host.labels, darkMode))
-                    FilePreviewKind.Pptx -> WebContent.Office(PptxHtmlConverter.convert(file, host.labels, darkMode))
-                    FilePreviewKind.Xlsx -> WebContent.Office(SpreadsheetHtmlConverter.convertXlsx(file, host.labels, darkMode))
-                    FilePreviewKind.LegacyWord -> WebContent.Office(LegacyOfficeConverter.convertDoc(file, host.labels, darkMode))
-                    FilePreviewKind.LegacyPowerPoint -> WebContent.Office(LegacyOfficeConverter.convertPpt(file, host.labels, darkMode))
-                    FilePreviewKind.Csv -> {
-                        val text = readPreviewText(file, TEXT_PREVIEW_MAX_BYTES)
-                        val delimiter = SpreadsheetHtmlConverter.delimiterFor(name, text.text.take(4096))
-                        WebContent.Office(
-                            SpreadsheetHtmlConverter.convertDelimited(text.text, delimiter, text.truncated, host.labels, darkMode),
-                        )
-                    }
                     FilePreviewKind.Markdown -> {
                         val text = readPreviewText(file, TEXT_PREVIEW_MAX_BYTES)
                         WebContent.Page(MarkdownHtmlConverter.convert(text.text, host.remotePath, darkMode), javaScript = false)
@@ -187,26 +162,10 @@ private fun ConvertedWebPreview(
     when {
         result == null -> PreviewProgress(stringResource(R.string.file_preview_rendering), modifier)
         result.isFailure -> PreviewFailure(
-            message = stringResource(
-                when ((result.exceptionOrNull() as? PreviewUnavailableException)?.reason) {
-                    PreviewFailureReason.Damaged -> R.string.file_preview_document_damaged
-                    PreviewFailureReason.TooLarge -> R.string.file_preview_document_too_large
-                    PreviewFailureReason.PasswordProtected -> R.string.file_preview_document_protected
-                    null -> R.string.file_preview_render_failed
-                },
-            ),
+            message = stringResource(R.string.file_preview_render_failed),
             modifier = modifier,
         )
         else -> when (val web = result.getOrThrow()) {
-            is WebContent.Office -> PreviewWebView(
-                html = web.document.html,
-                javaScript = false,
-                allowNetwork = false,
-                darkMode = darkMode,
-                serveResource = { uri -> serveOfficeMedia(file, web.document.media, uri) },
-                host = host,
-                modifier = modifier,
-            )
             is WebContent.Page -> PreviewWebView(
                 html = web.html,
                 javaScript = web.javaScript,
@@ -226,19 +185,6 @@ private fun ConvertedWebPreview(
             )
         }
     }
-}
-
-private fun serveOfficeMedia(file: File, media: Map<String, String>, uri: Uri): WebResourceResponse? {
-    val relative = uri.path.orEmpty().removePrefix(Uri.parse(PREVIEW_BASE_URL).path.orEmpty())
-    val entryName = media[relative] ?: return null
-    return runCatching {
-        ZipFile(file).use { zip ->
-            val entry = zip.getEntry(entryName) ?: return null
-            if (entry.size > 24L * 1024 * 1024) return null
-            val bytes = zip.getInputStream(entry).use { it.readBytes() }
-            WebResourceResponse(fileMimeType(entryName), null, ByteArrayInputStream(bytes))
-        }
-    }.getOrNull()
 }
 
 private fun serveDocumentImage(uri: Uri, host: FilePreviewHost): WebResourceResponse? {

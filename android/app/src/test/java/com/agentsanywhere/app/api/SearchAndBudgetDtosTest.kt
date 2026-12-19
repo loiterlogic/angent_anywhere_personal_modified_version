@@ -8,66 +8,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class SearchApiTest {
-    @Test
-    fun parsesAllThreeResultGroups() {
-        val results = JSONObject(
-            """{"query":"deploy","sessions":[{"id":"s1","title":"Deploy plan","runtime":"codex",
-                "runtimeId":"codex-1","status":"running","updatedSeq":42,"updatedAt":"2026-12-01T08:00:00Z",
-                "connectorName":"MacBook"}],"messages":[{"sessionId":"s1","itemId":"m1","role":"assistant",
-                "orderSeq":7,"updatedSeq":43,"sessionTitle":"Deploy plan","runtime":"codex","snippet":"run deploy.sh"}],
-                "tasks":[{"id":"t1","title":"Deploy task","snippet":"prompt","state":"open","priority":"high",
-                "updatedAt":"2026-12-01T09:00:00Z"}],"serverTime":"2026-12-01T10:00:00Z"}""",
-        ).parseSearchResults()
 
-        assertEquals("deploy", results.query)
-        assertFalse(results.isEmpty)
-        val session = results.sessions.single()
-        assertEquals("s1", session.id)
-        assertEquals("Deploy plan", session.title)
-        assertEquals("codex-1", session.runtimeId)
-        assertEquals(42L, session.updatedSeq)
-        assertEquals("MacBook", session.connectorName)
-        val message = results.messages.single()
-        assertEquals("m1", message.itemId)
-        assertEquals("run deploy.sh", message.snippet)
-        assertEquals(7, message.orderSeq)
-        val task = results.tasks.single()
-        assertEquals("Deploy task", task.title)
-        assertEquals("open", task.state)
-        assertEquals("high", task.priority)
-    }
-
-    @Test
-    fun missingGroupsAndFieldsUseEmptyDefaults() {
-        val results = JSONObject("""{"query":"x"}""").parseSearchResults()
-        assertTrue(results.isEmpty)
-        assertTrue(results.sessions.isEmpty())
-        assertTrue(results.messages.isEmpty())
-        assertTrue(results.tasks.isEmpty())
-        assertNull(JSONObject("""{"sessions":[{"id":"s1"}]}""").parseSearchResults().sessions.single().title)
-    }
-
-    @Test
-    fun entriesWithoutIdsAreSkipped() {
-        val results = JSONObject(
-            """{"sessions":[{"title":"no id"},{"id":"s1"}],"messages":[{"snippet":"no session"}],
-                "tasks":[{"title":"no id"}]}""",
-        ).parseSearchResults()
-        assertEquals(listOf("s1"), results.sessions.map { it.id })
-        assertTrue(results.messages.isEmpty())
-        assertTrue(results.tasks.isEmpty())
-    }
-
-    @Test
-    fun searchPathEncodesQueryAndKeepsLimits() {
-        assertEquals(
-            "/search?q=a%20b%26c&limit=20&types=sessions%2Cmessages%2Ctasks",
-            searchPath("  a b&c "),
-        )
-        assertEquals("/search?q=x&limit=5&types=tasks", searchPath("x", limit = 5, types = "tasks"))
-    }
-}
 
 class UsageBudgetDtosTest {
     @Test

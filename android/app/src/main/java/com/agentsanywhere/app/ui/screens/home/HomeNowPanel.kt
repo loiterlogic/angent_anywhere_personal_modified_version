@@ -42,7 +42,6 @@ internal fun HomeNowPanel(
     projects: List<AgentProject>,
     onOpenSession: (AgentSession) -> Unit,
     onOpenInbox: () -> Unit,
-    onOpenTasks: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAAColors.current
@@ -72,14 +71,6 @@ internal fun HomeNowPanel(
                 modifier = Modifier.weight(1f),
             )
             Row(horizontalArrangement = Arrangement.spacedBy(AASpace.Sm)) {
-                Text(
-                    text = stringResource(R.string.now_tasks),
-                    style = AAText.secondary,
-                    color = colors.inkSoft,
-                    modifier = Modifier
-                        .clickable(onClick = onOpenTasks)
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
-                )
                 Text(
                     text = stringResource(R.string.now_open_inbox),
                     style = AAText.secondary,

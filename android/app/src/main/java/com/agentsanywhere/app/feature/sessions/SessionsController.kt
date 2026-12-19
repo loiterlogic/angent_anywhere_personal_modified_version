@@ -35,19 +35,7 @@ class SessionsController(
     private val devicesApi: DevicesApi,
     private val filesApi: FilesApi,
     private val sessionStore: AuthSessionReader,
-    workflowApi: com.agentsanywhere.app.api.RuntimeWorkflowApi = com.agentsanywhere.app.api.RuntimeWorkflowApi(),
-    workflowReferences: RuntimeWorkflowReferenceStore? = null,
-) {
-    val workflows = RuntimeWorkflowCoordinator(workflowApi, sessionStore, workflowReferences)
-    suspend fun prepareRuntimeWorkspace(connector: String, runtime: String, project: String): Result<PreparedRuntimeWorkspace> = runCatching {
-        val value = workflows.run("preparations", org.json.JSONObject().put("connectorId", connector).put("runtimeId", runtime).put("projectId", project).put("clientPreparationId", java.util.UUID.randomUUID().toString())) { it.optString("phase") == "ready" }
-        val state = value.getJSONObject("state")
-        val snapshot = state.optJSONObject("configuration")
-        val schema = snapshot?.let { AgentForm.configurationSchema(it) }
-        val (defaultModel, inputModalities) = AgentForm.modelInputModalities(snapshot)
-        PreparedRuntimeWorkspace(value.getString("id"), state.getLong("revision"), state.getLong("catalogRevision"), sessionsApi.parseScopedModelCatalog(state.getJSONObject("catalog")).toNewSessionModelCatalog(), schema?.toString(), schema?.let { AgentForm.defaults(it) }.orEmpty(), inputModalities, defaultModel)
-    }.onFailure { if (it is CancellationException) throw it }
-
+ ) {
     fun dashboardSnapshotState(snapshot: RemoteDashboardSnapshot): SessionsState {
         return toState(
             // Defensive: a Server that still lists subagents must not put them in the sidebar.
@@ -158,25 +146,6 @@ class SessionsController(
                 return@withContext NewSessionCreateOutcome.Failed(error)
             }
             try {
-                val prepared = draft.preparedWorkspace
-                if (prepared != null) {
-                    val value = workflows.run("creations", org.json.JSONObject().put("preparationId", prepared.preparationId)
-                        .put("createOperationId", draft.clientMessageId).put("clientMessageId", draft.clientMessageId)
-                        .put("expectedRevision", prepared.expectedRevision).put("catalogRevision", prepared.catalogRevision)
-                        .put("selections", org.json.JSONObject(draft.selections.toMap()))
-                        .put("content", planning?.content ?: draft.content).apply {
-                            if (planning != null) put("planningIntent", org.json.JSONObject()
-                                .put("mode", "plan").put("operationId", draft.clientMessageId))
-                            if (draft.attachments.isNotEmpty()) put("attachments", org.json.JSONArray(draft.attachments.map { part ->
-                                val item = part.toInlineAttachmentRef()
-                                org.json.JSONObject().put("fileId", item.fileId).put("name", item.name).put("mediaType", item.mediaType)
-                                    .put("size", item.size).put("sha256", item.sha256).put("contentBase64", item.contentBase64)
-                            }))
-                            if (prepared.configurationSchema != null) put("configuration", org.json.JSONObject(prepared.configurationValues))
-                        }) { it.optBoolean("messageAccepted") }
-                    val session = bindAcceptedWorkflowSession(devices)
-                    return@withContext NewSessionCreateOutcome.Created(session)
-                }
                 val response = sessionsApi.createAndStartSession(
                     serverUrl = serverUrl,
                     authorizationToken = accessToken,
@@ -202,12 +171,6 @@ class SessionsController(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if (draft.preparedWorkspace != null) {
-                    val state = workflows.operation.value?.optJSONObject("state")
-                    val rejected = state?.has("messageAccepted") == true && !state.isNull("messageAccepted") &&
-                        !state.optBoolean("messageAccepted") && state.optString("phase") in setOf("failed", "rejected", "cancelled", "expired")
-                    return@withContext NewSessionCreateOutcome.Failed(error.asCreateFailure(), outcomeUnknown = !rejected)
-                }
                 if (error.mayHaveUnknownCreateOutcome()) {
                     reconcileCreateAfterNetworkFailure(
                         draft = resolved,
@@ -221,16 +184,6 @@ class SessionsController(
             }
         }
     }
-
-    private suspend fun bindAcceptedWorkflowSession(devices: List<AgentDevice>): AgentSession =
-        workflows.bindAcceptedCreation { server, token, id ->
-            sessionsApi.getWorkflowSession(server, token, id).toAgentSession(labels, devices.associateBy { it.id })
-        }
-
-    suspend fun openAcceptedWorkflow(devices: List<AgentDevice>): Result<AgentSession> = try {
-        Result.success(bindAcceptedWorkflowSession(devices))
-    } catch (error: CancellationException) { throw error }
-    catch (error: Exception) { Result.failure(error) }
 
     private fun reconcileCreateAfterNetworkFailure(
         draft: NewSessionCreateDraft,
@@ -799,10 +752,6 @@ internal fun validateNewSessionDraft(draft: NewSessionCreateDraft): NewSessionDr
     }
     if (draft.content.isBlank() && draft.attachments.isEmpty()) return invalid(NewSessionDraftInvalid.Reason.ContentRequired, "Enter a message or attach a file before starting.")
     if (draft.clientMessageId.isBlank()) return invalid(NewSessionDraftInvalid.Reason.ClientMessageMissing, "The client message ID is missing.")
-    val inputs = draft.preparedWorkspace?.inputModalities(draft.selections.model)
-    if (inputs != null && "image" !in inputs && draft.attachments.any { AgentForm.isModelImage(it.mediaType) }) {
-        return invalid(NewSessionDraftInvalid.Reason.ImageInputUnsupported, "The selected model does not declare image input support. Remove the image or choose another model.")
-    }
     if (draft.attachments.size > MAX_CREATE_ATTACHMENTS) return invalid(NewSessionDraftInvalid.Reason.AttachmentLimit, "You can attach up to $MAX_CREATE_ATTACHMENTS files.", MAX_CREATE_ATTACHMENTS)
     draft.attachments.firstOrNull { it.name.isBlank() }?.let { return invalid(NewSessionDraftInvalid.Reason.AttachmentNameMissing, "An attachment name is missing.") }
     draft.attachments.firstOrNull { it.bytes.isEmpty() }?.let { return invalid(NewSessionDraftInvalid.Reason.AttachmentEmpty, "${it.name} is empty.", it.name) }

@@ -23,7 +23,6 @@ data class NewSessionDraft(
     val goalsEnabled: Boolean = false,
     val localSessionId: String = newLocalSessionId(),
     val projectId: String = "",
-    val preparedWorkspace: PreparedRuntimeWorkspace? = null,
     /** Optional first task typed on the new-session form; prefills the composer. */
     val initialPrompt: String? = null,
 ) {
@@ -91,5 +90,4 @@ internal fun NewSessionDraft.firstMessageRequest(
     runtimeId = runtimeId,
     runtimeType = runtimeType,
     projectId = projectId,
-    preparedWorkspace = preparedWorkspace,
 )

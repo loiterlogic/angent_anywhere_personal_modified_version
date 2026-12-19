@@ -100,7 +100,6 @@ fun NewSessionScreen(
     onListDirectory: suspend (String, String, String) -> Result<NewSessionDirectory>,
     onListRuntimes: suspend (String) -> Result<DeviceRuntimeList>,
     onLoadRuntimeCapabilities: suspend (String, String) -> Result<NewSessionRuntimeCapabilities>,
-    onPrepareRuntimeWorkspace: suspend (String, String, String) -> Result<com.agentsanywhere.app.feature.sessions.PreparedRuntimeWorkspace> = { _, _, _ -> Result.failure(com.agentsanywhere.app.feature.sessiondetail.PlanningFailure(com.agentsanywhere.app.feature.sessiondetail.PlanningFailure.Reason.WorkspaceUnavailable)) },
     onLoadModelCatalog: suspend (String, String) -> Result<NewSessionModelCatalog>,
     onLoadPermissionCatalog: suspend (String, String) -> Result<NewSessionPermissionCatalog>,
     onPrepareSession: (NewSessionDraft) -> Unit,
@@ -334,13 +333,6 @@ fun NewSessionScreen(
         }
     }
 
-    var preparedRuntimeWorkspace by remember(selectedDevice?.id, selectedRuntime?.id, selectedWorkspacePath, selectedProjectId) { mutableStateOf<com.agentsanywhere.app.feature.sessions.PreparedRuntimeWorkspace?>(null) }
-    var preparingRuntime by remember { mutableStateOf(false) }
-    var preparationError by remember(selectedDevice?.id, selectedRuntime?.id, selectedWorkspacePath, selectedProjectId) { mutableStateOf<String?>(null) }
-    var preparationRetry by remember { mutableStateOf(0) }
-    val needsWorkspacePreparation = runtimeSelection.capabilities.data?.find("runtime.workspace.prepare", selectedRuntime?.id.orEmpty(), selectedRuntime?.type)?.usable == true
-    // Prepare only after the capabilities of this request settle, so a re-read cannot overtake the prepared catalog.
-    val capabilitiesSettled = runtimeSelection.capabilities.loaded && !runtimeSelection.capabilities.loading
 
     suspend fun loadRuntimeDetails() {
         val connectorId = runtimeSelection.connectorId ?: return
@@ -359,7 +351,7 @@ fun NewSessionScreen(
         if (runtimeSelection.requestKey != requestKey) return
 
         coroutineScope {
-            val modelRequest = if (runtimeSelection.canUseModelCatalog && capabilities.find("runtime.workspace.prepare", runtimeId, runtimeSelection.selectedRuntime?.type)?.usable != true) {
+            val modelRequest = if (runtimeSelection.canUseModelCatalog) {
                 async { onLoadModelCatalog(connectorId, runtimeId) }
             } else {
                 null
@@ -519,27 +511,7 @@ fun NewSessionScreen(
     } else {
         effectiveWorkspacePath.isNotBlank()
     }
-    LaunchedEffect(selectedDevice?.id, selectedRuntime?.id, effectiveWorkspacePath, selectedProjectId, needsWorkspacePreparation, capabilitiesSettled, workspaceReady, preparationRetry) {
-        if (needsWorkspacePreparation && capabilitiesSettled && workspaceReady && selectedDevice != null && selectedRuntime != null) {
-            preparingRuntime = true
-            preparationError = null
-            try {
-                val device = selectedDevice ?: return@LaunchedEffect
-                val runtime = selectedRuntime ?: return@LaunchedEffect
-                val path = effectiveWorkspacePath
-                val project = workspaceProject(projects, device.id, path, device.deviceOs)
-                    ?: onCreateProject(workspaceProjectName(path), device.id, path).getOrThrow()
-                val result = onPrepareRuntimeWorkspace(device.id, runtime.id, project.id).getOrThrow()
-                if (selectedRuntime?.id == runtime.id && selectedDevice?.id == device.id && effectiveWorkspacePath == path) {
-                    preparedRuntimeWorkspace = result
-                    runtimeSelection.requestKey?.let { runtimeSelection = runtimeSelection.applyModelCatalog(it, result.catalog) }
-                }
-            } catch (error: CancellationException) { throw error }
-            catch (error: Exception) { preparationError = com.agentsanywhere.app.ui.designsystem.runtimeOperationErrorMessage(context, error, R.string.new_session_model_catalog_failed) }
-            finally { preparingRuntime = false }
-        }
-    }
-    val catalogsLoading = preparingRuntime || selectedRuntime != null && (
+    val catalogsLoading = selectedRuntime != null && (
         !runtimeSelection.capabilities.loaded ||
             runtimeSelection.capabilities.loading ||
             runtimeSelection.modelCatalog.loading ||
@@ -686,7 +658,6 @@ fun NewSessionScreen(
         runtimeSelection.connectorId == selectedDevice.id &&
         selectedRuntime != null &&
         runtimeSelection.readyForCreate &&
-        (!needsWorkspacePreparation || preparedRuntimeWorkspace != null) &&
         workspaceReady &&
         !creatingProject
 
@@ -727,7 +698,6 @@ fun NewSessionScreen(
                 selections = runtimeSelection.selections,
                 attachmentsEnabled = runtimeSelection.canUseAttachments,
                 goalsEnabled = runtimeSelection.capabilities.data?.find("session.goal",runtime.id,runtime.type)?.usable == true,
-                preparedWorkspace = preparedRuntimeWorkspace,
                 initialPrompt = firstTask.trim().takeIf(String::isNotBlank),
             ),
         )
@@ -1110,7 +1080,7 @@ fun NewSessionScreen(
                         stringResource(R.string.new_session_catalog_stale)
                     else -> null
                 }
-                val error = preparationError ?: runtimeError
+                val error = runtimeError
                 error?.let {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -1124,9 +1094,7 @@ fun NewSessionScreen(
                                 style = AAButtonStyle.Secondary,
                                 onClick = {
                                     scope.launch {
-                                        if (preparationError != null) {
-                                            preparationRetry++
-                                        } else if (selectedDevice == null || runtimeSelection.runtimesErrorMessage != null ||
+                                        if (selectedDevice == null || runtimeSelection.runtimesErrorMessage != null ||
                                             runtimeSelection.runtimes.isEmpty()
                                         ) {
                                             inventory.refresh()

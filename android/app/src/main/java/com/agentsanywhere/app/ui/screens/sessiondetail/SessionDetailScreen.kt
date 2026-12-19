@@ -160,8 +160,6 @@ import com.agentsanywhere.app.model.AgentSession
 import com.agentsanywhere.app.model.SessionStatus
 import com.agentsanywhere.app.navigation.AppDestination
 import com.agentsanywhere.app.feature.sessiondetail.MessageAuthor
-import com.agentsanywhere.app.feature.voice.rememberSpeechRecognizer
-import com.agentsanywhere.app.feature.voice.rememberTtsSpeaker
 import com.agentsanywhere.app.ui.designsystem.AABottomSheet
 import com.agentsanywhere.app.ui.designsystem.AABottomSheetItem
 import com.agentsanywhere.app.ui.designsystem.AAToastHost
@@ -293,7 +291,6 @@ private fun SessionDetailVisit(
     val clipboard = LocalClipboardManager.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    val speaker = rememberTtsSpeaker()
     val currentDevices by rememberUpdatedState(devices)
     val currentOnSessionChanged by rememberUpdatedState(onSessionChanged)
     val focusManager = LocalFocusManager.current
@@ -322,8 +319,7 @@ private fun SessionDetailVisit(
     var preparedSessionCreating by remember(preparedSession) { mutableStateOf(false) }
     var preparedSelections by remember(preparedSession) { mutableStateOf(preparedSession?.selections ?: NewSessionSelections()) }
     var preparedModelOptions by remember(preparedSession) {
-        mutableStateOf(preparedSession?.preparedWorkspace?.catalog?.models
-            ?.map { it.toRemoteRuntimeModel() }?.modelSelectionOptions().orEmpty())
+        mutableStateOf(emptyList<com.agentsanywhere.app.feature.sessiondetail.RuntimeSelectionOption>())
     }
     var preparedPermissionCatalog by remember(preparedSession) { mutableStateOf<NewSessionPermissionCatalog?>(null) }
     var preparedModelLoading by remember(preparedSession) { mutableStateOf(false) }
@@ -336,9 +332,6 @@ private fun SessionDetailVisit(
     var attachmentSaveInFlight by remember(sessionId) { mutableStateOf(false) }
     var showCamera by remember(sessionId) { mutableStateOf(false) }
     var showDeviceOffline by remember(sessionId) { mutableStateOf(false) }
-    var pendingShareItemIds by remember(sessionId) { mutableStateOf<List<String>?>(null) }
-    var shareScope by remember(sessionId) { mutableStateOf(SessionShareScope.Reply) }
-    var shareBusy by remember(sessionId) { mutableStateOf(false) }
     var pendingOpenFilePath by remember(sessionId) { mutableStateOf<String?>(null) }
     var filePreviewTarget by remember(sessionId) { mutableStateOf<FilePreviewTarget?>(null) }
     var failedMessageId by remember(sessionId, preparedSession?.localSessionId) { mutableStateOf<String?>(null) }
@@ -500,47 +493,6 @@ private fun SessionDetailVisit(
         showToast(context.getString(R.string.common_copied))
     }
 
-    fun requestShare(itemIds: List<String>) {
-        if (sessionId == null || itemIds.isEmpty()) return
-        shareScope = SessionShareScope.Reply
-        pendingShareItemIds = itemIds
-    }
-
-    fun createShare() {
-        val id = sessionId ?: return
-        val replyItemIds = pendingShareItemIds ?: return
-        if (shareBusy) return
-        shareBusy = true
-        scope.launch {
-            controller.createShare(
-                sessionId = id,
-                scope = shareScope.apiValue,
-                itemIds = if (shareScope == SessionShareScope.Reply) replyItemIds else emptyList(),
-            ).onSuccess { response ->
-                pendingShareItemIds = null
-                shareBusy = false
-                runCatching {
-                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, response.shareUrl)
-                    }
-                    context.startActivity(
-                        Intent.createChooser(
-                            shareIntent,
-                            context.getString(R.string.session_share_chooser_title),
-                        ),
-                    )
-                }.onFailure {
-                    showError(context.getString(R.string.session_share_open_failed))
-                }
-            }.onFailure {
-                pendingShareItemIds = null
-                shareBusy = false
-                showError(context.getString(R.string.session_share_failed))
-            }
-        }
-    }
-
     fun saveDownloadedImage(downloaded: DownloadedAttachment) {
         scope.launch {
             saveImageToGallery(context, downloaded).onSuccess {
@@ -653,14 +605,6 @@ private fun SessionDetailVisit(
         retryClientMessageId = null
         saveComposerDraft(nextDraft, attachments, null)
     }
-
-    val startVoiceInput = rememberSpeechRecognizer(
-        onResult = { spoken ->
-            val separator = if (draft.isBlank() || draft.endsWith(" ") || draft.endsWith("\n")) "" else " "
-            setComposerDraft(draft + separator + spoken)
-        },
-        onError = { message -> showToast(message) },
-    )
 
     fun setComposerAttachments(nextAttachments: List<PendingAttachment>) {
         attachments = nextAttachments
@@ -1171,8 +1115,7 @@ private fun SessionDetailVisit(
             preparedModelLoading = true
             preparedModelError = null
             scope.launch {
-                val catalogResult = pending.preparedWorkspace?.catalog?.let { Result.success(it) }
-                    ?: onLoadPreparedModelCatalog(pending.connectorId, pending.runtimeId)
+                val catalogResult = onLoadPreparedModelCatalog(pending.connectorId, pending.runtimeId)
                 catalogResult
                     .onSuccess { catalog ->
                         preparedModelOptions = catalog.models
@@ -1843,7 +1786,7 @@ private fun SessionDetailVisit(
     fun sendDraft(delivery: MessageDelivery? = null) {
         val messageDelivery = delivery ?: if (queueMode) MessageDelivery.Queue else MessageDelivery.Send
         val inputs = if (preparedSession != null) {
-            preparedSession.preparedWorkspace?.inputModalities(preparedSelections.model)
+            null
         } else {
             state.capabilities.find(SESSION_ATTACHMENT_CAPABILITY, runtimeId, runtimeType)?.metadata?.get("inputModalities") as? List<*>
         }
@@ -2205,7 +2148,6 @@ private fun SessionDetailVisit(
                                 onPreviewAttachment = { previewImage = AttachmentPreview.Remote(it) },
                                 onOpenAttachment = ::openAttachment,
                                 onCopyMessage = ::copyMessageText,
-                                onShareReply = ::requestShare,
                                 onOpenFile = ::openReferencedFile,
                                 onFailedMessage = { failedMessageId = it.id },
                                 onRespondNotice = ::respondNotice,
@@ -2313,7 +2255,6 @@ private fun SessionDetailVisit(
                                     onPickPhoto = ::openPhotoPicker,
                                     onPickFile = ::openFilePicker,
                                     onOpenCamera = ::openCamera,
-                                    onVoiceInput = startVoiceInput,
                                     onRemoveAttachment = { remove ->
                                         setComposerAttachments(attachments.filterNot { it.id == remove.id })
                                     },
@@ -2334,17 +2275,9 @@ private fun SessionDetailVisit(
                                 }
                             }
                         }
-                        val lastAssistantText = remember(state.messages) {
-                            state.messages.lastOrNull {
-                                it.author == MessageAuthor.Agent && it.text.isNotBlank()
-                            }?.text.orEmpty()
-                        }
                         SessionDetailHeader(
                             title = state.session?.title?.takeIf(String::isNotBlank)
                                 ?: stringResource(R.string.session_title_fallback),
-                            onSpeak = if (lastAssistantText.isBlank()) null else {
-                                { speaker.speak(lastAssistantText) }
-                            },
                             onBack = {
                                 if (pagerState.currentPage == 1) {
                                     scope.launch { pagerState.animateScrollToPage(0) }
@@ -2439,16 +2372,6 @@ private fun SessionDetailVisit(
 
     if (showDeviceOffline) {
         DeviceOfflineDialog(onDismiss = { showDeviceOffline = false })
-    }
-
-    pendingShareItemIds?.let {
-        SessionShareDialog(
-            selectedScope = shareScope,
-            busy = shareBusy,
-            onSelectScope = { if (!shareBusy) shareScope = it },
-            onDismiss = { if (!shareBusy) pendingShareItemIds = null },
-            onConfirm = ::createShare,
-        )
     }
 
     if (showRuntimeSettings) {
@@ -2552,129 +2475,6 @@ private fun SessionDetailState.effectiveRuntimeStatus(): SessionRuntimeStatus {
         SessionStatus.Blocked -> SessionRuntimeStatus.Blocked
         SessionStatus.Error -> SessionRuntimeStatus.Error
         SessionStatus.Unknown, null -> SessionRuntimeStatus.Unknown
-    }
-}
-
-private enum class SessionShareScope(val apiValue: String) {
-    Reply("message"),
-    Session("session"),
-}
-
-@Composable
-private fun SessionShareDialog(
-    selectedScope: SessionShareScope,
-    busy: Boolean,
-    onSelectScope: (SessionShareScope) -> Unit,
-    onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
-) {
-    val colors = LocalAAColors.current
-    val shape = RoundedCornerShape(26.dp)
-
-    Dialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Column(
-            modifier = Modifier
-                .padding(horizontal = 22.dp)
-                .widthIn(max = 380.dp)
-                .shadow(34.dp, shape, ambientColor = colors.appShadow, spotColor = colors.appShadow)
-                .clip(shape)
-                .background(colors.dialogSurface)
-                .border(1.dp, colors.border, shape)
-                .padding(22.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.session_share_dialog_title),
-                color = colors.ink,
-                style = AAText.display.copy(fontWeight = FontWeight.Bold),
-            )
-            Text(
-                text = stringResource(R.string.session_share_dialog_body),
-                color = colors.muted,
-                style = AAText.cardTitle.copy(fontWeight = FontWeight.Medium),
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                SessionShareOption(
-                    title = stringResource(R.string.session_share_reply),
-                    description = stringResource(R.string.session_share_reply_description),
-                    selected = selectedScope == SessionShareScope.Reply,
-                    enabled = !busy,
-                    onClick = { onSelectScope(SessionShareScope.Reply) },
-                )
-                SessionShareOption(
-                    title = stringResource(R.string.session_share_entire_session),
-                    description = stringResource(R.string.session_share_entire_session_description),
-                    selected = selectedScope == SessionShareScope.Session,
-                    enabled = !busy,
-                    onClick = { onSelectScope(SessionShareScope.Session) },
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                DialogActionButton(
-                    label = stringResource(R.string.common_cancel),
-                    background = colors.subtle,
-                    content = colors.ink,
-                    enabled = !busy,
-                    modifier = Modifier.weight(1f),
-                    onClick = onDismiss,
-                )
-                DialogActionButton(
-                    label = stringResource(
-                        if (busy) R.string.session_share_creating else R.string.session_share_create,
-                    ),
-                    background = colors.primaryAction.copy(alpha = if (busy) 0.38f else 1f),
-                    content = colors.onPrimaryAction,
-                    enabled = !busy,
-                    modifier = Modifier.weight(1f),
-                    onClick = onConfirm,
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SessionShareOption(
-    title: String,
-    description: String,
-    selected: Boolean,
-    enabled: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = LocalAAColors.current
-    val optionShape = RoundedCornerShape(16.dp)
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(optionShape)
-            .background(if (selected) colors.subtle else Color.Transparent)
-            .border(
-                width = 1.dp,
-                color = if (selected) colors.ink.copy(alpha = 0.28f) else colors.border,
-                shape = optionShape,
-            )
-            .noRippleClickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Text(
-            text = title,
-            color = colors.ink.copy(alpha = if (enabled) 1f else 0.55f),
-            style = AAText.pageTitle.copy(fontWeight = FontWeight.Bold),
-        )
-        Text(
-            text = description,
-            color = colors.muted.copy(alpha = if (enabled) 1f else 0.55f),
-            style = AAText.secondary.copy(fontWeight = FontWeight.Medium),
-        )
     }
 }
 

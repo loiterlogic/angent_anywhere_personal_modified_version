@@ -354,29 +354,6 @@ class DevicesApi(
         ).toRemoteRuntimePermissionCatalogResponse(runtimeId)
     }
 
-    fun claimPairing(
-        serverUrl: String,
-        authorizationToken: String,
-        code: String,
-        name: String,
-        deviceId: String,
-        deviceToken: String,
-    ): RemoteDevice {
-        val body = JSONObject().apply {
-            put("code", code)
-            put("name", name)
-            put("serverUrl", serverUrl)
-            put("connectorId", deviceId)
-            put("connectorToken", deviceToken)
-        }
-        return client.postJson(
-            serverUrl = serverUrl,
-            path = "/pairing/claim",
-            body = body,
-            authorizationToken = authorizationToken,
-        ).getJSONObject("connector").toRemoteDevice()
-    }
-
     internal fun parseDevice(value: JSONObject): RemoteDevice = value.toRemoteDevice()
 
     internal fun parseDeviceSettings(value: JSONObject, fallbackConnectorId: String): RemoteDeviceSettings =
