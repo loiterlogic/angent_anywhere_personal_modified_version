@@ -3,7 +3,6 @@
 use crate::config::ConnectorConfig;
 use crate::control;
 use crate::error::ConnectorError;
-use crate::legacy_migration::{migrate_legacy, LegacySources};
 use crate::queue;
 use crate::state::StateStore;
 use crate::supervisor::{supervise_until_signal, AdapterSpec, Supervisor, SupervisorConfig};
@@ -26,20 +25,6 @@ pub struct Cli {
 pub enum Commands {
     /// Show state database, queue and usage backlog status.
     Status {
-        #[arg(long, env = "AGENT_CONNECTOR_DATA_DIR")]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        state: Option<PathBuf>,
-    },
-    /// Import the four legacy JSON credential/state files into state.db.
-    MigrateState {
-        /// Directory with settings.json, account.json, bindings/ and connector/connector.json.
-        #[arg(long)]
-        legacy_root: PathBuf,
-        /// Directory with connector-state.json and connector-kv.json.
-        #[arg(long)]
-        connector_dir: PathBuf,
-        /// Destination directory for state.db and the migration backup.
         #[arg(long, env = "AGENT_CONNECTOR_DATA_DIR")]
         data_dir: Option<PathBuf>,
         #[arg(long)]
@@ -115,14 +100,12 @@ pub async fn run() -> Result<(), ConnectorError> {
             let store = StateStore::open(&path)?;
             let queue_stats = queue::stats(&store)?;
             let pending_usage = scan::pending_count(&store)?;
-            let migrated = store.meta_get("legacy_migration_version")?;
             let config = store.connector_config_row()?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
                     "statePath": path,
                     "schemaVersion": crate::state::SCHEMA_VERSION,
-                    "legacyMigrationVersion": migrated,
                     "checkpoints": store.checkpoint_count()?,
                     "queue": {
                         "pending": queue_stats.pending_count,
@@ -132,41 +115,6 @@ pub async fn run() -> Result<(), ConnectorError> {
                     },
                     "usagePending": pending_usage,
                     "connectorConfigured": config.is_some(),
-                }))?
-            );
-        }
-        Commands::MigrateState {
-            legacy_root,
-            connector_dir,
-            data_dir,
-            state,
-        } => {
-            let path = resolve_state_path(state, data_dir.clone())?;
-            let store = StateStore::open(&path)?;
-            let backup_root = path
-                .parent()
-                .map(|parent| parent.join("backup"))
-                .unwrap_or_else(|| PathBuf::from("backup"));
-            let report = migrate_legacy(
-                &store,
-                &LegacySources {
-                    plugin_root: legacy_root,
-                    connector_dir,
-                },
-                &backup_root,
-            )?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "applied": report.applied,
-                    "backupDir": report.backup_dir,
-                    "settings": report.settings,
-                    "accounts": report.accounts,
-                    "bindings": report.bindings,
-                    "checkpoints": report.checkpoints,
-                    "kv": report.kv,
-                    "connectorConfig": report.connector_config,
-                    "note": report.note,
                 }))?
             );
         }

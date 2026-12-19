@@ -2,7 +2,6 @@
 //!
 //! Implemented here:
 //! - SQLite WAL state store + transactional checkpoints
-//! - legacy JSON credential/state migration with backups
 //! - persistent outbox with byte-budget backpressure and lease recovery
 //! - streaming DSH/Raccoon usage scanner with file fingerprints and cursors
 //! - native runtime adapters (native Codex app-server/IPC, ACP for raccoon,
@@ -18,7 +17,6 @@ pub mod config;
 pub mod control;
 pub mod error;
 pub mod ingest;
-pub mod legacy_migration;
 pub mod local;
 pub mod mesh;
 pub mod queue;

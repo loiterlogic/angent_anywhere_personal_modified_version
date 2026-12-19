@@ -4,7 +4,7 @@
 //!
 //! The first-party authorize/token flow lives in `routes/oauth_flows.rs`.
 
-use crate::routes::shares::public_origin_for;
+use crate::routes::public_origin_for;
 use crate::state::AppState;
 use axum::extract::State;
 use axum::http::HeaderMap;

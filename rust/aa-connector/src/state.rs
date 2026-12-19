@@ -1,8 +1,7 @@
 //! Embedded SQLite state store (WAL + schema version + transactions).
 //!
 //! This is the single writable store for sync checkpoints, key/value state,
-//! credentials and the bounded outbox. Legacy JSON files are imported once by
-//! `legacy_migration` and backed up first.
+//! credentials and the bounded outbox.
 
 use crate::error::ConnectorError;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};

@@ -45,7 +45,7 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
   `/sessions/{id}/ws`（订阅、事件增量、lag/超大窗口时 `session.snapshotRequired`），
   单条消息字节上限与慢消费者兜底。
 - schema：`aa-server migrate` 内嵌 `migrations/0000_baseline_v2_64.sql`（空库直接建全量）+
-  `0001_v3_expand.sql` + `0002_v3_experience.sql` + `0003_v3_search_messages.sql`，已有 Alembic `v2_64` 库无重放接管；
+  `0001_v3_expand.sql` + `0002_v3_experience.sql` + `0003_v3_search_messages.sql` + `0004_drop_search_index.sql`，已有 Alembic `v2_64` 库无重放接管；
   启动与 ready 只校验版本，不在请求路径跑 DDL。
 
 当前状态（个人自用精简后）：
@@ -63,9 +63,6 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
 已实现并测试：
 
 - `state.db`：SQLite WAL、schema 版本、事务检查点，权限 0600。
-- 旧数据迁移：`settings.json`、`account.json`、`bindings/*.json`、
-  `connector/connector.json`、`connector-state.json`、`connector-kv.json`
-  一次性导入；先备份后单事务提交，坏 JSON 不改库。
 - 同步发件箱：幂等键去重、字节预算背压、租约过期回收、ack + checkpoint
   同事务提交。
 - 用量扫描：DSH / 小浣熊 JSONL 流式解析、文件指纹跳过、事务内游标、ack 后
@@ -73,7 +70,7 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
   `contracts/v3/fixtures/`）；65,500 行扫描已单独测量。
 - 适配器 supervisor：行分隔 JSON stdio 协议、每个适配器独立进程/任务、
   崩溃仅影响自身、指数退避重启、stop/shutdown。
-- 本地 CLI：`status`、`migrate-state`、`scan-usage`、`supervise`、`config`、`start`、
+- 本地 CLI：`status`、`scan-usage`、`supervise`、`config`、`start`、
   `rpc`、`version`（输出二进制版本、`schemaVersion` 与本地控制 `contractVersion`）；
   `aa-connector` 与 `anywhere-cli` 同一实现。
 - 后端传输（Phase 6 续）：`POST /api/v2/connector/auth` 获取 Connector access token，

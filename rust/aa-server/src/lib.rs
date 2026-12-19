@@ -39,24 +39,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/metrics", get(routes::health::metrics))
         .route("/api/v2/auth/config", get(routes::auth::config))
         .route(
-            "/api/v2/announcement",
-            get(routes::announcements::public_announcement),
-        )
-        .route(
-            "/api/v2/admin/announcement",
-            get(routes::announcements::get_settings).put(routes::announcements::update_settings),
-        )
-        .route(
-            "/api/v2/admin/settings",
-            get(routes::admin::get_settings).patch(routes::admin::patch_settings),
-        )
-        .route("/api/v2/admin/service", get(routes::health::admin_service))
-        .route(
-            "/api/v2/admin/diagnostics",
-            get(routes::diagnostics::diagnostics),
-        )
-        .route("/api/v2/search", get(routes::search::search))
-        .route(
             "/api/v2/usage/budget",
             get(routes::budget::read).put(routes::budget::save),
         )
@@ -67,14 +49,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/agents/{runtime}/permission-catalog",
             get(routes::agents::permission_catalog),
-        )
-        .route(
-            "/api/v2/admin/users",
-            get(routes::admin::list_users).post(routes::admin::create_user),
-        )
-        .route(
-            "/api/v2/admin/users/{user_id}",
-            axum::routing::patch(routes::admin::update_user).delete(routes::admin::delete_user),
         )
         .route("/api/v2/usage/settings", get(routes::usage::settings))
         .route(
@@ -249,26 +223,6 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::patch(routes::sessions::patch_runtime_selections),
         )
         .route(
-            "/api/v2/runtime-workflows/preparations",
-            post(routes::runtime_workflows::prepare_workspace),
-        )
-        .route(
-            "/api/v2/runtime-workflows/creations",
-            post(routes::runtime_workflows::begin_creation),
-        )
-        .route(
-            "/api/v2/runtime-workflows/{kind}/{identifier}",
-            get(routes::runtime_workflows::get_workflow),
-        )
-        .route(
-            "/api/v2/runtime-workflows/{kind}/{identifier}/responses",
-            post(routes::runtime_workflows::respond_workflow),
-        )
-        .route(
-            "/api/v2/runtime-workflows/{kind}/{identifier}/cancel",
-            post(routes::runtime_workflows::cancel_workflow),
-        )
-        .route(
             "/api/v2/runtime-workflows/sessions/{session_id}/configuration",
             get(routes::runtime_workflows::get_configuration)
                 .post(routes::runtime_workflows::update_configuration),
@@ -316,18 +270,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/sessions/{session_id}/ws",
             get(routes::sessions::session_ws),
-        )
-        .route(
-            "/api/v2/sessions/{session_id}/shares",
-            post(routes::shares::create),
-        )
-        .route(
-            "/api/v2/public/shares/{share_id}",
-            get(routes::shares::public_get),
-        )
-        .route(
-            "/api/v2/public/shares/{share_id}/attachments/{file_id}",
-            get(routes::shares::public_attachment),
         )
         .route(
             "/api/v2/sessions/{session_id}/runtime/messages",
@@ -393,9 +335,6 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::oauth_flows::authorize_get).post(routes::oauth_flows::authorize_post),
         )
         .route("/api/v2/oauth/token", post(routes::oauth_flows::token))
-        .route("/api/v2/pairing/start", post(routes::pairing::start))
-        .route("/api/v2/pairing/claim", post(routes::pairing::claim))
-        .route("/api/v2/pairing/poll", post(routes::pairing::poll))
         .route(
             "/api/v2/connector/auth",
             post(routes::connector::exchange_token),
@@ -456,20 +395,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/connector/ws",
             get(routes::connector_ws::connector_ws),
-        )
-        .route(
-            "/api/v2/tasks",
-            get(routes::tasks::list).post(routes::tasks::create),
-        )
-        .route(
-            "/api/v2/tasks/{task_id}",
-            get(routes::tasks::get)
-                .patch(routes::tasks::patch)
-                .delete(routes::tasks::delete),
-        )
-        .route(
-            "/api/v2/tasks/{task_id}/sessions",
-            post(routes::tasks::link_session),
         )
         .route(
             "/api/v2/projects",
