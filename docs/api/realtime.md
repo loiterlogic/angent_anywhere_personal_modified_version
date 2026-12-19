@@ -271,8 +271,7 @@ bound is unbounded), and the Server replaces only that range regardless of
 `complete`. Such a page never resets clients to its items: changed items are
 published incrementally, and a page that deletes or moves stored rows raises the
 timeline reset fence and asks clients to refetch. An inverted or out-of-range
-bound is rejected with `invalid_snapshot_range`. See
-[DSH snapshot uploads](../dsh-snapshot-uploads.md).
+bound is rejected with `invalid_snapshot_range`.
 
 `POST /api/v2/connector/ingest` isolates notification failures inside a batch.
 One malformed or conflicting notification must not produce HTTP 500 or prevent

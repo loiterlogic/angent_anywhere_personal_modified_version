@@ -4,7 +4,7 @@
 > 下文中的 `server/...`、`connector/...`、`uv run`、`pytest` 等路径与命令仅作历史记录，
 > 当前生产实现是 `rust/aa-server`、`rust/aa-connector` 与 `dsh-plugin/`（见 PROJECT.md）。
 
-路径以 `/api/v2` 为前缀。所有读取和设置按当前账号隔离，使用 `Authorization: Bearer <用户访问令牌>`。采集器使用同样的请求头传送 Connector 访问令牌至 `/connector/usage`，账号由已配对设备确定。另见[功能规格](../usage-feature-spec.md)。
+路径以 `/api/v2` 为前缀。所有读取和设置按当前账号隔离，使用 `Authorization: Bearer <用户访问令牌>`。采集器使用同样的请求头传送 Connector 访问令牌至 `/connector/usage`，账号由已配对设备确定。
 
 ## 用量事实与采集
 

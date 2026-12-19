@@ -18,15 +18,14 @@
 2. 在 DSH 里打开插件，连接自己的 Server 地址；插件会打开浏览器登录页，登录后插件会启动本机 Connector。
 3. 手机 App 连接同一个 Server 地址，即可查看和接管会话。
 
-部署地址、账号、改造记录与环境坑见 [PROJECT.md](PROJECT.md)；动手规则见 [AGENTS.md](AGENTS.md)。
+部署地址、账号、环境坑与已知问题见 [PROJECT.md](PROJECT.md)；仓库速览见 [AGENTS.md](AGENTS.md)。
 
-## 开发与验证
+## 常用命令
 
-各子项目独立安装依赖、独立检查，没有统一构建命令：
+各子项目独立安装依赖、独立构建：
 
-- Rust（Server / Connector / 契约）：`cd rust && cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-  （PostgreSQL 集成测试用 `scripts/run-aa-server-tests.sh` 的一次性测试库）
-- DSH 插件：`cd dsh-plugin && node scripts/check-build.ts`（需先构建）；单测 `node --import tsx --test tests/unit/*.test.ts`
+- Rust：`./scripts/check-rust.sh`（fmt + clippy + test）；PostgreSQL 集成测试用 `scripts/run-aa-server-tests.sh`
+- DSH 插件：`cd dsh-plugin && yarn build && yarn test`
 - Android：`cd android && JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew assembleDebug`
 
 同步到 VM：`./sync-to-vm.sh`（`--prod` 重建镜像）。

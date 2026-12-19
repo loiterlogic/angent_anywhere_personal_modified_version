@@ -1,6 +1,8 @@
-# Agents Anywhere — 前端设计规范 (`DESIGN.md`)
+# Agents Anywhere — 界面设计参考 (`DESIGN.md`)
 
-> 本文档定义 **Agents Anywhere** 当前前端的视觉语言、Design Token、排版、空间与触控规范、组件结构、动效物理参数与交互约束。后续任何界面新增或改版，均应以此文档为唯一视觉与交互基准。
+> 记录 Android 客户端当前采用的视觉语言、Design Token、排版、空间与触控规范、组件结构与动效参数。
+> 实现以 `android/app/src/main/java/com/agentsanywhere/app/ui/designsystem/` 为准；本文仅作参考记录，不是流程约束。
+> 原 Web 前端（`src/`）已删除，文中遗留的 CSS / React 名称仅表示 Android 实现所镜像的语义。
 
 ---
 
@@ -12,19 +14,17 @@ Agents Anywhere 是一款面向开发者的自托管移动工作台，核心气�
 2. **扁平单层海拔（Single Elevation）**：主页面不堆叠重阴影或玻璃拟态，卡片统一使用 `.aa-surface-card`（实底 + `1px` hairline 边框 + 浅色极微阴影 / 深色零阴影）；仅模态弹窗与底部抽屉使用遮罩与浮层海拔 (`--aa-surface-elevated`)。
 3. **操作直达与渐进披露**：高频关键决策（如「待批准执行」）直接浮出至首页首屏可操作；低频高级参数（模型/推理强度/权限、筛选器）收敛进底部抽屉 (`ModalBottomSheet`)。
 4. **移动优先的触控人体工学**：所有可点击图标与按钮最小触控热区不小于 `44 × 44px`，严格预留安全区与悬浮按钮防遮挡空间。
-5. **产品范围红线**：**不添加全局搜索**（不在首页或顶栏增加全局搜索入口/搜索框）。
 
 ---
 
-## 2. 色彩系统与 CSS Token（定义于 `src/index.css`）
+## 2. 色彩系统与 Token（Android 实现见 `ui/designsystem/Theme.kt`）
 
-所有颜色必须通过 CSS 自定义属性引用，禁止在组件中硬编码非 Token 的色值（特殊设备机身外框除外）。深色模式通过 `html.dark` 切换（Tailwind v4 `@custom-variant dark (&:where(.dark, .dark *));`）。
+颜色通过 Token 引用，深色模式由 `AgentsAnywhereColors` 切换。
 
 ### 2.1 表面层级（Surface Ladder）
 
 | Token | 浅色 Light | 深色 Dark | 用途 |
 | :--- | :--- | :--- | :--- |
-| `--aa-studio-bg` | `#ecece6` | `#050506` | 桌面端预览画廊外围背景 |
 | `--aa-canvas` | `#f7f7f5` | `#0b0b0d` | App 主画布背景、顶栏/底栏底色 |
 | `--aa-surface` | `#ffffff` | `#131317` | 常规卡片、列表容器 (`.aa-surface-card`) |
 | `--aa-surface-elevated` | `#ffffff` | `#1a1a20` | 模态确认框、底部抽屉 (`ModalBottomSheet`) |
@@ -95,10 +95,9 @@ Agents Anywhere 是一款面向开发者的自托管移动工作台，核心气�
 
 ## 4. 空间网格、圆角与触控规范
 
-### 4.1 布局容器与响应式壳层（`StudioShell`）
+### 4.1 布局容器
 
-- **移动端（`< lg`）**：占满 `h-dvh w-full`，顶栏带 `.aa-pt-safe`，底部操作区带 `.aa-pb-safe`（兼容 `viewport-fit=cover` 刘海与手势条）。
-- **桌面端（`lg+`）**：顶部 `56px` (`h-14`) 极简画廊导航栏（品牌标识 + 4 项胶囊直达：`首页 / 会话 / 设备 / 设置` + 深浅切换 + 重置演示），居中展示 `392px` 宽哑光手机预览框（`rounded-[48px]` 外框，`rounded-[39px]` 屏幕视口，自带与时间线同步的实时状态栏时钟）。
+- 手机端占满屏幕，顶栏与底部操作区分别预留系统安全区（刘海与手势条）。原 Web 预览壳层已随前端删除。
 
 ### 4.2 间距与圆角规范
 
@@ -135,8 +134,8 @@ Agents Anywhere 是一款面向开发者的自托管移动工作台，核心气�
    - 所有破坏性或高影响操作（删除会话、删除项目、批量归档项目下全部会话、立即关屏、解绑设备）**必须**经过 `ConfirmDialog`，危险操作配左侧 `AlertTriangle` 图标与 `--aa-signal-danger` 主按钮。
 4. **顶部轻提示（`PhoneToast`）**
    - 固定于 `top-[62px]` 水平居中（避开底部输入框与 FAB），反色胶囊（`bg-[var(--aa-ink)] text-[var(--aa-canvas)]`），归档类操作必须附带内联「撤销」按钮。
-5. **图标规范（`lucide-react` + `AgentGlyph`）**
-   - 图标语义严格区分，不复用容易混淆的符号：新建项目用 `FolderPlus`，新建会话用 `Plus`；模型配置用 `Cpu`；电源模式用 `Flame`（性能）、`Gauge`（平衡）、`Leaf`（省电）；Agent 运行时使用 `RuntimeBadgeIcon` 极简无框矢量字形，不套卡通彩色方块底。
+5. **图标规范（Material Icons + `AgentGlyph`）**
+   - 图标语义区分：新建项目用文件夹加号，新建会话用加号；模型配置用芯片图标；电源模式用火焰（性能）/ 仪表（平衡）/ 叶子（省电）；Agent 运行时使用 `RuntimeBadgeIcon` 极简无框矢量字形，不套卡通彩色方块底。
 
 ### 5.2 五大核心页面结构规范
 
@@ -161,9 +160,9 @@ Agents Anywhere 是一款面向开发者的自托管移动工作台，核心气�
 
 ---
 
-## 6. 动效物理参数（`src/components/MotionPrimitives.tsx`）
+## 6. 动效参数（Android 实现见 `ui/designsystem/AAMotion.kt`）
 
-所有交互动效均基于 `motion/react`，并在 `prefers-reduced-motion: reduce` 下自动降级为瞬时切换：
+交互动效在系统开启「减少动态效果」时自动降级为瞬时切换：
 
 | 常量名 | 参数 | 适用场景 |
 | :--- | :--- | :--- |
@@ -176,7 +175,7 @@ Agents Anywhere 是一款面向开发者的自托管移动工作台，核心气�
 
 ---
 
-## 7. 后续迭代检查清单（Do / Don't）
+## 7. 历史迭代检查清单（记录，非强制）
 
 - **Do**：始终使用 `--aa-*` Token 与 `.aa-surface-card` / `.aa-approval-surface` / `.aa-accent-button` 语义类。
 - **Do**：所有实时数字与代码路径使用 `font-mono tabular-nums`；所有破坏性操作接入 `ConfirmDialog`；所有可撤销操作接入带「撤销」的顶部 `PhoneToast`。
