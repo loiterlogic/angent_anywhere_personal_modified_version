@@ -178,6 +178,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 - **真机 UI 验证**：在 OPPO `PERM00` 上安装最新 debug APK 并登录，通过隔离的临时 `codexHome`（`/tmp/aa-codex-ui-test/codex-home`，复制 `auth.json` 与最小 `config.toml`，测试后删除并恢复 runtime 配置为 `{}`）避免污染用户 `~/.codex`；在手机上新建 Codex 会话、发送「Reply exactly AA_CODEX_OK」，手机界面收到并显示助手回复 `AA_CODEX_OK`。测试期间产生的 AA 会话与 Codex 线程均已归档/清理（此前误建的 `01a28980-...` 线程已用 `codex delete --force` 删除）。
 - **修复权限选择协议错误**：真机新建会话带默认权限选择时，`codex.rs` 把 `nativeSettings.sandbox` 字符串 `"workspace-write"` 写入 `turn/start` 的 `sandboxPolicy`，Codex app-server 返回 `Invalid request: invalid type: string "workspace-write", expected internally tagged enum SandboxPolicyDeserialize`。现统一改用 Codex 命名权限 profile（`:workspace` / `:danger-full-access` / `:read-only`）写入 `permissions`，覆盖 `thread/start`、`thread/resume`、`turn/start`；新增单测 `permission_protocol_settings_use_named_profiles`。
 - **验证与打包**：`cargo fmt -p aa-connector`、`cargo clippy -p aa-connector --all-targets -- -D warnings`、`cargo test -p aa-connector` 通过；release `aa-connector` 重新打包（sha `88aef96598d99e960151371c4a0e3e232f38225c90423161425012b8c5def76b`）并经 DSH 插件加载。
+- **真机验证发现的后续问题（未在本轮修复）**：手机端 `create-and-start` 后 Codex 适配器同时产生平台会话（空）与 inventory 原生会话（承载时间线），且会话详情仍显示「设备已离线，暂时不能聊天。」占位（发送实际可用）。后续需让 inventory 与事件复用已绑定的平台会话，并修复手机端实时连接状态。
 
 ### 原生 Codex 会话执行与 Antigravity 桌面桥接（2026-12-18）
 
