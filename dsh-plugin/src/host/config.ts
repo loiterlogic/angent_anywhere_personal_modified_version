@@ -2,8 +2,10 @@ import { homedir, userInfo } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import z from '@deepseek-ai/schemastery'
-import { CLOUD_API_BASE_URL, type ConnectionSettings } from '../contracts/index.js'
+import type { ConnectionSettings } from '../contracts/index.js'
 import { normalizeServerOrigin } from './account/server.js'
+
+const DEFAULT_API_BASE_URL = 'https://34-180-83-53.sslip.io'
 
 export interface Config {
   dshHome?: string
@@ -15,7 +17,7 @@ export interface Config {
 
 export const Config: z<Config> = z.object({
   dshHome: z.string(),
-  apiBaseUrl: z.string().default(CLOUD_API_BASE_URL),
+  apiBaseUrl: z.string().default(DEFAULT_API_BASE_URL),
   stateRoot: z.string(),
   connectorBinaryRoot: z.string(),
   connectorBinaryManifestUrl: z.string(),
@@ -59,6 +61,6 @@ export function resolveConfig(config: Config): ResolvedConfig {
     ...(config.stateRoot === undefined ? { legacyStateRoot: join(userInfo().homedir, '.agentsanywhere', 'dsh-bridge-next') } : {}),
     connectorBinaryRoot,
     ...(connectorBinaryManifestUrl ? { connectorBinaryManifestUrl } : {}),
-    apiBaseUrl: normalizeServerOrigin(config.apiBaseUrl ?? CLOUD_API_BASE_URL),
+    apiBaseUrl: normalizeServerOrigin(config.apiBaseUrl ?? DEFAULT_API_BASE_URL),
   }
 }

@@ -3,7 +3,6 @@ import { join } from 'node:path'
 import { AccountApi, ApiError, type Account } from './api.js'
 import { systemDeviceName } from './device-name.js'
 import { readJson, writeJson } from '../storage/files.js'
-import { localMachineRegistry, type LocalMachineRegistry } from '../desktop/machine-state.js'
 
 export interface Binding {
   installationId: string
@@ -49,16 +48,10 @@ export async function verifyBoundDevice(binding: BoundDevice, account: Account, 
 }
 
 export async function ensureBinding(root: string, account: Account, api: AccountApi, signal: AbortSignal, options: {
-  machineState?: LocalMachineRegistry
   renew?: boolean
 } = {}): Promise<BoundDevice> {
   const path = bindingPath(root, account)
   let binding = await readJson<Binding>(path)
-  const machine = options.machineState ?? localMachineRegistry()
-  const localIds = await machine.readConnectorIds()
-  // Older plugin installations already have a private binding. Keep it as the
-  // last local candidate; Desktop's ordered shared IDs always take precedence.
-  const candidates = [...new Set([...localIds, ...(binding?.connectorId ? [binding.connectorId] : [])])]
   const devices = await api.devices(account.accessToken, signal)
   signal.throwIfAborted()
   const owned = new Map(devices.filter(device => device.userId === account.userId).map(device => [device.id, device]))
@@ -78,9 +71,7 @@ export async function ensureBinding(root: string, account: Account, api: Account
     verified = Boolean(binding.connectorToken && await api.verifyConnector(binding.connectorId, binding.connectorToken, signal))
     if (!verified) throw new DeviceRecoveryRequired(binding.connectorId, 'disconnected')
   }
-  // Automatic startup resumes the saved identity. A new OAuth authorization
-  // still follows the shared Desktop discovery order when choosing a device.
-  const matchedId = !options.renew && binding?.connectorId ? binding.connectorId : candidates.find(id => owned.has(id))
+  const matchedId = binding?.connectorId && owned.has(binding.connectorId) ? binding.connectorId : undefined
   if (matchedId) {
     const device = owned.get(matchedId)!
     const cached = binding?.connectorId === matchedId ? binding : null

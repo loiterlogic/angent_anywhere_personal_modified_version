@@ -1,9 +1,8 @@
 import { translateMessage, type Translate } from '../../locales.js'
 import { useState } from 'react'
 import { Button, Modal, StateDot, type StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
-import { Globe, User } from 'lucide-react'
+import { User } from 'lucide-react'
 import type { AccountProfile, OnboardingHostApi, OnboardingSnapshot } from '../../../contracts/index.js'
-import { resolveWebAppUrl } from '../../../contracts/web-address.js'
 import type { OnboardingState } from './state.js'
 import css from './account-panel.module.css'
 import { MobileConnection } from './mobile-connection.js'
@@ -36,7 +35,6 @@ export function AccountPanel({ t, host, state, snapshot, account }: {
   const [loggingOut, setLoggingOut] = useState(false)
   const [confirmLogout, setConfirmLogout] = useState(false)
   const [loginUrl, setLoginUrl] = useState<string | null>(null)
-  const [onboardingUrl, setOnboardingUrl] = useState<string | null>(null)
   const status = connectorStatus(snapshot, state.readError, t)
   const recovery = snapshot.deviceRecovery
   // An expired account with a healthy device still offers sign-in, without blocking the running Connector.
@@ -44,9 +42,6 @@ export function AccountPanel({ t, host, state, snapshot, account }: {
   const recoveryLabel = relogin ? t('重新登录') : recovery?.status === 'deleted' ? t('重新配置')
     : recovery?.status === 'disconnected' ? t('重新连接') : t('重新检查')
   const avatar = account.avatar && account.avatar !== failedAvatar ? account.avatar : null
-  // Client HMR can arrive before the Host reloads. The backend address exists
-  // in older snapshots, so this action remains usable throughout development.
-  const webAppUrl = snapshot.webAppUrl || resolveWebAppUrl(snapshot.settings.apiBaseUrl)
 
   return <section className={css.panel} aria-busy={state.busy}>
     <div className={css.profile} aria-label={t('账号信息')}>
@@ -69,31 +64,18 @@ export function AccountPanel({ t, host, state, snapshot, account }: {
         className={css.recover}
         disabled={state.busy || Boolean(state.readError)}
         onClick={() => void state.run(async () => {
-          setOnboardingUrl(null)
           if (relogin) {
             const result = await host.begin()
             setLoginUrl(result.url)
             window.open(result.url, '_blank', 'noopener,noreferrer')
           } else if (recovery) {
-            const result = await host.recoverDevice(recovery.status === 'deleted' ? 'recreate' : recovery.status === 'disconnected' ? 'reconnect' : 'check')
-            if (result?.url) {
-              setOnboardingUrl(result.url)
-              window.open(result.url, '_blank', 'noopener,noreferrer')
-            }
+            await host.recoverDevice(recovery.status === 'deleted' ? 'recreate' : recovery.status === 'disconnected' ? 'reconnect' : 'check')
           }
         })}
       >{state.busy && !loggingOut ? t('正在处理…') : recoveryLabel}</Button> : null}
       {loginUrl && snapshot.stage === 'authorizing' ? <a className={css.detail} href={loginUrl} target="_blank" rel="noreferrer">{t('浏览器没有打开？点击继续登录')}</a> : null}
-      {onboardingUrl && snapshot.stage === 'ready' && !recovery ? <a className={css.detail} href={onboardingUrl} target="_blank" rel="noreferrer">{t('浏览器没有打开？点击继续配置')}</a> : null}
     </div>
     <div className={css.actions}>
-      <Button
-        variant="primary"
-        className={css.button}
-        icon={<Globe size={16} strokeWidth={1.5} />}
-        disabled={state.busy}
-        onClick={() => window.open(webAppUrl, '_blank', 'noopener,noreferrer')}
-      >{t('打开 Web')}</Button>
       <MobileConnection t={t} host={host} disabled={state.busy || Boolean(state.readError) || Boolean(snapshot.accountExpired)} />
       <Button variant="ghost" className={css.button} disabled={state.busy} aria-haspopup="dialog"
         onClick={() => { state.clearError(); setConfirmLogout(true) }}>

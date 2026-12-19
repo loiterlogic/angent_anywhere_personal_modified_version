@@ -7,20 +7,6 @@ import type { ConnectorLogPage, ConnectorLogQuery, BridgeLogSnapshot, RuntimeLog
 // The Connector bridge protocol stays in contracts/dsh-bridge.
 export const HOST_NAMESPACE = 'agentsAnywhereOnboarding'
 export const OAUTH_CLIENT_ID = 'agents-anywhere-dsh-plugin'
-export const CLOUD_API_BASE_URL = 'https://web.agents-anywhere.com'
-
-export type DesktopDetection =
-  | { status: 'absent'; message: string }
-  /** Legacy status name: installation AND a matching live Desktop main process were verified. */
-  | { status: 'installed'; message: string; executablePath: string; launchArgs: string[]; packaged: boolean }
-  | { status: 'error'; message: string }
-
-/** Result of handing this machine over to the Desktop app's own onboarding. */
-export interface DesktopLaunch {
-  flowId: string
-  url: string
-}
-
 export type FlowStage = 'idle' | 'authorizing' | 'pairing' | 'starting' | 'ready' | 'error'
 
 export interface DiagnosticsExportSummary {
@@ -34,9 +20,8 @@ export interface ConnectionSettings {
   apiBaseUrl: string
 }
 
-export type LoginRequest = { target: 'cloud' } | { target: 'server'; serverUrl: string }
+export interface LoginRequest { serverUrl: string }
 export type DeviceRecoveryAction = 'check' | 'reconnect' | 'recreate'
-export type DeviceRecoveryResult = { url: string } | null
 export interface DeviceRecovery {
   connectorId: string
   status: 'checking' | 'deleted' | 'disconnected' | 'unavailable' | 'login_required'
@@ -54,14 +39,12 @@ export interface AccountProfile {
 export interface OnboardingSnapshot {
   bridge?: BridgeStatus
   ownership?: { status: 'owned' | 'conflict' | 'error'; message?: string | undefined } | null
-  desktop: DesktopDetection
   settings: ConnectionSettings
   stage: FlowStage
   message: string
   account: AccountProfile | null
   /** The account token has expired; the Connector may still run on its device credential. */
   accountExpired?: boolean
-  webAppUrl: string
   connectorId: string | null
   connectorRunning: boolean
   deviceRecovery: DeviceRecovery | null
@@ -90,13 +73,11 @@ export interface OnboardingHostApi extends UsageHostApi {
   /** Writes a redacted diagnostics bundle and returns its path, digest and size. */
   exportDiagnostics(): Promise<DiagnosticsExportSummary>
   inspect(): Promise<OnboardingSnapshot>
-  /** Opens the Desktop app on its onboarding entry; no argument is accepted. */
-  openDesktop(): Promise<DesktopLaunch>
   /** No input resumes the currently configured account; explicit input selects a login target. */
   begin(input?: LoginRequest): Promise<{ url: string }>
   cancel(): Promise<null>
   logout(): Promise<null>
-  recoverDevice(action: DeviceRecoveryAction): Promise<DeviceRecoveryResult>
+  recoverDevice(action: DeviceRecoveryAction): Promise<null>
   controlConnector(action: ConnectorAction): Promise<null>
   /** Stops the Connector, mirrors the bundled payload again and starts it. */
   reloadConnector(): Promise<null>

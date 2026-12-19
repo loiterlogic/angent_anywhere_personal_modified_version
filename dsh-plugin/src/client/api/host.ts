@@ -17,7 +17,7 @@ export function createHostApi(rpc: HostRpc): OnboardingHostApi {
     readConnectorLogs: query => call('readConnectorLogs', query ? { query } : {}),
     readStartupDiagnostics: () => call('readStartupDiagnostics'),
     exportDiagnostics: () => call('exportDiagnostics'),
-    inspect: () => call('inspect'), openDesktop: () => call('openDesktop'), begin: input => call('begin', input ? { input } : {}),
+    inspect: () => call('inspect'), begin: input => call('begin', input ? { input } : {}),
     cancel: () => call('cancel'), logout: () => call('logout'),
     recoverDevice: action => call('recoverDevice', { action }),
     controlConnector: action => call('controlConnector', { action }),

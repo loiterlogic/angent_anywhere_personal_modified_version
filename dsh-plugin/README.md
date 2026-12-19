@@ -14,17 +14,15 @@
 
 - 在其他设备上查看 DSH 会话与运行进度，发送消息或继续已有会话。
 - 根据 DSH 和当前会话的能力选择模型、权限与 Agent 模式，发送文字、图片或普通文件，回复输入请求与单次操作审批。
-- 使用 Agents Anywhere Cloud 或自己的服务实例；在插件中查看连接状态、管理本机 Connector 和桥接日志。
+- 使用自己的 Agents Anywhere 服务实例；在插件中查看连接状态、管理本机 Connector 和桥接日志。
 - 在“运行日志 → 启动前诊断”展开当前插件或 Bridge 启动失败的错误码与调用栈位置；Connector 未启动或本地日志文件无法读取时，已捕获的启动故障仍可查看，无需开启 DSH Desktop 开发者日志。成功重试后清除当前故障；更早的错误可通过宿主日志排查。
-- 如果 Agents Anywhere Desktop 正在运行，转到该应用完成连接；否则可以直接在插件中登录并连接本机设备。Agents Anywhere Desktop 和 DSH Desktop 是两个不同的应用。
 
 ## 在 DSH Desktop 中启用
 
 本节适用于内置本插件的 [DSH Desktop](https://github.com/anywhere-labs/dsh-desktop)。该应用已集成此插件，**不需要另行下载或执行 npm 安装命令**。在 DSH Desktop 的“插件”页面找到“远程控制”并启用，然后从左侧边栏“设置”上方打开“远程控制”。部分 Desktop 版本的开关位于“桌面设置”的“手机连接”区域；请以当前应用显示的入口为准。
 
-![DSH Desktop 中的 Agents Anywhere 连接面板，显示账号和 Connector 运行状态](docs/images/remote-control-desktop.webp)
 
-首次使用时选择 Agents Anywhere Cloud，或输入自己部署的服务端地址，然后在浏览器中完成登录和授权。按照页面引导添加 Agent，并按需连接手机。若插件检测到 Agents Anywhere Desktop 正在运行，会引导你到该应用继续设置，避免两个应用同时管理同一台工作设备的连接。
+首次使用时输入自己部署的服务端地址，然后在浏览器中完成登录和授权。按照页面引导添加 Agent，并按需连接手机。
 
 插件随 DSH Desktop 一同打包和更新；请通过 Desktop 的发布渠道升级，不要对内置插件叠加独立 npm 安装。
 
@@ -64,7 +62,7 @@ DSH 的 AI 通过 `plugin_manager` 工具管理插件，这个工具在 Creator 
 ### 升级与卸载
 
 - 通过「插件」页面安装的插件暂时不会自动更新。升级时在「插件」页面卸载 Agents Anywhere for DSH，再按上面的步骤重新安装；也可以把上面的提示词再发给 AI，它会先卸载旧版本。
-- 升级 Agents Anywhere Desktop 或 Connector 的 MINOR 版本（例如从 2.0.x 升到 2.1.0）时，插件要一起升级，否则本机连接会一直停在等待状态。
+- 升级 Connector 的 MINOR 版本时，插件要一起升级，否则本机连接会一直停在等待状态。
 - 卸载插件不会删除账号、设备连接和设置，它们保存在用户目录的 `~/.agents-anywhere/dsh-bridge-next/`，重新安装后可以继续使用。想同时清除这些数据，先在插件的「设置 → 维护」中执行「恢复出厂设置」，再卸载。
 
 ## 用命令行安装
@@ -96,7 +94,6 @@ dsh plugin --profile desktop add @agents-anywhere/dsh-bridge-next
 
 完成连接后，在 Agents Anywhere 的设备页面可以看到设备在线，以及 DSH 运行时的状态。下图展示了 DSH 正在运行的设备；如果状态未出现或显示断开，先检查工作设备上的 DSH 和 Connector。
 
-![Agents Anywhere 设备页面显示设备在线，DSH Agent Runtime 正在运行](docs/images/dsh-runtime-connected.webp)
 
 插件提示“连接服务器超时”时，表示请求 Agents Anywhere 服务端超过 20 秒仍未完成，不代表 Connector 进程崩溃；检查所选后端地址和本机网络后，在插件中重新启动 Connector。Connector 启动后立即停止时，在插件“运行日志 → 启动前诊断”中查看原因。
 

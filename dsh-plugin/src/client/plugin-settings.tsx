@@ -44,17 +44,12 @@ function PluginSettings({ host, t }: { t: Translate; host: OnboardingHostApi }) 
 function ConnectionSettings({ host, t, onConnection }: { t: Translate; host: OnboardingHostApi; onConnection(): void }) {
   const state = useOnboardingState(host, true)
   const snapshot = state.snapshot
-  if (!snapshot || state.readError || snapshot.desktop.status === 'error') return <>
-    <p role={state.readError || snapshot?.desktop.status === 'error' ? 'alert' : 'status'}>
-      {translateMessage(t, state.readError ?? (snapshot?.desktop.status === 'error' ? snapshot.desktop.message : '正在读取连接设置…'))}
+  if (!snapshot || state.readError) return <>
+    <p role={state.readError ? 'alert' : 'status'}>
+      {translateMessage(t, state.readError ?? '正在读取连接设置…')}
     </p>
-    {state.readError || snapshot?.desktop.status === 'error'
+    {state.readError
       ? <Button variant="outline" disabled={state.busy} onClick={() => { void state.run(state.refresh) }}>{t('重新检查')}</Button> : null}
-  </>
-  if (snapshot.desktop.status === 'installed') return <>
-    <p>{t('Agents Anywhere 桌面端正在运行。请在桌面端管理连接设置。')}</p>
-    <Button variant="outline" disabled={state.busy} onClick={() => { void state.run(() => host.openDesktop()) }}>{t('打开 Agents Anywhere')}</Button>
-    {state.error ? <p role="alert">{translateMessage(t, state.error)}</p> : null}
   </>
   if (snapshot.ownership && snapshot.ownership.status !== 'owned') return <p role="alert">{translateMessage(t, snapshot.ownership.message || '暂时无法检查本机 Connector 状态，请稍后重试。')}</p>
   return <SettingsPanel t={t} host={host} state={state} snapshot={snapshot} onConnection={onConnection} />

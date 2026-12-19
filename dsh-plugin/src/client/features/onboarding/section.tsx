@@ -1,7 +1,7 @@
 import { translateMessage, type Translate } from '../../locales.js'
 import { useId, useState } from 'react'
 import { Button, Input, StateDot, type StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
-import { Cloud, Server } from 'lucide-react'
+import { Server } from 'lucide-react'
 import clsx from 'clsx'
 import type { OnboardingHostApi } from '../../../contracts/index.js'
 import type { OnboardingState } from './state.js'
@@ -11,57 +11,34 @@ export function OnboardingSection({ t, host, state: panel }: { t: Translate; hos
   const { snapshot, busy, run, refresh, clearError } = panel
   const error = panel.error ?? panel.readError
   const [link, setLink] = useState<string | null>(null)
-  const [serverUrl, setServerUrl] = useState('')
-  const [showServer, setShowServer] = useState(false)
-  const [loginTarget, setLoginTarget] = useState<'cloud' | 'server'>('cloud')
-  const serverFormId = useId()
+  const [serverUrl, setServerUrl] = useState(snapshot?.settings.apiBaseUrl ?? '')
+  const formId = useId()
   const errorId = useId()
+  const connecting = snapshot?.stage === 'authorizing' || snapshot?.stage === 'starting' || snapshot?.stage === 'pairing'
+  const failed = Boolean(error || snapshot?.stage === 'error')
+  const state: StateDotState = failed ? 'error' : !snapshot || busy || connecting ? 'ongoing' : snapshot.stage === 'ready' ? 'done' : 'warning'
+  const statusMessage = error
+    ?? (snapshot?.account && snapshot.stage === 'ready' ? t('已登录为 {name}', { name: snapshot.account.displayName })
+      : snapshot?.stage === 'authorizing' ? t('已打开登录页面，完成登录后将自动返回。')
+        : connecting || snapshot?.stage === 'error' ? snapshot?.message : null)
 
-  const begin = (target: 'cloud' | 'server') => {
+  const begin = () => {
+    const url = serverUrl.trim()
+    if (!url || busy) return
     void run(async () => {
-      setLoginTarget(target)
       setLink(null)
-      const result = await host.begin(target === 'cloud' ? { target } : { target, serverUrl })
+      const result = await host.begin({ serverUrl: url })
       setLink(result.url)
-      // DSH Desktop forwards HTTP(S) window targets to the system browser and
-      // denies the renderer window. An about:blank placeholder is discarded.
-      // Keep the link available when a regular browser blocks an async popup.
       window.open(result.url, '_blank', 'noopener,noreferrer')
     })
   }
 
-  const detected = snapshot?.desktop.status
-  const unavailable = busy || detected !== 'absent'
-  const primaryBusy = busy && loginTarget !== 'server'
-  const serverBusy = busy && loginTarget === 'server'
-  const connecting = snapshot?.stage === 'authorizing' || snapshot?.stage === 'starting' || snapshot?.stage === 'pairing'
-  const failed = Boolean(error || snapshot?.stage === 'error' || detected === 'error')
-  const state: StateDotState = failed ? 'error' : !snapshot || busy || connecting ? 'ongoing' : snapshot.stage === 'ready' ? 'done' : 'warning'
-  const statusMessage = error
-    ?? (detected === 'installed' ? t('Agents Anywhere 桌面端正在运行，请在桌面端继续连接。')
-      : detected === 'error' ? snapshot?.desktop.message
-        : snapshot?.account && snapshot.stage === 'ready' ? t('已登录为 {name}', { name: snapshot.account.displayName })
-          : snapshot?.stage === 'authorizing' ? t('已打开登录页面，完成登录后将自动返回。')
-            : connecting || snapshot?.stage === 'error' ? snapshot?.message : null)
   return <section className={css.section} aria-busy={busy}>
-    <Button
-      variant="primary"
-      className={css.loginButton}
-      icon={primaryBusy ? <StateDot state="ongoing" /> : <Cloud size={16} />}
-      disabled={unavailable}
-      onClick={() => begin('cloud')}
-    >
-      {primaryBusy ? t('正在连接…') : t('登录 Agents Anywhere Cloud')}
-    </Button>
-    {showServer ? <form id={serverFormId} className={css.form} onSubmit={(event) => {
-      event.preventDefault()
-      if (serverUrl.trim() && !unavailable) begin('server')
-    }}>
-      <p className={css.separator} aria-hidden="true">OR</p>
+    <form id={formId} className={css.form} onSubmit={(event) => { event.preventDefault(); begin() }}>
       <div className={css.fields}>
-        <label className={css.field} htmlFor={`${serverFormId}-url`}>{t('连接到你自己的 Agents Anywhere 服务实例')}</label>
+        <label className={css.field} htmlFor={`${formId}-url`}>{t('连接到你自己的 Agents Anywhere 服务实例')}</label>
         <Input
-          id={`${serverFormId}-url`}
+          id={`${formId}-url`}
           className={clsx(css.input)}
           icon={<Server size={16} aria-hidden="true" />}
           type="text"
@@ -70,31 +47,23 @@ export function OnboardingSection({ t, host, state: panel }: { t: Translate; hos
           autoCapitalize="none"
           autoCorrect="off"
           spellCheck={false}
-          autoFocus
           required
-          disabled={unavailable}
+          disabled={busy}
           value={serverUrl}
           onChange={(event) => { setServerUrl(event.target.value); clearError() }}
           placeholder={t('输入服务器地址，例如 https://your-server.com')}
-          aria-invalid={Boolean(error && loginTarget === 'server')}
+          aria-invalid={Boolean(error)}
           aria-describedby={error ? errorId : undefined}
         />
         <Button
           variant="primary"
           className={css.loginButton}
           type="submit"
-          icon={serverBusy ? <StateDot state="ongoing" /> : null}
-          disabled={unavailable || !serverUrl.trim()}
-        >{serverBusy ? t('正在连接…') : t('连接服务器')}</Button>
+          icon={busy ? <StateDot state="ongoing" /> : null}
+          disabled={busy || !serverUrl.trim()}
+        >{busy ? t('正在连接…') : t('连接服务器')}</Button>
       </div>
-    </form> : <Button
-      variant="ghost"
-      className={css.secondaryButton}
-      disabled={busy}
-      aria-expanded={showServer}
-      aria-controls={serverFormId}
-      onClick={() => { setShowServer(true); clearError() }}
-    >{t('连接到你自己的 Agents Anywhere 服务实例')}</Button>}
+    </form>
     {statusMessage ? <p id={errorId} className={clsx(css.status, failed && css.error)} role={failed ? 'alert' : 'status'}>
       <StateDot state={state} className={css.stateDot} />
       <span>{translateMessage(t, statusMessage)}</span>

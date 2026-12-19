@@ -1,5 +1,3 @@
-![Connect to this computer from phone or tablet via Agents Anywhere to use DSH, Codex and other Agent sessions, handle approvals and manage files.](preview.svg)
-
 ## Usage and cost
 
 One dataset lives on the Agents Anywhere server; DSH and the phone read the same API, so a small delay is possible.

@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { AddressInfo } from 'node:net'
 import { OAUTH_CLIENT_ID, type FlowStage } from '../../contracts/index.js'
 
-type Progress = { stage: FlowStage; message: string; redirectUrl?: string }
+type Progress = { stage: FlowStage; message: string }
 
 export class LoopbackFlow {
   readonly id = randomUUID()
@@ -141,7 +141,7 @@ async function tick(){
     if(!response.ok)throw new Error();
     const result=await response.json();
     failures=0;
-    if(result.stage==='ready'&&result.redirectUrl){location.replace(result.redirectUrl);return}
+    if(result.stage==='ready'){document.getElementById('status').textContent='设备已连接，可以关闭此页面。';document.querySelector('main').setAttribute('aria-busy','false');return}
     if(result.stage==='error'){showError(result.message||'连接失败，请回到插件重试。');return}
   }catch{
     if(++failures>=5){showError('本机连接已关闭，请回到插件重试。');return}

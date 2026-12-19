@@ -33,10 +33,7 @@ for (const language of ['zh', 'en']) {
   assert.ok(locale.meta.title && locale.meta.description, 'Official plugin details require localized package metadata')
   assert.ok(locale.meta.detail, `locale/${language}.json must declare meta.detail`)
   const detailUrl = new URL(locale.meta.detail, root)
-  const detailMarkdown = await readFile(detailUrl, 'utf8')
-  const imageMatch = detailMarkdown.match(/!\[[^\]]*\]\(([^)]+)\)/)
-  assert.ok(imageMatch?.[1], `${locale.meta.detail} must reference a preview image`)
-  await access(new URL(imageMatch[1], detailUrl))
+  await readFile(detailUrl, 'utf8')
 }
 assert.equal(manifest.dsh.client.platform, 'web')
 

@@ -1,18 +1,13 @@
-import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { CLOUD_API_BASE_URL, type ConnectionSettings, type DesktopDetection, type DesktopLaunch, type DeviceRecovery, type DeviceRecoveryAction, type DeviceRecoveryResult, type FlowStage, type LoginRequest, type OnboardingSnapshot } from '../../contracts/index.js'
-import { resolveOnboardingUrl, resolveWebAppUrl } from '../../contracts/web-address.js'
+import type { ConnectionSettings, DeviceRecovery, DeviceRecoveryAction, FlowStage, LoginRequest, OnboardingSnapshot } from '../../contracts/index.js'
 import { AccountApi, ApiError, publicProfile, type Account } from '../account/api.js'
 import { DeviceRecoveryRequired, ensureBinding, readBoundDevice, recoverBinding, verifyBoundDevice, type BoundDevice } from '../account/binding.js'
 import { checkServer, normalizeServerOrigin, resolveOAuthWebOrigin } from '../account/server.js'
 import type { ResolvedConfig } from '../config.js'
 import { ConnectorCredentialError, ConnectorOwnershipError, SourceConnector, type ConnectorProcess } from '../connector/process.js'
-import { detectDesktop } from '../desktop/detect.js'
-import { desktopOnboardingUrl, launchDesktop, newDesktopFlowId, type DesktopLauncher } from '../desktop/launch.js'
-import type { LocalMachineRegistry } from '../desktop/machine-state.js'
 import { acquireManagerLock, readJson, writeJson } from '../storage/files.js'
 import { migrateStateRoot } from '../storage/migration.js'
 import { recoverStateTransactions, runStateTransaction, type StateMutation } from '../storage/transaction.js'
@@ -30,13 +25,9 @@ import { RuntimeDiagnostics } from '../dsh-runtime/diagnostics.js'
 import { RpcLogOutput } from '../dsh-runtime/log-output.js'
 
 interface Dependencies {
-  rolePollIntervalMs?: number
   connector?: ConnectorProcess
-  detect?: () => Promise<DesktopDetection>
-  launchDesktop?: DesktopLauncher
   api?: (baseUrl: string) => AccountApi
   checkServer?: (baseUrl: string) => Promise<void>
-  machineState?: LocalMachineRegistry
   onlineTimeoutMs?: number
   pollIntervalMs?: number
   openFolder?: (path: string) => Promise<void>
@@ -78,7 +69,6 @@ export class OnboardingManager {
   private recoveryCheck: Promise<void> | null = null
   private recoveryController: AbortController | null = null
   private readonly unsubscribeConnector: () => void
-  private desktop: DesktopDetection = { status: 'absent', message: '正在检查本机…' }
   private stage: FlowStage = 'idle'
   private message = '登录后，将为这台电脑建立连接。'
   private flow: LoopbackFlow | null = null
@@ -93,15 +83,11 @@ export class OnboardingManager {
   private disposed = false
   private operations: Promise<unknown> = Promise.resolve()
   private readonly connector: ConnectorProcess
-  private readonly detect: () => Promise<DesktopDetection>
-  private readonly launchDesktop: DesktopLauncher
   private readonly apiFactory: (base: string) => AccountApi
   private readonly connectorSettings: ConnectorSettingsStore
   private readonly mobile = new MobileLogin()
   private readonly logOutput: RpcLogOutput
   private readonly diagnostics: RuntimeDiagnostics
-  private roleCheck: Promise<void> | null = null
-  private roleTimer: ReturnType<typeof setInterval> | null = null
   private resolvedBinaryPath: string | null = null
   private resolvedBinaryVersion: string | null = null
   private resolvedPreviousVersion: string | null = null
@@ -122,8 +108,6 @@ export class OnboardingManager {
       this.diagnostics,
       this.logOutput,
     )
-    this.detect = dependencies.detect ?? detectDesktop
-    this.launchDesktop = dependencies.launchDesktop ?? launchDesktop
     this.apiFactory = dependencies.api ?? (base => new AccountApi(base))
     this.unsubscribeConnector = this.connector.onState(state => {
       if (state.authFailed && this.binding && this.account && !this.disposed) {
@@ -163,7 +147,6 @@ export class OnboardingManager {
     try {
       await recoverStateTransactions(this.config.stateRoot)
       await migrateStateRoot(this.config.stateRoot, this.config.legacyStateRoot)
-      await this.refreshRole()
       await this.connectorSettings.load()
       await this.refreshBinaryInfo()
       const settings = await readJson<ConnectionSettings>(join(this.config.stateRoot, 'settings.json'))
@@ -182,13 +165,6 @@ export class OnboardingManager {
       }
       if (this.account?.apiBaseUrl !== this.settings.apiBaseUrl) this.account = null
       if (this.account) this.binding = await readBoundDevice(this.config.stateRoot, this.account)
-      this.roleTimer = setInterval(() => {
-        const wasBlocked = this.desktop.status !== 'absent'
-        void this.refreshRole().then(() => {
-          if (wasBlocked && !this.disposed && this.desktop.status === 'absent' && this.account) void this.resume()
-        }).catch(error => this.setProgress('error', safeMessage(error)))
-      }, this.dependencies.rolePollIntervalMs ?? 1500)
-      this.roleTimer.unref()
     } catch (error) {
       await this.releaseLock?.()
       this.releaseLock = null
@@ -215,7 +191,7 @@ export class OnboardingManager {
     const delays = this.dependencies.resumeRetryDelaysMs ?? RESUME_RETRY_DELAYS_MS
     try {
       for (let attempt = 0; ; attempt += 1) {
-        if (controller.signal.aborted || this.disposed || !this.account || this.desktop.status !== 'absent') return
+        if (controller.signal.aborted || this.disposed || !this.account) return
         try {
           await this.serial(async () => {
             if (controller.signal.aborted || this.connector.running) return
@@ -229,7 +205,7 @@ export class OnboardingManager {
           return
         } catch (error) {
           // Desktop took over, the user acted, or the device needs an explicit decision.
-          if (controller.signal.aborted || this.disposed || this.desktop.status !== 'absent' || this.recovery) return
+          if (controller.signal.aborted || this.disposed || this.recovery) return
           if (!canRetryResume(error)) { this.setProgress('error', safeMessage(error)); return }
           const wait = delays[Math.min(attempt, delays.length - 1)] ?? RESUME_RETRY_DELAYS_MS[0]!
           this.diagnostics.log('warn', 'onboarding.resume_retry', { attempt: attempt + 1, delayMs: wait }, error)
@@ -254,36 +230,8 @@ export class OnboardingManager {
 
   async inspect(): Promise<OnboardingSnapshot> {
     await this.initialize()
-    await this.refreshRole()
-    if (this.desktop.status === 'absent') this.refreshProfile()
-    else this.mobile.clear()
+    this.refreshProfile()
     return this.snapshot()
-  }
-
-  /**
-   * Hand this machine over to the Desktop app. The plugin never manages the
-   * account, the device or the Connector once Desktop is installed; it only
-   * publishes its DSH runtime endpoint and opens the Desktop onboarding entry.
-   * Every request starts a new flow, and the URL carries no credentials and no
-   * caller-supplied path or command.
-   */
-  async openDesktop(): Promise<DesktopLaunch> {
-    await this.initialize()
-    if (this.disposed) throw new Error('插件已关闭。')
-    await this.refreshRole()
-    if (this.desktop.status !== 'installed') throw new Error(this.desktop.message)
-    const flowId = newDesktopFlowId()
-    const url = desktopOnboardingUrl(flowId)
-    try {
-      await this.launchDesktop({
-        executablePath: this.desktop.executablePath,
-        launchArgs: this.desktop.launchArgs,
-        packaged: this.desktop.packaged,
-      }, url)
-    } catch (error) {
-      throw new Error(`无法打开 Agents Anywhere 桌面端：${error instanceof Error ? error.message : String(error)}`)
-    }
-    return { flowId, url }
   }
 
   private refreshProfile(): void {
@@ -316,9 +264,7 @@ export class OnboardingManager {
   private async startFlow(input?: LoginRequest): Promise<{ url: string }> {
     await this.initialize()
     if (this.disposed) throw new Error('插件已关闭。')
-    if (input && input.target !== 'cloud' && input.target !== 'server') throw new Error('请选择云端或自建服务器。')
-    const next = this.validateSettings({ apiBaseUrl: input?.target === 'cloud' ? CLOUD_API_BASE_URL
-      : input?.target === 'server' ? input.serverUrl : this.settings.apiBaseUrl })
+    const next = this.validateSettings({ apiBaseUrl: input?.serverUrl ?? this.settings.apiBaseUrl })
     await this.requireStandalone()
     await (this.dependencies.checkServer ?? checkServer)(next.apiBaseUrl)
     if (this.disposed) throw new Error('插件已关闭。')
@@ -354,7 +300,6 @@ export class OnboardingManager {
         this.launch(flow, controller)
         return { url: flow.progressUrl }
       } catch (error) {
-        if (this.desktop.status !== 'absent') throw new Error(this.desktop.message)
         if (!(error instanceof ApiError) || error.status !== 401) {
           this.setProgress('error', safeMessage(error)); throw error
         }
@@ -391,7 +336,6 @@ export class OnboardingManager {
     this.setProgress('pairing', '登录成功，正在连接本机设备…')
     const previousId = this.binding?.connectorId
     this.binding = await ensureBinding(this.config.stateRoot, account, api, signal, {
-      ...(this.dependencies.machineState ? { machineState: this.dependencies.machineState } : {}),
       renew: Boolean(code),
     })
     // A Connector kept running on its own credential while signed out must not keep the old device.
@@ -403,10 +347,9 @@ export class OnboardingManager {
     await this.connector.start(this.binding, this.settings.apiBaseUrl, signal)
     await this.waitOnline(api, account, this.binding.connectorId, signal)
     signal.throwIfAborted()
-    const redirectUrl = resolveOnboardingUrl(this.settings.apiBaseUrl, this.binding.connectorId, flow.id)
     this.stage = 'ready'
-    this.message = '设备已上线，正在继续 Web 引导…'
-    flow.update({ stage: 'ready', message: this.message, redirectUrl })
+    this.message = '设备已上线，连接已就绪。'
+    flow.update({ stage: 'ready', message: this.message })
   }
 
   private async waitOnline(api: AccountApi, account: Account, id: string, signal: AbortSignal): Promise<void> {
@@ -468,7 +411,7 @@ export class OnboardingManager {
     else if (!this.recovery) this.setProgress('error', safeMessage(error))
   }
 
-  recoverDevice(action: DeviceRecoveryAction): Promise<DeviceRecoveryResult> {
+  recoverDevice(action: DeviceRecoveryAction): Promise<null> {
     this.stopResume()
     return this.serial(async () => {
       await this.initialize()
@@ -499,10 +442,6 @@ export class OnboardingManager {
         await this.waitOnline(this.apiFactory(account.apiBaseUrl), account, this.binding.connectorId, controller.signal)
         controller.signal.throwIfAborted()
         this.setProgress('ready', '本机设备已连接。')
-        if (action === 'recreate') {
-          // A fresh flow always starts at Welcome, even if the browser finished an earlier setup.
-          return { url: resolveOnboardingUrl(account.apiBaseUrl, this.binding.connectorId, randomUUID()) }
-        }
       } catch (error) {
         if (!controller.signal.aborted) {
           if (error instanceof DeviceRecoveryRequired || error instanceof ConnectorCredentialError) await this.connectionFailed(error)
@@ -524,10 +463,6 @@ export class OnboardingManager {
   private async requireStandalone(): Promise<void> {
     await this.initialize()
     if (this.disposed) throw new Error('插件已关闭。')
-    if (this.roleCheck) await this.roleCheck
-    await this.refreshRole()
-    if (this.disposed) throw new Error('插件已关闭。')
-    if (this.desktop.status !== 'absent') { this.mobile.clear(); throw new Error(this.desktop.message) }
   }
 
   /** Usage reads and writes reuse the signed-in account; the token never leaves the Host. */
@@ -561,7 +496,7 @@ export class OnboardingManager {
 
   controlConnector(action: ConnectorAction): Promise<null> {
     this.stopResume()
-    if (action === 'stop' && !this.disposed && this.desktop.status === 'absent') {
+    if (action === 'stop' && !this.disposed) {
       this.controller?.abort()
     }
     return this.serial(async () => {
@@ -627,7 +562,6 @@ export class OnboardingManager {
         throw error
       }
       await this.connector.stop()
-      if (this.desktop.status !== 'absent') throw new Error(this.desktop.message)
     } finally { if (this.controller === controller) this.controller = null }
   }
 
@@ -635,9 +569,7 @@ export class OnboardingManager {
     const api = this.apiFactory(account.apiBaseUrl)
     this.setProgress('pairing', '正在检查本机设备…')
     this.binding = this.binding ? await verifyBoundDevice(this.binding, account, api, signal)
-      : await ensureBinding(this.config.stateRoot, account, api, signal, {
-        ...(this.dependencies.machineState ? { machineState: this.dependencies.machineState } : {}),
-      })
+      : await ensureBinding(this.config.stateRoot, account, api, signal)
     await this.requireStandalone()
     signal.throwIfAborted()
     if (this.disposed) throw new Error('插件已关闭。')
@@ -735,7 +667,7 @@ export class OnboardingManager {
   resetConnectorEnvironment(): Promise<null> {
     this.stopResume()
     // A stuck installation holds the queue, and clearing it is the reason to be here.
-    if (!this.disposed && this.desktop.status === 'absent') this.controller?.abort()
+    if (!this.disposed) this.controller?.abort()
     return this.serial(async () => {
       await this.requireStandalone()
       await this.cancelFlow()
@@ -839,14 +771,11 @@ export class OnboardingManager {
   async dispose(): Promise<void> {
     this.disposed = true
     this.stopResume()
-    if (this.roleTimer) clearInterval(this.roleTimer)
-    this.roleTimer = null
     this.mobile.clear()
     this.unsubscribeConnector()
     this.controller?.abort()
     this.profileController.abort()
     await this.profileRefresh
-    await this.roleCheck
     await this.serial(async () => {
       await this.initialized?.catch(() => undefined)
       try { await this.cancelFlow(); await this.connector.stop() } finally { await this.releaseLock?.(); this.releaseLock = null }
@@ -856,8 +785,6 @@ export class OnboardingManager {
   private loseOwnership(): void {
     this.disposed = true
     this.stopResume()
-    if (this.roleTimer) clearInterval(this.roleTimer)
-    this.roleTimer = null
     this.mobile.clear()
     this.controller?.abort()
     this.profileController.abort()
@@ -866,31 +793,6 @@ export class OnboardingManager {
     void this.serial(async () => {
       try { await this.cancelFlow(); await this.connector.stop() } finally { report() }
     }).catch(report)
-  }
-
-  private refreshRole(): Promise<void> {
-    if (this.disposed) return Promise.resolve()
-    this.roleCheck ??= (async () => {
-      const desktop = await this.detect()
-      if (this.disposed) return
-      this.desktop = desktop
-      if (desktop.status === 'absent') return
-      // Installation changes are observed even when the plugin panel is closed.
-      // Abort first; never await the flow from inside that same flow's guard.
-      this.controller?.abort()
-      this.recoveryController?.abort()
-      this.mobile.clear()
-      const shouldStopConnector = this.connector.running || Boolean(this.controller) || this.stage === 'starting'
-      const wasActive = shouldStopConnector || Boolean(this.flow) || this.stage !== 'idle'
-      if (shouldStopConnector) await this.connector.stop()
-      const flow = this.flow
-      this.flow = null
-      if (flow) await flow.close()
-      if (wasActive || this.message !== desktop.message) {
-        this.setProgress('idle', desktop.message)
-      }
-    })().finally(() => { this.roleCheck = null })
-    return this.roleCheck
   }
 
   private validateSettings(settings: ConnectionSettings): ConnectionSettings {
@@ -923,10 +825,9 @@ export class OnboardingManager {
 
   private snapshot(): OnboardingSnapshot {
     return {
-      desktop: this.desktop, settings: { ...this.settings }, stage: this.stage, message: this.message,
+      settings: { ...this.settings }, stage: this.stage, message: this.message,
       account: this.account ? publicProfile(this.account) : null,
       accountExpired: Boolean(this.account && this.accountExpired(this.account)),
-      webAppUrl: resolveWebAppUrl(this.settings.apiBaseUrl),
       connectorId: this.binding?.connectorId ?? null, connectorRunning: this.connector.running, flowId: this.flow?.id ?? null,
       deviceRecovery: this.recovery ? { ...this.recovery } : null,
       connector: {

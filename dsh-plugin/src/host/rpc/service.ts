@@ -5,7 +5,7 @@ import { RpcLogOutput } from '../dsh-runtime/log-output.js'
 import { startupFailure, startupFailureDiagnostic, unavailableBridge } from '../dsh-runtime/startup-status.js'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
-import { HOST_NAMESPACE, type DesktopLaunch, type DiagnosticsExportSummary, type DeviceRecoveryAction, type DeviceRecoveryResult, type LoginRequest, type OnboardingHostApi, type OnboardingSnapshot } from '../../contracts/index.js'
+import { HOST_NAMESPACE, type DiagnosticsExportSummary, type DeviceRecoveryAction, type LoginRequest, type OnboardingHostApi, type OnboardingSnapshot } from '../../contracts/index.js'
 import { Config, resolveConfig } from '../config.js'
 import { OnboardingManager } from '../onboarding/manager.js'
 import type {} from '../dsh-runtime/index.js'
@@ -95,8 +95,6 @@ export class OnboardingService extends TypertRemoteService implements Onboarding
     })().finally(() => { this.recovery = undefined })
     return this.recovery
   }
-  @Remote('openDesktop')
-  openDesktop(): Promise<DesktopLaunch> { return this.manager.openDesktop() }
   @Remote('readRuntimeLogs')
   async readRuntimeLogs(query?: RuntimeLogQuery): Promise<RuntimeLogPage> {
     const runtime = this.ctx.get('agentsAnywhereRuntime')
@@ -161,7 +159,7 @@ export class OnboardingService extends TypertRemoteService implements Onboarding
   @Remote('logout')
   async logout(): Promise<null> { await this.manager.logout(); return null }
   @Remote('recoverDevice')
-  recoverDevice(action: DeviceRecoveryAction): Promise<DeviceRecoveryResult> { return this.manager.recoverDevice(action) }
+  recoverDevice(action: DeviceRecoveryAction): Promise<null> { return this.manager.recoverDevice(action) }
 
   @Remote('controlConnector')
   controlConnector(action: ConnectorAction): Promise<null> { return this.manager.controlConnector(action) }
