@@ -59,7 +59,7 @@ Apache-2.0 项目，已经裁剪成**单人自用的自托管部署**：一台 G
 
 **仍未完成（如实记录）**
 
-- Codex 原生会话执行已通过生产 Server + 新 Connector 端到端验证（2026-12-18：创建会话 `sess_CQ_9l_lGT3ixUKr2Sm9AHg`，发送「请只回复：AA_CODEX_OK」，收到助手回复 `AA_CODEX_OK`；首次因 Codex 账号额度 `usageLimitExceeded` 失败，22:19 重置后成功）。**手机端 UI 操作尚未验证**：adb 设备 `RK5L6H99VKHECMGI` 为 `unauthorized`，无法代操作真机；会话已同步到 Server 会话列表，待用户在手机上确认。Antigravity 桌面桥接已实现并随 Connector 发现，但桌面未运行 Bridge 插件时 `available=false`，其会话闭环仍待验证。DSH 运行时已由 Rust 原生 MeshCall 桥完整实现（2026-12-17 生产验证实时同步）。
+- Codex 原生会话执行已通过生产 Server + 新 Connector 端到端验证，并在真机 UI 上验证闭环（2026-12-19：在 OPPO `PERM00` 上新建 Codex 会话、发送「Reply exactly AA_CODEX_OK」，手机界面收到助手回复 `AA_CODEX_OK`；测试使用隔离的临时 `codexHome`，未污染 `~/.codex`，测试会话已归档、临时目录已删除）。真机测试中发现并修复了权限选择把 `sandboxPolicy` 传成字符串 `workspace-write` 的问题。Antigravity 桌面桥接已实现并随 Connector 发现，但桌面未运行 Bridge 插件时 `available=false`，其会话闭环仍待验证。DSH 运行时已由 Rust 原生 MeshCall 桥完整实现（2026-12-17 生产验证实时同步）。
 - Android 已接入 Room、全局搜索与用量预算 UI，`:macrobenchmark` 模块可编译；**未做** Baseline Profile 生成（Gradle 插件在当前网络不可达）与真机/模拟器上的前后台、杀进程、飞行模式验收（本机无设备）。
 - 2026-12-16 已先升级东京 VM 的 Server 到 3.0.0（备份 `~/aa-before-3.0-20261216-131105.dump`，旧 Compose 备份 `~/agents-anywhere/docker-compose.postgres.yml.pre-3.0-20261216-131105`；Redis 容器已停止但保留卷便于回滚；Connector / DSH 插件未升级）。未做真实 DSH GUI 端到端和 72h soak。
 
@@ -173,12 +173,18 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 > `connector/` 源码路径、`uv run`/`pytest` 命令、`lib/bundled-connector` 快照与 uv/Python 设置
 > 都只描述当时状态，相关目录和脚本现已删除（见开头「3.0 重构收口状态」）。
 
+### Codex 真机 UI 验证与权限选择修复（2026-12-19）
+
+- **真机 UI 验证**：在 OPPO `PERM00` 上安装最新 debug APK 并登录，通过隔离的临时 `codexHome`（`/tmp/aa-codex-ui-test/codex-home`，复制 `auth.json` 与最小 `config.toml`，测试后删除并恢复 runtime 配置为 `{}`）避免污染用户 `~/.codex`；在手机上新建 Codex 会话、发送「Reply exactly AA_CODEX_OK」，手机界面收到并显示助手回复 `AA_CODEX_OK`。测试期间产生的 AA 会话与 Codex 线程均已归档/清理（此前误建的 `01a28980-...` 线程已用 `codex delete --force` 删除）。
+- **修复权限选择协议错误**：真机新建会话带默认权限选择时，`codex.rs` 把 `nativeSettings.sandbox` 字符串 `"workspace-write"` 写入 `turn/start` 的 `sandboxPolicy`，Codex app-server 返回 `Invalid request: invalid type: string "workspace-write", expected internally tagged enum SandboxPolicyDeserialize`。现统一改用 Codex 命名权限 profile（`:workspace` / `:danger-full-access` / `:read-only`）写入 `permissions`，覆盖 `thread/start`、`thread/resume`、`turn/start`；新增单测 `permission_protocol_settings_use_named_profiles`。
+- **验证与打包**：`cargo fmt -p aa-connector`、`cargo clippy -p aa-connector --all-targets -- -D warnings`、`cargo test -p aa-connector` 通过；release `aa-connector` 重新打包（sha `88aef96598d99e960151371c4a0e3e232f38225c90423161425012b8c5def76b`）并经 DSH 插件加载。
+
 ### 原生 Codex 会话执行与 Antigravity 桌面桥接（2026-12-18）
 
 - **Connector 原生 Codex 会话执行**：`rust/aa-connector/src/runtime/codex.rs` 与 `codex_ipc.rs` 补齐 `session.create`、`session.send_message`、`session.steer`、`session.interrupt`、`session.state`、`session.capabilities`、`session.selections.update`、`session.close`、`interaction.respond` 等会话 RPC；有已安装的 `codex` 时启动 `codex app-server`，线程被 Codex Desktop / IDE 持有时改用 `$CODEX_HOME/ipc/ipc.sock` 的 owner/follower 协议跟随（`thread-follower-start-turn` / `steer-turn` / `interrupt-turn` 等），把回复与轮次事件投影为时间线 ingest；不再固定返回 `runtime_unavailable`（仅未启动或不可用时提示）。
 - **Antigravity 改为 `antigravity-desktop` 桌面桥接**：`runtime/antigravity_desktop.rs` 与 `runtime/http.rs` 通过本机 sidecar bridge（`~/.agents-anywhere/antigravity-bridge.json`）驱动正在运行的 Antigravity 桌面（`startConversation` / `sendMessage`、官方 transcript 轮询、ingest 与历史会话导入），不启动桌面、不读取 OAuth 凭据；`runtime.discover` 依次上报 `codex`、`dsh`、`antigravity-desktop`、`raccoon`，移除 `antigravity`（`agy` CLI ACP）分支。**取代 2026-12-15「只保留 agy、删除 antigravity-desktop」的决定**（下方 2026-12-15 相关记录已加历史标注）。
 - **三端同步**：Server 运行时类型走动态发现（`connector_runtime_types`），补充 `antigravity-desktop` 描述符/会话测试；Android 新增标签「Antigravity Desktop (Bridge)」、Antigravity 图标别名 `antigravitydesktop` 与排序槽位（保留旧 `antigravity` 映射兼容存量数据）；契约与 README 运行时列表同步。
-- **质量与交付**：清理 `aa-connector` 22 个编译警告，修复 `rust/aa-connector/tests/transport_control.rs` 运行时列表测试为 `codex, dsh, antigravity-desktop, raccoon`；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通过。Codex 与 Antigravity 分两次提交（`feat(connector): 原生 Codex 会话执行`、`feat(connector): Antigravity 桌面桥接与三端同步`）；release `aa-connector` 已通过 `bundle-connector.ts` 打包并由 DSH 插件加载（2026-12-18 22:20 启动 DSH，插件日志 `connector.binary_ready {"version":"3.0.0","source":"installed"}`，Connector 进程为新物化二进制）；生产 Server 已收到新运行时列表（`codex`/`dsh`/`antigravity-desktop`/`raccoon`）。端到端验证：通过生产 Server API 创建 Codex 会话 `sess_CQ_9l_lGT3ixUKr2Sm9AHg`（`rti_8nf1Emp3q-H6XQU8`）并发送消息，收到助手回复 `AA_CODEX_OK`，会话状态 `idle`、`error=null`；首次发送因 Codex 账号额度 `usageLimitExceeded` 失败，22:19 重置后成功。手机端 UI 操作未执行（adb 设备 `RK5L6H99VKHECMGI` 为 `unauthorized`），会话已出现在 Server 会话列表，待用户在手机上确认。
+- **质量与交付**：清理 `aa-connector` 22 个编译警告，修复 `rust/aa-connector/tests/transport_control.rs` 运行时列表测试为 `codex, dsh, antigravity-desktop, raccoon`；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通过。Codex 与 Antigravity 分两次提交（`feat(connector): 原生 Codex 会话执行`、`feat(connector): Antigravity 桌面桥接与三端同步`）；release `aa-connector` 已通过 `bundle-connector.ts` 打包并由 DSH 插件加载（2026-12-18 22:20 启动 DSH，插件日志 `connector.binary_ready {"version":"3.0.0","source":"installed"}`，Connector 进程为新物化二进制）；生产 Server 已收到新运行时列表（`codex`/`dsh`/`antigravity-desktop`/`raccoon`）。端到端验证：通过生产 Server API 创建 Codex 会话 `sess_CQ_9l_lGT3ixUKr2Sm9AHg`（`rti_8nf1Emp3q-H6XQU8`）并发送消息，收到助手回复 `AA_CODEX_OK`，会话状态 `idle`、`error=null`；首次发送因 Codex 账号额度 `usageLimitExceeded` 失败，22:19 重置后成功。手机端真机 UI 验证见 2026-12-19 记录。
 - 版本：无接口版本变化，Server / Connector / DSH 插件 / Android 仍为 `3.0.0`。
 
 ### 个人自用精简（2026-12-16）

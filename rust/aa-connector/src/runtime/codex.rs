@@ -3681,13 +3681,10 @@ impl CodexRuntime {
             }
         }
         if let Some(permission) = selections.get("permission").and_then(Value::as_str) {
-            if let Some(native) = self.resolve_permission_selection(permission) {
-                for (key, value) in native {
+            if let Some(settings) = permission_protocol_settings(permission) {
+                for (key, value) in settings {
                     start_params[key] = value;
                 }
-                start_params
-                    .as_object_mut()
-                    .map(|map| map.remove("sandbox"));
             }
         }
         let started = runtime
@@ -3949,13 +3946,9 @@ impl CodexRuntime {
             }
         }
         if let Some(permission_selection) = effective_selections.get("permission") {
-            if let Some(native) = self.resolve_permission_selection(permission_selection) {
-                for (key, value) in native {
-                    if key == "sandbox" {
-                        payload["sandboxPolicy"] = value;
-                    } else {
-                        payload[key] = value;
-                    }
+            if let Some(settings) = permission_protocol_settings(permission_selection) {
+                for (key, value) in settings {
+                    payload[key] = value;
                 }
             }
         }
@@ -3990,8 +3983,8 @@ impl CodexRuntime {
             {
                 resume["approvalsReviewer"] = reviewer.clone();
             }
-            if let Some(sandbox) = payload.get("sandbox").filter(|value| !value.is_null()) {
-                resume["permissions"] = sandbox.clone();
+            if let Some(permissions) = payload.get("permissions").filter(|value| !value.is_null()) {
+                resume["permissions"] = permissions.clone();
             }
             match runtime
                 .client
@@ -4804,6 +4797,36 @@ fn mode_value_for_permission(selection: &str, key: &str) -> Option<Value> {
         }
     }
     None
+}
+
+/// Protocol fields accepted by Codex `thread/start`, `thread/resume` and
+/// `turn/start` for a permission selection. `permissions` is a named profile
+/// id; `sandboxPolicy` must be an object, never a bare sandbox mode string.
+fn permission_protocol_settings(selection: &str) -> Option<Map<String, Value>> {
+    let mut settings = Map::new();
+    let mut matched = false;
+    for mode in permission_modes() {
+        if permission_selection_id(&mode).as_deref() != Some(selection) {
+            continue;
+        }
+        matched = true;
+        if let Some(native) = mode.get("nativeSettings").and_then(Value::as_object) {
+            for key in ["approvalPolicy", "approvalsReviewer"] {
+                if let Some(value) = native.get(key) {
+                    settings.insert(key.to_string(), value.clone());
+                }
+            }
+        }
+        break;
+    }
+    if !matched {
+        return None;
+    }
+    settings.insert(
+        "permissions".into(),
+        mode_value_for_permission(selection, "permissions")?,
+    );
+    Some(settings)
 }
 
 // ---------------------------------------------------------------------------
@@ -6387,5 +6410,23 @@ mod tests {
         let first = permission_selection_id(&permission_modes()[0]).unwrap();
         assert!(first.starts_with("sel_permission_"));
         assert_eq!(first.len(), "sel_permission_".len() + 24);
+    }
+
+    #[test]
+    fn permission_protocol_settings_use_named_profiles() {
+        let modes = permission_modes();
+        for (index, mode) in modes.iter().enumerate() {
+            let selection = permission_selection_id(mode).unwrap();
+            let settings = permission_protocol_settings(&selection).unwrap();
+            assert!(settings.get("sandboxPolicy").is_none());
+            assert!(settings.get("approvalPolicy").is_some());
+            assert!(settings["permissions"].as_str().unwrap().starts_with(':'));
+            let expected = match index {
+                2 => ":danger-full-access",
+                _ => ":workspace",
+            };
+            assert_eq!(settings["permissions"], json!(expected));
+        }
+        assert!(permission_protocol_settings("sel_permission_unknown").is_none());
     }
 }
