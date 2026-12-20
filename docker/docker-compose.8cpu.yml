@@ -5,6 +5,16 @@ services:
     command:
       - postgres
       - -c
+      - jit=off
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - effective_cache_size=2GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - random_page_cost=1.1
+      - -c
       - max_connections=${POSTGRES_MAX_CONNECTIONS:-200}
 
   server-next:

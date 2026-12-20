@@ -1,7 +1,0 @@
-{
-  "meta": {
-    "title": "Remote Control & Usage",
-    "description": "Connect from your phone or another device with Agents Anywhere, and read the same token and cost report here, on the phone and in the Web app. Usage lives in Settings → Usage & cost; the composer strip, per-turn cost and today total follow the same data.",
-    "detail": "docs/DETAIL.md"
-  }
-}

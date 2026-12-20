@@ -134,40 +134,39 @@ async fn send_session_replay(
         .flatten()
         .unwrap_or(0);
     *last_seq = current;
-    if let Some(cursor) = after {
-        let recovered =
-            crate::repo::events::recover(&state.pool, user_id, session_id, cursor).await;
-        match recovered {
-            Ok(value) if value.get("snapshotRequired").and_then(Value::as_bool) == Some(true) => {
-                wrap_send(
-                    sink,
-                    state,
-                    max_bytes,
-                    "event",
-                    &channel,
-                    &crate::repo::events::protocol_event(
-                        session_id,
-                        current,
-                        "session.snapshotRequired",
-                        json!({"nextCursor": crate::repo::events::event_cursor(current)}),
-                    ),
-                )
-                .await?;
-                return Ok(());
-            }
-            Ok(value) => {
-                if let Some(events) = value.get("events").and_then(Value::as_array) {
-                    for event in events {
-                        wrap_send(sink, state, max_bytes, "event", &channel, event).await?;
-                    }
-                }
-                return Ok(());
-            }
-            Err(_) => {}
-        }
-    }
     let subscribed = crate::repo::events::subscribed_event(session_id, current, client_id);
-    wrap_send(sink, state, max_bytes, "event", &channel, &subscribed).await
+    wrap_send(sink, state, max_bytes, "event", &channel, &subscribed).await?;
+    let Some(cursor) = after else {
+        return Ok(());
+    };
+    let recovered = crate::repo::events::recover(&state.pool, user_id, session_id, cursor).await;
+    match recovered {
+        Ok(value) if value.get("snapshotRequired").and_then(Value::as_bool) == Some(true) => {
+            wrap_send(
+                sink,
+                state,
+                max_bytes,
+                "event",
+                &channel,
+                &crate::repo::events::protocol_event(
+                    session_id,
+                    current,
+                    "session.snapshotRequired",
+                    json!({"nextCursor": crate::repo::events::event_cursor(current)}),
+                ),
+            )
+            .await
+        }
+        Ok(value) => {
+            if let Some(events) = value.get("events").and_then(Value::as_array) {
+                for event in events {
+                    wrap_send(sink, state, max_bytes, "event", &channel, event).await?;
+                }
+            }
+            Ok(())
+        }
+        Err(_) => Ok(()),
+    }
 }
 
 async fn handle_control(

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS usage_records (
     tool TEXT NOT NULL,
     id TEXT NOT NULL,
     payload TEXT,
+    acknowledged_at INTEGER,
     PRIMARY KEY (tool, id)
 );
 CREATE INDEX IF NOT EXISTS pending_usage_records
@@ -174,6 +175,24 @@ impl StateStore {
             )));
         }
         connection.execute_batch(SCHEMA)?;
+        let has_acknowledged_at = {
+            let mut statement = connection.prepare("PRAGMA table_info(usage_records)")?;
+            let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+            let mut found = false;
+            for column in columns {
+                if column? == "acknowledged_at" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_acknowledged_at {
+            connection.execute(
+                "ALTER TABLE usage_records ADD COLUMN acknowledged_at INTEGER",
+                [],
+            )?;
+        }
         connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
     }
@@ -426,5 +445,82 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(store.kv_get("a").unwrap().is_none());
+    }
+
+    fn table_columns(connection: &Connection, table: &str) -> Vec<String> {
+        let mut statement = connection
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn migrates_v1_usage_records_and_adds_acknowledged_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE usage_records (\
+                         tool TEXT NOT NULL,\
+                         id TEXT NOT NULL,\
+                         payload TEXT,\
+                         PRIMARY KEY (tool, id)\
+                     );\
+                     INSERT INTO usage_records (tool, id, payload) \
+                         VALUES ('dsh', 'done', NULL);\
+                     INSERT INTO usage_records (tool, id, payload) \
+                         VALUES ('dsh', 'pending', '{\"id\":\"pending\"}');\
+                     PRAGMA user_version = 1;",
+                )
+                .unwrap();
+        }
+
+        let store = StateStore::open(&path).unwrap();
+        let connection = store.lock();
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(table_columns(&connection, "usage_records")
+            .iter()
+            .any(|name| name == "acknowledged_at"));
+        let rows: Vec<(String, String, Option<String>, Option<i64>)> = connection
+            .prepare("SELECT tool, id, payload, acknowledged_at FROM usage_records ORDER BY id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "dsh");
+        assert_eq!(rows[0].1, "done");
+        assert!(rows[0].2.is_none());
+        assert!(rows[0].3.is_none());
+        assert_eq!(rows[1].0, "dsh");
+        assert_eq!(rows[1].1, "pending");
+        assert_eq!(rows[1].2.as_deref(), Some("{\"id\":\"pending\"}"));
+        assert!(rows[1].3.is_none());
+    }
+
+    #[test]
+    fn open_in_memory_creates_acknowledged_at_column() {
+        let store = StateStore::open_in_memory().unwrap();
+        let connection = store.lock();
+        assert!(table_columns(&connection, "usage_records")
+            .iter()
+            .any(|name| name == "acknowledged_at"));
     }
 }

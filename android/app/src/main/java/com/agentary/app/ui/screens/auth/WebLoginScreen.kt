@@ -1,0 +1,385 @@
+package com.agentary.app.ui.screens.auth
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.net.http.SslError
+import android.os.Bundle
+import android.webkit.ConsoleMessage
+import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import com.agentary.app.R
+import com.agentary.app.feature.auth.WEB_LOGIN_CALLBACK_URI
+import com.agentary.app.feature.auth.WebLoginSession
+import com.agentary.app.feature.auth.WebLoginState
+import com.agentary.app.feature.auth.WebLoginViewModel
+import com.agentary.app.feature.auth.registerWebLoginScripts
+import com.agentary.app.navigation.AppDestination
+import com.agentary.app.ui.designsystem.AABottomSheetDefaults
+import com.agentary.app.ui.designsystem.AAMotion
+import com.agentary.app.ui.designsystem.AAText
+import com.agentary.app.ui.designsystem.AuthErrorNotice
+import com.agentary.app.ui.designsystem.BackPill
+import com.agentary.app.ui.designsystem.LocalAAColors
+import com.agentary.app.ui.designsystem.ScreenScaffold
+import com.agentary.app.ui.designsystem.aaSpec
+import com.composables.icons.lucide.Info
+import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Server
+
+@Composable
+fun WebLoginHostScreen(
+    viewModel: WebLoginViewModel,
+    navigate: (AppDestination) -> Unit,
+) {
+    val state = viewModel.state
+    val embeddedSession = when (state) {
+        is WebLoginState.WebLogin -> state.session
+        is WebLoginState.Exchanging -> state.session
+        else -> null
+    }
+    if (embeddedSession != null) {
+        EmbeddedWebLogin(
+            session = embeddedSession,
+            exchanging = state is WebLoginState.Exchanging,
+            onCallback = viewModel::handleCallback,
+            onWebError = viewModel::reportWebError,
+            onBack = viewModel::returnFromWebLogin,
+            takeSavedState = { viewModel.takeWebViewState(embeddedSession) },
+            onSaveState = { viewModel.saveWebViewState(embeddedSession, it) },
+        )
+        return
+    }
+
+    when (state) {
+        is WebLoginState.HostChoice -> HostChoiceScreen(
+            state = state,
+            onSelfHost = viewModel::selectSelfHost,
+            onOfficial = viewModel::startOfficialLogin,
+            onServerUrlChanged = viewModel::updateServerUrl,
+            onConnect = viewModel::start,
+            onBack = { navigate(AppDestination.LoginMethods) },
+        )
+        is WebLoginState.WebLogin, is WebLoginState.Exchanging -> Unit
+        WebLoginState.Success -> LaunchedEffect(Unit) { navigate(AppDestination.Sessions) }
+    }
+}
+
+@Composable
+private fun HostChoiceScreen(
+    state: WebLoginState.HostChoice,
+    onSelfHost: () -> Unit,
+    onOfficial: () -> Unit,
+    onServerUrlChanged: (String) -> Unit,
+    onConnect: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    val colors = LocalAAColors.current
+    BackHandler(onBack = onBack)
+    ScreenScaffold {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 32.dp)
+                .padding(top = 74.dp, bottom = 30.dp),
+        ) {
+            BackPill(label = stringResource(R.string.common_back), onClick = onBack)
+            Spacer(Modifier.height(30.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = stringResource(R.string.auth_host_choice_title),
+                    color = colors.ink,
+                    style = AAText.display,
+                )
+                Row(verticalAlignment = Alignment.Top) {
+                    Icon(
+                        imageVector = Lucide.Info,
+                        contentDescription = null,
+                        tint = colors.faint,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        modifier = Modifier.padding(start = 9.dp),
+                        text = stringResource(R.string.auth_host_choice_hint),
+                        color = colors.muted,
+                        style = AAText.secondary,
+                    )
+                }
+            }
+            Spacer(Modifier.height(30.dp))
+            state.errorMessage?.let {
+                AuthErrorNotice(message = it)
+                Spacer(Modifier.height(18.dp))
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                LoginMethodButton(
+                    label = stringResource(
+                        if (state.openingOfficial) R.string.auth_opening_web_login else R.string.auth_official_service,
+                    ),
+                    primary = true,
+                    enabled = state.officialServiceAvailable && !state.isBusy,
+                    onClick = onOfficial,
+                )
+                if (!state.selfHostExpanded) {
+                    LoginMethodButton(
+                        label = stringResource(R.string.auth_self_host_service),
+                        primary = false,
+                        enabled = !state.isBusy,
+                        onClick = onSelfHost,
+                    )
+                }
+                AnimatedVisibility(
+                    visible = state.selfHostExpanded,
+                    enter = expandVertically(animationSpec = aaSpec(AAMotion.accordion())) + fadeIn(),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            HorizontalDivider(Modifier.weight(1f), color = colors.border)
+                            Text(stringResource(R.string.auth_or), color = colors.muted, style = AAText.body)
+                            HorizontalDivider(Modifier.weight(1f), color = colors.border)
+                        }
+                        SelfHostLoginForm(state, onServerUrlChanged, onConnect)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelfHostLoginForm(
+    state: WebLoginState.HostChoice,
+    onServerUrlChanged: (String) -> Unit,
+    onConnect: (String) -> Unit,
+) {
+    val colors = LocalAAColors.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val canConnect = state.serverUrl.isNotBlank() && !state.isBusy
+    val connect = {
+        if (canConnect) {
+            keyboard?.hide()
+            onConnect(state.serverUrl)
+        }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(
+            text = stringResource(R.string.auth_self_host_service),
+            color = colors.ink,
+            style = AAText.cardTitle,
+        )
+        AuthInputRow(
+            value = state.serverUrl,
+            onValueChange = onServerUrlChanged,
+            placeholder = stringResource(R.string.auth_backend_url),
+            icon = Lucide.Server,
+            enabled = !state.isBusy,
+            onSubmit = connect,
+        )
+        LoginMethodButton(
+            label = stringResource(if (state.checkingSelfHost) R.string.common_checking else R.string.auth_connect_server),
+            primary = true,
+            enabled = canConnect,
+            onClick = connect,
+        )
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun EmbeddedWebLogin(
+    session: WebLoginSession,
+    exchanging: Boolean,
+    onCallback: (String) -> Unit,
+    onWebError: (String) -> Unit,
+    onBack: () -> Unit,
+    takeSavedState: () -> Bundle?,
+    onSaveState: (Bundle) -> Unit,
+) {
+    var webView by remember(session) { mutableStateOf<WebView?>(null) }
+    var loading by remember(session) { mutableStateOf(true) }
+
+    val colors = LocalAAColors.current
+    val outdatedWebViewMessage = stringResource(R.string.authprofile_webview_outdated)
+    val sslErrorMessage = stringResource(R.string.authprofile_webview_ssl_error)
+    val loadFailedMessage = stringResource(R.string.authprofile_webview_load_failed)
+    val blockedLinkMessage = stringResource(R.string.authprofile_webview_link_blocked)
+
+    BackHandler(onBack = onBack)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.statusBars)
+            .navigationBarsPadding(),
+    ) {
+        Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+            BackPill(label = stringResource(R.string.common_back), onClick = onBack)
+        }
+        Box(modifier = Modifier.fillMaxSize()) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { context ->
+                    WebView(context).apply {
+                        webView = this
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.javaScriptCanOpenWindowsAutomatically = false
+                        settings.setSupportMultipleWindows(false)
+                        CookieManager.getInstance().setAcceptCookie(true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                            registerWebLoginScripts(
+                                context.assets.open("web-login-viewport.js").bufferedReader().use { it.readText() },
+                                session.oauthWebOrigin,
+                            ) { script, allowedOrigins ->
+                                WebViewCompat.addDocumentStartJavaScript(this, script, allowedOrigins)
+                            }
+                        } else {
+                            onWebError(outdatedWebViewMessage)
+                            return@apply
+                        }
+                        webChromeClient = object : WebChromeClient() {
+                            // Identity-provider console messages may contain login credentials.
+                            override fun onConsoleMessage(message: ConsoleMessage): Boolean = true
+                        }
+                        webViewClient = SecureLoginWebViewClient(
+                            onLoadingChanged = { loading = it },
+                            onCallback = onCallback,
+                            onError = onWebError,
+                            sslErrorMessage = sslErrorMessage,
+                            loadFailedMessage = loadFailedMessage,
+                            blockedLinkMessage = blockedLinkMessage,
+                        )
+                        val restored = takeSavedState()
+                        if (restored == null || restoreState(restored) == null) {
+                            loadUrl(session.authorizeUrl)
+                        }
+                    }
+                },
+            )
+            if (loading || exchanging) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(AABottomSheetDefaults.colors().scrim),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.ink, strokeWidth = 2.dp)
+                }
+            }
+        }
+    }
+
+    DisposableEffect(session) {
+        onDispose {
+            webView?.apply {
+                val state = Bundle()
+                if (saveState(state) != null) onSaveState(state)
+                stopLoading()
+                clearHistory()
+                loadUrl("about:blank")
+                removeAllViews()
+                destroy()
+            }
+            webView = null
+        }
+    }
+}
+
+private class SecureLoginWebViewClient(
+    private val onLoadingChanged: (Boolean) -> Unit,
+    private val onCallback: (String) -> Unit,
+    private val onError: (String) -> Unit,
+    private val sslErrorMessage: String,
+    private val loadFailedMessage: String,
+    private val blockedLinkMessage: String,
+) : WebViewClient() {
+    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+        onLoadingChanged(true)
+    }
+
+    override fun onPageFinished(view: WebView?, url: String?) {
+        onLoadingChanged(false)
+    }
+
+    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest): Boolean {
+        return handleUrl(request.url.toString())
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun shouldOverrideUrlLoading(view: WebView?, url: String): Boolean = handleUrl(url)
+
+    override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler, error: SslError?) {
+        handler.cancel()
+        onError(sslErrorMessage)
+    }
+
+    override fun onReceivedError(view: WebView?, request: WebResourceRequest, error: WebResourceError?) {
+        if (request.isForMainFrame) {
+            onError(error?.description?.toString().orEmpty().ifBlank { loadFailedMessage })
+        }
+    }
+
+    private fun handleUrl(url: String): Boolean {
+        if (url.startsWith(WEB_LOGIN_CALLBACK_URI, ignoreCase = true)) {
+            onCallback(url)
+            return true
+        }
+        val scheme = runCatching { java.net.URI(url).scheme?.lowercase() }.getOrNull()
+        if (scheme == "http" || scheme == "https") return false
+        onError(blockedLinkMessage)
+        return true
+    }
+}

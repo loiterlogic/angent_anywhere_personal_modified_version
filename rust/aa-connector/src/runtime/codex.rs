@@ -1129,7 +1129,7 @@ impl CodexRuntime {
         request(
             "initialize",
             json!({
-                "clientInfo": {"name": "agents-anywhere", "version": env!("CARGO_PKG_VERSION")},
+                "clientInfo": {"name": "agentary", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"experimentalApi": true}
             }),
         )
@@ -1706,62 +1706,56 @@ fn items_payload(items: &[CodexItem], session_id: &str) -> Vec<Value> {
         .collect()
 }
 
+async fn list_codex_threads(runtime: &RuntimeState, archived: bool) -> Vec<Value> {
+    let label = if archived { "archived" } else { "active" };
+    let max_pages = if archived { 200 } else { 100 };
+    let mut threads = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..max_pages {
+        let mut params = json!({"limit": 100});
+        if archived {
+            params["archived"] = json!(true);
+            params["cursor"] = json!(cursor);
+        } else if let Some(cursor) = &cursor {
+            params["cursor"] = json!(cursor);
+        }
+        let result = match runtime
+            .client
+            .request("thread/list", params, Duration::from_secs(30))
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(%error.message, "codex {label} thread list failed");
+                break;
+            }
+        };
+        threads.extend(
+            result
+                .get("data")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        let next = result
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        match next {
+            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+            _ => break,
+        }
+    }
+    threads
+}
+
 impl CodexRuntime {
     async fn publish_inventory(&self, runtime: Arc<RuntimeState>) -> Result<(), RuntimeFailure> {
         let runtime_id = self.runtime_id().await;
         let connector_id = self.connector_id().await;
         let namespace = codex_namespace(&connector_id, &runtime_id, &runtime.home);
-        let mut active = Vec::new();
-        let mut archived = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..100 {
-            let mut params = json!({"limit": 100});
-            if let Some(cursor) = &cursor {
-                params["cursor"] = json!(cursor);
-            }
-            let result = runtime
-                .client
-                .request("thread/list", params, Duration::from_secs(30))
-                .await?;
-            active.extend(
-                result
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            let next = result
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            match next {
-                Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
-                _ => break,
-            }
-        }
-        cursor = None;
-        for _ in 0..200 {
-            let params = json!({"limit": 100, "archived": true, "cursor": cursor});
-            let result = runtime
-                .client
-                .request("thread/list", params, Duration::from_secs(30))
-                .await?;
-            archived.extend(
-                result
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            let next = result
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            match next {
-                Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
-                _ => break,
-            }
-        }
+        let active = list_codex_threads(&runtime, false).await;
+        let archived = list_codex_threads(&runtime, true).await;
         let now = crate::time::utc_now();
         let mut notifications = Vec::new();
         let mut inventory = Vec::new();
@@ -1802,7 +1796,7 @@ impl CodexRuntime {
                     .get("originator")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let foreign = !originator.is_empty() && originator != "agents-anywhere";
+                let foreign = !originator.is_empty() && originator != "agentary";
                 let followed = runtime
                     .followed
                     .lock()
@@ -2034,7 +2028,7 @@ impl CodexRuntime {
             .get("originator")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let foreign = !originator.is_empty() && originator != "agents-anywhere";
+        let foreign = !originator.is_empty() && originator != "agentary";
         let followed = runtime
             .followed
             .lock()

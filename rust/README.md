@@ -4,7 +4,7 @@ Cargo workspace 包含四个 crate：
 
 | Crate | 状态 | 说明 |
 | --- | --- | --- |
-| `aa-contract` | Phase 1 | 线类型、规范化 JSON、域分离哈希、JSON Schema / TS / Kotlin 生成 |
+| `aa-contract` | Phase 1 | 线类型、规范化 JSON、域分离哈希与 JSON Schema 派生 |
 | `aa-core` | Phase 1 | 时间线排序/去重/修订号、标题投影、内容哈希 |
 | `aa-server` | Phase 2 数据面切片 + Phase 3 部分 | Axum + sqlx 数据面；见下方覆盖范围 |
 | `aa-connector` | Phase 4 本地核心切片 | SQLite 状态库、旧文件迁移、发件箱、用量扫描、适配器 supervisor |
@@ -16,13 +16,29 @@ cd rust
 cargo test --workspace                    # 单元测试 + 黄金向量（PostgreSQL 测试会跳过）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
-../scripts/check-contract-drift.sh        # 生成物漂移检查
 ../scripts/run-aa-server-tests.sh         # 一次性 PostgreSQL 17 + 集成测试
 ```
 
 PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚本会启动
 `postgres:17-alpine` 容器、清空测试库 schema，再运行 `aa-server migrate`（内嵌
 `0000_baseline_v2_64` 基线）与 `cargo test -p aa-server --test postgres_data_plane`。
+
+### 测试分层
+
+- 日常按改动 crate 运行，例如 `cargo test -p aa-connector`。
+- `cargo test --workspace` 可跑单元测试与黄金向量；未设置 `AA_TEST_DATABASE_URL` 时
+  PostgreSQL 集成测试会跳过。
+- `aa-server/tests/postgres_data_plane.rs`（约 9000 行）只在涉及数据库/路由集成变更时
+  按需通过 `../scripts/run-aa-server-tests.sh` 执行；脚本会启动一次性
+  `postgres:17-alpine` 并清空测试库 schema，绝不能指向生产库。
+
+### dev profile 与本地缓存
+
+- `[profile.dev]` 默认 `debug = 0`（test profile 继承 dev），普通 `cargo build` /
+  `cargo test` 不生成完整 debuginfo，减小 `rust/target` 体积与构建时间；
+  `scripts/check-rust.sh` 的原有环境变量仍兼容。
+- 需要释放增量编译缓存空间时，可执行 `rm -rf rust/target/debug/incremental`，
+  保留 `rust/target/debug/deps` 等依赖编译缓存；当前 incremental 目录已为空，不删除依赖缓存。
 
 ## `aa-server` 覆盖范围（Phase 2/3）
 
@@ -31,7 +47,7 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
 - 认证兼容：用户 JWT（HS256，排序键 payload）、Connector 访问令牌
   （`connectorId.expiresAt.sig`，凭证哈希来自 `connectors.token_hash`）、
   `pbkdf2_sha256` 口令与浏览器 verifier 校验。已有 Python 生成的固定令牌向量。
-- REST：`/api/v2/health`、`/health/live`、`/health/ready`、`/metrics`、
+- REST：`/api/v2/health`、`/health/live`、`/health/ready`、
   `/auth/config`、`/auth/password-salt`、`/auth/login`、`/auth/me`、
   `/ws-ticket`、`/sessions`、`/sessions/list`、`/sessions/{id}/meta`、
   `/timeline`、`/events`、`/snapshot`（history 与最小数据面快照）、
@@ -45,7 +61,8 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
   `/sessions/{id}/ws`（订阅、事件增量、lag/超大窗口时 `session.snapshotRequired`），
   单条消息字节上限与慢消费者兜底。
 - schema：`aa-server migrate` 内嵌 `migrations/0000_baseline_v2_64.sql`（空库直接建全量）+
-  `0001_v3_expand.sql` + `0002_v3_experience.sql` + `0003_v3_search_messages.sql` + `0004_drop_search_index.sql`，已有 Alembic `v2_64` 库无重放接管；
+  `0001_v3_expand.sql` + `0002_v3_experience.sql` + `0003_v3_search_messages.sql` + `0004_drop_search_index.sql` +
+  `0005_drop_unused_tables.sql` + `0006_drop_fs_preview_tokens.sql`，已有 Alembic `v2_64` 库无重放接管；
   启动与 ready 只校验版本，不在请求路径跑 DDL。
 
 当前状态（个人自用精简后）：
@@ -81,12 +98,14 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
   `runtime/codex_ipc.rs`（Codex 原生 adapter，app-server JSON-RPC / IPC，已实现会话执行）、
   `runtime/acp.rs`（小浣熊 ACP stdio）、`runtime/antigravity_desktop.rs`（Antigravity 桌面桥接
   `antigravity-desktop`，通过本机 sidecar 驱动正在运行的 Antigravity 桌面）、`runtime/dsh.rs`
-  （DSH MeshCall 桥、`aa.dsh.v2.Sync` / `aa.local.v2.Logs` 服务、会话代理与能力/目录上报）、
-  `mesh/`（本机 MeshCall Router + 客户端 keepalive）。
-  插件构建只打包 `aa-connector` 二进制（`lib/connector-bin/` + `connector-binary-manifest.json`），
-  不再复制 Python 源码（`lib/bundled-connector` 不存在）。
+  （DSH 原生 ACP 实现：直接拉起官方 `dsh --profile acp`，懒启动、空闲约 30s 回收；本地扫描
+  `~/.dsh/sessions/**/session.v4.jsonl.zstd` 发现会话并忽略归档/`origin=subagent`，投影 user 与
+  assistant 文本时间线，映射持久化在 `dsh-session-map.json`）。
+  DSH 插件与 MeshCall 桥（`mesh/`、`aa.dsh.v2.Sync` / `aa.local.v2.Logs`）已移除；
+  旧插件附带的 `lib/connector-bin` 打包方式不再存在，Connector 二进制现由 `desktop/` 桌面应用内嵌并在
+  运行时物化到 `~/.agentary/desktop/connector-bin/3.1.0/aa-connector`。
 - 本机操作：`local.rs`（文件、系统指标、电源、应用）与 `ingest.rs`（transfer 后台上传）。
 
-尚未迁移：
+尚未验证：
 
-- 真实 DSH GUI 端到端验收与 72h soak。
+- DSH ACP 真机端到端验收与 72h soak（当前仅投影文本消息，不支持 transcript 回放与富交互）。

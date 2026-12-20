@@ -2,8 +2,8 @@
   // A frame's innerHeight describes the frame itself, not the sign-in viewport.
   if (window.top !== window) return;
 
-  const viewportHeightProperty = '--agents-anywhere-android-viewport-height';
-  const collapsedContainerAttribute = 'data-agents-anywhere-android-viewport-container';
+  const viewportHeightProperty = '--agentary-android-viewport-height';
+  const collapsedContainerAttribute = 'data-agentary-android-viewport-container';
   const installViewportHeightFix = () => {
     const root = document.documentElement;
     if (!root) {

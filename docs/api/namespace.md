@@ -1,8 +1,8 @@
 # API v2 Namespace Migration
 
-Agents Anywhere v2 serves product APIs under `/api/v2`.
+Agentary v2 serves product APIs under `/api/v2`.
 
-The server also serves the DSH plugin login page at `/`. Only API, SSE, and WebSocket endpoints live under `/api/v2`.
+The server also serves the desktop app's OAuth login page at `/` (compatible with `#/plugin-oauth`). Only API, SSE, and WebSocket endpoints live under `/api/v2`.
 
 ## Route Mapping
 
@@ -11,7 +11,6 @@ The server also serves the DSH plugin login page at `/`. Only API, SSE, and WebS
 | `/health` | `/api/v2/health` |
 | `/auth/*` | `/api/v2/auth/*` |
 | `/oauth/*` | `/api/v2/oauth/*` |
-| `/.well-known/oauth-authorization-server` | `/api/v2/.well-known/oauth-authorization-server` |
 | `/admin/*` | `/api/v2/admin/*` |
 | `/agents/*` | `/api/v2/agents/*` |
 | `/connectors/*` | `/api/v2/connectors/*` |

@@ -1,8 +1,9 @@
 //! Native ACP (Agent Client Protocol) client over stdio.
 //!
-//! Used by the `raccoon` runtime adapter. ACP messages are newline-delimited
-//! JSON-RPC; the client owns one child process per runtime instance and routes
-//! concurrent requests by id.
+//! Used by the `raccoon` and `dsh` runtime adapters. ACP messages are
+//! newline-delimited JSON-RPC; the client owns one child process per runtime
+//! instance and routes concurrent requests by id. Agent-initiated requests such
+//! as `session/request_permission` are answered automatically on the read loop.
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -32,11 +33,48 @@ impl AcpError {
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, AcpError>>>>>;
 
 pub struct AcpClient {
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     child: Mutex<Child>,
     pending: Pending,
     updates: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     next_id: AtomicU64,
+}
+
+const PERMISSION_ALLOW_KINDS: &[&str] = &["allow_once", "allow_always"];
+
+/// Build the ACP `session/request_permission` response for a permission prompt.
+///
+/// The connector runs unattended, so the first allow option is selected. Other
+/// agent-initiated requests are rejected by the caller with method-not-found.
+pub fn permission_response(params: &Value) -> Value {
+    fn option_id(option: &Value) -> Option<&str> {
+        option
+            .get("optionId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    }
+    fn option_kind(option: &Value) -> &str {
+        option.get("kind").and_then(Value::as_str).unwrap_or("")
+    }
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let preferred = options
+        .iter()
+        .find(|option| {
+            PERMISSION_ALLOW_KINDS.contains(&option_kind(option)) && option_id(option).is_some()
+        })
+        .or_else(|| {
+            options.iter().find(|option| {
+                option_kind(option).starts_with("allow") && option_id(option).is_some()
+            })
+        });
+    match preferred.and_then(option_id) {
+        Some(id) => json!({"outcome": {"outcome": "selected", "optionId": id}}),
+        None => json!({"outcome": {"outcome": "cancelled"}}),
+    }
 }
 
 impl AcpClient {
@@ -51,6 +89,7 @@ impl AcpClient {
             .args(args)
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("LD_PRELOAD")
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -75,37 +114,58 @@ impl AcpClient {
             .take()
             .ok_or_else(|| AcpError::new("agent_unavailable", "ACP stdout unavailable"))?;
         let stderr = child.stderr.take();
+        let stdin = Arc::new(Mutex::new(stdin));
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let updates: Arc<Mutex<HashMap<String, Vec<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
         let reader_pending = pending.clone();
         let reader_updates = updates.clone();
+        let reader_stdin = stdin.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let Ok(value) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                if value.get("method").and_then(Value::as_str) == Some("session/update")
-                    && value.get("id").is_none()
-                {
-                    if let Some(params) = value.get("params") {
-                        if let Some(session_id) = params.get("sessionId").and_then(Value::as_str) {
-                            let update = params.get("update").cloned().unwrap_or(Value::Null);
-                            reader_updates
-                                .lock()
-                                .await
-                                .entry(session_id.to_string())
-                                .or_default()
-                                .push(update);
+                if let Some(method) = value.get("method").and_then(Value::as_str) {
+                    if let Some(id) = value.get("id").cloned() {
+                        // Agent -> client request.
+                        let response = if method == "session/request_permission" {
+                            let params = value.get("params").cloned().unwrap_or(Value::Null);
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": permission_response(&params),
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32601, "message": format!("Method not found: {method}")},
+                            })
+                        };
+                        if let Ok(line) = serde_json::to_string(&response) {
+                            let mut writer = reader_stdin.lock().await;
+                            let _ = writer.write_all(format!("{line}\n").as_bytes()).await;
+                            let _ = writer.flush().await;
+                        }
+                    } else if method == "session/update" {
+                        if let Some(params) = value.get("params") {
+                            if let Some(session_id) =
+                                params.get("sessionId").and_then(Value::as_str)
+                            {
+                                let update = params.get("update").cloned().unwrap_or(Value::Null);
+                                reader_updates
+                                    .lock()
+                                    .await
+                                    .entry(session_id.to_string())
+                                    .or_default()
+                                    .push(update);
+                            }
                         }
                     }
                     continue;
                 }
                 if let Some(id) = value.get("id").cloned() {
-                    // Agent -> client request.
-                    if value.get("method").is_some() {
-                        continue;
-                    }
                     let key = id
                         .as_str()
                         .map(str::to_string)
@@ -145,7 +205,7 @@ impl AcpClient {
             });
         }
         Ok(Arc::new(Self {
-            stdin: Mutex::new(stdin),
+            stdin,
             child: Mutex::new(child),
             pending,
             updates,
@@ -208,7 +268,7 @@ impl AcpClient {
                     "elicitation": {"form": {}},
                     "session": {"configOptions": {"boolean": {}}}
                 },
-                "clientInfo": {"name": "agents-anywhere", "version": "3"}
+                "clientInfo": {"name": "agentary", "version": "3"}
             }),
             Duration::from_secs(20),
         )
@@ -264,6 +324,40 @@ impl AcpClient {
         .await
     }
 
+    pub async fn list_sessions(
+        &self,
+        cursor: Option<&str>,
+        cwd: Option<&str>,
+    ) -> Result<Value, AcpError> {
+        let mut params = json!({});
+        if let Some(cursor) = cursor.filter(|value| !value.is_empty()) {
+            params["cursor"] = json!(cursor);
+        }
+        if let Some(cwd) = cwd.filter(|value| !value.is_empty()) {
+            params["cwd"] = json!(cwd);
+        }
+        self.request("session/list", params, Duration::from_secs(30))
+            .await
+    }
+
+    pub async fn resume_session(&self, session_id: &str, cwd: &str) -> Result<Value, AcpError> {
+        self.request(
+            "session/resume",
+            json!({"sessionId": session_id, "cwd": cwd, "mcpServers": []}),
+            Duration::from_secs(60),
+        )
+        .await
+    }
+
+    pub async fn close_session(&self, session_id: &str) -> Result<Value, AcpError> {
+        self.request(
+            "session/close",
+            json!({"sessionId": session_id}),
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
     pub async fn drain_updates(&self, session_id: &str) -> Vec<Value> {
         self.updates
             .lock()
@@ -276,5 +370,69 @@ impl AcpClient {
         let mut child = self.child.lock().await;
         let _ = child.start_kill();
         let _ = child.wait().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_response_prefers_allow_options() {
+        let params = json!({
+            "sessionId": "s1",
+            "toolCall": {"toolCallId": "c1"},
+            "options": [
+                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject-always", "name": "Reject always", "kind": "reject_always"}
+            ]
+        });
+        assert_eq!(
+            permission_response(&params),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}})
+        );
+    }
+
+    #[test]
+    fn permission_response_accepts_allow_always_and_other_allow_kinds() {
+        let params = json!({
+            "options": [
+                {"optionId": "reject-once", "kind": "reject_once"},
+                {"optionId": "always", "kind": "allow_always"}
+            ]
+        });
+        assert_eq!(
+            permission_response(&params),
+            json!({"outcome": {"outcome": "selected", "optionId": "always"}})
+        );
+        let params = json!({
+            "options": [
+                {"optionId": "reject-once", "kind": "reject_once"},
+                {"optionId": "custom-allow", "kind": "allow_custom"}
+            ]
+        });
+        assert_eq!(
+            permission_response(&params),
+            json!({"outcome": {"outcome": "selected", "optionId": "custom-allow"}})
+        );
+    }
+
+    #[test]
+    fn permission_response_cancels_when_no_allow_option_exists() {
+        let params = json!({
+            "options": [
+                {"optionId": "reject-once", "kind": "reject_once"},
+                {"optionId": "reject-always", "kind": "reject_always"}
+            ]
+        });
+        assert_eq!(
+            permission_response(&params),
+            json!({"outcome": {"outcome": "cancelled"}})
+        );
+        assert_eq!(
+            permission_response(&json!({})),
+            json!({"outcome": {"outcome": "cancelled"}})
+        );
     }
 }

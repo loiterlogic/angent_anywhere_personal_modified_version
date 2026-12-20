@@ -4,7 +4,8 @@
 
 ## 数据来源
 
-- **DSH**：插件同步流对父会话发布的子智能体会话带同样的 metadata（只读快照）。
+- **DSH**：当前 Connector 本地日志扫描忽略 `origin=subagent`，不发布 DSH 子智能体会话，也不投影子智能体控制面。
+- **Antigravity**：原生清单把 `_meta.aa.parentSessionId` 转成 `metadata.subagent` / `metadata.parentSession` 上报（只读快照）；其它适配器当前不投影子代理控制面。
 - Adapter / Connector 不需要为旧行做额外迁移：每次原生清单重建时都会带 metadata，Server 按 `(connectorId, runtimeId, externalSessionId)` 匹配并更新已有行。
 
 ## Server 行为
@@ -45,14 +46,13 @@
 
 ## 继续对话（DSH continuable）
 
-- DSH 的子智能体目录项带 `mode`，只有 `continuable` 的子智能体能接收后续消息。DSH 插件通过自己的子智能体控制面
-  `ctx.subagents.prompt({ requestId, childSessionId, delivery: "queue", content })` 投递，不走会话控制器的 `prompt`（后者拒绝子智能体会话）。
-- Server 不新增接口：客户端对子智能体行照常调用 `POST /sessions/{id}/runtime/messages`，与任何会话一样要求 Connector 在线与
-  `session.send_message` 能力。插件对 continuable 子智能体上报 `session.send_message` / `session.interrupt` 可用，其余子智能体仍是只读。
-- 子智能体运行时的增量（时间线、状态、通知、回合结束）由插件同步流照常推送。
-- 插件拒绝时返回 `SUBAGENT_NOT_RESUMABLE`（不支持继续）、`SUBAGENT_UNAUTHORIZED`、`SUBAGENT_BUSY`（暂时无法接收），App 按普通发送失败展示。
-- Connector 侧：ACP 原生清单里的子智能体行（`_meta.aa.parentSessionId`）现在会随 `session.meta.upsert` 带上 `metadata.subagent` 与
-  `metadata.parentSession`；已绑定的原生行在首次发现父链接时补发一次，之后不再重复。
+- 当前 Connector 不接入 DSH 插件，不再投影 DSH 子智能体控制面：DSH 本地日志扫描忽略 `origin=subagent`，
+  这些子对话不出现在会话列表，也无法从 App 继续对话。
+- Server 不新增接口：客户端对可列出的子智能体行照常调用 `POST /sessions/{id}/runtime/messages`，与任何会话一样要求 Connector 在线与
+  `session.send_message` 能力；旧实现曾对 continuable 子智能体上报 `session.send_message` / `session.interrupt` 可用，其余子智能体仍是只读。
+- 原生清单里带 `metadata.subagent` / `metadata.parentSession` 的行（见 Antigravity）随 `session.meta.upsert` 上报；
+  已绑定的原生行在首次发现父链接时补发一次，之后不再重复。
+- Server 拒绝时返回 `SUBAGENT_NOT_RESUMABLE`（不支持继续）、`SUBAGENT_UNAUTHORIZED`、`SUBAGENT_BUSY`（暂时无法接收），App 按普通发送失败展示。
 
 ## 客户端约定
 

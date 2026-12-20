@@ -1,17 +1,18 @@
-name: agents-anywhere
+name: agentary
 
 services:
   postgres-next:
     image: postgres:17-alpine
     restart: unless-stopped
+    command: ["postgres", "-c", "jit=off", "-c", "shared_buffers=512MB", "-c", "effective_cache_size=2GB", "-c", "work_mem=16MB", "-c", "random_page_cost=1.1"]
     environment:
-      POSTGRES_DB: agents_anywhere
-      POSTGRES_USER: agents_anywhere
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agents_anywhere_dev_password}
+      POSTGRES_DB: agentary
+      POSTGRES_USER: agentary
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentary_dev_password}
     volumes:
-      - agents-anywhere-pg-next:/var/lib/postgresql/data
+      - agentary-pg-next:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U agents_anywhere -d agents_anywhere"]
+      test: ["CMD-SHELL", "pg_isready -U agentary -d agentary"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -21,16 +22,16 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
       target: server
-    image: agents-anywhere-server:3.0
+    image: agentary-server:3.0
     depends_on:
       postgres-next:
         condition: service_healthy
     environment:
-      AGENT_SERVER_DB_URL: postgresql://agents_anywhere:${POSTGRES_PASSWORD:-agents_anywhere_dev_password}@postgres-next:5432/agents_anywhere
+      AGENT_SERVER_DB_URL: postgresql://agentary:${POSTGRES_PASSWORD:-agentary_dev_password}@postgres-next:5432/agentary
     command: ["aa-server", "migrate"]
 
   server-next:
-    image: agents-anywhere-server:3.0
+    image: agentary-server:3.0
     restart: unless-stopped
     depends_on:
       postgres-next:
@@ -38,20 +39,19 @@ services:
       migrate-next:
         condition: service_completed_successfully
     environment:
-      AGENT_SERVER_DB_URL: postgresql://agents_anywhere:${POSTGRES_PASSWORD:-agents_anywhere_dev_password}@postgres-next:5432/agents_anywhere
+      AGENT_SERVER_DB_URL: postgresql://agentary:${POSTGRES_PASSWORD:-agentary_dev_password}@postgres-next:5432/agentary
       AGENT_SERVER_HOST: 0.0.0.0
       AGENT_SERVER_PORT: 8000
       AGENT_SERVER_DB_POOL_SIZE: ${AGENT_SERVER_DB_POOL_SIZE:-10}
       AGENT_SERVER_FILES_BACKEND: local
       AGENT_SERVER_FILES_LOCAL_ROOT: /data/agent-server.files
       AGENT_SERVER_SECRET: ${AGENT_SERVER_SECRET:-change-me-before-production}
-      AGENT_SERVER_PUBLIC_ORIGIN: ${AGENT_SERVER_PUBLIC_ORIGIN:-}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
-      - agents-anywhere-files-next:/data
+      - agentary-files-next:/data
     ports:
-      - "${AGENTS_ANYWHERE_WEB_PORT:-5174}:8000"
+      - "${AGENTARY_WEB_PORT:-5174}:8000"
 
 volumes:
-  agents-anywhere-pg-next:
-  agents-anywhere-files-next:
+  agentary-pg-next:
+  agentary-files-next:

@@ -149,6 +149,22 @@ impl AuthConfig {
         Some(connector_id)
     }
 
+    /// Read the expiry timestamp from a connector access token.
+    pub fn connector_access_token_expiry(token: &str) -> Option<i64> {
+        let mut parts = token.split('.');
+        let connector_id = parts.next()?;
+        let expires_text = parts.next()?;
+        let signature = parts.next()?;
+        if parts.next().is_some()
+            || connector_id.is_empty()
+            || expires_text.is_empty()
+            || signature.is_empty()
+        {
+            return None;
+        }
+        expires_text.parse().ok()
+    }
+
     pub fn hash_password(&self, password: &str, salt: &str) -> String {
         let digest = self.pbkdf2_digest(password.as_bytes(), salt.as_bytes());
         format!("pbkdf2_sha256${salt}${}", URL_SAFE_NO_PAD.encode(digest))
@@ -284,6 +300,34 @@ mod tests {
             AuthConfig::connector_access_token_id(&token),
             Some("conn_1")
         );
+        assert!(AuthConfig::connector_access_token_expiry(&token).is_some());
+    }
+
+    #[test]
+    fn connector_token_expiry_parsing() {
+        assert_eq!(
+            AuthConfig::connector_access_token_expiry("conn_1.4102444800.sig"),
+            Some(4_102_444_800)
+        );
+        assert_eq!(
+            AuthConfig::connector_access_token_expiry("conn_1.123.sig"),
+            Some(123)
+        );
+        for invalid in [
+            "",
+            "conn_1",
+            "conn_1.4102444800",
+            "conn_1.4102444800.sig.extra",
+            ".4102444800.sig",
+            "conn_1..sig",
+            "conn_1.4102444800.",
+            "conn_1.not-a-number.sig",
+        ] {
+            assert!(
+                AuthConfig::connector_access_token_expiry(invalid).is_none(),
+                "expected invalid token: {invalid:?}"
+            );
+        }
     }
 
     #[test]

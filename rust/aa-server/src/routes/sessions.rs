@@ -367,7 +367,6 @@ async fn handle_session_socket(
                     Ok(event) => event,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         state.hub.record_lag();
-                        crate::metrics::ServerMetrics::incr(&state.metrics.ws_lag_total);
                         let current = crate::repo::sessions::get_session_seq(&state.pool, &session_id).await.ok().flatten().unwrap_or(last_sent_seq);
                         let message = protocol_event(&session_id, current, "session.snapshotRequired", json!({"nextCursor": event_cursor(current)}));
                         if send_json(&mut sink, &state, max_bytes, &message).await.is_err() { break; }

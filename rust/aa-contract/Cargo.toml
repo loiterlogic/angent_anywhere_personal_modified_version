@@ -10,7 +10,3 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 schemars.workspace = true
-
-[[bin]]
-name = "aa-contract-gen"
-path = "src/bin/generate.rs"

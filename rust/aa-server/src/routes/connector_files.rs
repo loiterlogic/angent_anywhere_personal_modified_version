@@ -1,9 +1,8 @@
-//! Connector workspace file and preview routes (`/api/v2/connectors/{id}/fs/*`).
+//! Connector workspace file routes (`/api/v2/connectors/{id}/fs/*`).
 //!
 //! Mirrors Python `agent_server/api/connector_files.py`: ownership/online
 //! checks, workspace path resolution, Connector RPC forwarding (`fs.readDir`,
-//! `fs.prepareDownload`, `fs.readText`, `fs.writeFile`), single-use preview
-//! tokens, and the ephemeral transfer relay.
+//! `fs.prepareDownload`, `fs.readText`) and the ephemeral transfer relay.
 
 use crate::error::ApiError;
 use crate::fs_transfers::{FsTransfer, TransferChunk};
@@ -17,13 +16,7 @@ use axum::Json;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, map::Map, Value};
-use std::collections::BTreeMap;
 use std::time::Duration;
-
-pub const FS_PREVIEW_OPEN_TOKEN_KIND: &str = "fs_preview_open";
-pub const FS_PREVIEW_ACCESS_TOKEN_KIND: &str = "fs_preview_access";
-pub const FS_PREVIEW_OPEN_EXPIRES_IN: i64 = 5 * 60;
-pub const FS_PREVIEW_ACCESS_EXPIRES_IN: i64 = 15 * 60;
 
 const DEFAULT_READ_TEXT_MAX_BYTES: i64 = 1_048_576;
 const MAX_READ_TEXT_BYTES: i64 = 4_194_304;
@@ -32,12 +25,6 @@ const MAX_READ_TEXT_BYTES: i64 = 4_194_304;
 pub struct FsQuery {
     pub root: Option<String>,
     pub token: Option<String>,
-    #[serde(rename = "previewAccessToken")]
-    pub preview_access_token: Option<String>,
-}
-
-fn now_plus_seconds(seconds: i64) -> String {
-    crate::time::format_utc(chrono::Utc::now() + chrono::Duration::seconds(seconds))
 }
 
 // ---------------------------------------------------------------------------
@@ -269,7 +256,7 @@ async fn request_connector(
 }
 
 // ---------------------------------------------------------------------------
-// Request body / signed preview token helpers
+// Request body helpers
 // ---------------------------------------------------------------------------
 
 fn parse_json_object(body: &Bytes) -> Result<Map<String, Value>, ApiError> {
@@ -301,99 +288,6 @@ fn read_text_max_bytes(map: &Map<String, Value>) -> Result<i64, ApiError> {
             Ok(number)
         }
     }
-}
-
-struct PreviewPayload {
-    user_id: String,
-    connector_id: String,
-    root: String,
-    path: String,
-}
-
-fn preview_payload_from_token(
-    auth: &crate::auth::AuthConfig,
-    kind: &str,
-    token: &str,
-) -> Option<PreviewPayload> {
-    let data = crate::repo::accounts::verify_signed_token(auth, kind, token)?;
-    let field = |name: &str| {
-        data.get(name)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    Some(PreviewPayload {
-        user_id: field("user_id")?,
-        connector_id: field("connector_id")?,
-        root: field("root")?,
-        path: field("path")?,
-    })
-}
-
-fn preview_access_payload(state: &AppState, token: &str) -> Result<PreviewPayload, ApiError> {
-    preview_payload_from_token(&state.auth, FS_PREVIEW_ACCESS_TOKEN_KIND, token)
-        .ok_or_else(|| ApiError::unauthorized("invalid preview access token"))
-}
-
-fn create_preview_token(
-    state: &AppState,
-    kind: &str,
-    payload: &PreviewPayload,
-    expires_in: i64,
-) -> String {
-    let mut values = BTreeMap::new();
-    values.insert("user_id".to_string(), json!(payload.user_id));
-    values.insert("connector_id".to_string(), json!(payload.connector_id));
-    values.insert("root".to_string(), json!(payload.root));
-    values.insert("path".to_string(), json!(payload.path));
-    crate::repo::accounts::create_signed_token(&state.auth, kind, values, expires_in)
-}
-
-async fn record_fs_preview_token(
-    state: &AppState,
-    token: &str,
-    payload: &PreviewPayload,
-    expires_at: &str,
-) -> Result<(), ApiError> {
-    let token_hash = crate::repo::auth::sha256_hex(token.as_bytes());
-    let now = crate::time::utc_now();
-    sqlx::query(
-        "INSERT INTO fs_preview_tokens (token_hash, user_id, connector_id, root, path, \
-         expires_at, created_at, consumed_at) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)",
-    )
-    .bind(&token_hash)
-    .bind(&payload.user_id)
-    .bind(&payload.connector_id)
-    .bind(&payload.root)
-    .bind(&payload.path)
-    .bind(expires_at)
-    .bind(&now)
-    .execute(&state.pool)
-    .await?;
-    Ok(())
-}
-
-async fn consume_fs_preview_token(
-    state: &AppState,
-    token: &str,
-    payload: &PreviewPayload,
-) -> Result<bool, ApiError> {
-    let token_hash = crate::repo::auth::sha256_hex(token.as_bytes());
-    let now = crate::time::utc_now();
-    let result = sqlx::query(
-        "UPDATE fs_preview_tokens SET consumed_at = $2 WHERE token_hash = $1 \
-         AND user_id = $3 AND connector_id = $4 AND root = $5 AND path = $6 \
-         AND consumed_at IS NULL AND expires_at >= $2",
-    )
-    .bind(&token_hash)
-    .bind(&now)
-    .bind(&payload.user_id)
-    .bind(&payload.connector_id)
-    .bind(&payload.root)
-    .bind(&payload.path)
-    .execute(&state.pool)
-    .await?;
-    Ok(result.rows_affected() == 1)
 }
 
 async fn prepare_download(
@@ -466,22 +360,11 @@ async fn prepare_download(
     Ok((result, transfer))
 }
 
-fn transfer_download_url(
-    connector_id: &str,
-    transfer: &FsTransfer,
-    preview: Option<&str>,
-) -> String {
-    let base = format!(
+fn transfer_download_url(connector_id: &str, transfer: &FsTransfer) -> String {
+    format!(
         "/api/v2/connectors/{connector_id}/fs/transfers/{}?token={}",
         transfer.meta.transfer_id, transfer.meta.token
-    );
-    match preview {
-        Some(token) => format!(
-            "{base}&previewAccessToken={}",
-            crate::routes::session_files::percent_encode(token)
-        ),
-        None => base,
-    }
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -558,47 +441,9 @@ pub async fn connector_fs_read(
     merged.insert("token".into(), json!(transfer.meta.token));
     merged.insert(
         "downloadUrl".into(),
-        json!(transfer_download_url(&connector_id, &transfer, None)),
+        json!(transfer_download_url(&connector_id, &transfer)),
     );
     Ok(Json(json!({"ok": true, "result": merged})))
-}
-
-/// `POST /api/v2/connectors/{connector_id}/fs/preview-token`
-pub async fn connector_fs_preview_token(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(connector_id): Path<String>,
-    Query(query): Query<FsQuery>,
-    body: Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let user_id = crate::routes::require_user(&state, &headers).await?;
-    owned_connector(&state, &user_id, &connector_id).await?;
-    let root = query
-        .root
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::unprocessable("root is required"))?;
-    let payload = parse_json_object(&body)?;
-    let raw_path = required_string(&payload, "path")?;
-    let path = resolve_workspace_path(Some(&root), &raw_path)?;
-    let preview = PreviewPayload {
-        user_id,
-        connector_id: connector_id.clone(),
-        root: root.clone(),
-        path: path.clone(),
-    };
-    let token = create_preview_token(
-        &state,
-        FS_PREVIEW_OPEN_TOKEN_KIND,
-        &preview,
-        FS_PREVIEW_OPEN_EXPIRES_IN,
-    );
-    let expires_at = now_plus_seconds(FS_PREVIEW_OPEN_EXPIRES_IN);
-    record_fs_preview_token(&state, &token, &preview, &expires_at).await?;
-    Ok(Json(json!({
-        "previewToken": token,
-        "expiresAt": expires_at,
-        "serverTime": crate::time::utc_now(),
-    })))
 }
 
 /// `POST /api/v2/connectors/{connector_id}/fs/readText`
@@ -637,144 +482,6 @@ pub async fn connector_fs_read_text(
     Ok(Json(Value::Object(merged)))
 }
 
-/// `POST /api/v2/connectors/{connector_id}/fs/write`
-pub async fn connector_fs_write(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(connector_id): Path<String>,
-    Query(query): Query<FsQuery>,
-    body: Bytes,
-) -> Result<Json<Value>, ApiError> {
-    let user_id = crate::routes::require_user(&state, &headers).await?;
-    owned_online_connector(&state, &user_id, &connector_id).await?;
-    let root = query
-        .root
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::unprocessable("root is required"))?;
-    let payload = parse_json_object(&body)?;
-    let raw_path = required_string(&payload, "path")?;
-    let content = payload
-        .get("content")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::unprocessable("content is required"))?
-        .to_string();
-    let encoding = match payload.get("encoding") {
-        None | Some(Value::Null) => "utf8".to_string(),
-        Some(Value::String(value)) if value == "utf8" || value == "utf-8" => value.clone(),
-        Some(_) => return Err(ApiError::unprocessable("encoding must be utf8 or utf-8")),
-    };
-    let if_match = match payload.get("ifMatch") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(value)) if value.len() == 64 => Some(value.clone()),
-        Some(_) => return Err(ApiError::unprocessable("ifMatch must be 64 characters")),
-    };
-    let path = resolve_workspace_path(Some(&root), &raw_path)?;
-    let mut params = serde_json::Map::new();
-    params.insert("sessionId".into(), json!(connector_scope_id(&connector_id)));
-    params.insert("root".into(), json!(root));
-    params.insert("path".into(), json!(path));
-    params.insert("content".into(), json!(content));
-    params.insert("encoding".into(), json!(encoding));
-    if let Some(if_match) = if_match {
-        params.insert("ifMatch".into(), json!(if_match));
-    }
-    let result = request_connector(
-        &state,
-        &connector_id,
-        "fs.writeFile",
-        Value::Object(params),
-        Duration::from_secs(30),
-    )
-    .await?;
-    Ok(Json(json!({"ok": true, "result": result})))
-}
-
-/// `POST /api/v2/connectors/fs/preview-session`
-pub async fn create_connector_fs_preview_session(
-    State(state): State<AppState>,
-    Json(payload): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let map = payload.as_object().cloned().unwrap_or_default();
-    let token = required_string(&map, "previewToken")?;
-    let Some(preview) = preview_payload_from_token(&state.auth, FS_PREVIEW_OPEN_TOKEN_KIND, &token)
-    else {
-        return Err(ApiError::bad_request("invalid preview token"));
-    };
-    let consumed = consume_fs_preview_token(&state, &token, &preview).await?;
-    if !consumed {
-        return Err(ApiError::bad_request(
-            "preview token was already used or expired",
-        ));
-    }
-    let access_token = create_preview_token(
-        &state,
-        FS_PREVIEW_ACCESS_TOKEN_KIND,
-        &preview,
-        FS_PREVIEW_ACCESS_EXPIRES_IN,
-    );
-    Ok(Json(json!({
-        "previewAccessToken": access_token,
-        "expiresAt": now_plus_seconds(FS_PREVIEW_ACCESS_EXPIRES_IN),
-        "connectorId": preview.connector_id,
-        "root": preview.root,
-        "path": preview.path,
-        "serverTime": crate::time::utc_now(),
-    })))
-}
-
-/// `POST /api/v2/connectors/fs/preview/readText`
-pub async fn connector_fs_preview_read_text(
-    State(state): State<AppState>,
-    Json(payload): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let map = payload.as_object().cloned().unwrap_or_default();
-    let token = required_string(&map, "previewAccessToken")?;
-    let max_bytes = read_text_max_bytes(&map)?;
-    let preview = preview_access_payload(&state, &token)?;
-    owned_online_connector(&state, &preview.user_id, &preview.connector_id).await?;
-    let result = request_connector(
-        &state,
-        &preview.connector_id,
-        "fs.readText",
-        json!({
-            "sessionId": connector_scope_id(&preview.connector_id),
-            "root": preview.root,
-            "path": preview.path,
-            "maxBytes": max_bytes,
-        }),
-        Duration::from_secs(30),
-    )
-    .await?;
-    let mut merged = result.as_object().cloned().unwrap_or_default();
-    merged.insert("serverTime".into(), json!(crate::time::utc_now()));
-    Ok(Json(Value::Object(merged)))
-}
-
-/// `POST /api/v2/connectors/fs/preview/read`
-pub async fn connector_fs_preview_read(
-    State(state): State<AppState>,
-    Json(payload): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let map = payload.as_object().cloned().unwrap_or_default();
-    let token = required_string(&map, "previewAccessToken")?;
-    let preview = preview_access_payload(&state, &token)?;
-    owned_online_connector(&state, &preview.user_id, &preview.connector_id).await?;
-    let (result, transfer) =
-        prepare_download(&state, &preview.connector_id, &preview.root, &preview.path).await?;
-    let mut merged = result.as_object().cloned().unwrap_or_default();
-    merged.insert("transferId".into(), json!(transfer.meta.transfer_id));
-    merged.insert("token".into(), json!(transfer.meta.token));
-    merged.insert(
-        "downloadUrl".into(),
-        json!(transfer_download_url(
-            &preview.connector_id,
-            &transfer,
-            Some(&token)
-        )),
-    );
-    Ok(Json(json!({"ok": true, "result": merged})))
-}
-
 /// `GET /api/v2/connectors/{connector_id}/fs/transfers/{transfer_id}`
 pub async fn connector_fs_transfer_download(
     State(state): State<AppState>,
@@ -786,21 +493,7 @@ pub async fn connector_fs_transfer_download(
         .token
         .ok_or_else(|| ApiError::unprocessable("token is required"))?;
     let transfer = state.fs_transfers.get(&transfer_id, &token).await;
-    let user_id = if let Some(preview_token) = query.preview_access_token.as_deref() {
-        let preview = preview_access_payload(&state, preview_token)?;
-        let allowed = transfer.as_ref().is_some_and(|transfer| {
-            transfer.meta.connector_id == connector_id
-                && preview.connector_id == connector_id
-                && preview.root == transfer.meta.root
-                && preview.path == transfer.meta.path
-        });
-        if !allowed {
-            return Err(ApiError::not_found("transfer not found"));
-        }
-        preview.user_id
-    } else {
-        user_id_from_authorization(&state, &headers)?
-    };
+    let user_id = user_id_from_authorization(&state, &headers)?;
     owned_online_connector(&state, &user_id, &connector_id).await?;
     let Some(transfer) = transfer else {
         return Err(ApiError::not_found("transfer not found"));

@@ -1,8 +1,9 @@
-# Agents Anywhere 文档
+# Agentary 文档
 
 > 本仓库是单人自用的自托管改造版，不是上游项目。文档只记录现状与历史，不构成流程约束。
 > 当前状态、部署与已知问题见 [PROJECT.md](../PROJECT.md)，仓库索引见 [AGENTS.md](../AGENTS.md)，
-> 改造历史见 [history.md](history.md)。Web 控制台和 Electron 桌面端已删除，唯一保留的网页是插件登录页。
+> 改造历史见 [history.md](history.md)。Web 控制台和 Electron 桌面端已删除；唯一的网页是桌面端 OAuth 登录页，
+> 本地宿主见仓库根目录 `desktop/`（Linux Tauri 2，用量/状态/设置 + daemon 托管 Connector）。
 
 | 主题 | 文档 |
 | --- | --- |

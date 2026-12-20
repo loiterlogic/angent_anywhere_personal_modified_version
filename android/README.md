@@ -1,6 +1,6 @@
-# Agents Anywhere Android
+# Agentary Android
 
-Native Android client for Agents Anywhere.
+Native Android client for Agentary.
 
 ## Stack
 
@@ -45,16 +45,33 @@ Use JDK 17 and the Android SDK matching `compileSdk` in `app/build.gradle.kts`
 ```
 
 On Windows use `gradlew.bat`. Outputs are under `app/build/outputs/apk/`.
+Release 默认开启 R8 混淆/优化与资源收缩（`isMinifyEnabled = true`、
+`isShrinkResources = true`），使用 `proguard-android-optimize.txt` 与
+`app/proguard-rules.pro`（内含 JLatexMath 反射所需 keep 规则）；构建后会生成
+`app/build/outputs/mapping/release/mapping.txt`。资源收缩还会兜底清理未被引用的资源。
 The checked-in release build type does not define a signing configuration;
 `assembleRelease` alone does not produce a distributable signed update. Apply the
 release signing process with the existing keystore and keep that identity for
 future updates. Do not commit passwords or keystores. Changing the signature
 prevents an in-place update of an installed app signed with another key.
 
+默认 `gradle.properties` 关闭 Gradle daemon 且 Kotlin 使用 in-process 编译以节省内存，保持不变；
+需要频繁连续构建时可临时开启 daemon 加速（不改默认值）：
+
+```bash
+./gradlew --daemon -Pkotlin.compiler.execution.strategy=daemon assembleRelease
+```
+
+代码块 TextMate 高亮只打包 22 种常用语言：`kotlin`、`java`、`javascript`、
+`typescript`、`jsx`、`tsx`、`json`、`yaml`、`shellscript`、`css`、`scss`、`sql`、
+`toml`、`docker`、`ini`、`dotenv`、`go`、`rust`、`html`、`xml`、`markdown`、`python`。
+已移除的 `c`、`cpp`、`csharp`、`swift`、`dart`、`ruby`、`php`、`r`、`lua`、`groovy`、`sass`
+及其扩展名映射（如 `.gradle`）回退为纯文本显示，不加载对应 grammar。
+
 `local.properties` remains machine-specific and ignored. The manifest allows
 HTTP for local/self-hosted addresses; use HTTPS for public service endpoints.
 
-## 内置登录页视口回归
+## 内置登录页视口
 
 内置浏览器直接加载 `app/src/main/assets/web-login-viewport.js`，对顶层页面及跳转后的
 身份提供方修正视口高度；API 请求重写仍仅注册到登录站点的 origin。
@@ -62,24 +79,8 @@ HTTP for local/self-hosted addresses; use HTTPS for public service endpoints.
 裁剪内容才修复，保留正常页头、页脚、卡片、悬浮层锚点和空挂载点的布局。
 登录 URL 和第三方 console 不转发到应用日志。
 
-在仓库根目录运行隔离检查：
-
-```bash
-docker build -t aa-web-login-test -f android/scripts/Dockerfile.web-login-test .
-docker run --rm --network none \
-  --mount type=bind,src="$PWD",dst=/workspace,readonly \
-  aa-web-login-test
-```
-
-入口先检查 Chromium、脚本读取和 JavaScript 语法；工具缺失或语法错误时输出
-`{"doctor":"failed",...}`，以状态码 1 退出。各用例与汇总输出 JSON，任一失败即返回 1。
-可用 `CHROMIUM_PATH` 指定浏览器，用 `AA_WEBVIEW_SCRIPT` 指向待验证的脚本版本。
 JVM 单测 `WebLoginModelsTest` 验证生产注册函数：视口脚本允许所有源，API 桥接仅允许
 当前登录源（包括自建站点的端口），非法来源在任何脚本注册前被拒绝。
-
-浏览器夹具覆盖正常布局、塌陷恢复、Shadow DOM、延迟布局、异步表单、iframe 和日志。
-这些验证不依赖真实账号，不代表真机 WebView、OAuth 跳转、软键盘或旋转已验收。
-APK 构建和 JVM 单测也必须在容器或虚机内执行。
 
 ## Application updates
 
@@ -90,7 +91,7 @@ server changes. Login screens and sessions without a saved server never check
 for updates; no default server is substituted. Signing out cancels pending
 checks and downloads and clears the visible update state.
 `AppConfig.UPDATE_DOWNLOAD_URL` is the fixed APK address,
-`https://www.agents-anywhere.com/api/download/android/latest`, which the official
+`https://www.agentary.com/api/download/android/latest`, which the official
 site redirects to the latest release APK.
 
 **Ignore this version** saves the target version per server in the private
@@ -154,7 +155,7 @@ Excel 预览保留文件中存储的数值精度。PowerPoint 最多预览前 30
 预览页底部始终提供「下载」「分享」「其他应用打开」。文件经 Server 的 `fs/read` 传输下载并校验
 sha256，缓存在 `cacheDir/file-previews/` 下（以原文件名保存，3 天或超出 40 个 / 768 MB 后清理），
 分享和用其他应用打开通过 FileProvider 交给系统，接收方看到的仍是原文件名。「下载」保存到
-`Download/Agents Anywhere/`：Android 10 及以上使用 MediaStore，Android 8–9 需要存储权限；重名时由
+`Download/Agentary/`：Android 10 及以上使用 MediaStore，Android 8–9 需要存储权限；重名时由
 系统追加 ` (1)`。超过 32 MB 的文件需要点击后才下载预览，单个文件上限 512 MB。
 
 源码和配置文件（`.kt`、`.ts`、`.py`、`.json`、`.yaml` 等）仍在会话的「文件」页用代码浏览器打开，

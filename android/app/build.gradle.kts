@@ -11,8 +11,8 @@ val officialServerUrl = "https://34-180-83-53.sslip.io"
 val localSettings = Properties().apply {
     rootProject.file("local.properties").takeIf { it.isFile }?.inputStream()?.use { load(it) }
 }
-val debugServerUrl = providers.gradleProperty("agentsAnywhere.serverUrl")
-    .orElse(localSettings.getProperty("agentsAnywhere.serverUrl", officialServerUrl))
+val debugServerUrl = providers.gradleProperty("agentary.serverUrl")
+    .orElse(localSettings.getProperty("agentary.serverUrl", officialServerUrl))
     .get()
 
 fun String.asBuildConfigString(): String = "\"" + replace("\\", "\\\\")
@@ -21,15 +21,15 @@ fun String.asBuildConfigString(): String = "\"" + replace("\\", "\\\\")
     .replace("\r", "\\r") + "\""
 
 android {
-    namespace = "com.agentsanywhere.app"
+    namespace = "com.agentary.app"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.agentsanywhere.app"
+        applicationId = "com.agentary.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
-        versionName = "3.0.0"
+        versionCode = 22
+        versionName = "3.1.0"
         buildConfigField("String", "OFFICIAL_SERVER_URL", officialServerUrl.asBuildConfigString())
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -43,7 +43,8 @@ android {
             buildConfigField("String", "OFFICIAL_SERVER_URL", debugServerUrl.asBuildConfigString())
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -71,7 +72,6 @@ dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(platform(libs.sora.bom))
     implementation(libs.androidx.activity.compose)
-    implementation(libs.androidx.browser)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.lifecycle)
@@ -97,7 +97,6 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.navigation.compose)
-    implementation(libs.androidx.profileinstaller)
     implementation(libs.androidx.room.runtime)
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
@@ -121,8 +120,4 @@ dependencies {
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
-}
-
-tasks.named("check") {
-    dependsOn(rootProject.tasks.named("checkLegacyRoutes"))
 }

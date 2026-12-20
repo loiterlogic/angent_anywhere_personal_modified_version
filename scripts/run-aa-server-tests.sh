@@ -18,8 +18,8 @@ if [[ -n "${AA_TEST_DATABASE_URL:-}" ]]; then
 else
   if ! docker ps -a --format '{{.Names}}' | grep -qx "$container"; then
     docker run -d --name "$container" \
-      -e POSTGRES_USER=agents_anywhere \
-      -e POSTGRES_PASSWORD=agents_anywhere_dev_password \
+      -e POSTGRES_USER=agentary \
+      -e POSTGRES_PASSWORD=agentary_dev_password \
       -e POSTGRES_DB=aa_rust_test \
       -p "127.0.0.1:${port}:5432" \
       postgres:17-alpine >/dev/null
@@ -27,7 +27,7 @@ else
   docker start "$container" >/dev/null
   ready=0
   for _ in $(seq 1 100); do
-    if docker exec "$container" pg_isready -U agents_anywhere -d aa_rust_test >/dev/null 2>&1; then
+    if docker exec "$container" pg_isready -U agentary -d aa_rust_test >/dev/null 2>&1; then
       ready=1
       break
     fi
@@ -37,10 +37,10 @@ else
     echo "PostgreSQL test container did not become ready" >&2
     exit 1
   fi
-  db_url="postgres://agents_anywhere:agents_anywhere_dev_password@127.0.0.1:${port}/aa_rust_test"
+  db_url="postgres://agentary:agentary_dev_password@127.0.0.1:${port}/aa_rust_test"
 
   # Start from an empty schema so the embedded baseline path is exercised.
-  docker exec "$container" psql -q -U agents_anywhere -d aa_rust_test \
+  docker exec "$container" psql -q -U agentary -d aa_rust_test \
     -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public;"
 fi
 

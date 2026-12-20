@@ -6,7 +6,7 @@
 //! the unmodified desktop runtime through the official sidecar `agentapi`
 //! (`startConversation` / `sendMessage`); history is read from the official
 //! per-conversation transcript. The sidecar is reached over its loopback
-//! server, located by `~/.agents-anywhere/antigravity-bridge.json`.
+//! server, located by `~/.agentary/antigravity-bridge.json`.
 //!
 //! Sessions, timeline items and running state are pushed to the Server
 //! through `IngestReporter`; session RPCs are answered from in-memory state
@@ -18,7 +18,7 @@ use crate::runtime::RuntimeFailure;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,9 +133,54 @@ pub fn native_session_id(runtime_id: &str, conversation_id: &str) -> String {
     format!("acp_native_{}", &digest[..40])
 }
 
+fn meta_source_state(is_subagent: bool, archived: bool, now: &str) -> Map<String, Value> {
+    let mut source_state = Map::new();
+    if is_subagent {
+        source_state.insert("availability".into(), json!("archived"));
+        source_state.insert("reason".into(), json!("subagent"));
+    } else if archived {
+        source_state.insert("availability".into(), json!("archived"));
+        source_state.insert("reason".into(), json!("archived_in_antigravity"));
+    } else {
+        source_state.insert("availability".into(), json!("available"));
+    }
+    source_state.insert("observedAt".into(), json!(now));
+    source_state.insert("observationOrigin".into(), json!("inventory"));
+    source_state
+}
+
+fn inventory_entry(
+    runtime_id: &str,
+    conversation_id: &str,
+    is_subagent: bool,
+    archived: bool,
+    now: &str,
+) -> Value {
+    let (availability, reason) = if is_subagent {
+        ("archived", "subagent")
+    } else if archived {
+        ("archived", "archived_in_antigravity")
+    } else {
+        ("available", "antigravity.local_conversations")
+    };
+    json!({
+        "sessionId": native_session_id(runtime_id, conversation_id),
+        "externalSessionId": conversation_id,
+        "runtime": RUNTIME_DESKTOP,
+        "runtimeId": runtime_id,
+        "sourceState": {
+            "availability": availability,
+            "reason": reason,
+            "observedAt": now,
+            "observationOrigin": "inventory",
+        },
+    })
+}
+
 struct Discovery {
     url: String,
     token: String,
+    app_data: Option<PathBuf>,
 }
 
 fn discovery_path() -> PathBuf {
@@ -147,7 +192,7 @@ fn discovery_path() -> PathBuf {
             std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join(".agents-anywhere")
+                .join(".agentary")
                 .join("antigravity-bridge.json")
         })
 }
@@ -166,7 +211,122 @@ fn read_discovery() -> Option<Discovery> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        app_data: value
+            .get("appData")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
     })
+}
+
+/// Antigravity desktop data directory: discovery `appData` when present,
+/// otherwise the default `~/.gemini/antigravity`.
+fn app_data_dir() -> PathBuf {
+    if let Some(app_data) = read_discovery().and_then(|discovery| discovery.app_data) {
+        return app_data;
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".gemini")
+        .join("antigravity")
+}
+
+/// Whether a conversation annotation (`annotations/<id>.pbtxt`) marks the
+/// conversation as archived. Only the top-level `archived` field counts;
+/// identifiers such as `archival_status_timestamp` and text inside quoted
+/// strings are ignored. Whitespace around the colon and value is tolerated.
+fn annotation_archived(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    let mut archived = None;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' | b'\'' => {
+                let quote = bytes[index];
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'\\' {
+                        index += 2;
+                        continue;
+                    }
+                    if bytes[index] == quote {
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            b'#' => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                if &text[start..index] != "archived" {
+                    continue;
+                }
+                let mut cursor = index;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor >= bytes.len() || bytes[cursor] != b':' {
+                    continue;
+                }
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                let value_start = cursor;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_alphabetic() {
+                    cursor += 1;
+                }
+                match &text[value_start..cursor] {
+                    "true" => archived = Some(true),
+                    "false" => archived = Some(false),
+                    _ => {}
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    archived.unwrap_or(false)
+}
+
+/// Scan `appData/annotations/*.pbtxt` and return archived conversation ids.
+/// Missing directories, unreadable or malformed files are skipped.
+fn read_archived_conversation_ids(app_data: &Path) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(app_data.join("annotations")) else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("pbtxt") {
+            continue;
+        }
+        let Some(stem) = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if annotation_archived(&text) {
+            ids.insert(stem.to_string());
+        }
+    }
+    ids
 }
 
 fn host_port(url: &str) -> Option<(String, u16)> {
@@ -194,7 +354,7 @@ async fn bridge_call(path: &str, body: Value, timeout: Duration) -> Result<Value
     let discovery = read_discovery().ok_or_else(|| {
         RuntimeFailure::new(
             "runtime_unavailable",
-            "Antigravity desktop bridge is not running; open Antigravity and enable the Agents Anywhere Bridge plugin.",
+            "Antigravity desktop bridge is not running; open Antigravity and enable the Agentary Bridge plugin.",
         )
     })?;
     let (host, port) = host_port(&discovery.url)
@@ -394,8 +554,10 @@ impl DesktopBridge {
             .unwrap_or_default();
         let runtime_id = self.runtime_id().await;
         let now = crate::time::utc_now();
+        let archived_ids = read_archived_conversation_ids(&app_data_dir());
         let mut meta_notifications: Vec<Value> = Vec::new();
         let mut timeline_syncs: Vec<Value> = Vec::new();
+        let mut inventory_entries: HashMap<String, Value> = HashMap::new();
         let mut seen: HashSet<String> = HashSet::new();
         {
             let mut reported = self.reported_meta.lock().await;
@@ -440,7 +602,13 @@ impl DesktopBridge {
                     .and_then(Value::as_str)
                     .filter(|value| !value.is_empty())
                     .map(str::to_string);
-                let meta_key = fingerprint(&json!([title, workspace, parent, is_subagent]));
+                let archived = archived_ids.contains(conversation_id);
+                let meta_key =
+                    fingerprint(&json!([title, workspace, parent, is_subagent, archived]));
+                inventory_entries.insert(
+                    conversation_id.to_string(),
+                    inventory_entry(&runtime_id, conversation_id, is_subagent, archived, &now),
+                );
                 let previously = reported.get(&session_id).cloned();
                 {
                     let mut sessions = self.sessions.lock().await;
@@ -452,19 +620,13 @@ impl DesktopBridge {
                     let mut metadata = Map::new();
                     metadata.insert("readOnly".into(), json!(true));
                     metadata.insert("origin".into(), json!("acp_native_history"));
-                    let mut source_state = Map::new();
                     if is_subagent {
-                        source_state.insert("availability".into(), json!("archived"));
-                        source_state.insert("reason".into(), json!("subagent"));
                         metadata.insert("subagent".into(), json!(true));
                         if let Some(parent) = parent {
                             metadata.insert("parentSession".into(), json!(parent));
                         }
-                    } else {
-                        source_state.insert("availability".into(), json!("available"));
                     }
-                    source_state.insert("observedAt".into(), json!(now));
-                    source_state.insert("observationOrigin".into(), json!("inventory"));
+                    let source_state = meta_source_state(is_subagent, archived, &now);
                     meta_notifications.push(json!({
                         "method": "session.meta.upsert",
                         "params": {
@@ -560,7 +722,36 @@ impl DesktopBridge {
             )
             .await;
         }
+        // Archived conversations that the bridge no longer lists are still
+        // reported through inventory so the Server can archive existing rows.
+        for conversation_id in &archived_ids {
+            if !seen.contains(conversation_id) {
+                inventory_entries.insert(
+                    conversation_id.clone(),
+                    inventory_entry(&runtime_id, conversation_id, false, true, &now),
+                );
+            }
+        }
+        let mut inventory_sessions: Vec<(String, Value)> = inventory_entries.into_iter().collect();
+        inventory_sessions.sort_by(|a, b| a.0.cmp(&b.0));
+        let inventory_sessions: Vec<Value> = inventory_sessions
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
         let mut batch = meta_notifications;
+        batch.push(json!({
+            "method": "session.inventory.begin",
+            "params": {"runtime": RUNTIME_DESKTOP, "runtimeId": runtime_id},
+        }));
+        batch.push(json!({
+            "method": "session.inventory.complete",
+            "params": {
+                "runtime": RUNTIME_DESKTOP,
+                "runtimeId": runtime_id,
+                "complete": true,
+                "sessions": inventory_sessions,
+            },
+        }));
         batch.extend(timeline_syncs);
         self.notify_many(&batch).await;
         Ok(())
@@ -2117,5 +2308,72 @@ mod tests {
         assert!(id.starts_with("sel_model_"));
         assert_eq!(id.len(), "sel_model_".len() + 24);
         assert!(!id.contains('='));
+    }
+
+    #[test]
+    fn annotation_archived_parses_field_and_ignores_noise() {
+        assert!(annotation_archived(
+            r#"title:"Paper Safety" archived:true archival_status_timestamp:{seconds:1797148825}"#
+        ));
+        assert!(annotation_archived("archived: true\n"));
+        assert!(!annotation_archived("archived:false"));
+        assert!(!annotation_archived(r#"title:"Paper Safety""#));
+        assert!(!annotation_archived(
+            "archival_status_timestamp:{seconds:1797148825}"
+        ));
+        assert!(!annotation_archived(r#"title:"archived:true""#));
+        assert!(!annotation_archived(
+            r#"title:"archived:true" archived:false"#
+        ));
+    }
+
+    #[test]
+    fn read_archived_conversation_ids_scans_annotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let annotations = dir.path().join("annotations");
+        std::fs::create_dir_all(&annotations).unwrap();
+        std::fs::write(annotations.join("a.pbtxt"), r#"title:"A" archived:true"#).unwrap();
+        std::fs::write(annotations.join("b.pbtxt"), "archived: false").unwrap();
+        std::fs::write(annotations.join("c.pbtxt"), r#"title:"C""#).unwrap();
+        std::fs::write(annotations.join("d.txt"), "archived:true").unwrap();
+        let ids = read_archived_conversation_ids(dir.path());
+        assert_eq!(ids.len(), 1);
+        assert!(ids.contains("a"));
+        assert!(read_archived_conversation_ids(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn archived_conversation_state_and_inventory() {
+        let now = "2026-12-20T00:00:00Z";
+        let archived = meta_source_state(false, true, now);
+        assert_eq!(archived.get("availability"), Some(&json!("archived")));
+        assert_eq!(
+            archived.get("reason"),
+            Some(&json!("archived_in_antigravity"))
+        );
+        assert_eq!(archived.get("observationOrigin"), Some(&json!("inventory")));
+        let subagent = meta_source_state(true, true, now);
+        assert_eq!(subagent.get("availability"), Some(&json!("archived")));
+        assert_eq!(subagent.get("reason"), Some(&json!("subagent")));
+        let available = meta_source_state(false, false, now);
+        assert_eq!(available.get("availability"), Some(&json!("available")));
+        assert!(available.get("reason").is_none());
+
+        let entry = inventory_entry("rti_test", "conv-1", false, true, now);
+        assert_eq!(
+            entry["sessionId"],
+            json!(native_session_id("rti_test", "conv-1"))
+        );
+        assert_eq!(entry["externalSessionId"], json!("conv-1"));
+        assert_eq!(entry["sourceState"]["availability"], json!("archived"));
+        assert_eq!(
+            entry["sourceState"]["reason"],
+            json!("archived_in_antigravity")
+        );
+        let active = inventory_entry("rti_test", "conv-2", false, false, now);
+        assert_eq!(active["sourceState"]["availability"], json!("available"));
+        let child = inventory_entry("rti_test", "conv-3", true, false, now);
+        assert_eq!(child["sourceState"]["availability"], json!("archived"));
+        assert_eq!(child["sourceState"]["reason"], json!("subagent"));
     }
 }

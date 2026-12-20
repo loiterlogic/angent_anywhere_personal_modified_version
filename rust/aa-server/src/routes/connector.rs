@@ -55,7 +55,6 @@ pub async fn ingest(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    crate::metrics::ServerMetrics::incr(&state.metrics.ingest_requests_total);
     let (connector_id, owner_user_id) = require_connector(&state, &headers).await?;
     let payload: IngestRequest = serde_json::from_slice(&body)
         .map_err(|error| ApiError::unprocessable(format!("invalid ingest payload: {error}")))?;
@@ -82,7 +81,6 @@ pub async fn ingest(
     if let Some(active) = guard.as_mut() {
         match active.lookup(&request_digest).await {
             Ok(Some(hit)) => {
-                crate::metrics::ServerMetrics::incr(&state.metrics.idempotent_hits_total);
                 if let Some(guard) = guard.take() {
                     guard.release().await;
                 }
@@ -110,10 +108,6 @@ pub async fn ingest(
     .await;
 
     if let Ok(response) = &result {
-        state.metrics.ingest_notifications_total.fetch_add(
-            response.accepted as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
         if let Some(active) = guard.as_mut() {
             let body_value = serde_json::to_value(response).unwrap_or(serde_json::Value::Null);
             if let Err(error) = active.store(&request_digest, 200, &body_value).await {

@@ -281,7 +281,7 @@ fn response_for(id: &str, result: Result<Value, RpcError>) -> Value {
 pub async fn run_backend(config: ConnectorConfig, shared: Arc<ConnectorShared>) -> BackendExit {
     let runtime = Arc::new(RuntimeManager::new());
     runtime.set_connector_id(&config.connector_id).await;
-    runtime.start_local_services().await;
+    runtime.set_state_dir(connector_sidecar_dir(&config)).await;
     shared.log("info", "native runtime manager ready", None);
     let usage = match open_usage_state(&config) {
         Ok(state) => {
@@ -306,6 +306,23 @@ pub async fn run_backend(config: ConnectorConfig, shared: Arc<ConnectorShared>) 
     exit
 }
 
+/// Connector sidecar state directory (session maps, etc.), derived from the
+/// connector config's `statePath` parent, matching the desktop layout default.
+fn connector_sidecar_dir(config: &ConnectorConfig) -> std::path::PathBuf {
+    if let Some(state_path) = config
+        .state_path
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        if let Some(parent) = std::path::Path::new(state_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    crate::runtime::expand_home("~/.agentary/desktop/connector")
+}
+
 /// The usage queue lives next to the connector config (`statePath` parent) as
 /// `usage/<sha256(serverUrl, connectorId)>.sqlite3`, matching the Python
 /// connector layout so existing pending records survive the migration.
@@ -324,7 +341,7 @@ fn open_usage_state(config: &ConnectorConfig) -> Result<StateStore, ConnectorErr
             std::env::var_os("HOME")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
-                .join(".agents-anywhere")
+                .join(".agentary")
         });
     let scope = usage_scope(&config.server_url, &config.connector_id);
     let path = base.join("usage").join(format!("{scope}.sqlite3"));

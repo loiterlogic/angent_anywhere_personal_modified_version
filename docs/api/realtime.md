@@ -2,7 +2,7 @@
 
 Status: proposal and current-behavior map.
 
-Agents Anywhere uses realtime channels for three different lifecycles:
+Agentary uses realtime channels for three different lifecycles:
 
 - session detail updates;
 - dashboard connector/session list updates;
@@ -41,7 +41,7 @@ POST /api/v2/ws-ticket
 
 Returning to a cached session reuses its applied event cursor before subscribing
 and reconciling. Cache lifetime, reading restoration and invalidation rules for
-Android are defined in `android/app/src/main/java/com/agentsanywhere/app/feature/realtime/`.
+Android are defined in `android/app/src/main/java/com/agentary/app/feature/realtime/`.
 
 ```text
 GET /sessions/{sessionId}/snapshot

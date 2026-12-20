@@ -721,8 +721,8 @@ fn power_inhibit(params: &Value) -> Result<Value, ConnectorError> {
                 command.args([
                     "--what=idle:sleep",
                     "--mode=block",
-                    "--who=Agents Anywhere",
-                    "--why=Agents Anywhere is running work on this device",
+                    "--who=Agentary",
+                    "--why=Agentary is running work on this device",
                     "sleep",
                     "infinity",
                 ]);

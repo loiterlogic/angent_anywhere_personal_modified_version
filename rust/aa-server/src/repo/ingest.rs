@@ -1205,6 +1205,15 @@ fn notification_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
+fn source_state_str<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    params
+        .get("sourceState")
+        .and_then(|value| value.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 fn session_runtime_identity(params: &Value) -> (String, String) {
     let runtime = notification_str(params, "runtime")
         .unwrap_or("codex")
@@ -1348,6 +1357,8 @@ async fn apply_session_meta_upsert(
     let last_synced = notification_str(params, "lastSyncedAt");
     let source_observed = notification_str(params, "sourceObservedAt");
     let last_activity = notification_str(params, "lastActivityAt");
+    let source_reason = source_state_str(params, "reason");
+    let source_origin = source_state_str(params, "observationOrigin");
     let now = crate::time::utc_now();
     sqlx::query(
         "UPDATE sessions SET \
@@ -1363,11 +1374,15 @@ async fn apply_session_meta_upsert(
          kind = COALESCE($8, kind), \
          parent_external_session_id = COALESCE($9, parent_external_session_id), \
          source_state = COALESCE($10, source_state), \
+         source_state_reason = CASE WHEN $10::text IS NOT NULL THEN $12::text ELSE source_state_reason END, \
+         source_observation_origin = CASE WHEN $10::text IS NOT NULL THEN $13::text ELSE source_observation_origin END, \
          source_state_at = CASE WHEN $10::text IS NOT NULL THEN $11 ELSE source_state_at END, \
          source_changed_seq = CASE WHEN $10::text IS NOT NULL \
            THEN nextval('session_source_change_seq') ELSE source_changed_seq END, \
          archived = CASE WHEN $10::text IN ('archived', 'deleted', 'missing') \
            AND COALESCE($8, kind) <> 'subagent' THEN 1 ELSE archived END, \
+         archived_at = CASE WHEN $10::text IN ('archived', 'deleted', 'missing') \
+           AND COALESCE($8, kind) <> 'subagent' THEN COALESCE(archived_at, $11) ELSE archived_at END, \
          updated_at = $11 WHERE id = $1",
     )
     .bind(&session_id)
@@ -1381,6 +1396,8 @@ async fn apply_session_meta_upsert(
     .bind(parent)
     .bind(availability)
     .bind(&now)
+    .bind(source_reason)
+    .bind(source_origin)
     .execute(pool)
     .await
     .map_err(|error| error.to_string())?;

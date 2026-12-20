@@ -13,7 +13,8 @@ pub const DERIVED_SESSION_TITLE_MAX_CHARS: usize = 48;
 /// Legacy content hash, kept byte-for-byte compatible with stored records.
 ///
 /// It mirrors `connector.runtime_protocol.timeline.timeline_content_hash`
-/// and `dsh-plugin/src/host/dsh-runtime/identity.ts` for well-formed JSON.
+/// and the DSH timeline projection in `aa-connector/src/runtime/dsh.rs` for
+/// well-formed JSON.
 pub fn timeline_content_hash_legacy(
     item_type: &str,
     status: &str,

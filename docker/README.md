@@ -1,7 +1,7 @@
 # Docker
 
-自托管部署只需要一个镜像：Rust `aa-server` 同时提供 API、WebSocket，以及 DSH 插件用的
-网页登录页（`rust/aa-server/web/index.html`，编译时用 `include_str!` 内嵌进二进制）。
+自托管部署只需要一个镜像：Rust `aa-server` 同时提供 API、WebSocket，以及桌面端 OAuth
+登录页（`rust/aa-server/web/index.html`，编译时用 `include_str!` 内嵌进二进制，兼容 `#/plugin-oauth` 路径）。
 没有独立的 Web 前端构建，也没有 Electron 桌面端，不再包含 Python Server、uvicorn 或 Redis。
 历史 Python `server/`、`connector/` 参考实现已删除（2026-12-17 Phase 8）。
 
@@ -10,22 +10,28 @@
 `docker/Dockerfile` 是多阶段构建：`rust:1.90-slim-bookworm` 里 `cargo build --release -p aa-server --bin aa-server`，
 运行时镜像只拷贝该二进制到 `/usr/local/bin/aa-server`。
 
+Dockerfile 使用 BuildKit cache mount 缓存 Cargo registry（`/usr/local/cargo/registry`）与
+`/app/rust/target`，重复构建或只改少量源码时依赖与未受影响的 crate 直接复用缓存，只重编受影响部分。
+缓存放不进镜像层，因此编译出的二进制在同一条 RUN 内复制到 `/usr/local/bin/aa-server`，最终镜像仍只有该二进制和运行时依赖。
+
 ```bash
-docker build -f docker/Dockerfile -t agents-anywhere-server:3.0 .
+DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile -t agentary-server:3.0 .
 ```
+
+新版 Docker 默认启用 BuildKit；如果被关闭，需要按上面的命令显式加 `DOCKER_BUILDKIT=1`。
 
 `docker/Dockerfile.dev` 构建后先跑 `aa-server migrate`，再以 `0.0.0.0:8000` 启动 `aa-server`
 （不挂载源码，源码改动需要重建镜像）。
 
 ```bash
-docker build -f docker/Dockerfile.dev -t agents-anywhere:dev .
-docker run --rm -it -p 5174:8000 -v agents-anywhere-data:/data \
-  -e AGENT_SERVER_DB_URL=postgresql://agents:password@host.docker.internal:5432/agents_anywhere \
+docker build -f docker/Dockerfile.dev -t agentary:dev .
+docker run --rm -it -p 5174:8000 -v agentary-data:/data \
+  -e AGENT_SERVER_DB_URL=postgresql://agents:password@host.docker.internal:5432/agentary \
   -e AGENT_SERVER_SECRET=change-me-before-production \
-  agents-anywhere:dev
+  agentary:dev
 ```
 
-打开 `http://127.0.0.1:5174/` 会看到插件登录页。
+打开 `http://127.0.0.1:5174/` 会看到桌面端登录页。
 
 ## Compose
 
@@ -41,13 +47,12 @@ docker compose -f docker/docker-compose.postgres.yml up --build
 
 - `postgres-next`：PostgreSQL 17
 - `migrate-next`：启动前跑 `aa-server migrate`（内嵌迁移，含 v2_64 基线接管）
-- `server-next`：Rust `aa-server`（API + 实时通道 + 内嵌插件登录页），对外端口 `${AGENTS_ANYWHERE_WEB_PORT:-5174}`
+- `server-next`：Rust `aa-server`（API + 实时通道 + 内嵌桌面端登录页），对外端口 `${AGENTARY_WEB_PORT:-5174}`
 
 常用变量：
 
 - `AGENT_SERVER_DB_URL`：PostgreSQL 连接串（必填）
 - `AGENT_SERVER_SECRET`：至少 32 字符的随机密钥
-- `AGENT_SERVER_PUBLIC_ORIGIN`：反向代理后的公网地址，OAuth 回调会用它
 - `AGENT_SERVER_HOST` / `AGENT_SERVER_PORT`：监听地址与端口（默认 `0.0.0.0:8000`）
 - `AGENT_SERVER_FILES_BACKEND` / `AGENT_SERVER_FILES_LOCAL_ROOT`：文件存储，目前仅支持本地后端，默认 `/data/agent-server.files`
 - `AGENT_SERVER_DB_POOL_SIZE`：数据库连接池大小（默认 10）

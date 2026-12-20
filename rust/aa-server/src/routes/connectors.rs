@@ -144,6 +144,9 @@ pub async fn delete(
 ) -> Result<Response, ApiError> {
     let user_id = require_user(&state, &headers).await?;
     connectors::delete_connector(&state.pool, &user_id, &connector_id).await?;
+    state
+        .connector_auth_cache
+        .invalidate_connector(&connector_id);
     if let Some(connection) = state.connectors.connection_for(&connector_id).await {
         state.connectors.unregister(&connection).await;
     }
@@ -157,6 +160,9 @@ pub async fn revoke(
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
     let rotated = connectors::rotate_connector_token(&state.pool, &user_id, &connector_id).await?;
+    state
+        .connector_auth_cache
+        .invalidate_connector(&connector_id);
     if let Some(connection) = state.connectors.connection_for(&connector_id).await {
         state.connectors.unregister(&connection).await;
     }
@@ -275,27 +281,4 @@ pub async fn archive_all_sessions(
         "affected": affected,
         "serverTime": crate::time::utc_now(),
     })))
-}
-
-/// `GET /api/v2/connectors/{id}/protocol/capabilities` — removed v2 route.
-///
-/// Mirrors Python: authenticate the owner (unknown/foreign connector → 404),
-/// then answer 410 with the replacement route instead of silently 404ing.
-pub async fn removed_protocol_capabilities(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(connector_id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    let user_id = require_user(&state, &headers).await?;
-    crate::repo::connectors::get_connector(&state.pool, &user_id, &connector_id)
-        .await
-        .map_err(|_| ApiError::not_found("connector not found"))?;
-    Err(ApiError::new(
-        axum::http::StatusCode::GONE,
-        json!({
-            "code": "connector_protocol_capabilities_route_removed",
-            "message": "Connector protocol capability reads were removed from the v2 target API.",
-            "use": format!("/connectors/{connector_id}/runtimes/{{runtimeId}}/capabilities"),
-        }),
-    ))
 }

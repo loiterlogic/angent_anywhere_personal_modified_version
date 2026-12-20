@@ -15,6 +15,7 @@ pub enum SourceTool {
     Antigravity,
     Dsh,
     Raccoon,
+    Trae,
 }
 
 impl SourceTool {
@@ -24,7 +25,35 @@ impl SourceTool {
             Self::Antigravity => "antigravity",
             Self::Dsh => "dsh",
             Self::Raccoon => "raccoon",
+            Self::Trae => "trae",
         }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("codex") {
+            Some(Self::Codex)
+        } else if name.eq_ignore_ascii_case("antigravity") {
+            Some(Self::Antigravity)
+        } else if name.eq_ignore_ascii_case("dsh") {
+            Some(Self::Dsh)
+        } else if name.eq_ignore_ascii_case("raccoon") {
+            Some(Self::Raccoon)
+        } else if name.eq_ignore_ascii_case("trae") {
+            Some(Self::Trae)
+        } else {
+            None
+        }
+    }
+
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Codex,
+            Self::Antigravity,
+            Self::Dsh,
+            Self::Raccoon,
+            Self::Trae,
+        ]
     }
 }
 
@@ -42,6 +71,7 @@ pub struct DesktopSources {
     pub antigravity_homes: Vec<PathBuf>,
     pub dsh_home: PathBuf,
     pub raccoon_home: PathBuf,
+    pub trae_homes: Vec<PathBuf>,
 }
 
 impl DesktopSources {
@@ -66,21 +96,63 @@ impl DesktopSources {
                 "BOX_AGENT_HOME",
                 home.join(".config").join("office-raccoon").join("agent"),
             ),
+            // Note: `TRAE_USER_DATA_DIR` points at `~/.trae-cn` (config), not the
+            // Electron user data dir that holds `logs/`, so it must not be used here.
+            trae_homes: vec![home.join(".config").join("Trae CN")],
         }
     }
 
-    /// Every local usage source. Unreadable directories are skipped; scanning
-    /// logs its own per-file failures.
-    pub fn logs(&self) -> Vec<UsageLog> {
+    /// Logs from the enabled local usage sources. Unreadable directories are
+    /// skipped; scanning logs its own per-file failures.
+    /// Trae's per-turn checkpoint events live under the harness temp dir and are
+    /// removed once the turn is persisted, so they need frequent polling.
+    pub fn trae_checkpoint_dirs(&self) -> Vec<PathBuf> {
+        if let Some(dir) = std::env::var_os("HARNESS_CHECKPOINT_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+        {
+            return vec![dir];
+        }
+        let mut dirs = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+            for entry in entries.flatten() {
+                if !entry.file_name().to_string_lossy().starts_with("ai-agent-") {
+                    continue;
+                }
+                let dir = entry.path().join("harness").join("stable");
+                if dir.is_dir() {
+                    dirs.push(dir);
+                }
+            }
+        }
+        dirs.sort();
+        dirs
+    }
+
+    pub fn logs(&self, enabled: &[SourceTool]) -> Vec<UsageLog> {
+        let is_enabled = |tool: SourceTool| enabled.contains(&tool);
         let mut out = Vec::new();
-        for folder in ["sessions", "archived_sessions"] {
-            collect_codex(&self.codex_home.join(folder), &mut out);
+        if is_enabled(SourceTool::Codex) {
+            for folder in ["sessions", "archived_sessions"] {
+                collect_codex(&self.codex_home.join(folder), &mut out);
+            }
         }
-        for root in &self.antigravity_homes {
-            collect_antigravity(root, &mut out);
+        if is_enabled(SourceTool::Antigravity) {
+            for root in &self.antigravity_homes {
+                collect_antigravity(root, &mut out);
+            }
         }
-        collect_dsh(&self.dsh_home, &mut out);
-        collect_raccoon(&self.raccoon_home, &mut out);
+        if is_enabled(SourceTool::Dsh) {
+            collect_dsh(&self.dsh_home, &mut out);
+        }
+        if is_enabled(SourceTool::Raccoon) {
+            collect_raccoon(&self.raccoon_home, &mut out);
+        }
+        if is_enabled(SourceTool::Trae) {
+            for root in &self.trae_homes {
+                collect_trae(root, &mut out);
+            }
+        }
         out
     }
 }
@@ -181,6 +253,38 @@ fn collect_raccoon(home: &Path, out: &mut Vec<UsageLog>) {
     files.sort();
     out.extend(files.into_iter().map(|path| UsageLog {
         tool: SourceTool::Raccoon,
+        path,
+        session: None,
+        project: None,
+    }));
+}
+
+/// Trae IDE renderer logs: `<user-data>/logs/<session>/window<N>/renderer*.log`.
+/// The IDE writes per-message credit consumption there.
+fn collect_trae(root: &Path, out: &mut Vec<UsageLog>) {
+    let logs = root.join("logs");
+    let mut files = Vec::new();
+    walk(&logs, &mut |path| {
+        if !regular_file(path) {
+            return;
+        }
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            return;
+        };
+        if !name.starts_with("renderer") || !name.ends_with(".log") {
+            return;
+        }
+        let Some(window) = path.parent().and_then(|value| value.file_name()) else {
+            return;
+        };
+        if !window.to_string_lossy().starts_with("window") {
+            return;
+        }
+        files.push(path.to_path_buf());
+    });
+    files.sort();
+    out.extend(files.into_iter().map(|path| UsageLog {
+        tool: SourceTool::Trae,
         path,
         session: None,
         project: None,
@@ -340,5 +444,83 @@ fn walk(root: &Path, visit: &mut impl FnMut(&Path)) {
         } else {
             visit(&path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn touch(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"").unwrap();
+    }
+
+    fn fake_sources(root: &Path) -> DesktopSources {
+        DesktopSources {
+            codex_home: root.join("codex"),
+            antigravity_homes: vec![root.join("antigravity")],
+            dsh_home: root.join("dsh"),
+            raccoon_home: root.join("raccoon"),
+            trae_homes: vec![root.join("trae")],
+        }
+    }
+
+    #[test]
+    fn source_tool_parse_and_all() {
+        assert_eq!(SourceTool::parse(" DSH "), Some(SourceTool::Dsh));
+        assert_eq!(SourceTool::parse("CoDeX"), Some(SourceTool::Codex));
+        assert_eq!(
+            SourceTool::parse("antigravity"),
+            Some(SourceTool::Antigravity)
+        );
+        assert_eq!(SourceTool::parse("raccoon"), Some(SourceTool::Raccoon));
+        assert_eq!(SourceTool::parse("Trae"), Some(SourceTool::Trae));
+        assert_eq!(SourceTool::parse("unknown"), None);
+        assert_eq!(SourceTool::all().len(), 5);
+    }
+
+    #[test]
+    fn logs_only_include_enabled_sources() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        touch(&root.join("codex/sessions/rollout-x.jsonl"));
+        touch(&root.join("dsh/sessions/x/session.v1.jsonl"));
+        touch(&root.join("raccoon/sessions/x/session.jsonl"));
+        touch(
+            &root.join(
+                "antigravity/brain/11111111-1111-1111-1111-111111111111/.system_generated/logs/transcript.jsonl",
+            ),
+        );
+        touch(&root.join("trae/logs/20260101T000000/window1/renderer.log"));
+        let sources = fake_sources(root);
+
+        assert!(sources.logs(&[]).is_empty());
+
+        let codex = sources.logs(&[SourceTool::Codex]);
+        assert_eq!(codex.len(), 1);
+        assert_eq!(codex[0].tool, SourceTool::Codex);
+
+        let dsh = sources.logs(&[SourceTool::Dsh]);
+        assert_eq!(dsh.len(), 1);
+        assert_eq!(dsh[0].tool, SourceTool::Dsh);
+        assert_eq!(dsh[0].path, root.join("dsh/sessions/x/session.v1.jsonl"));
+
+        let trae = sources.logs(&[SourceTool::Trae]);
+        assert_eq!(trae.len(), 1);
+        assert_eq!(trae[0].tool, SourceTool::Trae);
+        assert_eq!(
+            trae[0].path,
+            root.join("trae/logs/20260101T000000/window1/renderer.log")
+        );
+
+        let both = sources.logs(&[SourceTool::Dsh, SourceTool::Codex]);
+        let tools: Vec<SourceTool> = both.iter().map(|log| log.tool).collect();
+        assert_eq!(tools, vec![SourceTool::Codex, SourceTool::Dsh]);
+
+        assert_eq!(sources.logs(&SourceTool::all()).len(), 5);
     }
 }

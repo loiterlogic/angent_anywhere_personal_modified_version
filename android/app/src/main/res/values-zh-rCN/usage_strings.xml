@@ -41,6 +41,7 @@
     <string name="usage_tool_antigravity">Antigravity CLI</string>
     <string name="usage_tool_dsh">DeepSeek Harness</string>
     <string name="usage_tool_raccoon">商汤小浣熊</string>
+    <string name="usage_tool_trae">Trae</string>
     <string name="usage_empty">暂无符合条件的用量。</string>
     <string name="usage_report_error">无法加载用量报表，请点按刷新重试。</string>
     <string name="usage_settings_error">无法加载用量设置。</string>

@@ -184,7 +184,7 @@ impl CodexIpc {
             let initialized = match self
                 .request_raw(
                     "initialize",
-                    json!({"clientType": "agents-anywhere"}),
+                    json!({"clientType": "agentary"}),
                     None,
                     INITIALIZE_TIMEOUT,
                     "initializing-client",

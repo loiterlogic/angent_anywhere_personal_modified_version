@@ -4,11 +4,8 @@
 //! - SQLite WAL state store + transactional checkpoints
 //! - persistent outbox with byte-budget backpressure and lease recovery
 //! - streaming DSH/Raccoon usage scanner with file fingerprints and cursors
-//! - native runtime adapters (native Codex app-server/IPC, ACP for raccoon,
-//!   Antigravity desktop bridge, local MeshCall bridge for DSH) with restart
-//!   backoff
-//! - local MeshCall Router plus the `aa.local.v2.Logs` and `aa.dsh.v2.Sync`
-//!   services the DSH plugin calls
+//! - native runtime adapters (native Codex app-server/IPC, ACP for raccoon and
+//!   DSH, Antigravity desktop bridge) with restart backoff
 //!
 //! There is no Python worker: the connector is a self-contained Rust binary.
 
@@ -18,7 +15,6 @@ pub mod control;
 pub mod error;
 pub mod ingest;
 pub mod local;
-pub mod mesh;
 pub mod queue;
 pub mod runtime;
 pub mod state;

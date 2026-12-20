@@ -19,7 +19,9 @@ use std::str::FromStr;
 const MAX_RECORDS: usize = 250;
 const MAX_COUNT: i64 = 1_000_000_000_000_000;
 const SOURCE_TIME_ZONE: &str = "Asia/Shanghai";
-const TOOLS: [&str; 4] = ["codex", "antigravity", "dsh", "raccoon"];
+const TOOLS: [&str; 5] = ["codex", "antigravity", "dsh", "raccoon", "trae"];
+/// Trae CN charges credits at a fixed public rate: 1 credit = ¥0.025.
+const TRAE_CNY_PER_CREDIT: Decimal = Decimal::from_parts(25, 0, 0, false, 3);
 const ORIGINS: [&str; 4] = ["native", "ledger", "splitrail", "synthetic"];
 const PRECISIONS: [&str; 3] = ["call", "bucket", "day"];
 const COUNTS: [(&str, &str); 11] = [
@@ -79,6 +81,8 @@ pub struct UsageRecord {
     pub channel: Option<String>,
     pub group_key: Option<String>,
     pub counts: [Option<i64>; 11],
+    /// Trae's per-message credit consumption.
+    pub credits: Option<Decimal>,
 }
 
 fn optional_key(
@@ -103,7 +107,7 @@ fn parse_record(raw: &Value) -> Result<UsageRecord, ApiError> {
     let map = raw
         .as_object()
         .ok_or_else(|| validation_error("record", "each record must be an object"))?;
-    const ALLOWED: [&str; 23] = [
+    const ALLOWED: [&str; 24] = [
         "id",
         "tool",
         "origin",
@@ -126,6 +130,7 @@ fn parse_record(raw: &Value) -> Result<UsageRecord, ApiError> {
         "fileReads",
         "fileEdits",
         "shellCommands",
+        "credits",
         "effort",
     ];
     if map.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
@@ -186,7 +191,30 @@ fn parse_record(raw: &Value) -> Result<UsageRecord, ApiError> {
             any = true;
         }
     }
-    if !any {
+    let credits = match map.get("credits").filter(|value| !value.is_null()) {
+        Some(Value::String(text)) => Some(
+            Decimal::from_str(text)
+                .map_err(|_| validation_error("credits", "credits must be a decimal"))?,
+        ),
+        Some(Value::Number(number)) => Some(
+            Decimal::from_f64(number.as_f64().unwrap_or(f64::NAN))
+                .ok_or_else(|| validation_error("credits", "credits must be a decimal"))?,
+        ),
+        Some(_) => return Err(validation_error("credits", "credits must be a decimal")),
+        None => None,
+    };
+    if let Some(value) = credits {
+        if value.is_sign_negative() || value > Decimal::from(1_000_000_000_i64) {
+            return Err(validation_error("credits", "credits is out of range"));
+        }
+        if tool != "trae" {
+            return Err(validation_error(
+                "credits",
+                "only trae records may carry credits",
+            ));
+        }
+    }
+    if !any && credits.is_none() {
         return Err(validation_error("record", "at least one count is required"));
     }
     Ok(UsageRecord {
@@ -202,6 +230,7 @@ fn parse_record(raw: &Value) -> Result<UsageRecord, ApiError> {
         channel,
         group_key,
         counts,
+        credits,
     })
 }
 
@@ -563,7 +592,12 @@ async fn ingest_internal(
                 new_groups.push(key.clone());
             }
         }
-        let (cost, price_id, period) =
+        let (cost, price_id, period) = if record.tool == "trae" {
+            match record.credits {
+                Some(credits) => (credits * TRAE_CNY_PER_CREDIT, None, None),
+                None => (Decimal::ZERO, None, None),
+            }
+        } else {
             match record.model.as_ref().and_then(|model| history.get(model)) {
                 Some(versions) => {
                     let matched = if historical {
@@ -587,7 +621,8 @@ async fn ingest_internal(
                     }
                 }
                 None => (Decimal::ZERO, None, None),
-            };
+            }
+        };
         let session_key = record
             .session_id
             .as_ref()
@@ -661,4 +696,49 @@ async fn ingest_internal(
     }
     tx.commit().await?;
     Ok(inserted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn trae_payload() -> Value {
+        json!({"records": [{
+            "id": "trae-1",
+            "tool": "trae",
+            "origin": "native",
+            "at": "2026-12-19T15:00:00Z",
+            "precision": "call",
+            "calls": 1,
+            "replies": 1,
+            "credits": "20.02"
+        }]})
+    }
+
+    #[test]
+    fn trae_credits_are_accepted_only_for_trae() {
+        let records = parse_ingest(&trae_payload()).unwrap();
+        assert_eq!(
+            records[0].credits,
+            Some(Decimal::from_str("20.02").unwrap())
+        );
+
+        let mut other_tool = trae_payload();
+        other_tool["records"][0]["tool"] = json!("codex");
+        assert!(parse_ingest(&other_tool).is_err());
+
+        let mut negative = trae_payload();
+        negative["records"][0]["credits"] = json!("-1");
+        assert!(parse_ingest(&negative).is_err());
+    }
+
+    #[test]
+    fn trae_credits_convert_at_the_public_rate() {
+        let credits = Decimal::from_str("20").unwrap();
+        assert_eq!(
+            credits * TRAE_CNY_PER_CREDIT,
+            Decimal::from_str("0.5").unwrap()
+        );
+    }
 }

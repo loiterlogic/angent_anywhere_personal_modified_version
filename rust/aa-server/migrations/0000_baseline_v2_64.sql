@@ -1,4 +1,4 @@
--- Consolidated Agents Anywhere v2.64 baseline schema.
+-- Consolidated Agentary v2.64 baseline schema.
 -- Generated from the final v2_64 schema (all 52 tables, sequences, indexes and
 -- constraints). Fresh databases apply this file once; existing Alembic v2_64
 -- databases are adopted by inserting the migration receipt without replaying DDL.

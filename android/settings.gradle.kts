@@ -15,5 +15,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "AgentsAnywhereAndroid"
+rootProject.name = "AgentaryAndroid"
 include(":app")

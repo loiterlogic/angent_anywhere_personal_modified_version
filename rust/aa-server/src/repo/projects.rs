@@ -10,7 +10,7 @@ use crate::models::ProjectView;
 use serde_json::json;
 use sqlx::{PgPool, Row};
 
-const CONNECTOR_STATE_SEGMENTS: [&str; 2] = [".agents-anywhere", ".agent-server"];
+const CONNECTOR_STATE_SEGMENTS: [&str; 2] = [".agentary", ".agent-server"];
 const CONNECTOR_STATE_WINDOWS_PARENTS: [&str; 4] = ["appdata", "localappdata", "roaming", "local"];
 
 fn looks_windows(path: &str, device_os: Option<&str>) -> bool {
@@ -32,7 +32,7 @@ fn is_connector_state_path(path: &str) -> bool {
         if CONNECTOR_STATE_SEGMENTS.contains(&lowered.as_str()) {
             return true;
         }
-        if lowered == "agents-anywhere"
+        if lowered == "agentary"
             && index > 0
             && CONNECTOR_STATE_WINDOWS_PARENTS.contains(&parts[index - 1].to_lowercase().as_str())
         {

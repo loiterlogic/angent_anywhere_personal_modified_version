@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="home_app_title">Agents Anywhere</string>
+    <string name="home_app_title">Agentary</string>
     <string name="home_session_row_pinned">Pinned</string>
     <string name="home_session_row_device_offline">Device offline</string>
     <string name="home_session_row_waiting_approval">Waiting approval</string>

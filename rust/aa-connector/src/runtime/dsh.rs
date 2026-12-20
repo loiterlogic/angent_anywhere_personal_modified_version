@@ -1,33 +1,31 @@
-//! Native DSH runtime bridge for the Rust connector.
+//! Native DSH runtime adapters for the Rust connector.
 //!
-//! Runs the local MeshCall Router, serves `aa.local.v2.Logs` and
-//! `aa.dsh.v2.Sync` to the DSH plugin, publishes the rendezvous file, calls
-//! the plugin's `aa.dsh.v2.Bridge` service and relays its event feed to the
-//! Server ingest endpoint.
+//! Drives the official DSH ACP stdio profile (`dsh --profile acp`) and projects
+//! local persisted session logs under `~/.dsh/sessions` into Server timeline
+//! items. Archived sessions (`workspace.json` `archivedSessionIds` and the
+//! `session-archive` directory) and `origin=subagent` logs are ignored.
 
-use super::RuntimeFailure;
-use crate::ingest::{IngestError, IngestReporter};
-use crate::mesh::{
-    self, BoxFuture, Hub, MeshClient, RpcError, ServiceDef, ServiceHost, DSH_SYNC_SERVICE,
-    LOGS_SERVICE,
-};
-use crate::time::utc_now;
+use super::{expand_home, which};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
-use tokio::sync::{broadcast, Mutex, Notify, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
 use tokio::task::JoinHandle;
 
 pub const DSH_RUNTIME: &str = "dsh";
-pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 30_000;
-pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
-pub const COMMAND_BRIDGE_UPGRADE_REASON: &str =
-    "Upgrade the DSH Bridge to enable native session commands.";
-const SYNCING_PHASE_CODE: &str = "syncing";
+pub const DEFAULT_DSH_EXECUTABLE: &str = "/opt/DSH NEXT/dsh-desktop-next";
+pub const DEFAULT_DSH_CLI_JS: &str =
+    "/opt/DSH NEXT/resources/app.asar/node_modules/@deepseek-ai/dsh/lib/bin.js";
+const DEFAULT_APP_ASAR: &str = "/opt/DSH NEXT/resources/app.asar";
+pub const DEFAULT_DSH_HOME: &str = "~/.dsh";
+pub const DEFAULT_SESSION_MAP_PATH: &str =
+    "~/.agentary/desktop/connector/dsh-session-map.json";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -37,36 +35,56 @@ fn sha256_hex(text: &str) -> String {
     hex(&Sha256::digest(text.as_bytes()))
 }
 
-fn random_hex(bytes: usize) -> String {
-    let mut buffer = vec![0u8; bytes];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        use std::io::Read;
-        if file.read_exact(&mut buffer).is_ok() {
-            return hex(&buffer);
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let body = keys
+                .into_iter()
+                .map(|key| format!("{}:{}", json_string(key), canonical_json(&map[key])))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{body}}}")
         }
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(canonical_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        other => other.to_string(),
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    format!("{:016x}{:016x}", nanos as u64, (nanos >> 64) as u64)
-        .chars()
-        .take(bytes * 2)
-        .collect()
 }
 
-fn expand_home(raw: &str) -> PathBuf {
-    if raw == "~" {
-        return std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(raw));
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn content_hash(item_type: &str, status: &str, role: Option<&str>, content: &Value) -> String {
+    let mut payload = Map::new();
+    payload.insert("type".into(), json!(item_type));
+    payload.insert("status".into(), json!(status));
+    payload.insert("role".into(), json!(role));
+    payload.insert("content".into(), content.clone());
+    format!(
+        "sha256:{}",
+        sha256_hex(&canonical_json(&Value::Object(payload)))
+    )
+}
+
+pub fn millis_iso(milliseconds: i64) -> Option<String> {
+    if milliseconds <= 0 {
+        return None;
     }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(raw)
+    chrono::DateTime::from_timestamp_millis(milliseconds)
+        .map(|moment| moment.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+}
+
+fn expand_home_string(raw: &str) -> String {
+    expand_home(raw).to_string_lossy().into_owned()
 }
 
 /// Canonical absolute path with symlinks collapsed, mirroring Python
@@ -98,11 +116,7 @@ pub fn canonical_path(path: &Path) -> String {
         }
         current = parent;
     }
-    absolute
-        .components()
-        .collect::<PathBuf>()
-        .to_string_lossy()
-        .into_owned()
+    absolute.to_string_lossy().into_owned()
 }
 
 pub fn dsh_home(config: &Value) -> PathBuf {
@@ -115,18 +129,18 @@ pub fn dsh_home(config: &Value) -> PathBuf {
         std::env::var_os("DSH_HOME")
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| expand_home("~/.dsh"))
+            .unwrap_or_else(|| expand_home(DEFAULT_DSH_HOME))
     });
     PathBuf::from(canonical_path(&path))
 }
 
 pub fn legacy_endpoint_path(home: &Path) -> PathBuf {
-    home.join("agents-anywhere")
+    home.join("agentary")
         .join("bridge")
         .join("endpoint.json")
 }
 
-/// Session namespace identifying this runtime instance to the plugin.
+/// Session namespace identifying this runtime instance to the Server.
 pub fn session_namespace(connector_id: &str, runtime_id: &str, home: &Path) -> String {
     if runtime_id == DSH_RUNTIME {
         return connector_id.to_string();
@@ -139,7 +153,8 @@ pub fn session_namespace(connector_id: &str, runtime_id: &str, home: &Path) -> S
     )
 }
 
-/// Platform session identity for one DSH native session.
+/// Platform session identity for one DSH native session, kept compatible with
+/// the historical DSH plugin identity rule.
 pub fn platform_session_id(namespace: &str, external_id: &str) -> String {
     let prefix = format!("aa_{}_", &sha256_hex(namespace)[..16]);
     if let Some(rest) = external_id.strip_prefix(&prefix) {
@@ -156,1636 +171,218 @@ pub fn platform_session_id(namespace: &str, external_id: &str) -> String {
     format!("sess_dsh_{}", &digest[..24])
 }
 
-/// Recursively drop runtime-owned turn identity fields before Server ingestion.
-pub fn strip_turn_data(value: Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut output = Map::new();
-            for (key, item) in map {
-                if key == "turnId" || key == "turn_id" {
-                    continue;
-                }
-                output.insert(key, strip_turn_data(item));
-            }
-            Value::Object(output)
-        }
-        Value::Array(items) => Value::Array(items.into_iter().map(strip_turn_data).collect()),
-        other => other,
-    }
-}
-
-fn event_time_iso(milliseconds: i64) -> Option<String> {
-    if milliseconds <= 0 {
-        return None;
-    }
-    chrono::DateTime::from_timestamp_millis(milliseconds)
-        .map(|moment| moment.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
-}
-
-fn with_event_time(mut item: Value, fallback: Option<&str>) -> Value {
-    let source_time = item
-        .get("source")
-        .and_then(|source| source.get("time"))
-        .and_then(Value::as_i64)
-        .and_then(event_time_iso)
-        .or_else(|| fallback.map(str::to_string));
-    if let Some(time) = source_time {
-        if let Some(map) = item.as_object_mut() {
-            map.entry("createdAt".to_string())
-                .or_insert_with(|| json!(time));
-            map.entry("updatedAt".to_string())
-                .or_insert_with(|| json!(time));
-        }
-    }
-    item
-}
-
-pub fn ordered_env_var(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
+/// Deterministic DSH timeline item identity, matching the old plugin formula.
+pub fn item_id(external_id: &str, kind: &str, business_id: &str) -> String {
+    format!(
+        "dsh_{}",
+        sha256_hex(&format!("{external_id}\0{kind}\0{business_id}"))
+    )
 }
 
 // ---------------------------------------------------------------------------
-// Local logs service (aa.local.v2.Logs)
+// DSH ACP launch probing
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-struct LogEntry {
-    seq: u64,
-    source: String,
-    time: String,
-    level: String,
-    name: String,
-    message: String,
-    exception: Option<String>,
-    details: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DshLaunch {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
 }
 
-#[derive(Default)]
-struct LogStore {
-    entries: Vec<LogEntry>,
-    next_seq: u64,
-    seen: HashMap<String, u64>,
-    tx: Option<broadcast::Sender<LogEntry>>,
+fn config_text(config: &Value, key: &str) -> Option<String> {
+    config
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
-impl LogStore {
-    fn sender(&mut self) -> broadcast::Sender<LogEntry> {
-        self.tx
-            .get_or_insert_with(|| broadcast::channel(256).0)
-            .clone()
-    }
-
-    fn write(&mut self, payload: &Value) -> usize {
-        let entries = payload
-            .get("entries")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for raw in &entries {
-            let level = raw.get("level").and_then(Value::as_str).unwrap_or("info");
-            let name = raw.get("name").and_then(Value::as_str).unwrap_or("");
-            let message = raw.get("message").and_then(Value::as_str).unwrap_or("");
-            let details = raw.get("details").and_then(Value::as_str).unwrap_or("");
-            match level {
-                "error" => {
-                    tracing::error!(target: "aa_connector::plugin_log", "{level} {name}: {message} {details}")
-                }
-                "warn" => {
-                    tracing::warn!(target: "aa_connector::plugin_log", "{level} {name}: {message} {details}")
-                }
-                "debug" | "trace" => {
-                    tracing::debug!(target: "aa_connector::plugin_log", "{level} {name}: {message} {details}")
-                }
-                _ => {
-                    tracing::info!(target: "aa_connector::plugin_log", "{level} {name}: {message} {details}")
-                }
+/// Resolve the command line and environment used to spawn `dsh --profile acp`.
+pub fn resolve_launch(config: &Value) -> Result<DshLaunch, String> {
+    let cli_path = config_text(config, "cliPath");
+    let cli_js = config_text(config, "cliJsPath");
+    let mut env: HashMap<String, String> = HashMap::new();
+    let (program, args) = match (cli_path, cli_js) {
+        (Some(executable), Some(script)) => {
+            let program = expand_home(&executable);
+            if !program.is_file() {
+                return Err(format!("DSH executable not found at {}", program.display()));
             }
-        }
-        let mut accepted = 0usize;
-        for raw in entries {
-            let producer = raw
-                .get("producer")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let event_id = raw
-                .get("eventId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let key = format!("{producer}\0{event_id}");
-            if !producer.is_empty() && !event_id.is_empty() {
-                if let Some(existing) = self.seen.get(&key) {
-                    let record = LogEntry {
-                        seq: *existing,
-                        source: "bridge".to_string(),
-                        time: raw
-                            .get("time")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        level: raw
-                            .get("level")
-                            .and_then(Value::as_str)
-                            .unwrap_or("info")
-                            .to_string(),
-                        name: raw
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        message: raw
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        exception: raw
-                            .get("exception")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        details: raw
-                            .get("details")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    };
-                    // Deduplicated retry: still count it as accepted.
-                    let _ = record;
-                    accepted += 1;
-                    continue;
-                }
-            }
-            self.next_seq += 1;
-            let seq = self.next_seq;
-            let entry = LogEntry {
-                seq,
-                source: "bridge".to_string(),
-                time: raw
-                    .get("time")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                level: raw
-                    .get("level")
-                    .and_then(Value::as_str)
-                    .unwrap_or("info")
-                    .to_string(),
-                name: raw
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                message: raw
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                exception: raw
-                    .get("exception")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                details: raw
-                    .get("details")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            };
-            if self.entries.len() >= 5000 {
-                self.entries.drain(0..self.entries.len() - 5000);
-            }
-            self.entries.push(entry.clone());
-            if !producer.is_empty() && !event_id.is_empty() {
-                self.seen.insert(key, seq);
-            }
-            if let Some(tx) = &self.tx {
-                let _ = tx.send(entry);
-            }
-            accepted += 1;
-        }
-        accepted
-    }
-
-    fn entry_json(entry: &LogEntry) -> Value {
-        let mut map = Map::new();
-        map.insert("seq".into(), json!(entry.seq));
-        map.insert("source".into(), json!(entry.source));
-        map.insert("time".into(), json!(entry.time));
-        map.insert("level".into(), json!(entry.level));
-        map.insert("name".into(), json!(entry.name));
-        map.insert("message".into(), json!(entry.message));
-        if let Some(value) = &entry.exception {
-            map.insert("exception".into(), json!(value));
-        }
-        if let Some(value) = &entry.details {
-            map.insert("details".into(), json!(value));
-        }
-        Value::Object(map)
-    }
-
-    fn page(&self, payload: &Value) -> Value {
-        let source = payload.get("source").and_then(Value::as_str);
-        let before = payload.get("beforeSeq").and_then(Value::as_u64);
-        let after = payload.get("afterSeq").and_then(Value::as_u64);
-        let limit = payload
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(200)
-            .clamp(1, 1000) as usize;
-        let rows: Vec<&LogEntry> = self
-            .entries
-            .iter()
-            .filter(|entry| source.is_none_or(|value| entry.source == value))
-            .collect();
-        let mut selected: Vec<&LogEntry> = rows
-            .iter()
-            .copied()
-            .filter(|entry| {
-                before.is_none_or(|value| entry.seq < value)
-                    && after.is_none_or(|value| entry.seq > value)
-            })
-            .collect();
-        if after.is_none() && selected.len() > limit {
-            selected = selected.split_off(selected.len() - limit);
-        } else if selected.len() > limit {
-            selected.truncate(limit);
-        }
-        let first_seq = rows.first().map(|entry| entry.seq);
-        let last_seq = rows.last().map(|entry| entry.seq);
-        let has_more_before = selected
-            .first()
-            .zip(first_seq)
-            .is_some_and(|(first, oldest)| oldest < first.seq);
-        let has_more_after = selected
-            .last()
-            .zip(last_seq)
-            .is_some_and(|(last, newest)| newest > last.seq);
-        json!({
-            "items": selected.iter().map(|entry| Self::entry_json(entry)).collect::<Vec<_>>(),
-            "firstSeq": first_seq,
-            "lastSeq": last_seq,
-            "total": rows.len(),
-            "hasMoreBefore": has_more_before,
-            "hasMoreAfter": has_more_after,
-        })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// DSH host state: subscriptions, checkpoints, logs, per-session quarantine
-// ---------------------------------------------------------------------------
-
-pub struct Subscription {
-    pub runtime_id: String,
-    pub expected_batch: u64,
-    pub projection_version: Option<u64>,
-    pub durable_checkpoints: bool,
-    pub active: bool,
-}
-
-pub struct DshHarness {
-    pub hub: Arc<Hub>,
-    reporter: Arc<RwLock<Option<IngestReporter>>>,
-    connector_id: RwLock<String>,
-    pub subscriptions: Mutex<HashMap<String, Subscription>>,
-    pub checkpoints: Mutex<HashMap<String, Value>>,
-    logs: Mutex<LogStore>,
-    pub quarantined: Mutex<HashMap<String, Value>>,
-    shutdown: Arc<Notify>,
-    services_task: Mutex<Option<JoinHandle<()>>>,
-    pub runtime_connected: Mutex<HashMap<String, bool>>,
-}
-
-impl DshHarness {
-    pub fn new(reporter: Arc<RwLock<Option<IngestReporter>>>) -> Self {
-        Self {
-            hub: Arc::new(Hub::new()),
-            reporter,
-            connector_id: RwLock::new(String::new()),
-            subscriptions: Mutex::new(HashMap::new()),
-            checkpoints: Mutex::new(HashMap::new()),
-            logs: Mutex::new(LogStore::default()),
-            quarantined: Mutex::new(HashMap::new()),
-            shutdown: Arc::new(Notify::new()),
-            services_task: Mutex::new(None),
-            runtime_connected: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub async fn set_connector_id(&self, connector_id: &str) {
-        *self.connector_id.write().await = connector_id.to_string();
-    }
-
-    pub async fn connector_id(&self) -> String {
-        self.connector_id.read().await.clone()
-    }
-
-    pub async fn reporter(&self) -> Option<IngestReporter> {
-        self.reporter.read().await.clone()
-    }
-
-    pub fn settings(&self, runtime_id: &str) -> Value {
-        json!({
-            "runtime": DSH_RUNTIME,
-            "runtimeId": runtime_id,
-        })
-    }
-
-    /// Start the router and the local mesh services, once.
-    pub async fn start_services(self: &Arc<Self>) {
-        let mut guard = self.services_task.lock().await;
-        if guard.as_ref().is_some_and(|handle| !handle.is_finished()) {
-            return;
-        }
-        let harness = self.clone();
-        let handle = tokio::spawn(async move {
-            harness.services_loop().await;
-        });
-        *guard = Some(handle);
-    }
-
-    async fn services_loop(self: Arc<Self>) {
-        loop {
-            if let Err(error) = self.hub.ensure_started().await {
-                tracing::warn!(%error, "failed to start local meshcall router");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            }
-            let services = self.service_defs();
-            let instance_id = format!("connector-{}", self.hub.instance_id);
-            let result = ServiceHost::serve(
-                self.hub.clone(),
-                mesh::CONNECTOR_ROLE,
-                &instance_id,
-                services,
-                self.shutdown.clone(),
+            env.insert("ELECTRON_RUN_AS_NODE".into(), "1".into());
+            (
+                program,
+                vec![
+                    expand_home_string(&script),
+                    "--profile".into(),
+                    "acp".into(),
+                ],
             )
-            .await;
-            if let Err(error) = result {
-                tracing::warn!(%error, "meshcall service connection ended");
-            }
-            tokio::select! {
-                _ = self.shutdown.notified() => break,
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-            }
         }
-    }
-
-    fn service_defs(self: &Arc<Self>) -> Vec<ServiceDef> {
-        vec![logs_service(self.clone()), sync_service(self.clone())]
-    }
-
-    pub async fn stop(&self) {
-        self.shutdown.notify_waiters();
-        if let Some(task) = self.services_task.lock().await.take() {
-            task.abort();
+        (Some(executable), None) => {
+            let program = expand_home(&executable);
+            if !program.is_file() {
+                return Err(format!("DSH executable not found at {}", program.display()));
+            }
+            (program, vec!["--profile".into(), "acp".into()])
         }
-        self.hub.stop().await;
-    }
-
-    pub async fn publish_rendezvous(&self) -> Result<PathBuf, String> {
-        let path = mesh::rendezvous_path();
-        let payload = json!({
-            "version": 2,
-            "protocol": "meshcall",
-            "instanceId": self.hub.instance_id,
-            "pid": std::process::id(),
-            "endpoint": self.hub.endpoint_json(),
-            "key": self.hub.key(mesh::DSH_BRIDGE_ROLE),
-        });
-        mesh::write_private_json(&path, &payload).map_err(|error| error.to_string())?;
-        Ok(path)
-    }
-
-    pub async fn remove_rendezvous(&self) {
-        let path = mesh::rendezvous_path();
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                if value.get("instanceId").and_then(Value::as_str)
-                    == Some(self.hub.instance_id.as_str())
-                {
-                    let _ = std::fs::remove_file(&path);
-                }
+        (None, Some(script)) => {
+            let program = PathBuf::from(DEFAULT_DSH_EXECUTABLE);
+            if !program.is_file() {
+                return Err(format!(
+                    "DSH executable not found at {}; configure cliPath",
+                    program.display()
+                ));
             }
+            env.insert("ELECTRON_RUN_AS_NODE".into(), "1".into());
+            (
+                program,
+                vec![
+                    expand_home_string(&script),
+                    "--profile".into(),
+                    "acp".into(),
+                ],
+            )
         }
-    }
-
-    async fn publish(&self, method: &str, params: Value) -> Result<(), RpcError> {
-        let reporter = self.reporter().await.ok_or_else(|| {
-            RpcError::retryable("backend_unavailable", "connector is not authenticated")
-        })?;
-        reporter
-            .notify(method, strip_turn_data(params))
-            .await
-            .map_err(|error| RpcError::retryable("backend_unavailable", error.to_string()))
-    }
-
-    async fn post_notifications(&self, notifications: &[Value]) -> Result<(), RpcError> {
-        let reporter = self.reporter().await.ok_or_else(|| {
-            RpcError::retryable("backend_unavailable", "connector is not authenticated")
-        })?;
-        let body: Vec<Value> = notifications
-            .iter()
-            .map(|notification| strip_turn_data(notification.clone()))
-            .collect();
-        // The Server applies a whole inventory scan in one statement, but a
-        // large snapshot page can still take minutes on a busy database. A
-        // 60 s budget turned those into permanent `backend_unavailable`
-        // retries, so keep the wait generous; the plugin retries on its own.
-        match reporter
-            .post_notifications(&body, Duration::from_secs(180))
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err(IngestError::Unavailable(message)) => {
-                Err(RpcError::retryable("backend_unavailable", message))
-            }
-            Err(IngestError::NotificationRejected {
-                retryable,
-                first,
-                count,
-            }) => {
-                let message = format!(
-                    "backend ingest rejected {count} notification(s); method={} code={}: {}",
-                    first.method, first.code, first.message
-                );
-                tracing::warn!(%message, "DSH ingest batch rejected");
-                let mut error = RpcError::new("ingest_rejected", message);
-                error.retryable = retryable;
-                Err(error)
-            }
-            Err(error) => Err(RpcError::new("ingest_rejected", error.to_string())),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Mesh service definitions
-// ---------------------------------------------------------------------------
-
-fn logs_service(harness: Arc<DshHarness>) -> ServiceDef {
-    ServiceDef::new(LOGS_SERVICE)
-        .unary("write", {
-            let harness = harness.clone();
-            move |payload, _meta| -> BoxFuture<Result<Value, RpcError>> {
-                let harness = harness.clone();
-                Box::pin(async move {
-                    let accepted = harness.logs.lock().await.write(&payload);
-                    Ok(json!({"accepted": accepted}))
-                })
-            }
-        })
-        .unary("read", {
-            let harness = harness.clone();
-            move |payload, _meta| -> BoxFuture<Result<Value, RpcError>> {
-                let harness = harness.clone();
-                Box::pin(async move {
-                    let page = harness.logs.lock().await.page(&payload);
-                    Ok(page)
-                })
-            }
-        })
-        .unary("clear", {
-            let harness = harness.clone();
-            move |_payload, _meta| -> BoxFuture<Result<Value, RpcError>> {
-                let harness = harness.clone();
-                Box::pin(async move {
-                    let mut logs = harness.logs.lock().await;
-                    logs.entries.clear();
-                    logs.seen.clear();
-                    let page = logs.page(&json!({}));
-                    Ok(page)
-                })
-            }
-        })
-        .server_stream("tail", {
-            let harness = harness.clone();
-            move |payload, _meta, tx| -> BoxFuture<Result<(), RpcError>> {
-                let harness = harness.clone();
-                Box::pin(async move {
-                    let since = payload.get("since").and_then(Value::as_u64);
-                    let source = payload
-                        .get("source")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let (backlog, mut rx) = {
-                        let mut logs = harness.logs.lock().await;
-                        let sender = logs.sender();
-                        let mut selected: Vec<Value> = Vec::new();
-                        for entry in &logs.entries {
-                            if source.as_deref().is_some_and(|value| entry.source != value) {
-                                continue;
-                            }
-                            if since.is_none_or(|value| entry.seq > value) {
-                                selected.push(LogStore::entry_json(entry));
-                            }
-                        }
-                        (selected, sender.subscribe())
-                    };
-                    for item in backlog {
-                        if tx.send(item).await.is_err() {
-                            return Ok(());
-                        }
-                    }
-                    loop {
-                        match rx.recv().await {
-                            Ok(entry) => {
-                                if source.as_deref().is_some_and(|value| entry.source != value) {
-                                    continue;
-                                }
-                                if since.is_some_and(|value| entry.seq <= value) {
-                                    continue;
-                                }
-                                if tx.send(LogStore::entry_json(&entry)).await.is_err() {
-                                    return Ok(());
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                        }
-                    }
-                })
-            }
-        })
-}
-
-fn sync_service(harness: Arc<DshHarness>) -> ServiceDef {
-    ServiceDef::new(DSH_SYNC_SERVICE)
-        .unary("ingestBatch", {
-            let harness = harness.clone();
-            move |payload, _meta| -> BoxFuture<Result<Value, RpcError>> {
-                let harness = harness.clone();
-                Box::pin(async move { ingest_batch(&harness, payload).await })
-            }
-        })
-        .unary("loadCheckpoint", {
-            let harness = harness.clone();
-            move |payload, _meta| -> BoxFuture<Result<Value, RpcError>> {
-                let harness = harness.clone();
-                Box::pin(async move {
-                    let subscription = payload
-                        .get("subscriptionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !harness
-                        .subscriptions
-                        .lock()
-                        .await
-                        .contains_key(subscription)
-                    {
-                        return Err(RpcError::new(
-                            "subscription_unknown",
-                            "The Connector no longer runs this sync subscription",
-                        ));
-                    }
-                    let external = payload
-                        .get("externalSessionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let checkpoint = harness.checkpoints.lock().await.get(&external).cloned();
-                    Ok(json!({"checkpoint": checkpoint}))
-                })
-            }
-        })
-        .unary("saveCheckpoint", {
-            let harness = harness.clone();
-            move |payload, _meta| -> BoxFuture<Result<Value, RpcError>> {
-                let harness = harness.clone();
-                Box::pin(async move {
-                    let subscription = payload
-                        .get("subscriptionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let active = harness
-                        .subscriptions
-                        .lock()
-                        .await
-                        .contains_key(subscription);
-                    if !active {
-                        return Err(RpcError::new(
-                            "subscription_unknown",
-                            "The Connector no longer runs this sync subscription",
-                        ));
-                    }
-                    let external = payload
-                        .get("externalSessionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    if let Some(checkpoint) = valid_checkpoint(payload.get("checkpoint")) {
-                        if !harness.quarantined.lock().await.values().any(|record| {
-                            record.get("externalSessionId").and_then(Value::as_str)
-                                == Some(external.as_str())
-                        }) {
-                            harness
-                                .checkpoints
-                                .lock()
-                                .await
-                                .insert(external, checkpoint);
-                        }
-                    }
-                    Ok(json!({"ok": true}))
-                })
-            }
-        })
-        .unary("deleteCheckpoint", {
-            let harness = harness.clone();
-            move |payload, _meta| -> BoxFuture<Result<Value, RpcError>> {
-                let harness = harness.clone();
-                Box::pin(async move {
-                    let subscription = payload
-                        .get("subscriptionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !harness
-                        .subscriptions
-                        .lock()
-                        .await
-                        .contains_key(subscription)
-                    {
-                        return Err(RpcError::new(
-                            "subscription_unknown",
-                            "The Connector no longer runs this sync subscription",
-                        ));
-                    }
-                    if let Some(external) = payload.get("externalSessionId").and_then(Value::as_str)
-                    {
-                        harness.checkpoints.lock().await.remove(external);
-                    }
-                    Ok(json!({"ok": true}))
-                })
-            }
-        })
-        .client_stream("ingestSnapshot", {
-            let harness = harness.clone();
-            move |payload, _meta, mut rx| -> BoxFuture<Result<Value, RpcError>> {
-                let harness = harness.clone();
-                Box::pin(async move {
-                    let request = payload.get("request").cloned().unwrap_or(Value::Null);
-                    let capture_id = request
-                        .get("captureId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let subscription = request
-                        .get("subscriptionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    if !harness
-                        .subscriptions
-                        .lock()
-                        .await
-                        .contains_key(&subscription)
-                    {
-                        return Err(RpcError::new(
-                            "subscription_unknown",
-                            "The Connector no longer runs this sync subscription",
-                        ));
-                    }
-                    let session_id = request
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let mut items: Vec<Value> = Vec::new();
-                    while let Some(page) = rx.recv().await {
-                        let page_capture =
-                            page.get("captureId").and_then(Value::as_str).unwrap_or("");
-                        if page_capture != capture_id {
-                            return Err(RpcError::new(
-                                "invalid_argument",
-                                "Snapshot page belongs to a different capture",
-                            ));
-                        }
-                        if let Some(page_items) = page.get("items").and_then(Value::as_array) {
-                            for item in page_items {
-                                if let Some(item_session) =
-                                    item.get("sessionId").and_then(Value::as_str)
-                                {
-                                    if item_session != session_id {
-                                        return Err(RpcError::new(
-                                            "invalid_argument",
-                                            "Invalid snapshot item identity",
-                                        ));
-                                    }
-                                }
-                                items.push(item.clone());
-                            }
-                        }
-                    }
-                    ingest_snapshot(&harness, &request, items).await
-                })
-            }
-        })
-}
-
-fn valid_checkpoint(value: Option<&Value>) -> Option<Value> {
-    let map = value?.as_object()?;
-    let version = map.get("version")?.as_i64()?;
-    let projection = map.get("projectionVersion")?.as_i64()?;
-    let through = map.get("throughSeq")?.as_i64()?;
-    let settled = map.get("settled")?.as_bool()?;
-    let hash = map.get("historyHash")?.as_str()?;
-    if version != 1
-        || !(2..=3).contains(&projection)
-        || !(-1..=9_007_199_254_740_991).contains(&through)
-        || !settled
-        || hash.len() != 64
-        || !hash.chars().all(|character| character.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    Some(json!({
-        "version": version,
-        "projectionVersion": projection,
-        "throughSeq": through,
-        "historyHash": hash,
-        "settled": settled,
-    }))
-}
-
-fn is_streaming_draft(notice: &Value) -> bool {
-    notice.get("method").and_then(Value::as_str) == Some("timeline.itemUpsert")
-        && notice
-            .get("params")
-            .and_then(|params| params.get("item"))
-            .and_then(|item| item.get("status"))
-            .and_then(Value::as_str)
-            == Some("running")
-}
-
-async fn ingest_batch(harness: &Arc<DshHarness>, payload: Value) -> Result<Value, RpcError> {
-    let batch = payload.get("batch").cloned().unwrap_or(Value::Null);
-    let subscription_id = batch
-        .get("subscriptionId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let batch_seq = batch.get("batchSeq").and_then(Value::as_u64).unwrap_or(0);
-    let projection = batch
-        .get("projectionVersion")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let operations = batch
-        .get("operations")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    tracing::debug!(%subscription_id, batch_seq, operations = operations.len(), "DSH sync batch");
-    let mut subscriptions = harness.subscriptions.lock().await;
-    let Some(subscription) = subscriptions.get_mut(&subscription_id) else {
-        tracing::warn!(%subscription_id, batch_seq, "DSH sync batch for unknown subscription");
-        return Err(RpcError::new(
-            "subscription_unknown",
-            "The Connector no longer runs this sync subscription",
-        ));
-    };
-    if !subscription.active || subscription.projection_version.is_none() {
-        return Err(RpcError::new(
-            "subscription_unknown",
-            "The DSH sync subscription already ended",
-        ));
-    }
-    if batch_seq + 1 == subscription.expected_batch {
-        // Duplicate delivery whose acknowledgement was lost: idempotent ack.
-        return Ok(json!({"ok": true}));
-    }
-    if batch_seq != subscription.expected_batch {
-        return Err(RpcError::new(
-            "invalid_argument",
-            "Out-of-order event batch; resubscribe to recalibrate",
-        ));
-    }
-    if subscription.projection_version != Some(projection) {
-        return Err(RpcError::new("invalid_argument", "Invalid DSH event batch"));
-    }
-    let runtime_id = subscription.runtime_id.clone();
-    drop(subscriptions);
-
-    let mut all_notifications: Vec<Value> = Vec::new();
-    for operation in &operations {
-        let kind = operation.get("kind").and_then(Value::as_str).unwrap_or("");
-        match kind {
-            "notifications" => {
-                let notifications = operation
-                    .get("notifications")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for notice in notifications {
-                    let mut notice = notice;
-                    let params = notice.get("params").cloned().unwrap_or(Value::Null);
-                    if !params.is_object() {
-                        return Err(RpcError::new(
-                            "invalid_argument",
-                            "Invalid runtime notification",
-                        ));
-                    }
-                    let method = notice
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let mut params = params;
-                    if let Some(map) = params.as_object_mut() {
-                        map.insert("runtime".into(), json!(DSH_RUNTIME));
-                        map.insert("runtimeId".into(), json!(runtime_id));
-                    }
-                    notice["params"] = params;
-                    // Validate timeline items belong to the named session.
-                    if method == "timeline.itemUpsert" {
-                        let item_session = notice["params"]
-                            .get("item")
-                            .and_then(|item| item.get("sessionId"))
-                            .and_then(Value::as_str);
-                        let session_id = notice["params"].get("sessionId").and_then(Value::as_str);
-                        if item_session.is_some() && item_session != session_id {
-                            return Err(RpcError::new(
-                                "invalid_argument",
-                                "Incremental item belongs to a different session",
-                            ));
-                        }
-                    }
-                    all_notifications.push(json!({"method": method, "params": notice["params"] }));
-                }
-            }
-            "workspace.inventory" => {}
-            other => {
-                return Err(RpcError::new(
-                    "invalid_argument",
-                    format!("Unsupported bridge operation: {other}"),
-                ))
-            }
-        }
-    }
-    if !all_notifications.is_empty() {
-        // Post in chunks bounded by the Server's body limit (32 MiB).
-        let mut chunk: Vec<Value> = Vec::new();
-        let mut bytes = 0usize;
-        let mut drafts_only = true;
-        for notice in &all_notifications {
-            let size = notice.to_string().len();
-            if !chunk.is_empty() && bytes + size > 8 * 1024 * 1024 {
-                harness.post_notifications(&chunk).await?;
-                chunk.clear();
-                bytes = 0;
-            }
-            if !is_streaming_draft(notice) {
-                drafts_only = false;
-            }
-            bytes += size;
-            chunk.push(notice.clone());
-        }
-        if !chunk.is_empty() {
-            harness.post_notifications(&chunk).await?;
-        }
-        let _ = drafts_only;
-        // Baseline completion health report.
-        for notice in &all_notifications {
-            if notice.get("method").and_then(Value::as_str) == Some("session.inventory.complete") {
-                let complete = notice["params"]
-                    .get("complete")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if complete {
-                    let _ = harness
-                        .publish(
-                            "runtime.statusChanged",
-                            json!({
-                                "runtime": DSH_RUNTIME,
-                                "runtimeId": runtime_id,
-                                "status": "running",
-                            }),
-                        )
-                        .await;
-                }
-            }
-        }
-    }
-    let mut subscriptions = harness.subscriptions.lock().await;
-    if let Some(subscription) = subscriptions.get_mut(&subscription_id) {
-        subscription.expected_batch += 1;
-    }
-    Ok(json!({"ok": true}))
-}
-
-async fn ingest_snapshot(
-    harness: &Arc<DshHarness>,
-    request: &Value,
-    items: Vec<Value>,
-) -> Result<Value, RpcError> {
-    let capture_id = request
-        .get("captureId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let subscription_id = request
-        .get("subscriptionId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let session_id = request
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let meta = request.get("meta").cloned().unwrap_or_else(|| json!({}));
-    let runtime_id = {
-        let subscriptions = harness.subscriptions.lock().await;
-        match subscriptions.get(subscription_id) {
-            Some(subscription) => subscription.runtime_id.clone(),
-            None => {
-                return Err(RpcError::new(
-                    "subscription_unknown",
-                    "The Connector no longer runs this sync subscription",
-                ))
+        (None, None) => {
+            let default_executable = PathBuf::from(DEFAULT_DSH_EXECUTABLE);
+            if default_executable.is_file() && Path::new(DEFAULT_APP_ASAR).is_file() {
+                env.insert("ELECTRON_RUN_AS_NODE".into(), "1".into());
+                (
+                    default_executable,
+                    vec![
+                        DEFAULT_DSH_CLI_JS.to_string(),
+                        "--profile".into(),
+                        "acp".into(),
+                    ],
+                )
+            } else if let Some(found) = which("dsh") {
+                (found, vec!["--profile".into(), "acp".into()])
+            } else {
+                return Err(format!(
+                    "DSH was not found (checked {} and `dsh`)",
+                    DEFAULT_DSH_EXECUTABLE
+                ));
             }
         }
     };
-    let external = meta
-        .get("externalSessionId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let last_activity = meta.get("lastActivityAt").and_then(Value::as_str);
-    let items: Vec<Value> = items
-        .into_iter()
-        .map(|item| with_event_time(item, last_activity))
-        .collect();
-    let _ = capture_id;
-
-    let reporter = harness.reporter().await.ok_or_else(|| {
-        RpcError::retryable("backend_unavailable", "connector is not authenticated")
-    })?;
-
-    // Build notifications the same way the Python snapshot encoder does.
-    let binding = json!({
-        "runtime": DSH_RUNTIME,
-        "runtimeId": runtime_id,
-        "sessionId": session_id,
-    });
-    let mut meta_params = meta.clone();
-    if let Some(map) = meta_params.as_object_mut() {
-        map.insert("runtime".into(), json!(DSH_RUNTIME));
-        map.insert("runtimeId".into(), json!(runtime_id));
-        map.insert("sessionId".into(), json!(session_id));
-    }
-    let meta_notice = json!({"method": "session.meta.upsert", "params": meta_params});
-
-    // Determine whether orderSeq ranges are usable and split into pages.
-    let page_limit = 8 * 1024 * 1024usize;
-    let all_ordered = items
-        .iter()
-        .all(|item| item.get("orderSeq").and_then(Value::as_i64).is_some());
-    let total = items.len();
-    let mut pages: Vec<(usize, usize, Option<i64>, Option<i64>)> = Vec::new();
-    if total == 0 {
-        pages.push((0, 0, None, None));
-    } else {
-        let mut start = 0usize;
-        let mut bytes = 0usize;
-        let mut iter_index = 0usize;
-        while iter_index < total {
-            let size = items[iter_index].to_string().len();
-            if iter_index > start && bytes + size > page_limit {
-                pages.push((start, iter_index, None, None));
-                start = iter_index;
-                bytes = 0;
-            }
-            bytes += size;
-            iter_index += 1;
-        }
-        pages.push((start, total, None, None));
-    }
-    let paged = pages.len() > 1;
-    let mut through_max: Vec<i64> = Vec::new();
-    if all_ordered {
-        let mut current = i64::MIN;
-        for item in &items {
-            let seq = item.get("orderSeq").and_then(Value::as_i64).unwrap_or(0);
-            current = current.max(seq);
-            through_max.push(current);
-        }
-    }
-    for (page_index, (start, end, _, _)) in pages.iter().copied().enumerate() {
-        let page_items = if start < end {
-            items[start..end].to_vec()
-        } else {
-            Vec::new()
-        };
-        let first = page_index == 0;
-        let mut params_map = binding.as_object().cloned().unwrap_or_default();
-        params_map.insert("externalSessionId".into(), json!(external));
-        params_map.insert("complete".into(), json!(first));
-        params_map.insert("items".into(), Value::Array(page_items));
-        let mut params = Value::Object(params_map);
-        if let Some(map) = params.as_object_mut() {
-            if paged && all_ordered {
-                let mut range = Map::new();
-                if !first {
-                    range.insert("afterOrderSeq".into(), json!(through_max[start - 1]));
-                }
-                if end < total {
-                    range.insert("throughOrderSeq".into(), json!(through_max[end - 1]));
-                }
-                if !range.is_empty() {
-                    map.insert("snapshotRange".into(), Value::Object(range));
-                }
+    env.insert(
+        "DSH_HOME".into(),
+        dsh_home(config).to_string_lossy().into_owned(),
+    );
+    if let Some(extra) = config.get("environment").and_then(Value::as_object) {
+        for (key, value) in extra {
+            if let Some(value) = value.as_str() {
+                env.insert(key.clone(), value.to_string());
             }
         }
-        let mut notifications = Vec::new();
-        if first {
-            notifications.push(meta_notice.clone());
-        }
-        notifications.push(json!({"method": "timeline.sync", "params": params}));
-        let body: Vec<Value> = notifications
-            .iter()
-            .map(|notice| strip_turn_data(notice.clone()))
-            .collect();
-        match reporter
-            .post_notifications(&body, Duration::from_secs(300))
-            .await
-        {
-            Ok(()) => {}
-            Err(IngestError::NotificationRejected { .. }) | Err(IngestError::Rejected(_)) => {
-                let mut quarantined = harness.quarantined.lock().await;
-                quarantined.insert(
-                    session_id.clone(),
-                    json!({"externalSessionId": external, "reason": "history_rejected"}),
-                );
-                let _ = harness
-                    .publish(
-                        "session.source.updated",
-                        json!({
-                            "sessionId": session_id,
-                            "externalSessionId": external,
-                            "availability": "unavailable",
-                            "reason": "history_rejected",
-                            "observedAt": utc_now(),
-                            "observationOrigin": "event",
-                        }),
-                    )
-                    .await;
-                return Ok(json!({
-                    "accepted": false,
-                    "quarantined": true,
-                    "reason": "history_rejected",
-                }));
-            }
-            Err(IngestError::Unavailable(message)) => {
-                return Err(RpcError::retryable("backend_unavailable", message))
-            }
-            Err(error) => return Err(RpcError::new("ingest_rejected", error.to_string())),
-        }
     }
-    Ok(json!({"accepted": true, "quarantined": false}))
+    Ok(DshLaunch { program, args, env })
 }
 
 // ---------------------------------------------------------------------------
-// DSH runtime instance
+// Persisted external <-> platform session mapping
 // ---------------------------------------------------------------------------
 
-pub struct DshRuntime {
-    pub harness: Arc<DshHarness>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionMapFile {
+    #[serde(default = "default_map_version")]
+    version: u32,
+    #[serde(default)]
+    mappings: HashMap<String, HashMap<String, String>>,
+}
+
+fn default_map_version() -> u32 {
+    1
+}
+
+impl Default for SessionMapFile {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            mappings: HashMap::new(),
+        }
+    }
+}
+
+fn load_session_map(path: &Path) -> SessionMapFile {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return SessionMapFile::default();
+    };
+    match serde_json::from_str::<SessionMapFile>(&text) {
+        Ok(mut map) => {
+            if map.version == 0 {
+                map.version = 1;
+            }
+            map
+        }
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "invalid DSH session map; starting empty");
+            SessionMapFile::default()
+        }
+    }
+}
+
+/// Shared per-instance DSH state: mapping, scan cache, ACP session bookkeeping.
+pub struct DshState {
     pub runtime_id: String,
     pub connector_id: String,
     pub namespace: String,
-    pub dsh_home: PathBuf,
-    startup_timeout: Duration,
-    request_timeout: Duration,
-    #[allow(dead_code)]
-    max_restart_attempts: u32,
-    restart_backoff: Duration,
-    default_agent_preset: Option<String>,
-    client: Mutex<Option<Arc<MeshClient>>>,
-    task: Mutex<Option<JoinHandle<()>>>,
+    pub home: PathBuf,
+    pub map_path: PathBuf,
     stopping: AtomicBool,
-    subscription_id: Mutex<Option<String>>,
-    status_phase: Mutex<Value>,
-    last_error: Mutex<Option<Value>>,
+    task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    idle_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    acp_epoch: AtomicU64,
+    acp_ops: AtomicUsize,
+    scan_cache: Mutex<HashMap<PathBuf, CachedLog>>,
+    history_markers: Mutex<HashMap<String, String>>,
+    meta_markers: Mutex<HashMap<String, String>>,
+    active_sessions: Mutex<HashSet<String>>,
+    inflight_prompts: Mutex<HashSet<String>>,
+    log_paths: Mutex<HashMap<String, PathBuf>>,
+    model_catalog: Mutex<Option<Vec<Value>>>,
+    session_map: Mutex<SessionMapFile>,
 }
 
-impl DshRuntime {
-    pub async fn start(
-        harness: Arc<DshHarness>,
+impl DshState {
+    pub fn new(
         runtime_id: String,
-        config: &Value,
-    ) -> Result<Arc<Self>, RuntimeFailure> {
-        let home = dsh_home(config);
-        let startup_ms = config
-            .get("startupTimeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_STARTUP_TIMEOUT_MS)
-            .clamp(100, 600_000);
-        let request_ms = config
-            .get("requestTimeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_REQUEST_TIMEOUT_MS)
-            .clamp(100, 600_000);
-        let restart_ms = config
-            .get("restartBackoffMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(1000)
-            .clamp(100, 600_000);
-        let attempts = config
-            .get("maxRestartAttempts")
-            .and_then(Value::as_u64)
-            .unwrap_or(3)
-            .min(10) as u32;
-        let preset = config
-            .get("defaultAgentPreset")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        let connector_id = harness.connector_id().await;
-        if connector_id.is_empty() {
-            return Err(RuntimeFailure::new(
-                "runtime_unavailable",
-                "connector id is not configured",
-            ));
-        }
-        let namespace = session_namespace(&connector_id, &runtime_id, &home);
-        let runtime = Arc::new(Self {
-            harness: harness.clone(),
-            runtime_id: runtime_id.clone(),
+        connector_id: String,
+        namespace: String,
+        home: PathBuf,
+        map_path: PathBuf,
+    ) -> Self {
+        let session_map = load_session_map(&map_path);
+        Self {
+            runtime_id,
             connector_id,
             namespace,
-            dsh_home: home,
-            startup_timeout: Duration::from_millis(startup_ms),
-            request_timeout: Duration::from_millis(request_ms),
-            max_restart_attempts: attempts,
-            restart_backoff: Duration::from_millis(restart_ms),
-            default_agent_preset: preset,
-            client: Mutex::new(None),
-            task: Mutex::new(None),
+            home,
+            map_path,
             stopping: AtomicBool::new(false),
-            subscription_id: Mutex::new(None),
-            status_phase: Mutex::new(
-                json!({"code": "connecting", "message": "正在连接 DSH 并同步会话…", "retryable": true}),
-            ),
-            last_error: Mutex::new(None),
-        });
-        harness.start_services().await;
-        runtime.publish_status("starting", Some(json!({"code": "connecting", "message": "正在连接 DSH 并同步会话…", "retryable": true})), None).await;
-        let task = tokio::spawn({
-            let runtime = runtime.clone();
-            async move { runtime.run().await }
-        });
-        *runtime.task.lock().await = Some(task);
-        Ok(runtime)
-    }
-
-    async fn publish_status(&self, status: &str, phase: Option<Value>, error: Option<Value>) {
-        let mut params = json!({
-            "runtime": DSH_RUNTIME,
-            "runtimeId": self.runtime_id,
-            "status": status,
-        });
-        if let Some(phase) = &phase {
-            params["phase"] = phase.clone();
-        }
-        if let Some(error) = &error {
-            params["error"] = error.clone();
-        }
-        if let Some(reporter) = self.harness.reporter().await {
-            let _ = reporter.notify("runtime.statusChanged", params).await;
+            task: tokio::sync::Mutex::new(None),
+            idle_task: tokio::sync::Mutex::new(None),
+            acp_epoch: AtomicU64::new(0),
+            acp_ops: AtomicUsize::new(0),
+            scan_cache: Mutex::new(HashMap::new()),
+            history_markers: Mutex::new(HashMap::new()),
+            meta_markers: Mutex::new(HashMap::new()),
+            active_sessions: Mutex::new(HashSet::new()),
+            inflight_prompts: Mutex::new(HashSet::new()),
+            log_paths: Mutex::new(HashMap::new()),
+            model_catalog: Mutex::new(None),
+            session_map: Mutex::new(session_map),
         }
     }
 
-    async fn set_phase(&self, phase: Value) {
-        *self.status_phase.lock().await = phase;
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 
-    pub async fn metadata(&self) -> Value {
-        json!({
-            "aa-session-namespace": self.namespace,
-            "aa-connector-id": self.connector_id,
-        })
-    }
-
-    async fn require_client(&self) -> Result<Arc<MeshClient>, RuntimeFailure> {
-        let guard = self.client.lock().await;
-        guard.clone().ok_or_else(|| {
-            RuntimeFailure::new("runtime_unavailable", "DSH bridge is not connected")
-        })
-    }
-
-    async fn call_raw(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        let client = self
-            .require_client()
-            .await
-            .map_err(|error| RpcError::new(error.code, error.message))?;
-        let metadata = self.metadata().await;
-        client
-            .call_unary(
-                mesh::DSH_BRIDGE_SERVICE,
-                method,
-                params,
-                Some(metadata),
-                self.request_timeout,
-            )
-            .await
-    }
-
-    pub async fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeFailure> {
-        match self.call_raw(method, params).await {
-            Ok(value) => Ok(value),
-            Err(error) => Err(map_bridge_error(method, error)),
-        }
-    }
-
-    /// Persistent event-feed loop plus reconnect supervision.
-    async fn run(self: Arc<Self>) {
-        let mut backoff = self.restart_backoff;
-        loop {
-            if self.stopping.load(Ordering::SeqCst) {
-                break;
-            }
-            match self.connect_once().await {
-                Ok(()) => {
-                    backoff = self.restart_backoff;
-                    let reason = self.run_sync_loop().await;
-                    if self.stopping.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let message = reason.unwrap_or_else(|| "DSH bridge disconnected".to_string());
-                    tracing::warn!(runtime_id = %self.runtime_id, %message, "DSH bridge connection lost; reconnecting");
-                    *self.last_error.lock().await = Some(json!({
-                        "code": "runtime_unavailable",
-                        "message": "DSH 已断开，正在等待本地 Bridge 恢复；请确认 DSH 和手机连接插件已启动。",
-                        "retryable": true,
-                    }));
-                    self.publish_status(
-                        "error",
-                        Some(json!({
-                            "code": "runtime_unavailable",
-                            "message": "DSH 已断开，正在等待本地 Bridge 恢复；请确认 DSH 和手机连接插件已启动。",
-                            "retryable": true,
-                        })),
-                        None,
-                    )
-                    .await;
-                    *self.client.lock().await = None;
-                }
-                Err(error) => {
-                    tracing::debug!(runtime_id = %self.runtime_id, message = %error.message, "DSH bridge not ready");
-                    self.set_phase(json!({
-                        "code": "waiting_bridge",
-                        "message": "正在等待本地 DSH Bridge；请启动 DSH 并启用手机连接插件。",
-                        "retryable": true,
-                    }))
-                    .await;
-                    self.publish_status(
-                        "starting",
-                        Some(json!({
-                            "code": "waiting_bridge",
-                            "message": "正在等待本地 DSH Bridge；请启动 DSH 并启用手机连接插件。",
-                            "retryable": true,
-                        })),
-                        None,
-                    )
-                    .await;
-                }
-            }
-            if self.stopping.load(Ordering::SeqCst) {
-                break;
-            }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(5));
-        }
-        // Cleanup on stop.
-        self.close_bridge().await;
-    }
-
-    async fn close_bridge(&self) {
-        if let Some(subscription) = self.subscription_id.lock().await.take() {
-            self.harness
-                .subscriptions
-                .lock()
-                .await
-                .remove(&subscription);
-        }
-        if let Some(client) = self.client.lock().await.take() {
-            client.close().await;
-        }
-    }
-
-    async fn connect_once(&self) -> Result<(), RuntimeFailure> {
-        if self.harness.hub.ensure_started().await.is_err() {
-            return Err(RuntimeFailure::new(
-                "runtime_unavailable",
-                "无法启动本机 MeshCall Router",
-            ));
-        }
-        if let Err(error) = self.harness.publish_rendezvous().await {
-            return Err(RuntimeFailure::new(
-                "runtime_unavailable",
-                format!("无法发布 DSH 桥接端点：{error}"),
-            ));
-        }
-        let mut client = self.client.lock().await.clone();
-        if client.is_none() {
-            let socket = self.harness.hub.socket().to_path_buf();
-            let key = self.harness.hub.key(mesh::CONNECTOR_ROLE);
-            let peer = format!("connector-{}", self.harness.hub.instance_id);
-            let connected = MeshClient::connect(&socket, &key, &peer)
-                .await
-                .map_err(|error| RuntimeFailure::new("runtime_unavailable", error))?;
-            let connected = Arc::new(connected);
-            *self.client.lock().await = Some(connected.clone());
-            client = Some(connected);
-        }
-        let client = client.expect("client was set");
-        self.set_phase(
-            json!({"code": "connecting", "message": "正在连接 DSH 并同步会话…", "retryable": true}),
-        )
-        .await;
-        let deadline =
-            tokio::time::Instant::now() + self.startup_timeout.min(Duration::from_secs(2));
-        let initialize = json!({
-            "protocolVersion": "2.0",
-            "runtime": DSH_RUNTIME,
-            "clientInfo": {"name": "agents-anywhere-connector", "version": "2.0"},
-        });
-        loop {
-            let metadata = self.metadata().await;
-            match client
-                .call_unary(
-                    mesh::DSH_BRIDGE_SERVICE,
-                    "initialize",
-                    initialize.clone(),
-                    Some(metadata),
-                    Duration::from_millis(800),
-                )
-                .await
-            {
-                Ok(result) => {
-                    let identity = result.get("identity").cloned().unwrap_or(Value::Null);
-                    if identity.get("runtime").and_then(Value::as_str) != Some(DSH_RUNTIME) {
-                        return Err(RuntimeFailure::new(
-                            "runtime_unavailable",
-                            "DSH bridge returned an invalid identity",
-                        ));
-                    }
-                    let protocol = identity
-                        .get("protocolVersion")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if !protocol.starts_with("2.") {
-                        return Err(RuntimeFailure::new(
-                            "runtime_unavailable",
-                            "DSH bridge protocol is incompatible",
-                        ));
-                    }
-                    break;
-                }
-                Err(error) if error.code == "unavailable" => {
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(RuntimeFailure::new(
-                            "runtime_unavailable",
-                            "DSH bridge is not registered on the local Router",
-                        ));
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(error) => {
-                    return Err(map_bridge_error("initialize", error));
-                }
-            }
-        }
-        // Runtime capabilities + catalogs.
-        let capabilities = match self.request("getRuntimeCapabilities", json!({})).await {
-            Ok(value) => Some(capability_payload(
-                &value,
-                &self.runtime_id,
-                &self.connector_id,
-                None,
-            )),
-            Err(error) => {
-                tracing::warn!(runtime_id = %self.runtime_id, code = %error.code, message = %error.message, "DSH runtime capabilities unavailable");
-                None
-            }
-        };
-        if let Some(capabilities) = capabilities.clone() {
-            if let Some(reporter) = self.harness.reporter().await {
-                let _ = reporter
-                    .notify("runtime.capability.updated", capabilities)
-                    .await;
-            }
-        }
-        let supported: Vec<String> = capabilities
-            .as_ref()
-            .and_then(|set| set.get("capabilities"))
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| {
-                        item.get("supported").and_then(Value::as_bool) == Some(true)
-                            && item.get("available").and_then(Value::as_bool) == Some(true)
-                            && item.get("allowed").and_then(Value::as_bool) == Some(true)
-                    })
-                    .filter_map(|item| item.get("capabilityId").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if supported.iter().any(|id| id == "catalog.model") {
-            if let Ok(models) = self.request("listModels", json!({"limit": 10000})).await {
-                if let Some(reporter) = self.harness.reporter().await {
-                    let catalog =
-                        model_catalog_payload(&models, &self.runtime_id, &self.connector_id);
-                    let _ = reporter.notify("catalog.model.update", catalog).await;
-                }
-            }
-        }
-        if supported.iter().any(|id| id == "catalog.permission") {
-            if let Ok(permissions) = self
-                .request("listPermissions", json!({"limit": 10000}))
-                .await
-            {
-                if let Some(reporter) = self.harness.reporter().await {
-                    let catalog = permission_catalog_payload(
-                        &permissions,
-                        &self.runtime_id,
-                        &self.connector_id,
-                    );
-                    let _ = reporter.notify("catalog.permission.update", catalog).await;
-                }
-            }
-        }
-        *self.last_error.lock().await = None;
-        Ok(())
-    }
-
-    async fn run_sync_loop(&self) -> Option<String> {
-        self.publish_status(
-            "running",
-            Some(json!({
-                "code": SYNCING_PHASE_CODE,
-                "message": "正在同步 DSH 会话…",
-                "retryable": true,
-            })),
-            None,
-        )
-        .await;
-        let mut failures = 0u32;
-        loop {
-            if self.stopping.load(Ordering::SeqCst) {
-                return None;
-            }
-            match self.subscribe_once().await {
-                Ok(()) => return Some("The DSH plugin ended the sync stream".to_string()),
-                Err(error) if error.code == "unavailable" || error.retryable => {
-                    failures += 1;
-                    let delay = (self.restart_backoff
-                        * 2u32.saturating_pow(failures.min(5).saturating_sub(1)))
-                    .min(Duration::from_secs(30));
-                    tracing::warn!(runtime_id = %self.runtime_id, code = %error.code, message = %error.message, "DSH event sync interrupted; resubscribing");
-                    self.publish_status(
-                        "running",
-                        Some(json!({
-                            "code": "sync_interrupted",
-                            "message": "DSH 会话同步中断，正在重试…",
-                            "retryable": true,
-                        })),
-                        None,
-                    )
-                    .await;
-                    if error.code == "unavailable" {
-                        return Some(error.message);
-                    }
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay) => {}
-                        _ = self.wait_stopping() => return None,
-                    }
-                }
-                Err(error) => {
-                    failures += 1;
-                    tracing::warn!(runtime_id = %self.runtime_id, code = %error.code, message = %error.message, "DSH sync stream failed");
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                        _ = self.wait_stopping() => return None,
-                    }
-                }
-            }
-        }
-    }
-
-    async fn wait_stopping(&self) {
-        loop {
-            if self.stopping.load(Ordering::SeqCst) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    async fn subscribe_once(&self) -> Result<(), RpcError> {
-        let client = self
-            .require_client()
-            .await
-            .map_err(|error| RpcError::new(error.code, error.message))?;
-        let subscription_id = random_hex(16);
-        {
-            let mut subscriptions = self.harness.subscriptions.lock().await;
-            subscriptions.insert(
-                subscription_id.clone(),
-                Subscription {
-                    runtime_id: self.runtime_id.clone(),
-                    expected_batch: 1,
-                    projection_version: None,
-                    durable_checkpoints: false,
-                    active: false,
-                },
-            );
-        }
-        *self.subscription_id.lock().await = Some(subscription_id.clone());
-        let metadata = self.metadata().await;
-        let (mut items, mut done) = match client
-            .call_server_stream(
-                mesh::DSH_BRIDGE_SERVICE,
-                "sync",
-                json!({"subscriptionId": subscription_id, "checkpointVersion": 1}),
-                Some(metadata),
-            )
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                self.harness
-                    .subscriptions
-                    .lock()
-                    .await
-                    .remove(&subscription_id);
-                return Err(error);
-            }
-        };
-        let mut confirmed = false;
-        tracing::info!(runtime_id = %self.runtime_id, %subscription_id, "DSH sync stream opened");
-        loop {
-            let finished_error: Option<RpcError> = tokio::select! {
-                maybe_item = items.recv() => {
-                    match maybe_item {
-                        Some(item) => {
-                            if item.get("kind").and_then(Value::as_str) == Some("subscribed") {
-                                let projection = item.get("projectionVersion").and_then(Value::as_u64);
-                                if !matches!(projection, Some(2) | Some(3)) {
-                                    let error = RpcError::new("invalid_argument", "Unsupported DSH projection version");
-                                    self.harness.subscriptions.lock().await.remove(&subscription_id);
-                                    return Err(error);
-                                }
-                                let durable = item.get("checkpointVersion").and_then(Value::as_u64) == Some(1);
-                                if let Some(entry) = self.harness.subscriptions.lock().await.get_mut(&subscription_id) {
-                                    entry.projection_version = projection;
-                                    entry.durable_checkpoints = durable;
-                                    entry.active = true;
-                                }
-                                tracing::info!(runtime_id = %self.runtime_id, %subscription_id, "DSH sync subscribed");
-                                confirmed = true;
-                            }
-                            continue;
-                        }
-                        None => {
-                            if confirmed {
-                                None
-                            } else {
-                                Some(RpcError::new("unavailable", "sync stream ended before subscribed"))
-                            }
-                        }
-                    }
-                }
-                result = done.recv() => {
-                    match result {
-                        Some(Err(error)) => Some(error),
-                        _ => {
-                            if confirmed {
-                                None
-                            } else {
-                                Some(RpcError::new("unavailable", "sync stream ended before subscribed"))
-                            }
-                        }
-                    }
-                }
-                _ = self.wait_stopping() => None,
-            };
-            if self.stopping.load(Ordering::SeqCst) {
-                self.harness
-                    .subscriptions
-                    .lock()
-                    .await
-                    .remove(&subscription_id);
-                *self.subscription_id.lock().await = None;
-                return Ok(());
-            }
-            self.harness
-                .subscriptions
-                .lock()
-                .await
-                .remove(&subscription_id);
-            *self.subscription_id.lock().await = None;
-            return Err(finished_error
-                .unwrap_or_else(|| RpcError::retryable("unavailable", "sync stream ended")));
-        }
+    pub async fn set_task(&self, handle: JoinHandle<()>) {
+        *self.task.lock().await = Some(handle);
     }
 
     pub async fn stop(&self) {
@@ -1793,981 +390,1361 @@ impl DshRuntime {
         if let Some(task) = self.task.lock().await.take() {
             task.abort();
         }
-        self.harness.subscriptions.lock().await.clear();
-        *self.subscription_id.lock().await = None;
-        self.harness.remove_rendezvous().await;
-        self.close_bridge().await;
+        if let Some(task) = self.idle_task.lock().await.take() {
+            task.abort();
+        }
+        self.clear_active_sessions();
     }
 
-    pub async fn status(&self) -> Value {
+    pub fn next_acp_epoch(&self) -> u64 {
+        self.acp_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn acp_epoch(&self) -> u64 {
+        self.acp_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn acp_ops(&self) -> usize {
+        self.acp_ops.load(Ordering::SeqCst)
+    }
+
+    pub fn inflight_prompt_count(&self) -> usize {
+        self.inflight_prompts.lock().unwrap().len()
+    }
+
+    pub fn has_inflight_prompt(&self) -> bool {
+        self.inflight_prompt_count() > 0
+    }
+
+    /// Mark the start of an ACP-backed operation so the idle reaper and
+    /// concurrent operations cannot shut the child process down underneath it.
+    pub fn begin_acp_op(self: &Arc<Self>) -> DshOpGuard {
+        self.acp_epoch.fetch_add(1, Ordering::SeqCst);
+        self.acp_ops.fetch_add(1, Ordering::SeqCst);
+        DshOpGuard {
+            state: self.clone(),
+        }
+    }
+
+    pub async fn set_idle_task(&self, handle: JoinHandle<()>) {
+        if let Some(previous) = self.idle_task.lock().await.take() {
+            previous.abort();
+        }
+        *self.idle_task.lock().await = Some(handle);
+    }
+
+    fn persist_map_locked(&self, map: &SessionMapFile) {
+        if let Some(parent) = self.map_path.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                tracing::warn!(%error, path = %parent.display(), "failed to create DSH session map directory");
+                return;
+            }
+        }
+        let Ok(text) = serde_json::to_string_pretty(map) else {
+            return;
+        };
+        let temporary = self
+            .map_path
+            .with_extension(format!("tmp-{}", std::process::id()));
+        if let Err(error) = std::fs::write(&temporary, format!("{text}\n")) {
+            tracing::warn!(%error, path = %temporary.display(), "failed to write DSH session map");
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+        }
+        if let Err(error) = std::fs::rename(&temporary, &self.map_path) {
+            tracing::warn!(%error, path = %self.map_path.display(), "failed to persist DSH session map");
+            let _ = std::fs::remove_file(&temporary);
+        }
+    }
+
+    pub fn lookup_platform_id(&self, external_id: &str) -> String {
+        let guard = self.session_map.lock().unwrap();
+        guard
+            .mappings
+            .get(&self.namespace)
+            .and_then(|namespace| namespace.get(external_id))
+            .cloned()
+            .unwrap_or_else(|| platform_session_id(&self.namespace, external_id))
+    }
+
+    /// Resolve platform ids for a batch of sessions, persisting new mappings.
+    pub fn ensure_platform_ids(&self, external_ids: &[String]) -> HashMap<String, String> {
+        let mut guard = self.session_map.lock().unwrap();
+        let mut dirty = false;
+        let namespace = guard.mappings.entry(self.namespace.clone()).or_default();
+        let mut resolved = HashMap::new();
+        for external_id in external_ids {
+            let platform_id = if let Some(existing) = namespace.get(external_id) {
+                existing.clone()
+            } else {
+                let created = platform_session_id(&self.namespace, external_id);
+                namespace.insert(external_id.clone(), created.clone());
+                dirty = true;
+                created
+            };
+            resolved.insert(external_id.clone(), platform_id);
+        }
+        if dirty {
+            self.persist_map_locked(&guard);
+        }
+        resolved
+    }
+
+    /// Persist the platform identity chosen when `session/new` created a
+    /// session, so later scans reuse the exact id the Server already gave it.
+    pub fn record_platform_id(&self, external_id: &str, platform_id: &str) {
+        let mut guard = self.session_map.lock().unwrap();
+        let namespace = guard.mappings.entry(self.namespace.clone()).or_default();
+        if namespace.get(external_id).map(String::as_str) == Some(platform_id) {
+            return;
+        }
+        namespace.insert(external_id.to_string(), platform_id.to_string());
+        self.persist_map_locked(&guard);
+    }
+
+    pub fn mark_active(&self, external_id: &str) {
+        self.active_sessions
+            .lock()
+            .unwrap()
+            .insert(external_id.to_string());
+    }
+
+    pub fn is_active(&self, external_id: &str) -> bool {
+        self.active_sessions.lock().unwrap().contains(external_id)
+    }
+
+    pub fn clear_active(&self, external_id: &str) {
+        self.active_sessions.lock().unwrap().remove(external_id);
+    }
+
+    pub fn clear_active_sessions(&self) {
+        self.active_sessions.lock().unwrap().clear();
+    }
+
+    pub fn begin_prompt(&self, external_id: &str) -> bool {
+        self.inflight_prompts
+            .lock()
+            .unwrap()
+            .insert(external_id.to_string())
+    }
+
+    pub fn end_prompt(&self, external_id: &str) {
+        self.inflight_prompts.lock().unwrap().remove(external_id);
+    }
+
+    pub fn history_changed(&self, external_id: &str, fingerprint: &str) -> bool {
+        self.history_markers
+            .lock()
+            .unwrap()
+            .get(external_id)
+            .map(String::as_str)
+            != Some(fingerprint)
+    }
+
+    pub fn set_history_marker(&self, external_id: &str, fingerprint: &str) {
+        self.history_markers
+            .lock()
+            .unwrap()
+            .insert(external_id.to_string(), fingerprint.to_string());
+    }
+
+    /// Compare visible sessions with the previous meta markers, atomically
+    /// replace the cache with the current visible set, and return the external
+    /// ids whose meta is new or changed. Sessions that disappeared (archived)
+    /// drop out of the cache so they are reported again when unarchived.
+    pub fn take_visible_meta_changes(&self, sessions: &[DshSessionSummary]) -> HashSet<String> {
+        let next: HashMap<String, String> = sessions
+            .iter()
+            .map(|session| (session.external_id.clone(), meta_marker(session)))
+            .collect();
+        let mut markers = self.meta_markers.lock().unwrap();
+        let changed: HashSet<String> = next
+            .iter()
+            .filter(|(external_id, marker)| markers.get(*external_id) != Some(*marker))
+            .map(|(external_id, _)| external_id.clone())
+            .collect();
+        *markers = next;
+        changed
+    }
+
+    /// Drop every cached visible meta marker so the next sync re-sends all
+    /// visible `session.meta.upsert` notifications (used when ingest failed).
+    pub fn clear_meta_markers(&self) {
+        self.meta_markers.lock().unwrap().clear();
+    }
+
+    pub fn set_log_path(&self, external_id: &str, path: PathBuf) {
+        self.log_paths
+            .lock()
+            .unwrap()
+            .insert(external_id.to_string(), path);
+    }
+
+    pub fn find_log_path(&self, external_id: &str) -> Option<PathBuf> {
+        if let Some(path) = self.log_paths.lock().unwrap().get(external_id).cloned() {
+            return Some(path);
+        }
+        if let Some(path) = self
+            .scan_cache
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, entry)| {
+                entry
+                    .header
+                    .as_ref()
+                    .is_some_and(|header| header.id == external_id)
+            })
+            .map(|(path, _)| path.clone())
+        {
+            self.set_log_path(external_id, path.clone());
+            return Some(path);
+        }
+        let found = session_log_files(&self.home).into_iter().find(|path| {
+            path.parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str())
+                == Some(external_id)
+        });
+        if let Some(path) = &found {
+            self.set_log_path(external_id, path.clone());
+        }
+        found
+    }
+
+    pub fn update_config_options(&self, config_options: &Value) {
+        if let Some(options) = config_options.as_array() {
+            *self.model_catalog.lock().unwrap() = Some(models_from_config_options(options));
+        }
+    }
+
+    pub fn model_catalog_payload(&self) -> Value {
+        let models = self
+            .model_catalog
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
         json!({
-            "runtimeId": self.runtime_id,
             "runtime": DSH_RUNTIME,
-            "status": "running",
-            "phase": self.status_phase.lock().await.clone(),
-            "error": self.last_error.lock().await.clone(),
+            "runtimeId": self.runtime_id,
+            "revision": 1,
+            "models": models,
         })
     }
 
-    // -- RPC surface ---------------------------------------------------------
-
-    pub async fn capabilities(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let payload = self.request("getRuntimeCapabilities", json!({})).await?;
-        let session_id = params.get("sessionId").and_then(Value::as_str);
-        let capability_set =
-            capability_payload(&payload, &self.runtime_id, &self.connector_id, session_id);
-        Ok(json!({
-            "capabilitySet": capability_set,
-            "runtime": DSH_RUNTIME,
-            "runtimeId": self.runtime_id,
-        }))
-    }
-
-    pub async fn model_catalog(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let result = self
-            .request(
-                "listModels",
-                json!({
-                    "query": params.get("query").cloned().unwrap_or(Value::Null),
-                    "limit": params.get("limit").and_then(Value::as_u64).unwrap_or(200),
-                }),
-            )
-            .await?;
-        Ok(json!({
-            "catalog": model_catalog_payload(&result, &self.runtime_id, &self.connector_id),
-            "runtime": DSH_RUNTIME,
-            "runtimeId": self.runtime_id,
-        }))
-    }
-
-    pub async fn permission_catalog(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let result = self
-            .request(
-                "listPermissions",
-                json!({
-                    "query": params.get("query").cloned().unwrap_or(Value::Null),
-                    "limit": params.get("limit").and_then(Value::as_u64).unwrap_or(200),
-                }),
-            )
-            .await?;
-        Ok(json!({
-            "catalog": permission_catalog_payload(&result, &self.runtime_id, &self.connector_id),
-            "runtime": DSH_RUNTIME,
-            "runtimeId": self.runtime_id,
-        }))
-    }
-
-    pub async fn commands(&self) -> Result<Value, RuntimeFailure> {
-        Ok(json!({"commands": [], "runtime": DSH_RUNTIME, "runtimeId": self.runtime_id}))
-    }
-
-    async fn locate_session(&self, params: &Value) -> (Value, Option<String>) {
-        let session_id = params.get("sessionId").cloned().unwrap_or(Value::Null);
-        let external = params
-            .get("externalSessionId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        (session_id, external)
-    }
-
-    pub async fn session_discover(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let limit = params
-            .get("limit")
-            .and_then(Value::as_u64)
-            .unwrap_or(100)
-            .clamp(1, 1000);
-        let force = params.get("force").and_then(Value::as_bool).unwrap_or(true);
-        let mut cursor = params
-            .get("cursor")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string);
-        let mut sessions: Vec<Value> = Vec::new();
-        let mut seen_cursors = std::collections::HashSet::new();
-        loop {
-            let result = self
-                .request(
-                    "listSessions",
-                    json!({"limit": limit, "cursor": cursor, "force": force}),
-                )
-                .await?;
-            if let Some(items) = result.get("sessions").and_then(Value::as_array) {
-                for item in items {
-                    let mut meta = session_meta_payload(item);
-                    if let Some(map) = meta.as_object_mut() {
-                        map.insert("runtimeId".into(), json!(self.runtime_id));
-                    }
-                    sessions.push(meta);
-                }
-            }
-            let next = result
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string);
-            match next {
-                Some(next) if seen_cursors.insert(next.clone()) => {
-                    cursor = Some(next);
-                }
-                _ => break,
-            }
-        }
-        Ok(
-            json!({"sessions": sessions, "nextCursor": null, "runtime": DSH_RUNTIME, "runtimeId": self.runtime_id}),
-        )
-    }
-
-    pub async fn session_create(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let session_id = params
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| RuntimeFailure::new("invalid_request", "sessionId is required"))?
-            .to_string();
-        let content = params
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let client_message_id = params
-            .get("clientMessageId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let mut bridge_params = Map::new();
-        bridge_params.insert("sessionId".into(), json!(session_id));
-        bridge_params.insert("content".into(), json!(content));
-        bridge_params.insert("clientMessageId".into(), json!(client_message_id));
-        if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
-            bridge_params.insert("cwd".into(), json!(cwd));
-        }
-        bridge_params.insert(
-            "selections".into(),
-            params
-                .get("selections")
-                .filter(|value| value.is_object())
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-        );
-        if params
-            .get("planningIntent")
-            .is_some_and(|value| !value.is_null())
-        {
-            bridge_params.insert("planningIntent".into(), json!(true));
-        }
-        let preset = match &self.default_agent_preset {
-            Some(preset) => Some(preset.clone()),
-            None => match self.request("listAgentPresets", json!({})).await {
-                Ok(catalog) => catalog
-                    .get("configField")
-                    .and_then(|field| field.get("default"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                Err(_) => None,
-            },
-        };
-        if let Some(preset) = preset {
-            bridge_params.insert("agentPreset".into(), json!(preset));
-        }
-        let result = self
-            .request("createAndStartSession", Value::Object(bridge_params))
-            .await?;
-        Ok(operation_payload(&result, &self.runtime_id, &session_id))
-    }
-
-    pub async fn session_send_message(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let (session_id, external) = self.locate_session(params).await;
-        let content = params
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let client_message_id = params
-            .get("clientMessageId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let mut bridge_params = Map::new();
-        bridge_params.insert("sessionId".into(), session_id.clone());
-        if let Some(external) = &external {
-            bridge_params.insert("externalSessionId".into(), json!(external));
-        }
-        bridge_params.insert("content".into(), json!(content));
-        bridge_params.insert("clientMessageId".into(), json!(client_message_id));
-        if let Some(cwd) = params.get("cwd").and_then(Value::as_str) {
-            bridge_params.insert("cwd".into(), json!(cwd));
-        }
-        if let Some(selections) = params.get("selections").filter(|value| value.is_object()) {
-            bridge_params.insert("selections".into(), selections.clone());
-        }
-        let result = self
-            .request("startTurn", Value::Object(bridge_params))
-            .await?;
-        let session = session_id.as_str().unwrap_or("");
-        Ok(operation_payload(&result, &self.runtime_id, session))
-    }
-
-    pub async fn session_interrupt(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let (session_id, external) = self.locate_session(params).await;
-        let mut bridge_params = Map::new();
-        bridge_params.insert("sessionId".into(), session_id);
-        if let Some(external) = &external {
-            bridge_params.insert("externalSessionId".into(), json!(external));
-        }
-        let result = self
-            .request("interruptSession", Value::Object(bridge_params))
-            .await?;
-        Ok(operation_payload(&result, &self.runtime_id, ""))
-    }
-
-    pub async fn session_state(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let (session_id, external) = self.locate_session(params).await;
-        let mut bridge_params = Map::new();
-        bridge_params.insert("sessionId".into(), session_id.clone());
-        if let Some(external) = &external {
-            bridge_params.insert("externalSessionId".into(), json!(external));
-        }
-        let state = self
-            .request("getSessionState", Value::Object(bridge_params))
-            .await?;
-        if let Some(source) = state.get("sourceState").filter(|value| value.is_object()) {
-            let mut params = source.clone();
-            if let Some(map) = params.as_object_mut() {
-                map.insert("sessionId".into(), session_id.clone());
-                if let Some(external) = &external {
-                    map.insert("externalSessionId".into(), json!(external));
-                }
-                map.insert("runtime".into(), json!(DSH_RUNTIME));
-                map.insert("runtimeId".into(), json!(self.runtime_id));
-                map.insert("observationOrigin".into(), json!("operation"));
-            }
-            if let Some(reporter) = self.harness.reporter().await {
-                let _ = reporter
-                    .notify("session.source.updated", strip_turn_data(params))
-                    .await;
-            }
-        }
-        let mut state = state;
-        if let Some(map) = state.as_object_mut() {
-            map.insert("runtime".into(), json!(DSH_RUNTIME));
-            map.insert("runtimeId".into(), json!(self.runtime_id));
-            if !map.contains_key("sessionId") {
-                map.insert("sessionId".into(), session_id);
-            }
-        }
-        Ok(json!({"state": state, "runtime": DSH_RUNTIME, "runtimeId": self.runtime_id}))
-    }
-
-    pub async fn session_capabilities(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let (session_id, external) = self.locate_session(params).await;
-        let mut bridge_params = Map::new();
-        bridge_params.insert("sessionId".into(), session_id.clone());
-        if let Some(external) = &external {
-            bridge_params.insert("externalSessionId".into(), json!(external));
-        }
-        let payload = self
-            .request("getSessionCapabilities", Value::Object(bridge_params))
-            .await?;
-        let session = session_id.as_str();
-        let capability_set =
-            capability_payload(&payload, &self.runtime_id, &self.connector_id, session);
-        Ok(json!({
-            "capabilitySet": capability_set,
-            "runtime": DSH_RUNTIME,
-            "runtimeId": self.runtime_id,
-        }))
-    }
-
-    pub async fn session_notices(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let (session_id, external) = self.locate_session(params).await;
-        let mut bridge_params = Map::new();
-        bridge_params.insert("sessionId".into(), session_id.clone());
-        if let Some(external) = &external {
-            bridge_params.insert("externalSessionId".into(), json!(external));
-        }
-        let result = self
-            .request("getSessionNotices", Value::Object(bridge_params))
-            .await?;
-        let notices: Vec<Value> = result
-            .get("notices")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|notice| notice_payload(&notice, session_id.as_str().unwrap_or("")))
-            .collect();
-        Ok(json!({"notices": notices, "runtime": DSH_RUNTIME, "runtimeId": self.runtime_id}))
-    }
-
-    pub async fn session_commands(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let (session_id, external) = self.locate_session(params).await;
-        let capabilities = self.session_capabilities(params).await?;
-        let command_capability = capabilities
-            .get("capabilitySet")
-            .and_then(|set| set.get("capabilities"))
-            .and_then(Value::as_array)
-            .and_then(|items| {
-                items.iter().find(|item| {
-                    item.get("capabilityId").and_then(Value::as_str) == Some("session.commands")
-                })
-            });
-        let available = command_capability.is_some_and(|capability| {
-            capability.get("supported").and_then(Value::as_bool) == Some(true)
-                && capability.get("available").and_then(Value::as_bool) == Some(true)
-                && capability.get("allowed").and_then(Value::as_bool) == Some(true)
-        });
-        if !available {
-            let reason = command_capability
-                .and_then(|capability| capability.get("unavailableReason").and_then(Value::as_str))
-                .unwrap_or("Native DSH commands are unavailable for this session.");
-            let upgrade = command_capability
-                .and_then(|capability| capability.get("metadata"))
-                .and_then(|metadata| metadata.get("catalogRevision"))
-                .is_none();
-            return Err(RuntimeFailure::new(
-                if upgrade {
-                    "bridge_upgrade_required"
-                } else {
-                    "commands_unavailable"
-                },
-                reason,
-            ));
-        }
-        let mut bridge_params = Map::new();
-        bridge_params.insert("sessionId".into(), session_id);
-        if let Some(external) = &external {
-            bridge_params.insert("externalSessionId".into(), json!(external));
-        }
-        if let Some(query) = params.get("query").filter(|value| value.is_string()) {
-            bridge_params.insert("query".into(), query.clone());
-        }
-        bridge_params.insert(
-            "limit".into(),
-            json!(params
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(50)
-                .clamp(1, 1000)),
-        );
-        let result = self
-            .request("listCommands", Value::Object(bridge_params))
-            .await?;
-        let commands = result.get("commands").cloned().unwrap_or_else(|| json!([]));
-        Ok(json!({"commands": commands, "runtime": DSH_RUNTIME, "runtimeId": self.runtime_id}))
-    }
-
-    pub async fn session_command_execute(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let (session_id, external) = self.locate_session(params).await;
-        let command = params
-            .get("command")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let mut bridge_params = Map::new();
-        bridge_params.insert("sessionId".into(), session_id);
-        if let Some(external) = &external {
-            bridge_params.insert("externalSessionId".into(), json!(external));
-        }
-        bridge_params.insert("command".into(), json!(command));
-        bridge_params.insert(
-            "args".into(),
-            params.get("args").cloned().unwrap_or_else(|| json!([])),
-        );
-        if let Some(raw) = params.get("raw").filter(|value| value.is_string()) {
-            bridge_params.insert("raw".into(), raw.clone());
-        }
-        let result = self
-            .request("executeCommand", Value::Object(bridge_params))
-            .await?;
-        Ok(result)
-    }
-
-    pub async fn session_selections_update(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let (session_id, external) = self.locate_session(params).await;
-        let mut bridge_params = Map::new();
-        bridge_params.insert("sessionId".into(), session_id.clone());
-        if let Some(external) = &external {
-            bridge_params.insert("externalSessionId".into(), json!(external));
-        }
-        bridge_params.insert(
-            "selections".into(),
-            params
-                .get("selections")
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-        );
-        let result = self
-            .request("updateSelections", Value::Object(bridge_params))
-            .await?;
-        let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
-        let state = result
-            .get("result")
-            .and_then(|value| value.get("state"))
-            .cloned()
-            .or_else(|| result.get("state").cloned());
-        if ok {
-            let mut payload = Map::new();
-            if let Some(state) = state {
-                payload.insert("state".into(), state);
-            }
-            Ok(Value::Object(payload))
-        } else {
-            let mut payload = Map::new();
-            payload.insert("ok".into(), json!(false));
-            if let Some(code) = result.get("code").cloned() {
-                payload.insert("code".into(), code);
-            }
-            if let Some(message) = result.get("message").cloned() {
-                payload.insert("message".into(), message);
-            }
-            if let Some(state) = state {
-                payload.insert("state".into(), state);
-            }
-            Ok(Value::Object(payload))
-        }
-    }
-
-    pub async fn interaction_respond(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let (session_id, external) = self.locate_session(params).await;
-        let mut bridge_params = Map::new();
-        bridge_params.insert("sessionId".into(), session_id);
-        if let Some(external) = &external {
-            bridge_params.insert("externalSessionId".into(), json!(external));
-        }
-        for key in ["noticeId", "actionId"] {
-            if let Some(value) = params.get(key) {
-                bridge_params.insert(key.into(), value.clone());
-            }
-        }
-        bridge_params.insert(
-            "inputData".into(),
-            params
-                .get("inputData")
-                .filter(|value| value.is_object())
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-        );
-        let result = self
-            .request("respondInteraction", Value::Object(bridge_params))
-            .await?;
-        let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        let mut payload = Map::new();
-        payload.insert("ok".into(), json!(ok));
-        if !ok {
-            if let Some(code) = result.get("code").cloned() {
-                payload.insert("code".into(), code);
-            }
-            if let Some(message) = result.get("message").cloned() {
-                payload.insert("message".into(), message);
-            }
-        }
-        let details = result.get("result").cloned().unwrap_or_else(|| json!({}));
-        payload.insert("result".into(), details);
-        Ok(Value::Object(payload))
-    }
-
-    pub async fn session_sync(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let (session_id, external) = self.locate_session(params).await;
-        let mut bridge_params = Map::new();
-        bridge_params.insert("sessionId".into(), session_id.clone());
-        if let Some(external) = &external {
-            bridge_params.insert("externalSessionId".into(), json!(external));
-        }
-        let _ = self
-            .request("refreshSync", Value::Object(bridge_params))
-            .await?;
-        Ok(json!({
-            "accepted": true,
-            "background": true,
-            "sessionId": session_id,
-            "externalSessionId": external,
-            "items": 0,
-            "complete": false,
-            "pending": true,
-            "runtime": DSH_RUNTIME,
-            "runtimeId": self.runtime_id,
-        }))
-    }
-
-    pub async fn session_steer(&self, _params: &Value) -> Result<Value, RuntimeFailure> {
-        Err(RuntimeFailure::new(
-            "agent_capability_unsupported",
-            "这个 Agent 不支持运行中追加指令",
-        ))
-    }
-
-    pub fn runtime_id(&self) -> &str {
-        &self.runtime_id
-    }
-}
-
-fn map_bridge_error(method: &str, error: RpcError) -> RuntimeFailure {
-    match error.code.as_str() {
-        "unavailable" => {
-            RuntimeFailure::new("runtime_unavailable", "请启动 DSH，并启用手机连接插件。")
-        }
-        "deadline_exceeded" | "REQUEST_TIMEOUT" => RuntimeFailure::new(
-            "runtime_unavailable",
-            format!("DSH bridge {method} timed out"),
-        ),
-        "UNSUPPORTED_OPERATION" | "METHOD_NOT_FOUND" | "method_not_found" => {
-            RuntimeFailure::new("runtime_unsupported", method)
-        }
-        "INVALID_REQUEST" | "INVALID_PARAMS" | "SESSION_NOT_FOUND" | "invalid_argument" => {
-            RuntimeFailure::new("runtime_invalid_request", error.message)
-        }
-        _code => {
-            if error.retryable {
-                RuntimeFailure::new("runtime_unavailable", error.message)
-            } else {
-                RuntimeFailure::new("runtime_upstream_error", error.message)
-            }
-        }
-    }
-}
-
-fn operation_payload(result: &Value, runtime_id: &str, session_id: &str) -> Value {
-    let mut payload = result.clone();
-    if let Some(map) = payload.as_object_mut() {
-        map.insert("runtime".into(), json!(DSH_RUNTIME));
-        map.insert("runtimeId".into(), json!(runtime_id));
-        if !session_id.is_empty() && !map.contains_key("sessionId") {
-            map.insert("sessionId".into(), json!(session_id));
-        }
-    }
-    payload
-}
-
-fn session_meta_payload(raw: &Value) -> Value {
-    json!({
-        "runtime": raw.get("runtime").and_then(Value::as_str).unwrap_or(DSH_RUNTIME),
-        "sessionId": raw.get("sessionId").cloned().unwrap_or(Value::Null),
-        "externalSessionId": raw.get("externalSessionId").cloned().unwrap_or(Value::Null),
-        "title": raw.get("title").cloned().unwrap_or(Value::Null),
-        "cwd": raw.get("cwd").cloned().unwrap_or(Value::Null),
-        "orderingTime": raw.get("orderingTime").cloned().or_else(|| raw.get("lastActivityAt").cloned()).unwrap_or(Value::Null),
-        "metadata": raw.get("metadata").cloned().unwrap_or_else(|| json!({})),
-    })
-}
-
-fn normalized_bool(value: Option<&Value>, default: bool) -> bool {
-    value.and_then(Value::as_bool).unwrap_or(default)
-}
-
-fn capability_payload(
-    raw: &Value,
-    runtime_id: &str,
-    connector_id: &str,
-    session_id: Option<&str>,
-) -> Value {
-    let runtime = raw
-        .get("runtime")
-        .and_then(Value::as_str)
-        .unwrap_or(DSH_RUNTIME)
-        .to_string();
-    let session = raw
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .or(session_id)
-        .map(str::to_string);
-    let mut capabilities: Vec<Value> = Vec::new();
-    let mut has_commands = false;
-    if let Some(items) = raw.get("capabilities").and_then(Value::as_array) {
-        for item in items {
-            let Some(map) = item.as_object() else {
+    /// Scan local DSH session logs with a per-file mtime/size cache.
+    pub fn scan(&self) -> DshScanResult {
+        let archived = load_archived_ids(&self.home);
+        let files = session_log_files(&self.home);
+        let previous = self.scan_cache.lock().unwrap().clone();
+        let mut new_cache = HashMap::with_capacity(files.len());
+        let mut result = DshScanResult::default();
+        for path in files {
+            let Ok(metadata) = std::fs::metadata(&path) else {
                 continue;
             };
-            let capability_id = map
-                .get("capabilityId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let scope = map
-                .get("scope")
-                .and_then(Value::as_str)
-                .unwrap_or(if session.is_some() {
-                    "session"
-                } else {
-                    "runtime"
-                });
-            let mut supported = normalized_bool(map.get("supported"), true);
-            let mut available = normalized_bool(map.get("available"), true);
-            let mut allowed = normalized_bool(map.get("allowed"), true);
-            let mut metadata = map
-                .get("metadata")
-                .cloned()
-                .filter(|value| value.is_object())
-                .unwrap_or_else(|| json!({}));
-            let mut unavailable_reason = map
-                .get("unavailableReason")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if capability_id == "session.commands" {
-                has_commands = true;
-                if map.get("supported").is_none() {
-                    supported = false;
-                }
-                if map.get("available").is_none() {
-                    available = false;
-                }
-                if map.get("allowed").is_none() {
-                    allowed = false;
-                }
-                let has_revision = metadata
-                    .get("catalogRevision")
-                    .and_then(Value::as_str)
-                    .is_some();
-                if !supported && !has_revision {
-                    unavailable_reason = Some(COMMAND_BRIDGE_UPGRADE_REASON.to_string());
-                }
-                if !metadata.is_object() {
-                    metadata = json!({});
+            let len = metadata.len();
+            let mtime_ns = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let mut entry = match previous.get(&path) {
+                Some(cached) if cached.len == len && cached.mtime_ns == mtime_ns => cached.clone(),
+                _ => parse_cached_log(&path, len, mtime_ns, &archived),
+            };
+            if let Some(header) = entry.header.clone() {
+                if header.origin.as_deref() != Some("subagent")
+                    && !archived.contains(&header.id)
+                    && entry.summary.is_none()
+                {
+                    match parse_summary_from_path(&path) {
+                        Some(summary) => entry.summary = Some(summary),
+                        None => entry.header = None,
+                    }
                 }
             }
-            let mut capability = Map::new();
-            capability.insert("capabilityId".into(), json!(capability_id));
-            capability.insert(
-                "version".into(),
-                json!(map
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or("1")),
-            );
-            capability.insert("scope".into(), json!(scope));
-            capability.insert("runtime".into(), json!(runtime));
-            capability.insert("runtimeId".into(), json!(runtime_id));
-            if let Some(session) = &session {
-                capability.insert("sessionId".into(), json!(session));
-            }
-            capability.insert("connectorId".into(), json!(connector_id));
-            capability.insert("supported".into(), json!(supported));
-            capability.insert("available".into(), json!(available));
-            capability.insert("allowed".into(), json!(allowed));
-            if let Some(reason) = unavailable_reason {
-                capability.insert("unavailableReason".into(), json!(reason));
-            }
-            capability.insert("metadata".into(), metadata);
-            capabilities.push(Value::Object(capability));
-        }
-    }
-    if !has_commands {
-        let scope = if session.is_some() {
-            "session"
-        } else {
-            "runtime"
-        };
-        let mut capability = Map::new();
-        capability.insert("capabilityId".into(), json!("session.commands"));
-        capability.insert("version".into(), json!("1"));
-        capability.insert("scope".into(), json!(scope));
-        capability.insert("runtime".into(), json!(runtime));
-        capability.insert("runtimeId".into(), json!(runtime_id));
-        if let Some(session) = &session {
-            capability.insert("sessionId".into(), json!(session));
-        }
-        capability.insert("connectorId".into(), json!(connector_id));
-        capability.insert("supported".into(), json!(false));
-        capability.insert("available".into(), json!(false));
-        capability.insert("allowed".into(), json!(false));
-        capability.insert(
-            "unavailableReason".into(),
-            json!(COMMAND_BRIDGE_UPGRADE_REASON),
-        );
-        capability.insert("metadata".into(), json!({}));
-        capabilities.push(Value::Object(capability));
-    }
-    let mut set = Map::new();
-    set.insert("runtime".into(), json!(runtime));
-    set.insert("runtimeId".into(), json!(runtime_id));
-    set.insert(
-        "revision".into(),
-        json!(raw.get("revision").and_then(Value::as_u64).unwrap_or(0)),
-    );
-    if let Some(session) = &session {
-        set.insert("sessionId".into(), json!(session));
-    }
-    set.insert("connectorId".into(), json!(connector_id));
-    set.insert("capabilities".into(), json!(capabilities));
-    set.insert(
-        "metadata".into(),
-        raw.get("metadata")
-            .cloned()
-            .filter(|value| value.is_object())
-            .unwrap_or_else(|| json!({})),
-    );
-    Value::Object(set)
-}
-
-fn model_catalog_payload(raw: &Value, runtime_id: &str, connector_id: &str) -> Value {
-    let _ = connector_id;
-    let models: Vec<Value> = raw
-        .get("models")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    // Provider group labels and duplicate-name handling, mirroring Python grouping.
-    let mut provider_names: HashMap<String, String> = HashMap::new();
-    for model in &models {
-        let metadata = model.get("metadata").cloned().unwrap_or_else(|| json!({}));
-        if let Some(provider) = metadata.get("provider").and_then(Value::as_str) {
-            let name = metadata
-                .get("providerName")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .unwrap_or(provider);
-            provider_names
-                .entry(provider.to_string())
-                .or_insert_with(|| name.to_string());
-        }
-    }
-    let mut name_counts: HashMap<String, usize> = HashMap::new();
-    for name in provider_names.values() {
-        *name_counts.entry(name.clone()).or_default() += 1;
-    }
-    let grouped: Vec<Value> = models
-        .iter()
-        .map(|model| {
-            let metadata = model.get("metadata").cloned().unwrap_or_else(|| json!({}));
-            let provider = metadata.get("provider").and_then(Value::as_str);
-            let provider_name = provider
-                .and_then(|provider| provider_names.get(provider).cloned())
-                .or_else(|| provider.map(str::to_string));
-            let item_title = provider.and_then(|provider| {
-                let name = metadata.get("modelName").and_then(Value::as_str)?;
-                let model_id = metadata.get("model").cloned().unwrap_or(Value::Null);
-                let twins = models.iter().any(|other| {
-                    let other_meta = other.get("metadata").cloned().unwrap_or_else(|| json!({}));
-                    other_meta.get("provider").and_then(Value::as_str) == Some(provider)
-                        && other_meta.get("modelName").and_then(Value::as_str) == Some(name)
-                        && other_meta.get("model").cloned().unwrap_or(Value::Null) != model_id
-                });
-                if twins {
-                    Some(format!(
-                        "{name} [{}]",
-                        model_id.as_str().unwrap_or_default()
-                    ))
-                } else {
-                    Some(name.to_string())
-                }
-            });
-            let reasoning: Vec<Value> = model
-                .get("reasoningItems")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|effort| {
-                    let meta = effort.get("metadata").cloned().unwrap_or_else(|| json!({}));
-                    let enabled = normalized_bool(effort.get("enabled"), true);
-                    let mut out = Map::new();
-                    out.insert(
-                        "id".into(),
-                        effort.get("id").cloned().unwrap_or(Value::Null),
-                    );
-                    out.insert(
-                        "displayName".into(),
-                        effort
-                            .get("title")
-                            .cloned()
-                            .or_else(|| effort.get("name").cloned())
-                            .unwrap_or(Value::Null),
-                    );
-                    out.insert(
-                        "selectionId".into(),
-                        effort.get("selectionId").cloned().unwrap_or(Value::Null),
-                    );
-                    out.insert(
-                        "description".into(),
-                        effort.get("description").cloned().unwrap_or(Value::Null),
-                    );
-                    out.insert(
-                        "default".into(),
-                        effort.get("default").cloned().unwrap_or(json!(false)),
-                    );
-                    let mut merged = meta;
-                    if let Some(map) = merged.as_object_mut() {
-                        map.insert("enabled".into(), json!(enabled));
-                        if let Some(reason) = effort.get("disabledReason").cloned() {
-                            map.insert("disabledReason".into(), reason);
+            if let Some(header) = &entry.header {
+                if header.origin.as_deref() != Some("subagent") {
+                    if archived.contains(&header.id) {
+                        result.archived.push(DshArchivedSummary {
+                            external_id: header.id.clone(),
+                            cwd: header.cwd.clone(),
+                            created_at_ms: header.created_at_ms,
+                            last_activity_ms: entry
+                                .summary
+                                .as_ref()
+                                .map(|summary| summary.last_activity_ms)
+                                .filter(|value| *value > 0)
+                                .unwrap_or(header.created_at_ms),
+                        });
+                    } else if let Some(summary) = &entry.summary {
+                        if summary.has_user_message {
+                            let last_activity_ms = if summary.last_activity_ms > 0 {
+                                summary.last_activity_ms
+                            } else {
+                                header.created_at_ms
+                            };
+                            result.visible.push(DshSessionSummary {
+                                external_id: header.id.clone(),
+                                cwd: header.cwd.clone(),
+                                title: summary.title.clone(),
+                                created_at_ms: header.created_at_ms,
+                                last_activity_ms,
+                                origin: header.origin.clone(),
+                                log_path: path.clone(),
+                                fingerprint: format!("{len}:{mtime_ns}"),
+                            });
                         }
                     }
-                    out.insert("metadata".into(), merged);
-                    Value::Object(out)
-                })
-                .collect();
-            let mut out = Map::new();
-            out.insert("id".into(), model.get("id").cloned().unwrap_or(Value::Null));
-            out.insert(
-                "displayName".into(),
-                model
-                    .get("title")
-                    .cloned()
-                    .or_else(|| model.get("displayName").cloned())
-                    .unwrap_or(Value::Null),
-            );
-            out.insert(
-                "selectionId".into(),
-                model.get("selectionId").cloned().unwrap_or(Value::Null),
-            );
-            out.insert(
-                "description".into(),
-                model.get("description").cloned().unwrap_or(Value::Null),
-            );
-            out.insert(
-                "default".into(),
-                model.get("default").cloned().unwrap_or(json!(false)),
-            );
-            out.insert("reasoningItems".into(), Value::Array(reasoning));
-            let group = provider_name.as_ref().map(|name| {
-                let shared = name_counts.get(name).copied().unwrap_or(0) > 1;
-                let title = if shared {
-                    format!("{name} / {}", provider.unwrap_or(""))
-                } else {
-                    name.clone()
-                };
-                json!({"id": provider, "displayName": title, "itemDisplayName": item_title})
-            });
-            out.insert("group".into(), group.unwrap_or(Value::Null));
-            let mut meta = metadata;
-            if let Some(map) = meta.as_object_mut() {
-                map.insert(
-                    "enabled".into(),
-                    json!(normalized_bool(model.get("enabled"), true)),
-                );
-                if let Some(reason) = model.get("disabledReason").cloned() {
-                    map.insert("disabledReason".into(), reason);
                 }
             }
-            out.insert("metadata".into(), meta);
-            Value::Object(out)
-        })
-        .collect();
-    let mut catalog = Map::new();
-    catalog.insert("runtime".into(), json!(DSH_RUNTIME));
-    catalog.insert("runtimeId".into(), json!(runtime_id));
-    catalog.insert(
-        "revision".into(),
-        json!(raw.get("revision").and_then(Value::as_u64).unwrap_or(0)),
-    );
-    catalog.insert("models".into(), Value::Array(grouped));
-    Value::Object(catalog)
+            new_cache.insert(path, entry);
+        }
+        *self.scan_cache.lock().unwrap() = new_cache;
+        result.visible.sort_by(|left, right| {
+            right
+                .created_at_ms
+                .cmp(&left.created_at_ms)
+                .then(left.external_id.cmp(&right.external_id))
+        });
+        result
+            .archived
+            .sort_by(|left, right| left.external_id.cmp(&right.external_id));
+        result
+    }
 }
 
-fn permission_catalog_payload(raw: &Value, runtime_id: &str, _connector_id: &str) -> Value {
-    let permissions: Vec<Value> = raw
-        .get("permissions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|item| {
-            let meta = item.get("metadata").cloned().unwrap_or_else(|| json!({}));
-            let enabled = normalized_bool(item.get("enabled"), true);
-            let mut metadata = meta;
-            if let Some(map) = metadata.as_object_mut() {
-                map.insert("enabled".into(), json!(enabled));
-                if let Some(reason) = item.get("disabledReason").cloned() {
-                    map.insert("disabledReason".into(), reason);
+/// Keeps an ACP operation counted for the whole time it owns the client.
+pub struct DshOpGuard {
+    state: Arc<DshState>,
+}
+
+impl Drop for DshOpGuard {
+    fn drop(&mut self) {
+        self.state.acp_ops.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether the idle reaper may terminate the DSH ACP child.
+pub fn idle_shutdown_allowed(
+    expected_epoch: u64,
+    current_epoch: u64,
+    active_ops: usize,
+    inflight_prompts: usize,
+) -> bool {
+    expected_epoch == current_epoch && active_ops == 0 && inflight_prompts == 0
+}
+
+// ---------------------------------------------------------------------------
+// Local session log scanning and parsing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct DshSessionSummary {
+    pub external_id: String,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub created_at_ms: i64,
+    pub last_activity_ms: i64,
+    pub origin: Option<String>,
+    pub log_path: PathBuf,
+    pub fingerprint: String,
+}
+
+/// Stable fingerprint of a visible session's meta payload. Deliberately
+/// excludes `metadata.sync.changed`, which flips with every history resync.
+pub fn meta_marker(session: &DshSessionSummary) -> String {
+    format!(
+        "title={:?}|cwd={:?}|orderingTime={}|lastActivityAt={}|origin={:?}|log={}",
+        session.title,
+        session.cwd,
+        session.created_at_ms,
+        session.last_activity_ms,
+        session.origin,
+        session.fingerprint,
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct DshArchivedSummary {
+    pub external_id: String,
+    pub cwd: Option<String>,
+    pub created_at_ms: i64,
+    pub last_activity_ms: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct DshScanResult {
+    pub visible: Vec<DshSessionSummary>,
+    pub archived: Vec<DshArchivedSummary>,
+}
+
+#[derive(Debug, Clone)]
+struct LogHeader {
+    id: String,
+    cwd: Option<String>,
+    created_at_ms: i64,
+    origin: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedSummary {
+    title: Option<String>,
+    last_activity_ms: i64,
+    has_user_message: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedLog {
+    len: u64,
+    mtime_ns: u128,
+    header: Option<LogHeader>,
+    summary: Option<ParsedSummary>,
+}
+
+fn is_session_log_file(name: &str) -> bool {
+    name.starts_with("session.v") && name.ends_with(".jsonl.zstd")
+}
+
+fn collect_log_files(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_log_files(&path, depth + 1, files);
+        } else if file_type.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_session_log_file)
+        {
+            files.push(path);
+        }
+    }
+}
+
+pub fn session_log_files(home: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_log_files(&home.join("sessions"), 0, &mut files);
+    files.sort();
+    files
+}
+
+pub fn load_archived_ids(home: &Path) -> HashSet<String> {
+    let mut archived = HashSet::new();
+    if let Ok(text) = std::fs::read_to_string(home.join("storages/workspace.json")) {
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            if let Some(items) = value
+                .pointer("/global/archivedSessionIds")
+                .and_then(Value::as_array)
+            {
+                for item in items {
+                    if let Some(id) = item.as_str().filter(|value| !value.is_empty()) {
+                        archived.insert(id.to_string());
+                    }
                 }
             }
-            json!({
-                "id": item.get("id").cloned().unwrap_or(Value::Null),
-                "displayName": item.get("title").cloned().or_else(|| item.get("displayName").cloned()).unwrap_or(Value::Null),
-                "selectionId": item.get("selectionId").cloned().unwrap_or(Value::Null),
-                "description": item.get("description").cloned().unwrap_or(Value::Null),
-                "default": false,
-                "metadata": metadata,
-            })
-        })
-        .collect();
-    json!({
-        "runtime": DSH_RUNTIME,
-        "runtimeId": runtime_id,
-        "revision": raw.get("revision").and_then(Value::as_u64).unwrap_or(0),
-        "permissions": permissions,
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(home.join("session-archive")) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                if let Some(name) = entry.file_name().to_str() {
+                    archived.insert(name.to_string());
+                }
+            }
+        }
+    }
+    archived
+}
+
+fn parse_header_line(header_line: &str) -> Option<LogHeader> {
+    let header: Value = serde_json::from_str(header_line.trim()).ok()?;
+    if header.get("type").and_then(Value::as_str) != Some("session") {
+        return None;
+    }
+    let id = header
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    Some(LogHeader {
+        id,
+        cwd: header
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        created_at_ms: header.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
+        origin: header
+            .get("origin")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
     })
 }
 
-fn notice_payload(raw: &Value, fallback_session: &str) -> Value {
-    let notice_type = raw
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("notification");
-    let severity = raw
-        .get("severity")
-        .and_then(Value::as_str)
-        .unwrap_or("info");
-    let mut source = raw
-        .get("source")
-        .cloned()
-        .filter(|value| value.is_object())
-        .unwrap_or_else(|| json!({}));
-    if let Some(map) = source.as_object_mut() {
-        map.insert("runtime".into(), json!(DSH_RUNTIME));
-    }
-    let mut out = Map::new();
-    out.insert(
-        "noticeId".into(),
-        raw.get("noticeId").cloned().unwrap_or(Value::Null),
-    );
-    out.insert(
-        "sessionId".into(),
-        raw.get("sessionId")
-            .cloned()
-            .unwrap_or_else(|| json!(fallback_session)),
-    );
-    out.insert("source".into(), source);
-    out.insert("type".into(), json!(notice_type));
-    out.insert(
-        "title".into(),
-        raw.get("title").cloned().unwrap_or(Value::Null),
-    );
-    out.insert("severity".into(), json!(severity));
-    out.insert(
-        "status".into(),
-        raw.get("status").cloned().unwrap_or_else(|| json!("open")),
-    );
-    out.insert(
-        "responseRequired".into(),
-        json!(normalized_bool(raw.get("responseRequired"), false)),
-    );
-    out.insert(
-        "actions".into(),
-        raw.get("actions").cloned().unwrap_or_else(|| json!([])),
-    );
-    out.insert(
-        "context".into(),
-        raw.get("context")
-            .cloned()
-            .filter(|value| value.is_object())
-            .unwrap_or_else(|| json!({})),
-    );
-    out.insert(
-        "metadata".into(),
-        raw.get("metadata")
-            .cloned()
-            .filter(|value| value.is_object())
-            .unwrap_or_else(|| json!({})),
-    );
-    for key in ["message", "interactionType", "blocking"] {
-        if let Some(value) = raw.get(key) {
-            if !value.is_null() {
-                out.insert(key.into(), value.clone());
+fn parse_summary_events(reader: &mut impl BufRead) -> Option<ParsedSummary> {
+    let mut summary = ParsedSummary::default();
+    let mut last_time = 0i64;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(time) = event.get("time").and_then(Value::as_i64) {
+            if time > 0 {
+                last_time = time;
             }
         }
+        match event.get("type").and_then(Value::as_str).unwrap_or("") {
+            "session/title" => {
+                if let Some(title) = event
+                    .pointer("/data/title")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    summary.title = Some(title.to_string());
+                }
+            }
+            "user/message"
+                if event.pointer("/data/source/kind").and_then(Value::as_str) == Some("user") =>
+            {
+                summary.has_user_message = true;
+            }
+            _ => {}
+        }
     }
-    Value::Object(out)
+    summary.last_activity_ms = last_time;
+    Some(summary)
 }
 
-/// Start the local mesh services for the connector (call once per backend process).
-pub fn start_harness_services(harness: &Arc<DshHarness>) {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    let _ = STARTED.get_or_init(|| ());
-    let harness = harness.clone();
-    tokio::spawn(async move {
-        harness.start_services().await;
+fn parse_cached_log(
+    path: &Path,
+    len: u64,
+    mtime_ns: u128,
+    archived: &HashSet<String>,
+) -> CachedLog {
+    let invalid = CachedLog {
+        len,
+        mtime_ns,
+        header: None,
+        summary: None,
+    };
+    let Ok(file) = File::open(path) else {
+        return invalid;
+    };
+    let Ok(decoder) = zstd::stream::read::Decoder::new(file) else {
+        return invalid;
+    };
+    let mut reader = BufReader::new(decoder);
+    let mut header_line = String::new();
+    match reader.read_line(&mut header_line) {
+        Ok(count) if count > 0 => {}
+        _ => return invalid,
+    }
+    let Some(header) = parse_header_line(&header_line) else {
+        return invalid;
+    };
+    if header.origin.as_deref() == Some("subagent") || archived.contains(&header.id) {
+        return CachedLog {
+            len,
+            mtime_ns,
+            header: Some(header),
+            summary: None,
+        };
+    }
+    let Some(summary) = parse_summary_events(&mut reader) else {
+        return invalid;
+    };
+    CachedLog {
+        len,
+        mtime_ns,
+        header: Some(header),
+        summary: Some(summary),
+    }
+}
+
+fn parse_summary_from_path(path: &Path) -> Option<ParsedSummary> {
+    let file = File::open(path).ok()?;
+    let decoder = zstd::stream::read::Decoder::new(file).ok()?;
+    let mut reader = BufReader::new(decoder);
+    let mut header_line = String::new();
+    if reader.read_line(&mut header_line).ok()? == 0 {
+        return None;
+    }
+    parse_header_line(&header_line)?;
+    parse_summary_events(&mut reader)
+}
+
+/// Project one persisted session log into Server timeline items.
+pub fn project_history(
+    external_id: &str,
+    platform_id: &str,
+    log_path: &Path,
+) -> Result<Vec<Value>, String> {
+    let file = File::open(log_path).map_err(|error| error.to_string())?;
+    let decoder = zstd::stream::read::Decoder::new(file).map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(decoder);
+    let mut header_line = String::new();
+    if reader
+        .read_line(&mut header_line)
+        .map_err(|error| error.to_string())?
+        == 0
+    {
+        return Err("DSH session log is empty".to_string());
+    }
+    let header: Value =
+        serde_json::from_str(header_line.trim()).map_err(|error| error.to_string())?;
+    let created_ms = header.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
+    let mut items: Vec<Value> = Vec::new();
+    let mut next_order = 0i64;
+    let mut turn_start: Option<i64> = None;
+    let mut step_starts: HashMap<(i64, i64), i64> = HashMap::new();
+    loop {
+        let mut line = String::new();
+        let count = reader
+            .read_line(&mut line)
+            .map_err(|error| error.to_string())?;
+        if count == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+        let seq = event.get("seq").and_then(Value::as_i64).unwrap_or(-1);
+        let time = event
+            .get("time")
+            .and_then(Value::as_i64)
+            .unwrap_or(created_ms);
+        let time_iso = millis_iso(time).or_else(|| millis_iso(created_ms));
+        match event_type {
+            "turn/start" => {
+                if seq >= 0 {
+                    turn_start = Some(seq);
+                }
+            }
+            "step/start" => {
+                let turn = event
+                    .pointer("/data/turn")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let step = event
+                    .pointer("/data/step")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if seq >= 0 {
+                    step_starts.insert((turn, step), seq);
+                }
+            }
+            "user/message" => {
+                if event.pointer("/data/source/kind").and_then(Value::as_str) != Some("user") {
+                    continue;
+                }
+                let message_id = event
+                    .pointer("/data/id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("seq{seq}"));
+                let message_source = event
+                    .pointer("/data/source")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let Some(blocks) = event.pointer("/data/content").and_then(Value::as_array) else {
+                    continue;
+                };
+                for (index, block) in blocks.iter().enumerate() {
+                    if block.get("type").and_then(Value::as_str) != Some("text") {
+                        continue;
+                    }
+                    let Some(text) = block.get("text").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let key = format!("{message_id}:{index}");
+                    next_order += 1;
+                    let source = json!({
+                        "runtime": DSH_RUNTIME,
+                        "sessionId": external_id,
+                        "itemId": key,
+                        "itemType": "user/message",
+                        "seq": seq,
+                        "lastSeq": seq,
+                        "time": time,
+                        "messageSource": message_source,
+                    });
+                    items.push(build_item(
+                        external_id,
+                        platform_id,
+                        &key,
+                        "message",
+                        "done",
+                        Some("user"),
+                        json!({"kind": "markdown", "format": "markdown", "text": text}),
+                        source,
+                        next_order,
+                        seq + 1,
+                        time_iso.as_deref(),
+                    ));
+                }
+            }
+            "assistant/message" => {
+                let turn = event
+                    .pointer("/data/turn")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let step = event
+                    .pointer("/data/step")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let step_key = step_starts
+                    .get(&(turn, step))
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| format!("{turn}:{step}"));
+                let base = format!("{}:{step_key}", turn_start.unwrap_or(0));
+                let interrupted =
+                    event.pointer("/data/interrupted").and_then(Value::as_bool) == Some(true);
+                let status = if interrupted { "interrupted" } else { "done" };
+                let message_id = event
+                    .pointer("/data/message/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let provider = event
+                    .pointer("/data/message/source/provider")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let model = event
+                    .pointer("/data/message/source/model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let Some(blocks) = event
+                    .pointer("/data/message/content")
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                for (index, block) in blocks.iter().enumerate() {
+                    if block.get("type").and_then(Value::as_str) != Some("text") {
+                        continue;
+                    }
+                    let Some(text) = block.get("text").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let key = format!("{base}:{index}");
+                    next_order += 1;
+                    let source = json!({
+                        "runtime": DSH_RUNTIME,
+                        "sessionId": external_id,
+                        "itemId": key,
+                        "itemType": "assistant/message",
+                        "seq": seq,
+                        "lastSeq": seq,
+                        "time": time,
+                        "messageId": message_id,
+                        "provider": provider,
+                        "model": model,
+                    });
+                    items.push(build_item(
+                        external_id,
+                        platform_id,
+                        &key,
+                        "message",
+                        status,
+                        Some("assistant"),
+                        json!({"kind": "markdown", "format": "markdown", "text": text}),
+                        source,
+                        next_order,
+                        seq + 1,
+                        time_iso.as_deref(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(items)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_item(
+    external_id: &str,
+    platform_id: &str,
+    business_id: &str,
+    item_type: &str,
+    status: &str,
+    role: Option<&str>,
+    content: Value,
+    source: Value,
+    order_seq: i64,
+    revision: i64,
+    time_iso: Option<&str>,
+) -> Value {
+    let hash = content_hash(item_type, status, role, &content);
+    let mut item = json!({
+        "id": item_id(external_id, "message", business_id),
+        "sessionId": platform_id,
+        "type": item_type,
+        "status": status,
+        "role": role,
+        "content": content,
+        "source": source,
+        "orderSeq": order_seq,
+        "revision": revision,
+        "contentHash": hash,
     });
+    if let Some(time) = time_iso {
+        item["createdAt"] = json!(time);
+        item["updatedAt"] = json!(time);
+    }
+    item
+}
+
+// ---------------------------------------------------------------------------
+// ACP configOptions -> model catalog
+// ---------------------------------------------------------------------------
+
+fn option_choices(option: &Value) -> Vec<(Option<String>, Option<String>, &Value)> {
+    let mut out = Vec::new();
+    let Some(entries) = option.get("options").and_then(Value::as_array) else {
+        return out;
+    };
+    for entry in entries {
+        if let Some(grouped) = entry.get("options").and_then(Value::as_array) {
+            let group_id = entry
+                .get("group")
+                .and_then(Value::as_str)
+                .or_else(|| entry.get("id").and_then(Value::as_str))
+                .map(str::to_string);
+            let group_name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .or(group_id.as_deref())
+                .map(str::to_string);
+            for choice in grouped {
+                out.push((group_id.clone(), group_name.clone(), choice));
+            }
+        } else {
+            out.push((None, None, entry));
+        }
+    }
+    out
+}
+
+fn choice_value(choice: &Value) -> Option<&str> {
+    choice.get("value").and_then(Value::as_str)
+}
+
+fn choice_name<'a>(choice: &'a Value, value: &'a str) -> &'a str {
+    choice
+        .get("name")
+        .or_else(|| choice.get("displayName"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(value)
+}
+
+pub fn models_from_config_options(options: &[Value]) -> Vec<Value> {
+    let Some(model_option) = options.iter().find(|option| {
+        option.get("id").and_then(Value::as_str) == Some("model")
+            || option.get("category").and_then(Value::as_str) == Some("model")
+    }) else {
+        return Vec::new();
+    };
+    let current_model = model_option
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let reasoning_items: Vec<Value> = options
+        .iter()
+        .find(|option| {
+            option.get("id").and_then(Value::as_str) == Some("reasoning_effort")
+                || option.get("category").and_then(Value::as_str) == Some("thought_level")
+        })
+        .map(|option| {
+            let current = option
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            option_choices(option)
+                .into_iter()
+                .filter_map(|(_, _, choice)| {
+                    let value = choice_value(choice)?;
+                    Some(json!({
+                        "id": value,
+                        "displayName": choice_name(choice, value),
+                        "selectionId": value,
+                        "description": choice.get("description").cloned().unwrap_or(Value::Null),
+                        "default": value == current,
+                        "metadata": {"enabled": true, "source": "dsh.acp.configOptions"},
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut models = Vec::new();
+    for (group_id, group_name, choice) in option_choices(model_option) {
+        let Some(value) = choice_value(choice).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let group = match (&group_id, &group_name) {
+            (Some(id), Some(name)) => json!({"id": id, "displayName": name}),
+            _ => Value::Null,
+        };
+        models.push(json!({
+            "id": value,
+            "displayName": choice_name(choice, value),
+            "selectionId": value,
+            "description": choice.get("description").cloned().unwrap_or(Value::Null),
+            "default": value == current_model,
+            "reasoningItems": reasoning_items,
+            "group": group,
+            "metadata": {"enabled": true, "source": "dsh.acp.configOptions"},
+        }));
+    }
+    models
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_log(home: &Path, workspace: &str, directory: &str, lines: &[Value]) {
+        let dir = home.join("sessions").join(workspace).join(directory);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(&serde_json::to_string(line).unwrap());
+            text.push('\n');
+        }
+        let compressed = zstd::stream::encode_all(text.as_bytes(), 0).unwrap();
+        std::fs::write(dir.join("session.v4.jsonl.zstd"), compressed).unwrap();
+    }
+
+    fn visible_fixture(home: &Path) {
+        write_log(
+            home,
+            "ws",
+            "session-visible",
+            &[
+                json!({"type": "session", "version": 4, "id": "session-visible", "cwd": "/work/project", "createdAt": 1_000}),
+                json!({"type": "turn/start", "seq": 5, "time": 1_100, "data": {"turn": 1}}),
+                json!({"type": "user/message", "seq": 8, "time": 1_200, "data": {"id": "msg-1", "content": [{"type": "text", "text": "你好"}], "source": {"kind": "user"}}}),
+                json!({"type": "user/message", "seq": 9, "time": 1_201, "data": {"id": "msg-note", "content": [{"type": "text", "text": "system note"}], "source": {"kind": "plugin:fast-mode"}}}),
+                json!({"type": "session/title", "seq": 12, "time": 1_300, "data": {"title": "你好"}}),
+                json!({"type": "step/start", "seq": 13, "time": 1_310, "data": {"turn": 1, "step": 1}}),
+                json!({"type": "assistant/message", "seq": 20, "time": 1_400, "data": {"turn": 1, "step": 1, "message": {"id": "assistant-1", "role": "assistant", "content": [{"type": "reasoning", "text": "think"}, {"type": "text", "text": "收到"}, {"type": "text", "text": "第二段"}], "source": {"provider": "deepseek", "model": "v4"}}}}),
+                json!({"type": "turn/end", "seq": 22, "time": 1_500, "data": {"turn": 1, "reason": {"kind": "completed"}}}),
+            ],
+        );
+    }
+
+    #[test]
+    fn platform_session_id_matches_legacy_rule() {
+        assert_eq!(
+            session_namespace("conn_1", "dsh", Path::new("/tmp/home")),
+            "conn_1"
+        );
+        assert_eq!(
+            platform_session_id("conn_1", "session-abc"),
+            "sess_dsh_43acee4941a17270efecdb4f"
+        );
+        assert_eq!(
+            platform_session_id(
+                "conn_-hxrAnWXxP_t9w",
+                "session-608cda82-47a3-437b-8124-d283e6a97186"
+            ),
+            "sess_dsh_b33e58427427c9362c666b72"
+        );
+        let prefixed = format!("aa_{}_platform-1", &sha256_hex("conn_1")[..16]);
+        assert_eq!(platform_session_id("conn_1", &prefixed), "platform-1");
+    }
+
+    #[test]
+    fn dsh_home_and_launch_probe() {
+        let home = dsh_home(&json!({"dshHome": "~/custom-dsh"}));
+        assert!(home.ends_with("custom-dsh"));
+        assert_eq!(session_namespace("conn-x", "dsh", &home), "conn-x");
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("dsh");
+        std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+        let launch = resolve_launch(&json!({
+            "cliPath": executable.to_string_lossy(),
+            "cliJsPath": "~/dsh/bin.js",
+            "environment": {"EXTRA": "1"}
+        }))
+        .unwrap();
+        assert_eq!(launch.program, executable);
+        assert_eq!(launch.args[1..], ["--profile", "acp"]);
+        assert!(launch.args[0].ends_with("dsh/bin.js"));
+        assert_eq!(
+            launch.env.get("ELECTRON_RUN_AS_NODE").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(launch.env.get("EXTRA").map(String::as_str), Some("1"));
+        assert!(launch.env.contains_key("DSH_HOME"));
+
+        let launch = resolve_launch(&json!({"cliPath": executable.to_string_lossy()})).unwrap();
+        assert_eq!(launch.args, vec!["--profile", "acp"]);
+        assert!(!launch.env.contains_key("ELECTRON_RUN_AS_NODE"));
+
+        let missing = resolve_launch(&json!({"cliPath": "/nonexistent/dsh"})).unwrap_err();
+        assert!(missing.contains("not found"));
+    }
+
+    #[test]
+    fn scan_lists_visible_sessions_and_filters_archived_subagent_and_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        visible_fixture(home);
+        write_log(
+            home,
+            "ws",
+            "session-archived",
+            &[
+                json!({"type": "session", "version": 4, "id": "session-archived", "cwd": "/work", "createdAt": 2_000}),
+                json!({"type": "user/message", "seq": 1, "time": 2_100, "data": {"id": "m1", "content": [{"type": "text", "text": "hi"}], "source": {"kind": "user"}}}),
+            ],
+        );
+        write_log(
+            home,
+            "ws",
+            "session-subagent",
+            &[
+                json!({"type": "session", "version": 4, "id": "session-subagent", "cwd": "/work", "createdAt": 3_000, "origin": "subagent"}),
+                json!({"type": "user/message", "seq": 1, "time": 3_100, "data": {"id": "m2", "content": [{"type": "text", "text": "hi"}], "source": {"kind": "user"}}}),
+            ],
+        );
+        write_log(
+            home,
+            "ws",
+            "session-empty",
+            &[
+                json!({"type": "session", "version": 4, "id": "session-empty", "cwd": "/work", "createdAt": 4_000}),
+                json!({"type": "user/message", "seq": 1, "time": 4_100, "data": {"id": "m3", "content": [{"type": "text", "text": "note"}], "source": {"kind": "plugin:fast-mode"}}}),
+            ],
+        );
+        write_log(
+            home,
+            "ws",
+            "session-in-dir-archive",
+            &[
+                json!({"type": "session", "version": 4, "id": "session-in-dir-archive", "cwd": "/work", "createdAt": 5_000}),
+                json!({"type": "user/message", "seq": 1, "time": 5_100, "data": {"id": "m4", "content": [{"type": "text", "text": "hi"}], "source": {"kind": "user"}}}),
+            ],
+        );
+        std::fs::create_dir_all(home.join("session-archive/session-in-dir-archive")).unwrap();
+        std::fs::create_dir_all(home.join("storages")).unwrap();
+        std::fs::write(
+            home.join("storages/workspace.json"),
+            serde_json::to_string(&json!({"global": {"archivedSessionIds": ["session-archived"]}}))
+                .unwrap(),
+        )
+        .unwrap();
+        // Bad log files must be skipped without failing the scan.
+        let bad_dir = home.join("sessions/ws/session-bad");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("session.v4.jsonl.zstd"), b"not zstd").unwrap();
+        let empty_dir = home.join("sessions/ws/session-empty-file");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(empty_dir.join("session.v4.jsonl.zstd"), b"").unwrap();
+
+        let map_path = home.join("connector/dsh-session-map.json");
+        let state = DshState::new(
+            "dsh".to_string(),
+            "conn_1".to_string(),
+            "conn_1".to_string(),
+            home.to_path_buf(),
+            map_path,
+        );
+        let scanned = state.scan();
+        let visible: Vec<&str> = scanned
+            .visible
+            .iter()
+            .map(|session| session.external_id.as_str())
+            .collect();
+        assert_eq!(visible, vec!["session-visible"]);
+        let archived: Vec<&str> = scanned
+            .archived
+            .iter()
+            .map(|session| session.external_id.as_str())
+            .collect();
+        assert!(archived.contains(&"session-archived"));
+        assert!(archived.contains(&"session-in-dir-archive"));
+        assert!(!archived.contains(&"session-subagent"));
+        let visible_session = &scanned.visible[0];
+        assert_eq!(visible_session.title.as_deref(), Some("你好"));
+        assert_eq!(visible_session.cwd.as_deref(), Some("/work/project"));
+        assert_eq!(visible_session.last_activity_ms, 1_500);
+
+        // Unarchiving makes the session visible on the next scan.
+        std::fs::write(
+            home.join("storages/workspace.json"),
+            serde_json::to_string(&json!({"global": {"archivedSessionIds": []}})).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(home.join("session-archive/session-in-dir-archive")).unwrap();
+        let rescanned = state.scan();
+        let visible: Vec<&str> = rescanned
+            .visible
+            .iter()
+            .map(|session| session.external_id.as_str())
+            .collect();
+        assert!(visible.contains(&"session-archived"));
+        assert!(visible.contains(&"session-in-dir-archive"));
+    }
+
+    #[test]
+    fn visible_meta_markers_dedupe_changes_and_clear_archived_sessions() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = DshState::new(
+            "dsh".to_string(),
+            "conn_1".to_string(),
+            "conn_1".to_string(),
+            directory.path().to_path_buf(),
+            directory.path().join("map.json"),
+        );
+        let session = |id: &str, title: &str, activity: i64| DshSessionSummary {
+            external_id: id.to_string(),
+            cwd: Some("/work".to_string()),
+            title: Some(title.to_string()),
+            created_at_ms: 1_000,
+            last_activity_ms: activity,
+            origin: None,
+            log_path: PathBuf::from("/tmp/log"),
+            fingerprint: "10:100".to_string(),
+        };
+
+        let first =
+            state.take_visible_meta_changes(&[session("s1", "a", 100), session("s2", "b", 200)]);
+        assert_eq!(first, HashSet::from(["s1".to_string(), "s2".to_string()]));
+        let unchanged =
+            state.take_visible_meta_changes(&[session("s1", "a", 100), session("s2", "b", 200)]);
+        assert!(unchanged.is_empty());
+
+        let changed =
+            state.take_visible_meta_changes(&[session("s1", "a", 100), session("s2", "b", 300)]);
+        assert_eq!(changed, HashSet::from(["s2".to_string()]));
+
+        // Archived sessions drop out of the cache and are reported again when
+        // they become visible once more.
+        let archived = state.take_visible_meta_changes(&[session("s1", "a", 100)]);
+        assert!(archived.is_empty());
+        let restored =
+            state.take_visible_meta_changes(&[session("s1", "a", 100), session("s2", "b", 300)]);
+        assert_eq!(restored, HashSet::from(["s2".to_string()]));
+    }
+
+    #[test]
+    fn project_history_is_deterministic_and_only_projects_human_messages() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        visible_fixture(home);
+        let path = home.join("sessions/ws/session-visible/session.v4.jsonl.zstd");
+        let platform = platform_session_id("conn_1", "session-visible");
+        let first = project_history("session-visible", &platform, &path).unwrap();
+        let second = project_history("session-visible", &platform, &path).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 3);
+
+        let user = &first[0];
+        assert_eq!(user["role"], json!("user"));
+        assert_eq!(user["type"], json!("message"));
+        assert_eq!(user["status"], json!("done"));
+        assert_eq!(user["content"]["text"], json!("你好"));
+        assert_eq!(user["orderSeq"], json!(1));
+        assert_eq!(
+            user["id"],
+            json!(item_id("session-visible", "message", "msg-1:0"))
+        );
+        assert_eq!(
+            user["id"],
+            json!("dsh_10a352991e6a71f0519790f79cdfc0d8f2fa6f302e470403586be29ee39fc6be")
+        );
+        assert!(user["contentHash"].as_str().unwrap().starts_with("sha256:"));
+        assert_eq!(user["createdAt"], json!("1970-01-01T00:00:01.200Z"));
+
+        let assistant = &first[1];
+        assert_eq!(assistant["role"], json!("assistant"));
+        assert_eq!(assistant["content"]["text"], json!("收到"));
+        assert_eq!(assistant["orderSeq"], json!(2));
+        assert_eq!(assistant["source"]["itemId"], json!("5:13:1"));
+        let assistant2 = &first[2];
+        assert_eq!(assistant2["content"]["text"], json!("第二段"));
+        assert_eq!(assistant2["source"]["itemId"], json!("5:13:2"));
+        assert!(first
+            .iter()
+            .all(|item| item["content"]["text"] != json!("system note")));
+        assert!(first
+            .iter()
+            .all(|item| item["content"]["text"] != json!("think")));
+    }
+
+    #[test]
+    fn session_map_persists_and_falls_back_to_legacy_hash() {
+        let directory = tempfile::tempdir().unwrap();
+        let map_path = directory.path().join("connector/dsh-session-map.json");
+        let state = DshState::new(
+            "dsh".to_string(),
+            "conn_1".to_string(),
+            "conn_1".to_string(),
+            directory.path().to_path_buf(),
+            map_path.clone(),
+        );
+        assert_eq!(
+            state.lookup_platform_id("session-abc"),
+            "sess_dsh_43acee4941a17270efecdb4f"
+        );
+        state.record_platform_id("session-new", "custom-platform-id");
+        assert_eq!(
+            state.lookup_platform_id("session-new"),
+            "custom-platform-id"
+        );
+        let resolved =
+            state.ensure_platform_ids(&["session-abc".to_string(), "session-new".to_string()]);
+        assert_eq!(resolved["session-abc"], "sess_dsh_43acee4941a17270efecdb4f");
+        assert_eq!(resolved["session-new"], "custom-platform-id");
+
+        let reloaded = DshState::new(
+            "dsh".to_string(),
+            "conn_1".to_string(),
+            "conn_1".to_string(),
+            directory.path().to_path_buf(),
+            map_path,
+        );
+        assert_eq!(
+            reloaded.lookup_platform_id("session-new"),
+            "custom-platform-id"
+        );
+        assert_eq!(
+            reloaded.lookup_platform_id("session-abc"),
+            "sess_dsh_43acee4941a17270efecdb4f"
+        );
+    }
+
+    #[test]
+    fn model_catalog_maps_acp_config_options() {
+        let options = vec![
+            json!({
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "p2/m2",
+                "options": [
+                    {"group": "p1", "name": "Provider 1", "options": [{"value": "p1/m1", "name": "Model 1"}]},
+                    {"group": "p2", "name": "Provider 2", "options": [{"value": "p2/m2", "name": "Model 2"}]}
+                ]
+            }),
+            json!({
+                "id": "reasoning_effort",
+                "name": "Reasoning effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    {"value": "", "name": "Provider default"},
+                    {"value": "high", "name": "High"}
+                ]
+            }),
+        ];
+        let models = models_from_config_options(&options);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[1]["id"], json!("p2/m2"));
+        assert_eq!(models[1]["displayName"], json!("Model 2"));
+        assert_eq!(models[1]["default"], json!(true));
+        assert_eq!(
+            models[1]["group"],
+            json!({"id": "p2", "displayName": "Provider 2"})
+        );
+        assert_eq!(models[1]["reasoningItems"].as_array().unwrap().len(), 2);
+        assert_eq!(models[1]["reasoningItems"][1]["default"], json!(true));
+        assert!(models_from_config_options(&[]).is_empty());
+        assert!(models_from_config_options(&[json!({"id": "other"})]).is_empty());
+    }
+
+    #[test]
+    fn model_catalog_cache_handles_unknown_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = DshState::new(
+            "dsh".to_string(),
+            "conn_1".to_string(),
+            "conn_1".to_string(),
+            directory.path().to_path_buf(),
+            directory.path().join("map.json"),
+        );
+        assert_eq!(state.model_catalog_payload()["models"], json!([]));
+        state.update_config_options(&json!([]));
+        assert_eq!(state.model_catalog_payload()["models"], json!([]));
+    }
+
+    #[test]
+    fn idle_shutdown_requires_same_epoch_and_zero_activity() {
+        assert!(idle_shutdown_allowed(2, 2, 0, 0));
+        assert!(!idle_shutdown_allowed(1, 2, 0, 0));
+        assert!(!idle_shutdown_allowed(2, 2, 1, 0));
+        assert!(!idle_shutdown_allowed(2, 2, 0, 1));
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(DshState::new(
+            "dsh".to_string(),
+            "conn_1".to_string(),
+            "conn_1".to_string(),
+            directory.path().to_path_buf(),
+            directory.path().join("map.json"),
+        ));
+        let epoch = state.acp_epoch();
+        let guard = state.begin_acp_op();
+        assert!(state.acp_epoch() > epoch);
+        assert_eq!(state.acp_ops(), 1);
+        drop(guard);
+        assert_eq!(state.acp_ops(), 0);
+    }
+
+    #[test]
+    fn zstd_fixture_helper_roundtrips() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("log.zstd");
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 0).unwrap();
+        encoder.write_all(b"{}\n").unwrap();
+        let bytes = encoder.finish().unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(!std::fs::read(&path).unwrap().is_empty());
+    }
 }

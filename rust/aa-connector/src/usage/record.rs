@@ -31,6 +31,9 @@ pub struct UsageRecord {
     pub file_reads: Option<i64>,
     pub file_edits: Option<i64>,
     pub shell_commands: Option<i64>,
+    /// Trae's per-message credit consumption; absent for every other tool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credits: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -231,6 +234,7 @@ pub fn call(input: CallInput<'_>) -> UsageRecord {
         file_reads: has_tools.then_some(tools.file_reads),
         file_edits: has_tools.then_some(tools.file_edits),
         shell_commands: has_tools.then_some(tools.shell_commands),
+        credits: None,
     }
 }
 

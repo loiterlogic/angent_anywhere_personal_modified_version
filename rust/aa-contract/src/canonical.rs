@@ -1,4 +1,4 @@
-//! Canonical wire primitives shared by every Agents Anywhere surface.
+//! Canonical wire primitives shared by every Agentary surface.
 //!
 //! The canonical JSON writer matches the existing Python/TypeScript encoding
 //! for objects, arrays, strings, booleans and integers:

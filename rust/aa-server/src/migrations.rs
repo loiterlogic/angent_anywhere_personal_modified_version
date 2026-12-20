@@ -35,6 +35,14 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0004_drop_search_index",
         include_str!("../migrations/0004_drop_search_index.sql"),
     ),
+    (
+        "0005_drop_unused_tables",
+        include_str!("../migrations/0005_drop_unused_tables.sql"),
+    ),
+    (
+        "0006_drop_fs_preview_tokens",
+        include_str!("../migrations/0006_drop_fs_preview_tokens.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

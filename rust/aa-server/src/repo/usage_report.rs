@@ -19,7 +19,7 @@ const DEFAULT_TIME_ZONE: &str = "Asia/Shanghai";
 const MAX_EXPORT_FACTS: usize = 100_000;
 const MAX_CUSTOM_DAYS: i64 = 366;
 
-pub const TOOLS: [&str; 4] = ["codex", "antigravity", "dsh", "raccoon"];
+pub const TOOLS: [&str; 5] = ["codex", "antigravity", "dsh", "raccoon", "trae"];
 pub const COUNT_COLUMNS: [(&str, &str); 11] = [
     ("inputTokens", "input_tokens"),
     ("outputTokens", "output_tokens"),
@@ -369,7 +369,7 @@ async fn build_report(
            {METRIC_SELECT} \
          FROM selected \
          GROUP BY GROUPING SETS ((), (report_day), (weekday, hour), (report_day, hour), \
-           (model), (tool), (project))"
+           (model), (tool), (project), (report_day, tool), (tool, model))"
     );
     let rows = bind_report(
         sqlx::query(&sql),
@@ -387,6 +387,8 @@ async fn build_report(
     let mut model_rows: Vec<PgRow> = Vec::new();
     let mut tool_rows: Vec<PgRow> = Vec::new();
     let mut project_rows: Vec<PgRow> = Vec::new();
+    let mut day_tool_rows: Vec<PgRow> = Vec::new();
+    let mut tool_model_rows: Vec<PgRow> = Vec::new();
     for row in rows {
         let mask: i64 = row.try_get("mask")?;
         match mask {
@@ -397,6 +399,8 @@ async fn build_report(
             59 => model_rows.push(row),
             61 => tool_rows.push(row),
             62 => project_rows.push(row),
+            29 => day_tool_rows.push(row),
+            57 => tool_model_rows.push(row),
             _ => {}
         }
     }
@@ -471,8 +475,26 @@ async fn build_report(
         }
     }
 
+    day_tool_rows.sort_by(|a, b| {
+        let ad: Option<String> = a.try_get("report_day").unwrap_or(None);
+        let bd: Option<String> = b.try_get("report_day").unwrap_or(None);
+        let at: Option<String> = a.try_get("tool").unwrap_or(None);
+        let bt: Option<String> = b.try_get("tool").unwrap_or(None);
+        (ad, at).cmp(&(bd, bt))
+    });
+    let mut day_tools = Vec::new();
+    for row in &day_tool_rows {
+        let date: Option<String> = row.try_get("report_day")?;
+        let tool: Option<String> = row.try_get("tool")?;
+        let (mut map, _, _) = metrics_from_row(row)?;
+        map.insert("date".to_string(), json!(date.unwrap_or_default()));
+        map.insert("tool".to_string(), json!(tool.unwrap_or_default()));
+        day_tools.push(Value::Object(map));
+    }
+
     let rankings = json!({
         "models": rank_usage(model_rows, "model")?,
+        "modelTools": rank_model_tools(tool_model_rows)?,
         "tools": rank_usage(tool_rows, "tool")?,
         "projects": rank_usage(project_rows, "project")?,
     });
@@ -505,6 +527,7 @@ async fn build_report(
         "averageCostCny": average_cost(&total_cost, calls),
         "cacheHitRate": cache_hit_rate(cache_hits, cache_input),
         "days": days,
+        "dayTools": day_tools,
         "hours": hours,
         "dayHours": day_hours,
         "dayOnly": day_only,
@@ -549,6 +572,50 @@ fn rank_usage(rows: Vec<PgRow>, dimension: &str) -> Result<Vec<Value>, ApiError>
             "color".to_string(),
             if index < 5 { json!(index) } else { Value::Null },
         );
+        result.push(Value::Object(map));
+    }
+    Ok(result)
+}
+
+/// Same model used by different agents stays on separate rows, so clients can
+/// color each row by its agent and label it without merging usage.
+fn rank_model_tools(rows: Vec<PgRow>) -> Result<Vec<Value>, ApiError> {
+    struct Item {
+        tool: String,
+        model: String,
+        map: Map<String, Value>,
+        cost: Decimal,
+        tokens: i64,
+    }
+    let mut items = Vec::new();
+    for row in rows {
+        let tool: Option<String> = row.try_get("tool")?;
+        let model: Option<String> = row.try_get("model")?;
+        let (Some(tool), Some(model)) = (tool, model) else {
+            continue;
+        };
+        let (map, cost, tokens) = metrics_from_row(&row)?;
+        items.push(Item {
+            tool,
+            model,
+            map,
+            cost,
+            tokens,
+        });
+    }
+    items.sort_by(|a, b| {
+        b.tokens
+            .cmp(&a.tokens)
+            .then_with(|| b.cost.cmp(&a.cost))
+            .then_with(|| a.tool.cmp(&b.tool))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    items.truncate(12);
+    let mut result = Vec::new();
+    for item in items {
+        let mut map = item.map;
+        map.insert("tool".to_string(), json!(item.tool));
+        map.insert("model".to_string(), json!(item.model));
         result.push(Value::Object(map));
     }
     Ok(result)
@@ -677,12 +744,65 @@ async fn report_options(pool: &PgPool, user_id: &str) -> Result<Value, ApiError>
             })
             .unwrap_or_default()
     };
+    let model_token_rows = sqlx::query(
+        "SELECT model, \
+           COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) \
+             + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0)::bigint AS tokens \
+         FROM model_usage_records \
+         WHERE user_id = $1 AND model IS NOT NULL \
+         GROUP BY model",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let mut model_tokens: HashMap<String, i64> = HashMap::new();
+    for row in model_token_rows {
+        let model: String = row.try_get("model")?;
+        let tokens: i64 = row.try_get("tokens")?;
+        model_tokens.insert(model, tokens);
+    }
+    let mut model_entries: Vec<(String, bool)> = options
+        .get("models")
+        .map(|values| {
+            values
+                .iter()
+                .map(|(key, deleted)| (key.clone(), *deleted))
+                .collect()
+        })
+        .unwrap_or_default();
+    model_entries.sort_by(|a, b| {
+        let ta = model_tokens.get(&a.0).copied().unwrap_or(0);
+        let tb = model_tokens.get(&b.0).copied().unwrap_or(0);
+        tb.cmp(&ta).then_with(|| a.0.cmp(&b.0))
+    });
+    let models: Vec<Value> = model_entries
+        .iter()
+        .map(|(key, deleted)| json!({"key": key, "deleted": deleted}))
+        .collect();
+    let tool_model_rows = sqlx::query(
+        "SELECT tool, model, \
+           COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) \
+             + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0)::bigint AS tokens \
+         FROM model_usage_records \
+         WHERE user_id = $1 AND tool IS NOT NULL AND model IS NOT NULL \
+         GROUP BY tool, model ORDER BY tool, tokens DESC, model",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    let mut tool_models: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in tool_model_rows {
+        let tool: String = row.try_get("tool")?;
+        let model: String = row.try_get("model")?;
+        tool_models.entry(tool).or_default().push(model);
+    }
     Ok(json!({
         "tools": build("tools"),
-        "models": build("models"),
+        "models": models,
         "projects": build("projects"),
         "channels": build("channels"),
         "groups": build("groups"),
+        "toolModels": tool_models,
     }))
 }
 

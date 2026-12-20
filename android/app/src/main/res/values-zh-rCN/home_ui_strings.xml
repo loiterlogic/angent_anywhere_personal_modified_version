@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="home_app_title">Agents Anywhere</string>
+    <string name="home_app_title">Agentary</string>
     <string name="home_session_row_pinned">置顶</string>
     <string name="home_session_row_device_offline">设备离线</string>
     <string name="home_session_row_waiting_approval">待批准</string>

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["aa-contract", "aa-core", "aa-server", "aa-connector"]
 
 [workspace.package]
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -29,3 +29,6 @@ clap = { version = "4", features = ["derive", "env"] }
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 tokio-tungstenite = "0.30"
+
+[profile.dev]
+debug = 0

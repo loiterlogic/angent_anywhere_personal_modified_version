@@ -1,0 +1,22 @@
+-- Cleanup of legacy Python-era tables that are no longer referenced by the Rust server.
+DROP TABLE IF EXISTS public._deprecated_app_releases;
+DROP TABLE IF EXISTS public.connector_runtime_catalogs;
+DROP TABLE IF EXISTS public.connector_terminal_roots;
+DROP TABLE IF EXISTS public.email_verification_codes;
+DROP TABLE IF EXISTS public.email_verification_limits;
+DROP TABLE IF EXISTS public.goal_event_outbox;
+DROP TABLE IF EXISTS public.legacy_import_archive;
+DROP TABLE IF EXISTS public.model_usage_rates;
+DROP TABLE IF EXISTS public.oauth_accounts;
+DROP TABLE IF EXISTS public.session_inventory_scans;
+DROP TABLE IF EXISTS public.session_shares;
+DROP TABLE IF EXISTS public.task_sessions;
+DROP TABLE IF EXISTS public.tasks;
+DROP TABLE IF EXISTS public.usage_events;
+DROP TABLE IF EXISTS public.usage_hourly_connectors;
+DROP TABLE IF EXISTS public.usage_hourly_counts;
+DROP TABLE IF EXISTS public.usage_hourly_runtime_sessions;
+DROP TABLE IF EXISTS public.usage_hourly_runtime_users;
+DROP TABLE IF EXISTS public.usage_hourly_sessions;
+DROP TABLE IF EXISTS public.usage_hourly_users;
+DROP TABLE IF EXISTS public.usage_inventory_snapshots;

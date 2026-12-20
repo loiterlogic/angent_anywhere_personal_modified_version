@@ -7,7 +7,7 @@
 //! connector transport down.
 
 use super::scan;
-use super::sources::{DesktopSources, UsageLog};
+use super::sources::{DesktopSources, SourceTool, UsageLog};
 use crate::ingest::{IngestError, IngestReporter};
 use crate::state::StateStore;
 use serde_json::Value;
@@ -16,17 +16,101 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// Matches Python `USAGE_SCAN_INTERVAL_SECONDS` (60 s).
-pub const SCAN_INTERVAL: Duration = Duration::from_secs(60);
+const DEFAULT_SCAN_INTERVAL_SECS: u64 = 300;
+const SCAN_INTERVAL_ENV: &str = "AA_CONNECTOR_USAGE_SCAN_INTERVAL_SECS";
+const SOURCES_ENV: &str = "AA_CONNECTOR_USAGE_SOURCES";
 const RETRY_INITIAL: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// Trae turns keep their replay events only until persisted, so poll often.
+const TRAE_TOKEN_POLL: Duration = Duration::from_secs(2);
 /// The Server caps a batch at 250 records and its ingest body near 2 MiB.
 const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct UsageSettings {
+    scan_interval: Duration,
+    sources: Vec<SourceTool>,
+}
+
+impl UsageSettings {
+    fn from_env() -> Self {
+        let interval = std::env::var(SCAN_INTERVAL_ENV).ok();
+        let sources = std::env::var(SOURCES_ENV).ok();
+        Self::from_raw(interval.as_deref(), sources.as_deref())
+    }
+
+    fn from_raw(interval: Option<&str>, sources: Option<&str>) -> Self {
+        Self {
+            scan_interval: parse_scan_interval(interval),
+            sources: resolve_sources(sources),
+        }
+    }
+}
+
+fn parse_scan_interval(raw: Option<&str>) -> Duration {
+    let default = Duration::from_secs(DEFAULT_SCAN_INTERVAL_SECS);
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default;
+    };
+    match raw.parse::<u64>() {
+        Ok(secs) if secs > 0 => Duration::from_secs(secs),
+        _ => {
+            tracing::warn!(
+                value = raw,
+                default_secs = DEFAULT_SCAN_INTERVAL_SECS,
+                "invalid usage scan interval; using default"
+            );
+            default
+        }
+    }
+}
+
+fn resolve_sources(raw: Option<&str>) -> Vec<SourceTool> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return SourceTool::all().to_vec();
+    };
+    if raw.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    let mut enabled = Vec::new();
+    for part in raw.split(',') {
+        let name = part.trim();
+        if name.is_empty() {
+            continue;
+        }
+        match SourceTool::parse(name) {
+            Some(tool) => {
+                if !enabled.contains(&tool) {
+                    enabled.push(tool);
+                }
+            }
+            None => tracing::warn!(name, "unknown usage source ignored"),
+        }
+    }
+    if enabled.is_empty() {
+        tracing::warn!(value = raw, "no valid usage sources; enabling all");
+        return SourceTool::all().to_vec();
+    }
+    enabled
+}
+
+fn sources_label(sources: &[SourceTool]) -> String {
+    if sources.is_empty() {
+        return "none".to_string();
+    }
+    sources
+        .iter()
+        .map(|tool| tool.wire())
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 pub struct UsageSync {
     state: Arc<StateStore>,
     reporter: Arc<tokio::sync::RwLock<Option<IngestReporter>>>,
     sources: DesktopSources,
+    settings: UsageSettings,
     stopping: Arc<AtomicBool>,
     wake: Arc<Notify>,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -34,10 +118,17 @@ pub struct UsageSync {
 
 impl UsageSync {
     pub fn new(state: Arc<StateStore>) -> Self {
+        let settings = UsageSettings::from_env();
+        tracing::info!(
+            scan_interval_secs = settings.scan_interval.as_secs(),
+            sources = %sources_label(&settings.sources),
+            "usage sync configured"
+        );
         Self {
             state,
             reporter: Arc::new(tokio::sync::RwLock::new(None)),
             sources: DesktopSources::local(),
+            settings,
             stopping: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
             task: tokio::sync::Mutex::new(None),
@@ -58,10 +149,11 @@ impl UsageSync {
         let state = self.state.clone();
         let reporter = self.reporter.clone();
         let sources = self.sources.clone();
+        let settings = self.settings.clone();
         let stopping = self.stopping.clone();
         let wake = self.wake.clone();
         let handle = tokio::spawn(async move {
-            usage_loop(state, reporter, sources, stopping, wake).await;
+            usage_loop(state, reporter, sources, settings, stopping, wake).await;
         });
         *guard = Some(handle);
     }
@@ -79,20 +171,68 @@ async fn usage_loop(
     state: Arc<StateStore>,
     reporter: Arc<tokio::sync::RwLock<Option<IngestReporter>>>,
     sources: DesktopSources,
+    settings: UsageSettings,
     stopping: Arc<AtomicBool>,
     wake: Arc<Notify>,
 ) {
+    let scan_interval = settings.scan_interval;
+    let enabled_sources = settings.sources;
+    let trae_enabled = enabled_sources.contains(&SourceTool::Trae);
     let mut next_scan = tokio::time::Instant::now();
+    let mut next_trae_tokens = tokio::time::Instant::now();
     let mut next_upload = tokio::time::Instant::now();
+    let mut next_maintenance = tokio::time::Instant::now();
     let mut attempt = 0u32;
     loop {
         if stopping.load(Ordering::SeqCst) {
             break;
         }
         let now = tokio::time::Instant::now();
+        if now >= next_maintenance {
+            next_maintenance = now + MAINTENANCE_INTERVAL;
+            let store = state.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                scan::maintenance(&store, chrono::Utc::now().timestamp())
+            })
+            .await;
+            match result {
+                Ok(Ok(outcome)) => {
+                    if outcome.records_deleted > 0 || outcome.vacuumed {
+                        tracing::info!(
+                            records_deleted = outcome.records_deleted,
+                            vacuumed = outcome.vacuumed,
+                            "usage maintenance completed"
+                        );
+                    } else {
+                        tracing::debug!("usage maintenance: nothing to do");
+                    }
+                }
+                Ok(Err(error)) => tracing::warn!(%error, "usage maintenance failed"),
+                Err(error) => tracing::warn!(%error, "usage maintenance task failed"),
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if trae_enabled && now >= next_trae_tokens {
+            next_trae_tokens = now + TRAE_TOKEN_POLL;
+            let dirs = sources.trae_checkpoint_dirs();
+            if !dirs.is_empty() {
+                let store = state.clone();
+                let stop = stopping.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    scan::scan_trae_token_dirs(&store, &dirs, Some(&stop))
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(%error, "trae token scan failed"),
+                    Err(error) => tracing::warn!(%error, "trae token scan task failed"),
+                }
+            }
+        }
+        let now = tokio::time::Instant::now();
         if now >= next_scan {
-            next_scan = now + SCAN_INTERVAL;
-            let logs = sources.logs();
+            next_scan = now + scan_interval;
+            let logs = sources.logs(&enabled_sources);
             let store = state.clone();
             let stop = stopping.clone();
             let scan_result =
@@ -107,7 +247,7 @@ async fn usage_loop(
         if now >= next_upload {
             let current = reporter.read().await.clone();
             let outcome = match current {
-                Some(current) => upload_once(&state, &current).await,
+                Some(current) => upload_once(&state, &current, scan_interval).await,
                 None => Ok(UploadOutcome::Empty),
             };
             match outcome {
@@ -137,7 +277,10 @@ async fn usage_loop(
                 }
             }
         }
-        let next = next_scan.min(next_upload);
+        let mut next = next_scan.min(next_upload).min(next_maintenance);
+        if trae_enabled {
+            next = next.min(next_trae_tokens);
+        }
         let delay = next.saturating_duration_since(tokio::time::Instant::now());
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
@@ -160,14 +303,19 @@ fn scan_logs(
         if stopping.load(Ordering::Relaxed) {
             break;
         }
-        match scan::scan_file_with_context(
-            state,
-            log.tool.wire(),
-            &log.path,
-            Some(stopping),
-            log.session.as_deref(),
-            log.project.as_deref(),
-        ) {
+        let result = if log.tool == SourceTool::Trae {
+            scan::scan_trae_file(state, &log.path, Some(stopping))
+        } else {
+            scan::scan_file_with_context(
+                state,
+                log.tool.wire(),
+                &log.path,
+                Some(stopping),
+                log.session.as_deref(),
+                log.project.as_deref(),
+            )
+        };
+        match result {
             Ok(outcome) => {
                 if !outcome.skipped {
                     staged = true;
@@ -204,6 +352,7 @@ struct UploadError {
 async fn upload_once(
     state: &Arc<StateStore>,
     reporter: &IngestReporter,
+    scan_interval: Duration,
 ) -> Result<UploadOutcome, UploadError> {
     let batch = {
         let store = state.clone();
@@ -238,7 +387,7 @@ async fn upload_once(
     if records.is_empty() {
         return Err(UploadError {
             message: "usage batch has no room for a record".to_string(),
-            minimum_delay: Some(SCAN_INTERVAL),
+            minimum_delay: Some(scan_interval),
         });
     }
     let sent = records.len();
@@ -252,7 +401,7 @@ async fn upload_once(
                 IngestError::Unavailable(_) => None,
                 IngestError::Rejected(_)
                 | IngestError::NotificationRejected { .. }
-                | IngestError::Failed(_) => Some(SCAN_INTERVAL),
+                | IngestError::Failed(_) => Some(scan_interval),
             },
         })?;
     let _ = text;
@@ -263,7 +412,7 @@ async fn upload_once(
         let retryable = matches!(status, 408 | 429 | 500..=599);
         return Err(UploadError {
             message: format!("usage upload returned HTTP {status}"),
-            minimum_delay: if retryable { None } else { Some(SCAN_INTERVAL) },
+            minimum_delay: if retryable { None } else { Some(scan_interval) },
         });
     }
     let acknowledged = batch.into_iter().take(sent).collect::<Vec<_>>();
@@ -279,4 +428,48 @@ async fn upload_once(
             minimum_delay: None,
         })?;
     Ok(UploadOutcome::Uploaded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_interval_defaults_and_parses() {
+        assert_eq!(parse_scan_interval(None), Duration::from_secs(300));
+        assert_eq!(parse_scan_interval(Some("")), Duration::from_secs(300));
+        assert_eq!(parse_scan_interval(Some("   ")), Duration::from_secs(300));
+        assert_eq!(parse_scan_interval(Some("120")), Duration::from_secs(120));
+        assert_eq!(parse_scan_interval(Some(" 600 ")), Duration::from_secs(600));
+        assert_eq!(parse_scan_interval(Some("0")), Duration::from_secs(300));
+        assert_eq!(parse_scan_interval(Some("-5")), Duration::from_secs(300));
+        assert_eq!(parse_scan_interval(Some("abc")), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn sources_default_parse_and_fallback() {
+        assert_eq!(resolve_sources(None), SourceTool::all().to_vec());
+        assert_eq!(resolve_sources(Some("  ")), SourceTool::all().to_vec());
+        assert_eq!(
+            resolve_sources(Some("dsh, Codex")),
+            vec![SourceTool::Dsh, SourceTool::Codex]
+        );
+        assert!(resolve_sources(Some(" NoNe ")).is_empty());
+        assert_eq!(resolve_sources(Some("dsh,unknown")), vec![SourceTool::Dsh]);
+        assert_eq!(
+            resolve_sources(Some("unknown,bogus")),
+            SourceTool::all().to_vec()
+        );
+        assert_eq!(
+            resolve_sources(Some("dsh, DSH , codex, dsh")),
+            vec![SourceTool::Dsh, SourceTool::Codex]
+        );
+    }
+
+    #[test]
+    fn settings_from_raw_combines_values() {
+        let settings = UsageSettings::from_raw(Some("120"), Some("Codex"));
+        assert_eq!(settings.scan_interval, Duration::from_secs(120));
+        assert_eq!(settings.sources, vec![SourceTool::Codex]);
+    }
 }

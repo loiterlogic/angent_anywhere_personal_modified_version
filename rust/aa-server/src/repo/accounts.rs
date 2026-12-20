@@ -258,7 +258,7 @@ pub const MOBILE_LOGIN_TOKEN_KIND: &str = "mobile_login";
 pub const MOBILE_REFRESH_TOKEN_KIND: &str = "mobile_refresh";
 pub const MOBILE_LOGIN_EXPIRES_IN: i64 = 120;
 pub const MOBILE_REFRESH_EXPIRES_IN: i64 = 60 * 60 * 24 * 30;
-const MOBILE_AUDIENCE: &str = "agents-anywhere-mobile";
+const MOBILE_AUDIENCE: &str = "agentary-mobile";
 
 pub fn create_signed_token(
     auth: &crate::auth::AuthConfig,

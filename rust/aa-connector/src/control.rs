@@ -624,7 +624,7 @@ pub fn default_config_path() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".agents-anywhere").join("connector.json")
+    home.join(".agentary").join("connector.json")
 }
 
 /// Serve the local control protocol over stdin/stdout until stdin closes.

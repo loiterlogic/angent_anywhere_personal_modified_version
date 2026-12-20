@@ -5,7 +5,7 @@ set -Eeuo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUST_DIR="${ROOT_DIR}/rust"
 COMPOSE_FILE="${ROOT_DIR}/docker/docker-compose.local.yml"
-ENV_FILE="${AGENTS_ANYWHERE_ENV_FILE:-${ROOT_DIR}/.env.local}"
+ENV_FILE="${AGENTARY_ENV_FILE:-${ROOT_DIR}/.env.local}"
 ENV_FILE_EXPLICIT=false
 CONNECTOR_CONFIG_EXPLICIT=false
 LISTEN_HOST_CLI=""
@@ -21,7 +21,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 
 usage() {
   cat <<'EOF'
-Start the local Agents Anywhere stack (Rust aa-server + PostgreSQL).
+Start the local Agentary stack (Rust aa-server + PostgreSQL).
 
 Usage:
   ./local-up.sh [options]
@@ -49,7 +49,7 @@ fail() {
   exit 1
 }
 
-CONNECTOR_CONFIG="${AGENT_CONNECTOR_CONFIG:-${HOME}/.agents-anywhere/connector.json}"
+CONNECTOR_CONFIG="${AGENT_CONNECTOR_CONFIG:-${HOME}/.agentary/connector.json}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -95,10 +95,10 @@ fi
 export AGENT_SERVER_SECRET
 
 if [[ "${CONNECTOR_CONFIG_EXPLICIT}" != true ]]; then
-  CONNECTOR_CONFIG="${AGENT_CONNECTOR_CONFIG:-${HOME}/.agents-anywhere/connector.json}"
+  CONNECTOR_CONFIG="${AGENT_CONNECTOR_CONFIG:-${HOME}/.agentary/connector.json}"
 fi
 
-LISTEN_HOST="${AGENTS_ANYWHERE_LISTEN_HOST:-127.0.0.1}"
+LISTEN_HOST="${AGENTARY_LISTEN_HOST:-127.0.0.1}"
 if [[ -n "${LISTEN_HOST_CLI}" ]]; then
   LISTEN_HOST="${LISTEN_HOST_CLI}"
   SERVER_HOST="${LISTEN_HOST}"
@@ -106,16 +106,15 @@ fi
 SERVER_HOST="${SERVER_HOST:-${LISTEN_HOST}}"
 SERVER_PORT="${SERVER_PORT:-8000}"
 LOCAL_ACCESS_HOST="127.0.0.1"
-LOCAL_DIR="${AGENTS_ANYWHERE_LOCAL_DIR:-${ROOT_DIR}/.local-dev}"
+LOCAL_DIR="${AGENTARY_LOCAL_DIR:-${ROOT_DIR}/.local-dev}"
 LOG_DIR="${LOCAL_DIR}/logs"
 RUN_DIR="${LOCAL_DIR}/run"
 AGENT_SERVER_FILES_LOCAL_ROOT="${AGENT_SERVER_FILES_LOCAL_ROOT:-${LOCAL_DIR}/files}"
-POSTGRES_PORT="${AGENTS_ANYWHERE_POSTGRES_PORT:-55432}"
-POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-agents_anywhere_dev_password}"
-AGENT_SERVER_DB_URL="${AGENT_SERVER_DB_URL:-postgresql://agents_anywhere:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/agents_anywhere}"
+POSTGRES_PORT="${AGENTARY_POSTGRES_PORT:-55432}"
+POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-agentary_dev_password}"
+AGENT_SERVER_DB_URL="${AGENT_SERVER_DB_URL:-postgresql://agentary:${POSTGRES_PASSWORD}@127.0.0.1:${POSTGRES_PORT}/agentary}"
 LOCAL_SERVER_URL="http://${LOCAL_ACCESS_HOST}:${SERVER_PORT}"
-AGENTS_ANYWHERE_API="${AGENTS_ANYWHERE_API:-${LOCAL_SERVER_URL}}"
-SERVER_PUBLIC_ORIGIN="${AGENT_SERVER_PUBLIC_ORIGIN:-${LOCAL_SERVER_URL}}"
+AGENTARY_API="${AGENTARY_API:-${LOCAL_SERVER_URL}}"
 SERVER_BINARY="${RUST_DIR}/target/debug/aa-server"
 CONNECTOR_BINARY="${RUST_DIR}/target/debug/anywhere-cli"
 
@@ -186,7 +185,7 @@ fi
 [[ -x "${SERVER_BINARY}" ]] || fail "missing ${SERVER_BINARY}; run without --skip-install"
 
 printf '%s[setup]%s Starting PostgreSQL...\n' "${CYAN}" "${RESET}"
-AGENTS_ANYWHERE_POSTGRES_PORT="${POSTGRES_PORT}" \
+AGENTARY_POSTGRES_PORT="${POSTGRES_PORT}" \
 POSTGRES_PASSWORD="${POSTGRES_PASSWORD}" \
   docker compose -f "${COMPOSE_FILE}" up -d --wait
 
@@ -243,7 +242,6 @@ start_service server "${CYAN}" "${RUST_DIR}" \
   "AGENT_SERVER_PORT=${SERVER_PORT}" \
   "AGENT_SERVER_SECRET=${AGENT_SERVER_SECRET}" \
   "AGENT_SERVER_FILES_LOCAL_ROOT=${AGENT_SERVER_FILES_LOCAL_ROOT}" \
-  "AGENT_SERVER_PUBLIC_ORIGIN=${SERVER_PUBLIC_ORIGIN}" \
   "${SERVER_BINARY}"
 
 if [[ "${WITH_CONNECTOR}" == true ]]; then
@@ -265,9 +263,9 @@ fi
 wait_for_url server "${LOCAL_SERVER_URL}/api/v2/health"
 
 printf '\n%s[local]%s Stack is ready.\n' "${GREEN}" "${RESET}"
-printf '  Server:     %s\n' "${AGENTS_ANYWHERE_API}"
-printf '  Login:      %s/\n' "${AGENTS_ANYWHERE_API}"
-printf '  PostgreSQL: 127.0.0.1:%s/agents_anywhere\n' "${POSTGRES_PORT}"
+printf '  Server:     %s\n' "${AGENTARY_API}"
+printf '  Login:      %s/\n' "${AGENTARY_API}"
+printf '  PostgreSQL: 127.0.0.1:%s/agentary\n' "${POSTGRES_PORT}"
 printf '  Logs:       %s\n' "${LOG_DIR}"
 printf '  Stop:       Ctrl-C\n\n'
 

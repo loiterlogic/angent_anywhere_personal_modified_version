@@ -1,7 +1,7 @@
 //! Minimal loopback HTTP/1.1 client for local runtime bridges.
 //!
 //! The Antigravity desktop bridge sidecar listens on 127.0.0.1 with a bearer
-//! token published in `~/.agents-anywhere/antigravity-bridge.json`. It is a
+//! token published in `~/.agentary/antigravity-bridge.json`. It is a
 //! plain JSON POST/response surface, so the connector only needs a tiny client
 //! without pulling in a full HTTP stack.
 

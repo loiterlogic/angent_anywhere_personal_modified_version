@@ -1,14 +1,14 @@
 //! First-party OAuth authorization-code flow (PKCE S256).
 //!
 //! Mirrors `server/agent_server/api/oauth.py` for the two public first-party
-//! clients (`agents-anywhere-mobile`, `agents-anywhere-dsh-plugin`):
+//! clients (`agentary-mobile`, `agentary-dsh-plugin`):
 //!
 //! - `GET  /api/v2/oauth/authorize`
 //! - `POST /api/v2/oauth/authorize` (JSON, `{redirectUrl, serverTime}`)
 //! - `POST /api/v2/oauth/token` (form-encoded PKCE exchange → user access
 //!   token)
 //!
-//! `agents-anywhere-desktop` was removed from the product.
+//! `agentary-desktop` was removed from the product.
 
 use crate::error::ApiError;
 use crate::repo::auth::UserRow;
@@ -172,7 +172,7 @@ fn validate_authorization(request: &AuthorizeRequest) -> Result<FirstPartyOAuthC
             "a valid S256 code challenge is required",
         ));
     }
-    if client.client_id == "agents-anywhere-dsh-plugin" {
+    if client.client_id == "agentary-dsh-plugin" {
         let state_is_valid = request
             .state
             .as_deref()
@@ -454,8 +454,8 @@ mod tests {
     fn authorize_json_rejects_unknown_and_missing_fields() {
         let base = json!({
             "response_type": "code",
-            "client_id": "agents-anywhere-mobile",
-            "redirect_uri": "agents-anywhere://oauth/callback",
+            "client_id": "agentary-mobile",
+            "redirect_uri": "agentary://oauth/callback",
             "code_challenge": "a".repeat(43),
         });
         let parsed = parse_authorize_json(&Bytes::from(base.to_string())).expect("valid");
@@ -492,8 +492,8 @@ mod tests {
         let mut request = AuthorizeRequest {
             approved: true,
             response_type: "code".to_string(),
-            client_id: "agents-anywhere-mobile".to_string(),
-            redirect_uri: "agents-anywhere://oauth/callback".to_string(),
+            client_id: "agentary-mobile".to_string(),
+            redirect_uri: "agentary://oauth/callback".to_string(),
             code_challenge: "a".repeat(43),
             code_challenge_method: "S256".to_string(),
             scope: "profile".to_string(),
@@ -508,19 +508,19 @@ mod tests {
         );
         request.response_type = "code".to_string();
 
-        request.client_id = "agents-anywhere-desktop".to_string();
+        request.client_id = "agentary-desktop".to_string();
         assert_eq!(
             validate_authorization(&request).unwrap_err().status,
             StatusCode::NOT_FOUND
         );
-        request.client_id = "agents-anywhere-mobile".to_string();
+        request.client_id = "agentary-mobile".to_string();
 
         request.redirect_uri = "http://127.0.0.1:7777/callback".to_string();
         assert_eq!(
             validate_authorization(&request).unwrap_err().status,
             StatusCode::UNPROCESSABLE_ENTITY
         );
-        request.redirect_uri = "agents-anywhere://oauth/callback".to_string();
+        request.redirect_uri = "agentary://oauth/callback".to_string();
 
         request.code_challenge = "a".repeat(42);
         assert_eq!(
@@ -535,7 +535,7 @@ mod tests {
         );
         request.code_challenge_method = "S256".to_string();
 
-        request.client_id = "agents-anywhere-dsh-plugin".to_string();
+        request.client_id = "agentary-dsh-plugin".to_string();
         request.redirect_uri = "http://127.0.0.1:42189/oauth/callback".to_string();
         assert!(validate_authorization(&request).is_ok());
         request.state = None;

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 #[derive(Debug, Parser)]
 #[command(
     name = "aa-connector",
-    about = "Agents Anywhere connector core (Phase 4 local data plane)"
+    about = "Agentary connector core (Phase 4 local data plane)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -85,7 +85,7 @@ fn resolve_state_path(
 
 fn default_data_dir() -> Result<PathBuf, ConnectorError> {
     if let Some(value) = std::env::var_os("HOME") {
-        return Ok(PathBuf::from(value).join(".agents-anywhere"));
+        return Ok(PathBuf::from(value).join(".agentary"));
     }
     Err(ConnectorError::Invalid(
         "pass --data-dir or set AGENT_CONNECTOR_DATA_DIR".to_string(),

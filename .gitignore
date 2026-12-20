@@ -50,5 +50,11 @@ package-lock.json
 rust/target/
 rust/Cargo.lock
 
+# Desktop app build/output state
+desktop/target/
+desktop/dist/
+desktop/gen/
+desktop/Cargo.lock
+
 # 临时任务产物
 .box-agent-scratch/

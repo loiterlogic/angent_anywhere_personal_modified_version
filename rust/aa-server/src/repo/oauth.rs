@@ -4,10 +4,10 @@
 //! `OAuthRepositoryMixin` authorization-code methods for the two public
 //! first-party clients:
 //!
-//! - `agents-anywhere-mobile` (`agents-anywhere://oauth/callback`)
-//! - `agents-anywhere-dsh-plugin` (`http://127.0.0.1:<port>/oauth/callback`)
+//! - `agentary-mobile` (`agentary://oauth/callback`)
+//! - `agentary-dsh-plugin` (`http://127.0.0.1:<port>/oauth/callback`)
 //!
-//! `agents-anywhere-desktop` was removed from the product.
+//! `agentary-desktop` was removed from the product.
 
 use crate::repo::auth::{sha256_hex, UserRow};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -15,8 +15,8 @@ use base64::Engine;
 use sqlx::{PgPool, Row};
 
 const AUTHORIZATION_CODE_TTL_MINUTES: i64 = 5;
-const DSH_PLUGIN_CLIENT_ID: &str = "agents-anywhere-dsh-plugin";
-const MOBILE_REDIRECT_URI: &str = "agents-anywhere://oauth/callback";
+const DSH_PLUGIN_CLIENT_ID: &str = "agentary-dsh-plugin";
+const MOBILE_REDIRECT_URI: &str = "agentary://oauth/callback";
 const DSH_PLUGIN_REDIRECT_URI: &str = "http://127.0.0.1:{port}/oauth/callback";
 
 #[derive(Debug, Clone)]
@@ -57,8 +57,8 @@ impl FirstPartyOAuthClient {
 
 pub fn mobile_oauth_client() -> FirstPartyOAuthClient {
     FirstPartyOAuthClient {
-        client_id: "agents-anywhere-mobile",
-        name: "Agents Anywhere Mobile",
+        client_id: "agentary-mobile",
+        name: "Agentary Mobile",
         redirect_uri: MOBILE_REDIRECT_URI,
     }
 }
@@ -66,16 +66,16 @@ pub fn mobile_oauth_client() -> FirstPartyOAuthClient {
 pub fn dsh_plugin_oauth_client() -> FirstPartyOAuthClient {
     FirstPartyOAuthClient {
         client_id: DSH_PLUGIN_CLIENT_ID,
-        name: "Agents Anywhere DSH Plugin",
+        name: "Agentary DSH Plugin",
         redirect_uri: DSH_PLUGIN_REDIRECT_URI,
     }
 }
 
 /// Resolve a public first-party client. Unknown ids and
-/// `agents-anywhere-desktop` return `None`.
+/// `agentary-desktop` return `None`.
 pub fn first_party_oauth_client(client_id: &str) -> Option<FirstPartyOAuthClient> {
     match client_id {
-        "agents-anywhere-mobile" => Some(mobile_oauth_client()),
+        "agentary-mobile" => Some(mobile_oauth_client()),
         DSH_PLUGIN_CLIENT_ID => Some(dsh_plugin_oauth_client()),
         _ => None,
     }
@@ -319,19 +319,19 @@ mod tests {
 
     #[test]
     fn client_registry_keeps_only_two_first_party_clients() {
-        assert!(first_party_oauth_client("agents-anywhere-mobile").is_some());
-        assert!(first_party_oauth_client("agents-anywhere-dsh-plugin").is_some());
-        assert!(first_party_oauth_client("agents-anywhere-desktop").is_none());
+        assert!(first_party_oauth_client("agentary-mobile").is_some());
+        assert!(first_party_oauth_client("agentary-dsh-plugin").is_some());
+        assert!(first_party_oauth_client("agentary-desktop").is_none());
         assert!(first_party_oauth_client("unknown").is_none());
     }
 
     #[test]
     fn mobile_redirect_must_match_exactly() {
         let client = mobile_oauth_client();
-        assert!(client.allows_redirect("agents-anywhere://oauth/callback"));
-        assert!(!client.allows_redirect("agents-anywhere://oauth/callback?x=1"));
-        assert!(!client.allows_redirect("agents-anywhere://oauth/callback#fragment"));
-        assert!(!client.allows_redirect("agents-anywhere://oauth/callback "));
+        assert!(client.allows_redirect("agentary://oauth/callback"));
+        assert!(!client.allows_redirect("agentary://oauth/callback?x=1"));
+        assert!(!client.allows_redirect("agentary://oauth/callback#fragment"));
+        assert!(!client.allows_redirect("agentary://oauth/callback "));
         assert!(!client.allows_redirect("http://127.0.0.1:5000/oauth/callback"));
     }
 
@@ -390,11 +390,11 @@ mod tests {
     #[test]
     fn redirect_normalization_matches_python() {
         assert_eq!(
-            normalize_redirect_uri("  agents-anywhere://oauth/callback ").as_deref(),
-            Ok("agents-anywhere://oauth/callback")
+            normalize_redirect_uri("  agentary://oauth/callback ").as_deref(),
+            Ok("agentary://oauth/callback")
         );
         assert!(normalize_redirect_uri("").is_err());
         assert!(normalize_redirect_uri("   ").is_err());
-        assert!(normalize_redirect_uri("agents-anywhere/oauth").is_err());
+        assert!(normalize_redirect_uri("agentary/oauth").is_err());
     }
 }

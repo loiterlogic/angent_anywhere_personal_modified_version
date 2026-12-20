@@ -1,4 +1,4 @@
-//! `aa-server`: Rust data-plane slice of the Agents Anywhere server.
+//! `aa-server`: Rust data-plane slice of the Agentary server.
 //!
 //! Phase 2 scope implemented here: compatible auth token formats, connector
 //! HTTP ingest with per-session group commit, session/timeline reads, durable
@@ -13,7 +13,6 @@ pub mod error;
 pub mod files;
 pub mod fs_transfers;
 pub mod hub;
-pub mod metrics;
 pub mod migrations;
 pub mod models;
 pub mod queue_dispatcher;
@@ -36,19 +35,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/health", get(routes::health::health))
         .route("/api/v2/health/live", get(routes::health::health))
         .route("/api/v2/health/ready", get(routes::health::ready))
-        .route("/api/v2/metrics", get(routes::health::metrics))
         .route("/api/v2/auth/config", get(routes::auth::config))
         .route(
             "/api/v2/usage/budget",
             get(routes::budget::read).put(routes::budget::save),
-        )
-        .route(
-            "/api/v2/agents/{runtime}/model-catalog",
-            get(routes::agents::model_catalog),
-        )
-        .route(
-            "/api/v2/agents/{runtime}/permission-catalog",
-            get(routes::agents::permission_catalog),
         )
         .route("/api/v2/usage/settings", get(routes::usage::settings))
         .route(
@@ -195,10 +185,6 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::session_files::attachment_thumbnail),
         )
         .route(
-            "/api/v2/sessions/local/{session_id}/{file_id}",
-            get(routes::session_files::local_file_raw),
-        )
-        .route(
             "/api/v2/sessions/{session_id}/goal",
             get(routes::goals::read).post(routes::goals::execute),
         )
@@ -327,10 +313,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/dashboard/ws", get(routes::realtime::dashboard_ws))
         .route("/api/v2/realtime/v3", get(routes::realtime_v3::control_ws))
         .route(
-            "/api/v2/.well-known/oauth-authorization-server",
-            get(routes::oauth::authorization_server_metadata),
-        )
-        .route(
             "/api/v2/oauth/authorize",
             get(routes::oauth_flows::authorize_get).post(routes::oauth_flows::authorize_post),
         )
@@ -348,18 +330,6 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::put(routes::connector_files::connector_fs_transfer_upload),
         )
         .route(
-            "/api/v2/connectors/fs/preview-session",
-            post(routes::connector_files::create_connector_fs_preview_session),
-        )
-        .route(
-            "/api/v2/connectors/fs/preview/readText",
-            post(routes::connector_files::connector_fs_preview_read_text),
-        )
-        .route(
-            "/api/v2/connectors/fs/preview/read",
-            post(routes::connector_files::connector_fs_preview_read),
-        )
-        .route(
             "/api/v2/connectors/{connector_id}/fs/list",
             post(routes::connector_files::connector_fs_list),
         )
@@ -368,16 +338,8 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::connector_files::connector_fs_read),
         )
         .route(
-            "/api/v2/connectors/{connector_id}/fs/preview-token",
-            post(routes::connector_files::connector_fs_preview_token),
-        )
-        .route(
             "/api/v2/connectors/{connector_id}/fs/readText",
             post(routes::connector_files::connector_fs_read_text),
-        )
-        .route(
-            "/api/v2/connectors/{connector_id}/fs/write",
-            post(routes::connector_files::connector_fs_write),
         )
         .route(
             "/api/v2/connectors/{connector_id}/fs/transfers/{transfer_id}",
@@ -438,10 +400,6 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/connectors/{connector_id}/sessions/archive-all",
             post(routes::connectors::archive_all_sessions),
-        )
-        .route(
-            "/api/v2/connectors/{connector_id}/protocol/capabilities",
-            get(routes::connectors::removed_protocol_capabilities),
         )
         .route(
             "/api/v2/connectors/{connector_id}/metrics",

@@ -2,8 +2,7 @@
 //!
 //! Mirrors Python `agent_server/api/sessions_fs.py` (+ `services/attachments.py`):
 //! user uploads (`POST /sessions/{id}/attachments`), JSON download with base64
-//! content, inline `open`, WebP `thumb`, and the signed `local` raw route used
-//! by URL previews.
+//! content, inline `open`, and WebP `thumb`.
 
 use crate::error::ApiError;
 use crate::files::{self, FileError};
@@ -24,8 +23,6 @@ use tokio::io::AsyncReadExt;
 
 pub const MAX_UPLOAD_FILES_PER_REQUEST: usize = 5;
 pub const MAX_UPLOAD_FILE_BYTES: u64 = 25 * 1024 * 1024;
-pub const LOCAL_FILE_TOKEN_KIND: &str = "local_file";
-pub const LOCAL_FILE_TOKEN_EXPIRES_IN: i64 = 300;
 pub const FILE_OPEN_EXPIRES_IN: i64 = 300;
 pub const CACHE_CONTROL_IMMUTABLE: &str = "private, max-age=31536000, immutable";
 pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -630,54 +627,4 @@ pub async fn attachment_thumbnail(
         response_headers.insert(header::ETAG, header_value(&format!("\"{etag_seed}\"")));
     }
     Ok(response)
-}
-
-/// `GET /api/v2/sessions/local/{session_id}/{file_id}?token=...`
-pub async fn local_file_raw(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path((session_id, file_id)): Path<(String, String)>,
-    Query(query): Query<std::collections::HashMap<String, String>>,
-) -> Result<Response, ApiError> {
-    let Some(token) = query.get("token") else {
-        return Err(ApiError::unprocessable("token is required"));
-    };
-    let Some(payload) =
-        crate::repo::accounts::verify_signed_token(&state.auth, LOCAL_FILE_TOKEN_KIND, token)
-    else {
-        return Err(ApiError::unauthorized("invalid file token"));
-    };
-    let payload_session = payload.get("sessionId").and_then(Value::as_str);
-    let payload_file = payload.get("fileId").and_then(Value::as_str);
-    if payload_session != Some(session_id.as_str()) || payload_file != Some(file_id.as_str()) {
-        return Err(ApiError::unauthorized("invalid file token"));
-    }
-    validate_attachment_file_id(&file_id)?;
-    let metadata = match state.files.metadata(&session_id, &file_id).await {
-        Ok(metadata) => metadata,
-        Err(FileError::NotFound) => return Err(ApiError::not_found("file not found")),
-        Err(error) => return Err(file_error(error)),
-    };
-    let blob = match state.files.local_path(&session_id, &file_id).await {
-        Ok(path) => path,
-        Err(FileError::NotFound) => return Err(ApiError::not_found("file not found")),
-        Err(error) => return Err(file_error(error)),
-    };
-    verify_local_file(&blob, &metadata).await?;
-    attachment_stream_response(&headers, &blob, &metadata).await
-}
-
-/// Build a signed `local_file` URL for `file_id` (mirrors `signed_file_open_url`
-/// for the local backend).
-pub fn signed_local_file_url(state: &AppState, session_id: &str, file_id: &str) -> String {
-    let mut payload = std::collections::BTreeMap::new();
-    payload.insert("sessionId".to_string(), json!(session_id));
-    payload.insert("fileId".to_string(), json!(file_id));
-    let token = crate::repo::accounts::create_signed_token(
-        &state.auth,
-        LOCAL_FILE_TOKEN_KIND,
-        payload,
-        LOCAL_FILE_TOKEN_EXPIRES_IN,
-    );
-    format!("/api/v2/sessions/local/{session_id}/{file_id}?token={token}")
 }

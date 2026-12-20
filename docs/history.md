@@ -19,7 +19,7 @@ Apache-2.0 项目，已经裁剪成**单人自用的自托管部署**：一台 G
 - 部署：`docker/Dockerfile`、Compose、`local-up.sh`、`scripts/run-aa-server-tests.sh` 均切到 Rust + PostgreSQL，默认不再启动 Redis。
 - **Phase 8 删除 Python 参考实现（2026-12-17）**：历史 Python `server/` 与 `connector/` 目录
   （含 `connector/.venv`）整体从仓库删除；只服务 Python 包的 `docker/Dockerfile.connector-*.`、
-  `docker/connector*-entrypoint.sh` 和根目录 `agents-anywhere-start.sh`（写死 `connector/.venv`）一并删除。
+  `docker/connector*-entrypoint.sh` 和根目录 `agentary-start.sh`（写死 `connector/.venv`）一并删除。
   `rust/aa-connector/tests/transport_control.rs` 里依赖 `connector/.venv` 的 Python worker 测试同时移除。
   `contracts/v3/fixtures` 保留（Rust 黄金测试在用）。文档里出现的 `server/...`、`connector/...`
   路径仅作历史记录。
@@ -61,7 +61,7 @@ Apache-2.0 项目，已经裁剪成**单人自用的自托管部署**：一台 G
 
 - Codex 原生会话执行已通过生产 Server + 新 Connector 端到端验证，并在真机 UI 上验证闭环（2026-12-19：在 OPPO `PERM00` 上新建 Codex 会话、发送「Reply exactly AA_CODEX_OK」，手机界面收到助手回复 `AA_CODEX_OK`；测试使用隔离的临时 `codexHome`，未污染 `~/.codex`，测试会话已归档、临时目录已删除）。真机测试中发现并修复了权限选择把 `sandboxPolicy` 传成字符串 `workspace-write` 的问题。Antigravity 桌面桥接已实现并随 Connector 发现，但桌面未运行 Bridge 插件时 `available=false`，其会话闭环仍待验证。DSH 运行时已由 Rust 原生 MeshCall 桥完整实现（2026-12-17 生产验证实时同步）。
 - Android 已接入 Room、全局搜索与用量预算 UI，`:macrobenchmark` 模块可编译；**未做** Baseline Profile 生成（Gradle 插件在当前网络不可达）与真机/模拟器上的前后台、杀进程、飞行模式验收（本机无设备）。
-- 2026-12-16 已先升级东京 VM 的 Server 到 3.0.0（备份 `~/aa-before-3.0-20261216-131105.dump`，旧 Compose 备份 `~/agents-anywhere/docker-compose.postgres.yml.pre-3.0-20261216-131105`；Redis 容器已停止但保留卷便于回滚；Connector / DSH 插件未升级）。未做真实 DSH GUI 端到端和 72h soak。
+- 2026-12-16 已先升级东京 VM 的 Server 到 3.0.0（备份 `~/aa-before-3.0-20261216-131105.dump`，旧 Compose 备份 `~/agentary/docker-compose.postgres.yml.pre-3.0-20261216-131105`；Redis 容器已停止但保留卷便于回滚；Connector / DSH 插件未升级）。未做真实 DSH GUI 端到端和 72h soak。
 
 
 ## 线上服务
@@ -72,8 +72,8 @@ Apache-2.0 项目，已经裁剪成**单人自用的自托管部署**：一台 G
 | 管理员邮箱 | `admin@local.test` |
 | 管理员密码 | `<已移除，见服务器上的 deploy.env>` |
 | 健康检查 | `GET /api/v2/health/ready` → `{"status":"ready"}` |
-| 数据库 | PostgreSQL 17（Docker 卷 `agents-anywhere-pg-next`） |
-| 缓存 | 不再使用 Redis（3.0 起无 Redis 依赖；旧卷 `agents-anywhere-redis-next` 仅保留用于回滚） |
+| 数据库 | PostgreSQL 17（Docker 卷 `agentary-pg-next`） |
+| 缓存 | 不再使用 Redis（3.0 起无 Redis 依赖；旧卷 `agentary-redis-next` 仅保留用于回滚） |
 
 GCP 实例 `origin-tokyo`（`project-dca2fb27-3f4d-439c-882` / `asia-northeast1-a` / `e2-medium`），
 静态 IP `34.180.83.53`。US 原实例 `origin` 与旧静态 IP `aaip` 已删除，
@@ -123,12 +123,12 @@ DSH 是已运行的 GUI，AA 只能作为插件挂进去读它的会话存储。
 
 ```
 只开 DSH      → 插件自己起随包/已安装的 aa-connector 二进制（日常）
-手动 CLI      → rust/target/debug/anywhere-cli start --config ~/.agents-anywhere/connector.json
+手动 CLI      → rust/target/debug/anywhere-cli start --config ~/.agentary/connector.json
 ```
 
 两者共用**同一个 connector 身份** `conn_-hxrAnWXxP_t9w`，所以手机端看到的是同一台设备。
 
-bridge 端点：`~/.agents-anywhere/dsh-bridge/connector.json`，记录当前持有者的 pid。
+bridge 端点：`~/.agentary/dsh-bridge/connector.json`，记录当前持有者的 pid。
 
 ### 3. 凭据分散在四个地方，改地址要一起改
 
@@ -136,10 +136,10 @@ bridge 端点：`~/.agents-anywhere/dsh-bridge/connector.json`，记录当前持
 
 | 位置 | 作用 |
 | --- | --- |
-| `~/.agents-anywhere/dsh-bridge-next/settings.json` | 插件启动读它，和 account 的地址比对 |
-| `~/.agents-anywhere/dsh-bridge-next/account.json` | 登录账号 |
-| `~/.agents-anywhere/dsh-bridge-next/bindings/<hash>.json` | 设备凭据 |
-| `~/.agents-anywhere/dsh-bridge-next/connector/connector.json` | 插件启动时用上面三者**重写** |
+| `~/.agentary/dsh-bridge-next/settings.json` | 插件启动读它，和 account 的地址比对 |
+| `~/.agentary/dsh-bridge-next/account.json` | 登录账号 |
+| `~/.agentary/dsh-bridge-next/bindings/<hash>.json` | 设备凭据 |
+| `~/.agentary/dsh-bridge-next/connector/connector.json` | 插件启动时用上面三者**重写** |
 
 两个陷阱：
 
@@ -173,6 +173,38 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 > `connector/` 源码路径、`uv run`/`pytest` 命令、`lib/bundled-connector` 快照与 uv/Python 设置
 > 都只描述当时状态，相关目录和脚本现已删除（见开头「3.0 重构收口状态」）。
 
+### 桌面宿主融合 Codex Switcher 与版本升级 3.1.0（2026-12-20）
+
+- **共享账号库**：新增 `desktop/src/codex_accounts.rs`（GUI 与 daemon 共用）。账号库迁到
+  `~/.agentary/desktop/codex-accounts.json`（0600，结构与 `~/.codex-switcher/accounts.json`
+  兼容）；首次启动（GUI 或 daemon 任一先启动）自动从 `~/.codex-switcher/accounts.json` 迁移，仅保留
+  ChatGPT OAuth 账号（跳过 API Key），不修改旧文件与 `~/.codex/auth.json`。加载 / 打开页签 / 切换前
+  按 `~/.codex/auth.json`（遵守 `CODEX_HOME`）校正当前账号并回存最新 token，未知 ChatGPT 登录态
+  自动保存为新账号；切换直接原子写入 `auth.json`（不检测/不终止运行中的 Codex 进程）。
+- **浏览器 OAuth 登录**：PKCE S256，优先 `127.0.0.1:1455` 回调（占用回退随机端口），`xdg-open` 打开
+  授权页；重复 `account_id` 更新已有账号（保留 `id` 与名称），登录成功不自动切换当前账号。
+- **额度与缓存**：调用 ChatGPT `wham/usage`，解析 5 小时 / 周窗口剩余百分比与重置时间并回写
+  `plan_type`；`access_token` 60 秒内过期或接口 401 时按需用 `refresh_token` 刷新一次并回存；活跃账号
+  检测到 `codex` / `codex app-server` 运行中则跳过刷新与本次拉取；请求复用 Connector 的
+  `connector_proxy`（为空/direct 走系统代理环境变量）。共享缓存 `codex-usage-cache.json`（0600），
+  GUI 页签打开时每 60 秒拉取全部账号，daemon 每 60 秒只刷新当前活跃账号。
+- **账号管理界面**：侧边栏新增「Codex 账号」页签（顺序：用量 / Codex 账号 / 模型定价 / 状态 / 设置），
+  账号卡片支持行内重命名、套餐徽章、当前标记、最近使用时间、5 小时/周额度进度条与重置倒计时、
+  切换/删除（删当前账号自动切到剩余第一个）；整库明文 JSON 导出与合并导入（原生文件对话框，跳过
+  API Key，按 `id` + `account_id` 去重）。
+- **托盘子菜单与跨进程锁**：daemon 托盘菜单改为 打开窗口 / 分隔线 /「切换账号」子菜单 / 退出，当前
+  账号打勾并显示 `5h xx% / 周 xx%` 额度摘要，其余仅名称，点击即切换；账号库/缓存变化或额度刷新后
+  重建菜单。所有敏感文件 0600 原子写入，`codex-accounts.lock` 的 `flock` 串行化账号库、`auth.json`
+  与令牌刷新（GUI 与 daemon 并发安全）。
+- **依赖**：桌面新增 `tauri-plugin-dialog`、`chrono`；`reqwest` 增加 `socks` feature。
+- **版本升级**：全仓库统一到 `3.1.0`——`desktop/Cargo.toml`、`desktop/tauri.conf.json`、
+  `desktop/src/state.rs`、前端默认版本与侧栏、`rust/Cargo.toml` workspace（含 server/contract/core）、
+  `rust/aa-connector/Cargo.toml`、Android `versionName = "3.1.0"` / `versionCode = 22`，Connector
+  物化路径改为 `~/.agentary/desktop/connector-bin/3.1.0/aa-connector`；`AGENTS.md`、`PROJECT.md`、
+  `rust/README.md` 同步。
+- 明确不做：API Key 账号管理、配额 credits / 每日 token 统计、自动预热、遮罩、会话恢复、切换时进程
+  检测、LAN Web、加密导入导出；旧 Codex Switcher 文件保持只读不改。
+
 ### Codex 真机 UI 验证与权限选择修复（2026-12-19）
 
 - **真机 UI 验证**：在 OPPO `PERM00` 上安装最新 debug APK 并登录，通过隔离的临时 `codexHome`（`/tmp/aa-codex-ui-test/codex-home`，复制 `auth.json` 与最小 `config.toml`，测试后删除并恢复 runtime 配置为 `{}`）避免污染用户 `~/.codex`；在手机上新建 Codex 会话、发送「Reply exactly AA_CODEX_OK」，手机界面收到并显示助手回复 `AA_CODEX_OK`。测试期间产生的 AA 会话与 Codex 线程均已归档/清理（此前误建的 `01a28980-...` 线程已用 `codex delete --force` 删除）。
@@ -183,7 +215,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 ### 原生 Codex 会话执行与 Antigravity 桌面桥接（2026-12-18）
 
 - **Connector 原生 Codex 会话执行**：`rust/aa-connector/src/runtime/codex.rs` 与 `codex_ipc.rs` 补齐 `session.create`、`session.send_message`、`session.steer`、`session.interrupt`、`session.state`、`session.capabilities`、`session.selections.update`、`session.close`、`interaction.respond` 等会话 RPC；有已安装的 `codex` 时启动 `codex app-server`，线程被 Codex Desktop / IDE 持有时改用 `$CODEX_HOME/ipc/ipc.sock` 的 owner/follower 协议跟随（`thread-follower-start-turn` / `steer-turn` / `interrupt-turn` 等），把回复与轮次事件投影为时间线 ingest；不再固定返回 `runtime_unavailable`（仅未启动或不可用时提示）。
-- **Antigravity 改为 `antigravity-desktop` 桌面桥接**：`runtime/antigravity_desktop.rs` 与 `runtime/http.rs` 通过本机 sidecar bridge（`~/.agents-anywhere/antigravity-bridge.json`）驱动正在运行的 Antigravity 桌面（`startConversation` / `sendMessage`、官方 transcript 轮询、ingest 与历史会话导入），不启动桌面、不读取 OAuth 凭据；`runtime.discover` 依次上报 `codex`、`dsh`、`antigravity-desktop`、`raccoon`，移除 `antigravity`（`agy` CLI ACP）分支。**取代 2026-12-15「只保留 agy、删除 antigravity-desktop」的决定**（下方 2026-12-15 相关记录已加历史标注）。
+- **Antigravity 改为 `antigravity-desktop` 桌面桥接**：`runtime/antigravity_desktop.rs` 与 `runtime/http.rs` 通过本机 sidecar bridge（`~/.agentary/antigravity-bridge.json`）驱动正在运行的 Antigravity 桌面（`startConversation` / `sendMessage`、官方 transcript 轮询、ingest 与历史会话导入），不启动桌面、不读取 OAuth 凭据；`runtime.discover` 依次上报 `codex`、`dsh`、`antigravity-desktop`、`raccoon`，移除 `antigravity`（`agy` CLI ACP）分支。**取代 2026-12-15「只保留 agy、删除 antigravity-desktop」的决定**（下方 2026-12-15 相关记录已加历史标注）。
 - **三端同步**：Server 运行时类型走动态发现（`connector_runtime_types`），补充 `antigravity-desktop` 描述符/会话测试；Android 新增标签「Antigravity Desktop (Bridge)」、Antigravity 图标别名 `antigravitydesktop` 与排序槽位（保留旧 `antigravity` 映射兼容存量数据）；契约与 README 运行时列表同步。
 - **质量与交付**：清理 `aa-connector` 22 个编译警告，修复 `rust/aa-connector/tests/transport_control.rs` 运行时列表测试为 `codex, dsh, antigravity-desktop, raccoon`；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 通过。Codex 与 Antigravity 分两次提交（`feat(connector): 原生 Codex 会话执行`、`feat(connector): Antigravity 桌面桥接与三端同步`）；release `aa-connector` 已通过 `bundle-connector.ts` 打包并由 DSH 插件加载（2026-12-18 22:20 启动 DSH，插件日志 `connector.binary_ready {"version":"3.0.0","source":"installed"}`，Connector 进程为新物化二进制）；生产 Server 已收到新运行时列表（`codex`/`dsh`/`antigravity-desktop`/`raccoon`）。端到端验证：通过生产 Server API 创建 Codex 会话 `sess_CQ_9l_lGT3ixUKr2Sm9AHg`（`rti_8nf1Emp3q-H6XQU8`）并发送消息，收到助手回复 `AA_CODEX_OK`，会话状态 `idle`、`error=null`；首次发送因 Codex 账号额度 `usageLimitExceeded` 失败，22:19 重置后成功。手机端真机 UI 验证见 2026-12-19 记录。
 - 版本：无接口版本变化，Server / Connector / DSH 插件 / Android 仍为 `3.0.0`。
@@ -267,7 +299,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   `/sessions/create-and-start`（项目绑定、`/goal`/`/plan` 意图解析、goal/planning 创建预留、
   `session.create` 转发与 active run 跟踪，未含内联附件与 runtimeOptions）也已迁移。
   第一方 OAuth 授权码流程（`GET/POST /oauth/authorize`、`POST /oauth/token`，仅
-  mobile/dsh-plugin 两个公开客户端；`agents-anywhere-desktop` 已删除）也已迁移。
+  mobile/dsh-plugin 两个公开客户端；`agentary-desktop` 已删除）也已迁移。
   用量报表/会话明细/导出（`/usage/report|session|export`）与用量导入
   `/usage/import/{format}`（首次定价历史回填、历史版本定价）已迁移；用量报表缓存/预热已接入。
   文件与附件整组 17 条（会话附件上传/下载/open/thumb、本地签名 URL、公开分享附件、
@@ -373,7 +405,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   `claude-agent-sdk` 依赖。
 - **Server（Python）**：删除 `infra/runtimes/claude` SDK 驱动；`KNOWN_RUNTIME_TYPES` 与
   `_PROTOCOL_1_RUNTIME_NAMES`/`LegacyRuntimeName` 收缩为 codex/acp/dsh（antigravity/raccoon 仍按
-  runtime-control 动态发现）；OAuth 第一方客户端删除 `agents-anywhere-desktop`，登录页只接受
+  runtime-control 动态发现）；OAuth 第一方客户端删除 `agentary-desktop`，登录页只接受
   plugin/mobile 授权链接。
 - **Android**：删除 Claude/Pi 运行时标签、图标、权限模式与配置字段、错误码资源；设备排序
   改为 codex/dsh/antigravity/raccoon；`RuntimeErrorTextTest`/`DeviceRuntimeTypesTest` 改用保留 runtime。
@@ -407,7 +439,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 - 版本：Android `2.7.1`（versionCode 20）；Server / Connector / DSH 插件版本不变（无接口与协议改动）。
 - 验证：Android `assembleDebug`、`testDebugUnitTest`、`compileDebugAndroidTestKotlin` 通过；
   两个矢量图渲染核对过 16dp 下的可辨识度；Connector 相关定向测试 80 项、DSH 插件 13 项单测与
-  host/scripts typecheck 通过。APK 在 `dist/agents-anywhere-2.7.1-subagent-entry-icons-debug.apk`，未装真机。
+  host/scripts typecheck 通过。APK 在 `dist/agentary-2.7.1-subagent-entry-icons-debug.apk`，未装真机。
 - **还需要重新加载 Connector**：插件「重新加载 Connector」或重启 DSH 之后，新快照才会被物化；
   届时 Connector 会在下一次清单扫描里发现父链接并把那 4 行改成 `kind=subagent`，
   首页就不再显示 `子代理 · research`。**存量行不会自动回正**：需要父对话在
@@ -422,7 +454,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 - **DSH 插件**：清单阶段对每个已发布父会话扫一次子智能体目录；新增「重新加载 Connector」按钮（停 → 丢弃已物化快照 → 按新 digest 重新物化 → 启动），不用重启 DSH。
 - **Server 杂项**：迁移分类改为比对 SQLAlchemy 元数据，新增迁移不必再改分类器；删掉已删除 Web 控制台留下的静态兜底路由（未知路径一律 404）；`test_v2_42` 不再跨越不可逆的 v2_52/v2_58 降级；删除引用已删契约的 `connector/tests/test_dsh_contracts.py`。
 - 版本：Server `2.7.0`、schema `2.64`（`v2_64`）、Connector `2.6.0`、DSH 插件 `2.5.0`、Android `2.7.0`（versionCode 19）。
-- 验证：Server 全量 `pytest` 通过（改动前有 12 项失败）；Connector 1679 通过 / 2 跳过（含新增的父链接测试 2 项）；DSH 插件三套 typecheck、13 项单测、`tsdown` 构建与 `check-build` 通过；Android `assembleDebug`、`testDebugUnitTest`、`compileDebugAndroidTestKotlin` 通过。APK 在 `dist/agents-anywhere-2.7.0-usage-subagents-debug.apk`，未装真机。
+- 验证：Server 全量 `pytest` 通过（改动前有 12 项失败）；Connector 1679 通过 / 2 跳过（含新增的父链接测试 2 项）；DSH 插件三套 typecheck、13 项单测、`tsdown` 构建与 `check-build` 通过；Android `assembleDebug`、`testDebugUnitTest`、`compileDebugAndroidTestKotlin` 通过。APK 在 `dist/agentary-2.7.0-usage-subagents-debug.apk`，未装真机。
 - 部署状态（2026-12-12 15:05）：生产库已备份到 VM `~/aa-before-2.7.0-20261212-070100.dump`（50 MB），`v2_64` 已执行；Server 已按 `--prod` 重建并重启，`/api/v2/health` 返回 `2.7.0`，`ready` 为 200、schema `2.64`。带鉴权的 90 天报表返回 `dayOnly`（46 天），榜单与筛选项已无 `efforts`，会话不再带 `takeover`。APK 已安装到手机。**还需要重启一次 DSH**：插件 Host 侧改动（子智能体续聊、重新加载按钮）只有重启才生效；`dsh-plugin/lib/bundled-connector` 仍是旧的 Connector 源码。
 - 遗留：仓库里有四个一次性补丁脚本没删（运行时的保护机制拦住了删除）：`server/_tmp_patch_agent_server.py`、`android/.takeover_patch.py`、`dsh-plugin/scripts/_apply-p1-p5.mjs`、`dsh-plugin/scripts/_apply_copy.mjs`，可以直接删。
 
@@ -434,7 +466,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 - **子智能体不再进对话列表**：Server 的 `sessions` 新增 `kind`（`chat|subagent`）与 `parent_external_session_id`，迁移 `v2_63` 回填存量 `source_state_reason='subagent'` 的行；所有会话列表、项目会话、Dashboard 与历史快照一律排除子智能体。`SessionView` 新增 `kind`、`parentSessionId`；新接口 `GET /api/v2/sessions/{id}/subagents`。
 - **对话内切换子智能体**：App 会话详情顶栏新增「子智能体」按钮（数量），点开底部抽屉列出子对话并可直接切换；子智能体会话只读，顶部提供「父对话」返回。Antigravity 的原生清单把 `_meta.aa.parentSessionId` 转成 metadata 上报；DSH 插件同步流把父会话的子智能体作为只读会话发布。
 - 版本：Server `2.6.0`、schema `2.63`（`v2_62` 加 `effort` 列，`v2_63` 加会话两列）、Connector `2.5.0`、DSH 插件 `2.4.0`、Android `2.6.0`（versionCode 18）。
-- 部署状态（2026-12-12 08:20）：生产库已备份到 VM `~/aa-before-2.6.0-20261212-000537.dump`（46 MB），`v2_62`/`v2_63` 已执行；Server 已按 `--prod` 重建并重启，`/api/v2/health` 返回 `2.6.0`，`ready` 为 200、schema `2.63`。`/usage/report?period=90d` 已返回 `dayHours`，`efforts` 榜已出现真实数据（`high`）。APK 在 `dist/agents-anywhere-2.6.0-heatmap-subagents-debug.apk`，未安装到真机（adb 设备未授权）。
+- 部署状态（2026-12-12 08:20）：生产库已备份到 VM `~/aa-before-2.6.0-20261212-000537.dump`（46 MB），`v2_62`/`v2_63` 已执行；Server 已按 `--prod` 重建并重启，`/api/v2/health` 返回 `2.6.0`，`ready` 为 200、schema `2.63`。`/usage/report?period=90d` 已返回 `dayHours`，`efforts` 榜已出现真实数据（`high`）。APK 在 `dist/agentary-2.6.0-heatmap-subagents-debug.apk`，未安装到真机（adb 设备未授权）。
 - **还需要重启一次 DSH**：插件 Host 侧（DSH 子智能体发布、清单指纹带上父链接）只有在 DSH 启动时才会重新物化 Connector 快照。已在 08:06 随 DSH 重启生效的是思考强度采集；在那之后改的"清单指纹包含父链接"必须再重启一次才会重发存量 Antigravity 子代理行，届时它们才会变成 `kind=subagent` 并挂上父对话。热力图与 App 侧不受影响。
 - 验证：Server 相关测试（用量报表 3 项、子智能体清单 1 项、迁移 127 项、会话/架构 223 项）通过；`test_backend_mvp.py` 的 5 项失败已确认与本次改动无关（回退 `connector_notifications.py` 后同样失败，是 `/agents/*/modes` 等旧接口断言）；Connector 用量测试 23 项通过；DSH 插件 typecheck、build、`check-build`（含客户端真实渲染）通过；Android `assembleDebug`、`testDebugUnitTest` 通过。已知：`tests/test_database_migrations.py::test_v2_42_replaces_dashboard_tables_with_usage_events` 仍因仓库已删除的 `runtime_channel_sync` 降级链失败，与本轮改动无关；`test_backend_mvp.py` 有 5 项旧接口断言失败（`/agents/*/modes` 仍返回 200），同样是既有状态。
 
@@ -451,7 +483,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
   会在下一轮扫描进入报表。
 
 验证：Connector 相关定向测试 74 项通过；Android `assembleDebug`、`testDebugUnitTest`
-通过，APK 在 `dist/agents-anywhere-2.5.1-subagent-usage-debug.apk`。尚未重启 DSH / Antigravity，
+通过，APK 在 `dist/agentary-2.5.1-subagent-usage-debug.apk`。尚未重启 DSH / Antigravity，
 也未安装 APK，因此线上行为要等重启和安装后才生效。
 
 ### 移动工作台：任务卡、Now、收件箱与语音（2.5.0）
@@ -468,7 +500,7 @@ HTTPS/本机来源下用 `crypto.subtle` 算 PBKDF2 verifier。当前部署是 H
 
 验证：Server 任务 API 定向 22 项通过，`v2_61` 在一次性 PostgreSQL 上执行并跑通任务 CRUD；Android `testDebugUnitTest`、`assembleDebug`、`compileDebugAndroidTestKotlin` 通过。真机未安装（adb 设备未授权），晨报/通知快捷操作/语音只做了编译和单测层面的验证。
 
-部署状态（2026-12-11 12:00）：生产库已备份到 `~/aa-before-2.5.0-20261211-035833.dump`（40 MB），已执行 `v2_61` 迁移并重启应用容器；`/api/v2/health` 返回 `2.5.0`，`ready` 为 200、schema `2.61`，`tasks` / `task_sessions` 已建，`/api/v2/tasks` 未带 token 返回 401。Android `2.5.0` Debug APK 已构建（`dist/agents-anywhere-2.5.0-workbench-debug.apk`），待安装。
+部署状态（2026-12-11 12:00）：生产库已备份到 `~/aa-before-2.5.0-20261211-035833.dump`（40 MB），已执行 `v2_61` 迁移并重启应用容器；`/api/v2/health` 返回 `2.5.0`，`ready` 为 200、schema `2.61`，`tasks` / `task_sessions` 已建，`/api/v2/tasks` 未带 token 返回 401。Android `2.5.0` Debug APK 已构建（`dist/agentary-2.5.0-workbench-debug.apk`），待安装。
 
 ### 监听通知不再固定（2.5.1，仅 Android）
 
@@ -559,7 +591,7 @@ JWT 到期（本机为 2026-12-31）后必须重开桌面端重新登录，AA �
 
 **手机上仍看不到，是 App 太旧**：`raccoon` 的显示名与「用量」页文案是在
 `RuntimeIdentity.kt`、`usage_strings.xml` 之后才加的，仓库里已构建的
-`agents-anywhere-2.4.0-ui-optimized-debug.apk`（16:02 打包）早于这些改动，dex 里没有
+`agentary-2.4.0-ui-optimized-debug.apk`（16:02 打包）早于这些改动，dex 里没有
 `raccoon` 字符串。装 `android/app/build/outputs/apk/debug/app-debug.apk` 后，
 设备页「Agents 管理 → 添加」里才会出现「商汤小浣熊」。装完还需要**在该设备上添加一次
 raccoon 实例**（当时 `device_runtimes` 只有 codex / dsh / antigravity 三条；`antigravity-desktop` 已删除；2026-12-18 已改为 `antigravity-desktop` 桌面桥接，见上方记录），
@@ -618,7 +650,7 @@ Connector 把整批当失败重试 —— **一条小浣熊记录会让同批的
 - **定价**：每个模型默认 0，按人民币每百万 Token 手工定价，可带峰谷时段。改价只影响之后
   产生的事实，第一次定价会为该模型此前未计价的用量补算一次；每笔账都记了当时的
   `price_id`，可回答"这条记录当时按什么价格算的"。
-- **DSH 插件**：`dsh-plugin/` 是 `@agents-anywhere/dsh-bridge-next` 2.3.0 的分支（与登录、
+- **DSH 插件**：`dsh-plugin/` 是 `@agentary/dsh-bridge-next` 2.3.0 的分支（与登录、
   Connector 管理同一个插件，不另装一个）。用量入口在设置 →「用量与费用」，另有输入框费用条、
   每轮费用、侧栏今日费用和峰谷切换提醒。
 - **手机**：新增「用量」页（概览 / 用量 / 定价 / 显示），会话里加输入框费用条、每轮费用，
@@ -722,10 +754,10 @@ Connector 把整批当失败重试 —— **一条小浣熊记录会让同批的
 
 ## 一个改不掉的限制
 
-DSH 插件面板第一个按钮「登录 Agents Anywhere Cloud」**写死**指向官方云
+DSH 插件面板第一个按钮「登录 Agentary Cloud」**写死**指向官方云
 （`manager.ts` 里 `target === 'cloud'` 直接用 `CLOUD_API_BASE_URL`），改配置无效。
 
-**要连自己的服务器，只能用下面那个「连接到你自己的 Agents Anywhere 服务实例」输入框。**
+**要连自己的服务器，只能用下面那个「连接到你自己的 Agentary 服务实例」输入框。**
 别点第一个，点了会切回官方云。
 
 插件登录成功后显示的「Web onboarding / 继续设置」链接指向已删除的页面，点了会看到
@@ -813,14 +845,14 @@ DSH 插件面板第一个按钮「登录 Agents Anywhere Cloud」**写死**指�
 
 ```bash
 ./sync-to-vm.sh          # 只同步（不重启服务）
-./sync-to-vm.sh --dev    # 同步 + 重启 VM 上的 ~/agents-anywhere/dev.sh
+./sync-to-vm.sh --dev    # 同步 + 重启 VM 上的 ~/agentary/dev.sh
 ./sync-to-vm.sh --prod   # 同步 + 重建镜像（改了 rust/ 源码或 Dockerfile 时用）
 ```
 
 VM 上运行的是 **Rust `aa-server` 镜像**（`docker/Dockerfile` 多阶段构建，运行镜像只有
 `/usr/local/bin/aa-server`）；源码没有热重载，改 Rust 代码需重建镜像并重启 `server-next`
 容器，改登录页（`rust/aa-server/web/index.html`）也需重新编译镜像因为它用 `include_str!` 内嵌。
-VM 上的 `~/agents-anywhere/dev.sh`、`prod.sh` 是部署机残留脚本；`deploy.env` 含密码，
+VM 上的 `~/agentary/dev.sh`、`prod.sh` 是部署机残留脚本；`deploy.env` 含密码，
 **不要提交**。
 
 ### 构建 Android APK
@@ -859,7 +891,7 @@ Python 源码，`lib/bundled-connector` 已不存在。插件启动时使用随�
 
 **桌面端会抢走 Connector 凭据（历史，桌面端已删除）**：2026-12-08 桌面端 AppImage 启动后把
 `conn_-hxrAnWXxP_t9w` 的 token 轮换成桌面自己的，插件的 binding 随即失效
-（`/connector/auth` 返回 401）。桌面端已从仓库删除，但本机 `~/Applications/AgentsAnywhere.AppImage`
+（`/connector/auth` 返回 401）。桌面端已从仓库删除，但本机 `~/Applications/Agentary.AppImage`
 可能还在；只要它再启动就会再抢一次。避免的办法是删掉那个 AppImage，或以后只让插件启动
 Connector。
 
@@ -931,5 +963,5 @@ CPU 73°C、GPU 46°C、双风扇 2500+2700 rpm、电池 100% 充电中）。
 **不要提交**：`dist/`、`node_modules/`、`.venv/`、`deploy.env`、`android/local.properties`、
 `yarn-env.sh`。
 
-本文档已不再包含密码和 token；凭据只存在于服务器上的 `~/agents-anywhere/deploy.env`，
+本文档已不再包含密码和 token；凭据只存在于服务器上的 `~/agentary/deploy.env`，
 **不要写回仓库**。

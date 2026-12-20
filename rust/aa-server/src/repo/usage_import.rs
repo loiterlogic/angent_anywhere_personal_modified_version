@@ -520,6 +520,7 @@ impl ImportCollector {
             channel: optional("channel"),
             group_key: optional("group"),
             counts: values,
+            credits: None,
         });
         Ok(())
     }
@@ -937,7 +938,7 @@ fn parse_synthetic(
 ) -> Result<(), String> {
     let doc = object(Some(document), "synthetic")?;
     if let Some(schema) = doc.get("schema") {
-        if schema.as_str() != Some("agents-anywhere/usage-baseline/v1") {
+        if schema.as_str() != Some("agentary/usage-baseline/v1") {
             return Err("synthetic.schema is not a supported usage baseline".into());
         }
     }
@@ -1015,7 +1016,7 @@ mod tests {
 
     fn synthetic() -> Value {
         json!({
-            "schema": "agents-anywhere/usage-baseline/v1",
+            "schema": "agentary/usage-baseline/v1",
             "totalTokens": 46,
             "days": [{
                 "date": "2026-02-03",

@@ -140,7 +140,6 @@ async fn handle_dashboard_socket(socket: WebSocket, state: AppState, user_id: St
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         state.hub.record_lag();
-                        crate::metrics::ServerMetrics::incr(&state.metrics.ws_lag_total);
                         if send_dashboard_snapshot(&mut sink, &state, &user_id, delta, &mut revision, max_bytes).await.is_err() { break; }
                         continue;
                     }
