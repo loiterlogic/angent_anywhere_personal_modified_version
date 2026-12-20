@@ -48,6 +48,13 @@ for size in 32 128 256 512; do
   mkdir -p "$icon_dir"
   cp "$icon_src" "$icon_dir/agentary.png"
 done
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -f -t "$HOME_DIR/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
+fi
+touch "$DESKTOP_DIR/agentary.desktop"
 echo "==> Installed icons"
 
 # Update connector-runtime.json desktop fields, keeping every other key intact.
