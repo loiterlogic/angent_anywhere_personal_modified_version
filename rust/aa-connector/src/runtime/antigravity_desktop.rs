@@ -82,6 +82,12 @@ const FALLBACK_MODELS: &[(&str, &str, &str)] = &[
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 const TURN_TIMEOUT: Duration = Duration::from_secs(1800);
 const INVENTORY_INTERVAL: Duration = Duration::from_secs(60);
+/// Cheap live-status poll between full inventory scans. Only the last steps of
+/// each known conversation are fetched so a turn started or finished in the
+/// Antigravity desktop shows up on the phone within seconds, not a minute.
+const LIVE_STATUS_INTERVAL: Duration = Duration::from_secs(5);
+/// Upper bound of conversations whose live status is polled per cycle.
+const LIVE_STATUS_CONVERSATION_LIMIT: usize = 20;
 /// Consecutive transient bridge errors tolerated before failing a live turn.
 const POLL_ERROR_LIMIT: u32 = 20;
 
@@ -222,7 +228,7 @@ fn read_discovery() -> Option<Discovery> {
 
 /// Antigravity desktop data directory: discovery `appData` when present,
 /// otherwise the default `~/.gemini/antigravity`.
-fn app_data_dir() -> PathBuf {
+pub(crate) fn app_data_dir() -> PathBuf {
     if let Some(app_data) = read_discovery().and_then(|discovery| discovery.app_data) {
         return app_data;
     }
@@ -302,7 +308,7 @@ fn annotation_archived(text: &str) -> bool {
 
 /// Scan `appData/annotations/*.pbtxt` and return archived conversation ids.
 /// Missing directories, unreadable or malformed files are skipped.
-fn read_archived_conversation_ids(app_data: &Path) -> HashSet<String> {
+pub(crate) fn read_archived_conversation_ids(app_data: &Path) -> HashSet<String> {
     let mut ids = HashSet::new();
     let Ok(entries) = std::fs::read_dir(app_data.join("annotations")) else {
         return ids;
@@ -451,6 +457,9 @@ pub struct DesktopBridge {
     pollers: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     inventory_task: Mutex<Option<tokio::task::AbortHandle>>,
     stopping: AtomicBool,
+    /// Sessions whose local poller was stopped by `session.interrupt` while
+    /// the desktop keeps working on the turn. The next send clears the flag.
+    interrupt_requested: Mutex<HashSet<String>>,
 }
 
 impl DesktopBridge {
@@ -466,6 +475,7 @@ impl DesktopBridge {
             pollers: Mutex::new(HashMap::new()),
             inventory_task: Mutex::new(None),
             stopping: AtomicBool::new(false),
+            interrupt_requested: Mutex::new(HashSet::new()),
         })
     }
 
@@ -532,14 +542,96 @@ impl DesktopBridge {
     // -- inventory ---------------------------------------------------------
 
     async fn inventory_loop(self: Arc<Self>) {
+        let mut last_inventory: Option<tokio::time::Instant> = None;
         loop {
             if self.stopping.load(Ordering::SeqCst) {
                 break;
             }
-            if let Err(error) = self.publish_inventory().await {
-                tracing::debug!(%error.message, "antigravity-desktop inventory scan failed");
+            let inventory_due = last_inventory.is_none_or(|at| at.elapsed() >= INVENTORY_INTERVAL);
+            if inventory_due {
+                last_inventory = Some(tokio::time::Instant::now());
+                if let Err(error) = self.publish_inventory().await {
+                    tracing::debug!(%error.message, "antigravity-desktop inventory scan failed");
+                }
+            } else {
+                self.poll_live_status().await;
             }
-            tokio::time::sleep(INVENTORY_INTERVAL).await;
+            let sleep = if inventory_due {
+                LIVE_STATUS_INTERVAL
+            } else {
+                LIVE_STATUS_INTERVAL.min(
+                    INVENTORY_INTERVAL
+                        .saturating_sub(last_inventory.map(|at| at.elapsed()).unwrap_or_default()),
+                )
+            };
+            tokio::time::sleep(sleep).await;
+        }
+    }
+
+    /// Poll the newest transcript steps of known conversations and publish a
+    /// `session.state.updated` whenever a conversation's live status flips.
+    /// Conversations with an in-flight Connector turn (`active`) are owned by
+    /// their poller and skipped.
+    async fn poll_live_status(&self) {
+        let (runtime_id, targets) = {
+            let sessions = self.sessions.lock().await;
+            let mut targets: Vec<(String, String)> = sessions
+                .iter()
+                .filter(|(_, state)| !state.active)
+                .filter_map(|(session_id, state)| {
+                    state
+                        .external_session_id
+                        .as_ref()
+                        .map(|external| (session_id.clone(), external.clone()))
+                })
+                .collect();
+            targets.sort();
+            targets.truncate(LIVE_STATUS_CONVERSATION_LIMIT);
+            (self.runtime_id().await, targets)
+        };
+        for (session_id, external) in targets {
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
+            let Ok(result) = bridge_call(
+                "/aa/steps",
+                json!({"conversationId": external, "after": -1, "limit": 6}),
+                Duration::from_secs(10),
+            )
+            .await
+            else {
+                continue;
+            };
+            let steps = result
+                .get("steps")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let live = steps_live_running(&steps);
+            let flip = {
+                let mut sessions = self.sessions.lock().await;
+                match sessions.get_mut(&session_id) {
+                    Some(state) if !state.active && state.status != "error" => {
+                        let previous_running = state.status == "running";
+                        state.status = if live { "running" } else { "idle" }.to_string();
+                        previous_running != live
+                    }
+                    _ => false,
+                }
+            };
+            if flip {
+                self.notify(
+                    "session.state.updated",
+                    json!({
+                        "sessionId": session_id,
+                        "externalSessionId": external,
+                        "runtime": RUNTIME_DESKTOP,
+                        "runtimeId": runtime_id,
+                        "status": if live { "running" } else { "idle" },
+                    }),
+                )
+                .await;
+            }
         }
     }
 
@@ -556,6 +648,7 @@ impl DesktopBridge {
         let now = crate::time::utc_now();
         let archived_ids = read_archived_conversation_ids(&app_data_dir());
         let mut meta_notifications: Vec<Value> = Vec::new();
+        let mut state_updates: Vec<Value> = Vec::new();
         let mut timeline_syncs: Vec<Value> = Vec::new();
         let mut inventory_entries: HashMap<String, Value> = HashMap::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -656,6 +749,33 @@ impl DesktopBridge {
                         .and_then(Value::as_array)
                         .cloned()
                         .unwrap_or_default();
+                    // Turns driven from the desktop app (not through the Connector) never
+                    // send `session.state.updated`; derive the live status from the
+                    // transcript on every inventory pass so the phone sees them running.
+                    let live = steps_live_running(&raw_steps);
+                    let changed_status = {
+                        let mut sessions = self.sessions.lock().await;
+                        match sessions.get_mut(&session_id) {
+                            Some(state) if !state.active => {
+                                let previous = state.status.clone();
+                                state.status = if live { "running" } else { "idle" }.to_string();
+                                live || previous == "running"
+                            }
+                            _ => false,
+                        }
+                    };
+                    if changed_status {
+                        state_updates.push(json!({
+                            "method": "session.state.updated",
+                            "params": {
+                                "sessionId": session_id,
+                                "externalSessionId": conversation_id,
+                                "runtime": RUNTIME_DESKTOP,
+                                "runtimeId": runtime_id,
+                                "status": if live { "running" } else { "idle" },
+                            }
+                        }));
+                    }
                     let items = steps_to_items(&session_id, conversation_id, &raw_steps, true);
                     let digest = fingerprint(&json!([
                         title,
@@ -739,6 +859,7 @@ impl DesktopBridge {
             .map(|(_, value)| value)
             .collect();
         let mut batch = meta_notifications;
+        batch.extend(state_updates);
         batch.push(json!({
             "method": "session.inventory.begin",
             "params": {"runtime": RUNTIME_DESKTOP, "runtimeId": runtime_id},
@@ -832,9 +953,14 @@ impl DesktopBridge {
         let mut finished = false;
         let mut errors = 0u32;
         let mut last_error: Option<String> = None;
+        let mut interrupted = false;
         loop {
             if self.stopping.load(Ordering::SeqCst) {
                 return;
+            }
+            if self.interrupt_requested.lock().await.contains(session_id) {
+                interrupted = true;
+                break;
             }
             match bridge_call(
                 "/aa/steps",
@@ -852,6 +978,21 @@ impl DesktopBridge {
                         .unwrap_or_default();
                     self.publish_live_steps(session_id, conversation_id, &steps)
                         .await;
+                    // After a local interrupt the desktop keeps working; resume reporting
+                    // "running" once it shows a RUNNING step newer than the baseline.
+                    if self.interrupt_requested.lock().await.contains(session_id)
+                        && steps_live_running(&steps)
+                    {
+                        self.interrupt_requested.lock().await.remove(session_id);
+                        {
+                            let mut sessions = self.sessions.lock().await;
+                            if let Some(state) = sessions.get_mut(session_id) {
+                                state.status = "running".to_string();
+                            }
+                        }
+                        self.publish_state(session_id, conversation_id, "running")
+                            .await;
+                    }
                     if Self::turn_finished(&steps, baseline) {
                         finished = true;
                         break;
@@ -869,6 +1010,29 @@ impl DesktopBridge {
                 break;
             }
             tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        if interrupted {
+            // The desktop has no cancel API: stop following the turn locally
+            // and let the user keep chatting; the desktop keeps working and
+            // its remaining steps land in the transcript for the next sync.
+            let status = "idle";
+            {
+                let mut sessions = self.sessions.lock().await;
+                if let Some(state) = sessions.get_mut(session_id) {
+                    state.status = status.to_string();
+                    state.active = false;
+                }
+            }
+            self.publish_state(session_id, conversation_id, status)
+                .await;
+            self.publish_turn_ended(
+                session_id,
+                conversation_id,
+                "interrupted",
+                client_message_id,
+            )
+            .await;
+            return;
         }
         let status = if finished { "idle" } else { "error" };
         {
@@ -1210,7 +1374,7 @@ impl DesktopBridge {
                 "runtimeId": runtime_id,
                 "externalSessionId": external,
                 "status": status,
-                "statusReason": if read_only { json!("native_attach_required") } else { Value::Null },
+                "statusReason": Value::Null,
                 "error": null,
                 "selections": Value::Object(selections),
                 "metadata": {"readOnly": read_only},
@@ -1514,13 +1678,12 @@ impl DesktopBridge {
             .get("clientMessageId")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let (external, model, read_only, active) = {
+        let (external, model, active) = {
             let mut sessions = self.sessions.lock().await;
             match sessions.get_mut(&session_id) {
                 Some(state) => (
                     state.external_session_id.clone(),
                     state.model.clone(),
-                    state.read_only,
                     state.active,
                 ),
                 None => (
@@ -1529,17 +1692,10 @@ impl DesktopBridge {
                         .and_then(Value::as_str)
                         .map(str::to_string),
                     DEFAULT_MODEL.to_string(),
-                    true,
                     false,
                 ),
             }
         };
-        if read_only {
-            return Err(RuntimeFailure::new(
-                "agent_capability_unsupported",
-                "这是桌面端的历史会话，只能查看；请在手机端新建会话继续对话。",
-            ));
-        }
         if active {
             return Err(RuntimeFailure::new(
                 "session_conflict",
@@ -1551,6 +1707,8 @@ impl DesktopBridge {
         } else {
             model
         };
+        // A new message supersedes any local interrupt of the previous turn.
+        self.interrupt_requested.lock().await.remove(&session_id);
         self.publish_user_message(
             &session_id,
             external.as_deref(),
@@ -1588,20 +1746,27 @@ impl DesktopBridge {
         };
         // Baseline: the highest step index before this message, so an older
         // finished answer is not mistaken for the new turn.
-        let baseline = bridge_call(
+        let existing_steps = bridge_call(
             "/aa/steps",
             json!({"conversationId": external, "after": -1, "limit": 5000}),
             Duration::from_secs(20),
         )
         .await
         .ok()
-        .and_then(|value| {
-            value
-                .get("steps")
-                .and_then(Value::as_array)
-                .map(|steps| steps.iter().map(step_index).max().unwrap_or(-1))
-        })
-        .unwrap_or(-1);
+        .and_then(|value| value.get("steps").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+        // The desktop has no lock API; a turn in flight shows up as a
+        // RUNNING planner step, which means it is busy with this conversation.
+        if existing_steps.iter().any(|step| {
+            step.get("status").and_then(Value::as_str) == Some("RUNNING")
+                && step.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
+        }) {
+            return Err(RuntimeFailure::new(
+                "session_conflict",
+                "Antigravity 正在处理这个会话的上一条消息；请稍候再发送。",
+            ));
+        }
+        let baseline = existing_steps.iter().map(step_index).max().unwrap_or(-1);
         {
             let mut sessions = self.sessions.lock().await;
             let state = sessions.entry(session_id.clone()).or_default();
@@ -1618,7 +1783,7 @@ impl DesktopBridge {
         let task = tokio::spawn(async move {
             match bridge_call(
                 "/aa/send-message",
-                json!({"conversationId": ext, "message": content}),
+                json!({"conversationId": ext, "message": content, "asUser": true}),
                 Duration::from_secs(180),
             )
             .await
@@ -1661,6 +1826,66 @@ impl DesktopBridge {
         }))
     }
 
+    /// Local interrupt: the desktop exposes no cancel API. Stop following the
+    /// in-flight turn (pollers notice the flag within one poll interval) and
+    /// report the session as interrupted; the desktop keeps running the task.
+    pub async fn session_interrupt(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let runtime_id = self.runtime_id().await;
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| RuntimeFailure::new("invalid_request", "sessionId is required"))?
+            .to_string();
+        let (external, was_active) = {
+            let mut sessions = self.sessions.lock().await;
+            match sessions.get_mut(&session_id) {
+                Some(state) => {
+                    let active = state.active;
+                    state.active = false;
+                    state.status = "idle".to_string();
+                    (state.external_session_id.clone(), active)
+                }
+                None => {
+                    return Err(RuntimeFailure::new(
+                        "session_not_found",
+                        format!("unknown session {session_id}"),
+                    ))
+                }
+            }
+        };
+        self.interrupt_requested
+            .lock()
+            .await
+            .insert(session_id.clone());
+        if let Some(handle) = self.pollers.lock().await.remove(&session_id) {
+            handle.abort();
+        }
+        if was_active {
+            let external = external.clone().unwrap_or_default();
+            self.publish_state(&session_id, &external, "idle").await;
+            self.publish_turn_ended(
+                &session_id,
+                &external,
+                "interrupted",
+                params
+                    .get("clientMessageId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            )
+            .await;
+        }
+        Ok(json!({
+            "ok": true,
+            "interrupted": was_active,
+            "local": true,
+            "sessionId": session_id,
+            "externalSessionId": external,
+            "runtime": RUNTIME_DESKTOP,
+            "runtimeId": runtime_id,
+        }))
+    }
+
     pub async fn session_selections_update(&self, params: &Value) -> Result<Value, RuntimeFailure> {
         let runtime_id = self.runtime_id().await;
         let session_id = params
@@ -1682,7 +1907,7 @@ impl DesktopBridge {
         if state.read_only {
             return Err(RuntimeFailure::new(
                 "agent_capability_unsupported",
-                "桌面端历史会话是只读的，不能修改配置。",
+                "桌面端历史会话不能修改配置；可以继续发送消息。",
             ));
         }
         if let Some(model) = selections.get("model") {
@@ -1850,6 +2075,31 @@ fn step_index(step: &Value) -> i64 {
         Some(Value::String(text)) => text.trim().parse::<i64>().unwrap_or(-1),
         _ => -1,
     }
+}
+
+/// Whether the transcript's newest non-system step is still in flight.
+///
+/// Desktop background tasks leave `GENERIC RUNNING` step records that are never
+/// flipped back to DONE, so an older RUNNING step must not count. Only the last
+/// user/agent step decides: RUNNING/STREAMING/PENDING there means the desktop
+/// is working (planner thinking or a tool call executing).
+fn steps_live_running(steps: &[Value]) -> bool {
+    let latest = steps
+        .iter()
+        .filter(|step| {
+            step.get("status").and_then(Value::as_str) != Some("SYSTEM_MESSAGE")
+                && matches!(
+                    step.get("type").and_then(Value::as_str),
+                    Some("USER_INPUT" | "PLANNER_RESPONSE" | "GENERIC")
+                )
+        })
+        .max_by_key(|step| step_index(step));
+    latest.is_some_and(|step| {
+        matches!(
+            step.get("status").and_then(Value::as_str),
+            Some("RUNNING" | "STREAMING" | "PENDING")
+        )
+    })
 }
 
 fn step_status(status: Option<&str>) -> &'static str {
@@ -2219,7 +2469,7 @@ pub fn capability_set(
     } else {
         "runtime"
     };
-    let mut ids: Vec<&str> = vec!["session.send_message", "session.close"];
+    let mut ids: Vec<&str> = vec!["session.send_message", "session.close", "session.interrupt"];
     if session_read_only != Some(true) {
         ids.push("catalog.model");
     }
@@ -2270,6 +2520,209 @@ fn selection_id(catalog_type: &str, identity: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::State;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+    /// Async mutex: the guard is held across awaits in the test body.
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[derive(Clone, Default)]
+    struct MockBridge {
+        /// Number of `/aa/steps` polls answered as running before the turn finishes.
+        running_polls: StdArc<StdMutex<i64>>,
+        /// `(user step index of the latest turn, user step index the current
+        /// running_polls budget belongs to)` — both bumped per send.
+        user_step: StdArc<StdMutex<(i64, i64)>>,
+        /// When set, every conversation reports a RUNNING planner step (a
+        /// desktop turn in flight elsewhere).
+        busy: StdArc<StdMutex<bool>>,
+    }
+
+    async fn mock_handler(
+        State(mock): State<MockBridge>,
+        uri: axum::http::Uri,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        let path = uri.path().to_string();
+        match path.as_str() {
+            "/aa/ping" => {
+                Json(json!({"ok": true, "pid": 1, "appData": "/tmp", "lsVersion": "test"}))
+            }
+            "/aa/models" => Json(json!({
+                "models": [{"id": "model-a", "name": "Model A", "description": "a"}],
+                "default": "model-a"
+            })),
+            "/aa/new-conversation" => {
+                // Enqueue-and-return: the plugin answers before the turn runs.
+                Json(json!({"conversationId": "conv-live-1"}))
+            }
+            "/aa/send-message" => {
+                let conversation = body
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if conversation == "conv-live-1" {
+                    // The desktop appends the user's turn to the transcript.
+                    let mut user = mock.user_step.lock().unwrap();
+                    user.0 += 3;
+                    user.1 = user.0;
+                    *mock.running_polls.lock().unwrap() = -1;
+                } else {
+                    let mut user = mock.user_step.lock().unwrap();
+                    let base = 10;
+                    user.0 = base;
+                    user.1 = base;
+                    *mock.running_polls.lock().unwrap() = -1;
+                }
+                Json(json!({}))
+            }
+            "/aa/steps" => {
+                let conversation = body
+                    .get("conversationId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if conversation != "conv-live-1" {
+                    // A conversation the adapter did not create: a desktop
+                    // history session. It is "busy" when the desktop is
+                    // working on it; once the test marks it idle it reports
+                    // a finished reply newer than the baseline (step 10).
+                    let mut remaining = mock.running_polls.lock().unwrap();
+                    let (user_step, turn_started) = {
+                        let user = mock.user_step.lock().unwrap();
+                        (user.0, user.1)
+                    };
+                    let mut steps = vec![json!({
+                        "step_index": "1", "type": "PLANNER_RESPONSE", "status": "DONE",
+                        "content": "old answer", "created_at": "2026-12-23T12:00:01Z"
+                    })];
+                    if user_step > 0 {
+                        // After a send the desktop appends the user's turn.
+                        let base = user_step;
+                        steps.push(json!({
+                            "step_index": base.to_string(), "type": "USER_INPUT", "status": "DONE",
+                            "content": "<USER_REQUEST>\ncontinue\n</USER_REQUEST>", "created_at": "2026-12-23T12:05:00Z"
+                        }));
+                        let running =
+                            (base == turn_started && *remaining != 0) || *mock.busy.lock().unwrap();
+                        if running && *remaining > 0 {
+                            *remaining -= 1;
+                        }
+                        steps.push(json!({
+                            "step_index": (base + 1).to_string(), "type": "PLANNER_RESPONSE",
+                            "status": if running { "RUNNING" } else { "DONE" },
+                            "content": if running { "partial" } else { "continued answer" },
+                            "created_at": "2026-12-23T12:05:01Z"
+                        }));
+                    } else if *mock.busy.lock().unwrap() {
+                        steps.push(json!({
+                            "step_index": "1", "type": "PLANNER_RESPONSE", "status": "RUNNING",
+                            "content": "partial", "created_at": "2026-12-23T12:00:01Z"
+                        }));
+                    }
+                    return Json(json!({"steps": steps, "last": 10}));
+                }
+                // Simulated cumulative transcript: turn t (0-based) is steps
+                // 3t (user), 3t+1 (planner), 3t+2 (tool result). `user_step`
+                // holds the current turn's index (t * 3), bumped per send.
+                // `turn_started` is the user step of the turn `running_polls`
+                // applies to, so one run's remaining budget does not leak into
+                // the next send.
+                let (user_step, turn_started) = {
+                    let user = mock.user_step.lock().unwrap();
+                    (user.0, user.1)
+                };
+                let mut remaining = mock.running_polls.lock().unwrap();
+                let mut steps = Vec::new();
+                for turn in 0..=user_step / 3 {
+                    let base = turn * 3;
+                    steps.push(json!({
+                        "step_index": base.to_string(), "type": "USER_INPUT", "status": "DONE",
+                        "content": "<USER_REQUEST>\nhello\n</USER_REQUEST>",
+                        "created_at": "2026-12-23T12:00:00Z"
+                    }));
+                    // `running_polls == -1` keeps the current turn running
+                    // until the test switches it to 0; positive values count
+                    // down so a turn can also finish on its own after N polls.
+                    let running = base == turn_started && base == user_step && *remaining != 0;
+                    if running && *remaining > 0 {
+                        *remaining -= 1;
+                    }
+                    if running {
+                        steps.push(json!({
+                            "step_index": (base + 1).to_string(), "type": "PLANNER_RESPONSE", "status": "RUNNING",
+                            "thinking": "working", "content": "partial", "created_at": "2026-12-23T12:00:01Z"
+                        }));
+                    } else {
+                        steps.push(json!({
+                            "step_index": (base + 1).to_string(), "type": "PLANNER_RESPONSE", "status": "DONE",
+                            "thinking": "working", "content": "final answer", "created_at": "2026-12-23T12:00:01Z"
+                        }));
+                        steps.push(json!({
+                            "step_index": (base + 2).to_string(), "type": "GENERIC", "status": "DONE",
+                            "content": "output", "created_at": "2026-12-23T12:00:02Z"
+                        }));
+                    }
+                }
+                let last = user_step + 2;
+                Json(json!({"steps": steps, "last": last}))
+            }
+            "/aa/conversations" => Json(json!({"conversations": []})),
+            _ => Json(json!({})),
+        }
+    }
+
+    async fn spawn_mock_bridge(mock: MockBridge) -> String {
+        let app = Router::new()
+            .route("/{*path}", post(mock_handler))
+            .with_state(mock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    async fn write_discovery(url: &str, directory: &std::path::Path) -> PathBuf {
+        let path = directory.join("antigravity-bridge.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&json!({
+                "url": url,
+                "token": "test-token",
+                "appData": directory.join("appdata").to_string_lossy(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
+    async fn wait_for_session_idle(bridge: &Arc<DesktopBridge>, session_id: &str) {
+        for _ in 0..200 {
+            let active = bridge
+                .sessions
+                .lock()
+                .await
+                .get(session_id)
+                .map(|state| state.active)
+                .unwrap_or(false);
+            if !active {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (state, interrupted) = (
+            bridge.sessions.lock().await.get(session_id).cloned(),
+            bridge.interrupt_requested.lock().await.clone(),
+        );
+        panic!(
+            "session {session_id} never became idle: state={state:?} interrupted={interrupted:?}"
+        );
+    }
 
     #[test]
     fn legacy_session_ids_match_old_bridge() {
@@ -2300,6 +2753,77 @@ mod tests {
         assert_eq!(items[2]["status"], json!("done"));
         let live = steps_to_items("sess", "conv", &steps, false);
         assert_eq!(live.len(), 3);
+    }
+
+    #[test]
+    fn live_status_follows_the_newest_non_system_step() {
+        // A turn started in the desktop app: newest planner step is RUNNING.
+        let running = vec![
+            json!({"step_index": "1", "type": "USER_INPUT", "status": "DONE"}),
+            json!({"step_index": "2", "type": "PLANNER_RESPONSE", "status": "RUNNING"}),
+        ];
+        assert!(steps_live_running(&running));
+        // A finished turn: trailing tool result DONE, even with an old stuck RUNNING.
+        let finished = vec![
+            json!({"step_index": "3", "type": "GENERIC", "status": "RUNNING"}),
+            json!({"step_index": "4", "type": "PLANNER_RESPONSE", "status": "DONE"}),
+            json!({"step_index": "5", "type": "GENERIC", "status": "DONE"}),
+        ];
+        assert!(!steps_live_running(&finished));
+        // A SYSTEM_MESSAGE step after the last planner step is not the end of a turn.
+        let tool_running = vec![
+            json!({"step_index": "6", "type": "PLANNER_RESPONSE", "status": "DONE"}),
+            json!({"step_index": "7", "type": "GENERIC", "status": "RUNNING"}),
+            json!({"step_index": "8", "type": "SYSTEM_MESSAGE", "status": "DONE"}),
+        ];
+        assert!(steps_live_running(&tool_running));
+        assert!(!steps_live_running(&[]));
+    }
+
+    #[tokio::test]
+    async fn desktop_started_turn_reports_running_via_live_status_poll() {
+        let _guard = ENV_LOCK.lock().await;
+        let mock = MockBridge::default();
+        *mock.busy.lock().unwrap() = true;
+        let url = spawn_mock_bridge(mock.clone()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let discovery = write_discovery(&url, directory.path()).await;
+        std::env::set_var(DISCOVERY_ENV, &discovery);
+
+        let bridge = DesktopBridge::new(Arc::new(RwLock::new(None)));
+        bridge.start("conn_test", "rti_ag_test").await.unwrap();
+        let sid = native_session_id("rti_ag_test", "conv-desktop-1");
+        {
+            let mut sessions = bridge.sessions.lock().await;
+            let entry = sessions.entry(sid.clone()).or_default();
+            entry.external_session_id = Some("conv-desktop-1".to_string());
+            entry.read_only = true;
+            entry.status = "idle".to_string();
+        }
+        bridge.poll_live_status().await;
+        assert_eq!(
+            bridge
+                .sessions
+                .lock()
+                .await
+                .get(&sid)
+                .map(|s| s.status.clone()),
+            Some("running".to_string())
+        );
+        // The desktop turn finishes; the next poll flips the status back.
+        *mock.busy.lock().unwrap() = false;
+        bridge.poll_live_status().await;
+        assert_eq!(
+            bridge
+                .sessions
+                .lock()
+                .await
+                .get(&sid)
+                .map(|s| s.status.clone()),
+            Some("idle".to_string())
+        );
+        bridge.stop().await;
+        std::env::remove_var(DISCOVERY_ENV);
     }
 
     #[test]
@@ -2375,5 +2899,167 @@ mod tests {
         let child = inventory_entry("rti_test", "conv-3", true, false, now);
         assert_eq!(child["sourceState"]["availability"], json!("archived"));
         assert_eq!(child["sourceState"]["reason"], json!("subagent"));
+    }
+
+    #[tokio::test]
+    async fn local_interrupt_stops_the_poller_and_clears_on_next_send() {
+        // Serialize env + discovery-file access across tests in this module.
+        let _guard = ENV_LOCK.lock().await;
+        let mock = MockBridge::default();
+        *mock.running_polls.lock().unwrap() = -1;
+        let url = spawn_mock_bridge(mock.clone()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let discovery = write_discovery(&url, directory.path()).await;
+        std::env::set_var(DISCOVERY_ENV, &discovery);
+
+        let bridge = DesktopBridge::new(Arc::new(RwLock::new(None)));
+        bridge.start("conn_test", "rti_ag_test").await.unwrap();
+        let created = bridge
+            .session_create(&json!({
+                "sessionId": "sess_int",
+                "content": "hello",
+                "clientMessageId": "cm-1"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(created["messageAccepted"], json!(true));
+        // Let the first poll observe the running turn.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let result = bridge
+            .session_interrupt(&json!({"sessionId": "sess_int"}))
+            .await
+            .unwrap();
+        assert_eq!(result["ok"], json!(true));
+        assert_eq!(result["local"], json!(true));
+        let state = bridge
+            .sessions
+            .lock()
+            .await
+            .get("sess_int")
+            .cloned()
+            .unwrap();
+        assert_eq!(state.status, "idle");
+        assert!(!state.active);
+        assert!(bridge.interrupt_requested.lock().await.contains("sess_int"));
+        wait_for_session_idle(&bridge, "sess_int").await;
+
+        // The desktop kept working after the local interrupt; once it has
+        // finished the previous turn (no RUNNING planner step), sending
+        // again is allowed and clears the interrupt flag.
+        *mock.running_polls.lock().unwrap() = 0;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let sent = bridge
+            .session_send_message(&json!({
+                "sessionId": "sess_int",
+                "content": "again",
+                "clientMessageId": "cm-2"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sent["messageAccepted"], json!(true));
+        assert!(!bridge.interrupt_requested.lock().await.contains("sess_int"));
+        // Turn the mock's current turn to finished, then observe the poller.
+        // The mock's `/aa/send-message` handler resets the budget on every
+        // call, and the send task calls it asynchronously, so keep forcing 0
+        // until the turn the send task started is finished as well.
+        for _ in 0..10 {
+            *mock.running_polls.lock().unwrap() = 0;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        wait_for_session_idle(&bridge, "sess_int").await;
+        let state = bridge
+            .sessions
+            .lock()
+            .await
+            .get("sess_int")
+            .cloned()
+            .unwrap();
+        assert_eq!(state.status, "idle");
+        assert!(!state.active);
+        bridge.stop().await;
+        std::env::remove_var(DISCOVERY_ENV);
+    }
+
+    #[test]
+    fn capabilities_advertise_local_interrupt() {
+        let set = capability_set("rti_x", Some("sess_1"), Some(false));
+        let ids: Vec<&str> = set["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["capabilityId"].as_str())
+            .collect();
+        assert!(ids.contains(&"session.interrupt"));
+        // Read-only history sessions keep interrupt; they just can't send.
+        let ro = capability_set("rti_x", Some("sess_1"), Some(true));
+        let ro_ids: Vec<&str> = ro["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["capabilityId"].as_str())
+            .collect();
+        assert!(ro_ids.contains(&"session.interrupt"));
+    }
+
+    #[tokio::test]
+    async fn history_session_is_continuable_when_idle_and_refuses_when_busy() {
+        let _guard = ENV_LOCK.lock().await;
+        let mock = MockBridge::default();
+        let url = spawn_mock_bridge(mock.clone()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let discovery = write_discovery(&url, directory.path()).await;
+        std::env::set_var(DISCOVERY_ENV, &discovery);
+
+        let bridge = DesktopBridge::new(Arc::new(RwLock::new(None)));
+        bridge.start("conn_test", "rti_ag_test").await.unwrap();
+        let sid = native_session_id("rti_ag_test", "conv-history-1");
+        {
+            let mut sessions = bridge.sessions.lock().await;
+            let entry = sessions.entry(sid.clone()).or_default();
+            entry.external_session_id = Some("conv-history-1".to_string());
+            entry.read_only = true;
+            entry.status = "idle".to_string();
+        }
+        // Model selection stays locked on imported history sessions.
+        let locked = bridge
+            .session_selections_update(&json!({
+                "sessionId": sid,
+                "selections": {"model": "model-a"}
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(locked.code, "agent_capability_unsupported");
+
+        // Busy desktop turn: refuse with session_conflict.
+        {
+            let mut sessions = bridge.sessions.lock().await;
+            sessions.get_mut(&sid).unwrap().read_only = true;
+        }
+        *mock.busy.lock().unwrap() = true;
+        let busy = bridge
+            .session_send_message(&json!({"sessionId": sid, "content": "hi"}))
+            .await
+            .unwrap_err();
+        assert_eq!(busy.code, "session_conflict");
+
+        // Idle: the send is accepted and polling picks up the finished reply.
+        *mock.busy.lock().unwrap() = false;
+        *mock.running_polls.lock().unwrap() = 0;
+        let sent = bridge
+            .session_send_message(&json!({
+                "sessionId": sid,
+                "content": "continue",
+                "clientMessageId": "cm-h1"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sent["messageAccepted"], json!(true));
+        assert_eq!(sent["externalSessionId"], json!("conv-history-1"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The desktop finishes the continued turn.
+        *mock.running_polls.lock().unwrap() = 0;
+        wait_for_session_idle(&bridge, &sid).await;
+        bridge.stop().await;
+        std::env::remove_var(DISCOVERY_ENV);
     }
 }

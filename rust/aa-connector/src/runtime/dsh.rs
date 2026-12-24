@@ -24,14 +24,13 @@ pub const DEFAULT_DSH_CLI_JS: &str =
     "/opt/DSH NEXT/resources/app.asar/node_modules/@deepseek-ai/dsh/lib/bin.js";
 const DEFAULT_APP_ASAR: &str = "/opt/DSH NEXT/resources/app.asar";
 pub const DEFAULT_DSH_HOME: &str = "~/.dsh";
-pub const DEFAULT_SESSION_MAP_PATH: &str =
-    "~/.agentary/desktop/connector/dsh-session-map.json";
+pub const DEFAULT_SESSION_MAP_PATH: &str = "~/.agentary/desktop/connector/dsh-session-map.json";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn sha256_hex(text: &str) -> String {
+pub fn sha256_hex(text: &str) -> String {
     hex(&Sha256::digest(text.as_bytes()))
 }
 
@@ -63,7 +62,7 @@ fn json_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-fn content_hash(item_type: &str, status: &str, role: Option<&str>, content: &Value) -> String {
+pub fn content_hash(item_type: &str, status: &str, role: Option<&str>, content: &Value) -> String {
     let mut payload = Map::new();
     payload.insert("type".into(), json!(item_type));
     payload.insert("status".into(), json!(status));
@@ -135,9 +134,7 @@ pub fn dsh_home(config: &Value) -> PathBuf {
 }
 
 pub fn legacy_endpoint_path(home: &Path) -> PathBuf {
-    home.join("agentary")
-        .join("bridge")
-        .join("endpoint.json")
+    home.join("agentary").join("bridge").join("endpoint.json")
 }
 
 /// Session namespace identifying this runtime instance to the Server.
@@ -306,6 +303,12 @@ impl Default for SessionMapFile {
     }
 }
 
+fn load_model_catalog(path: &Path) -> Option<Vec<Value>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let models: Vec<Value> = serde_json::from_str(&text).ok()?;
+    (!models.is_empty()).then_some(models)
+}
+
 fn load_session_map(path: &Path) -> SessionMapFile {
     let Ok(text) = std::fs::read_to_string(path) else {
         return SessionMapFile::default();
@@ -338,11 +341,14 @@ pub struct DshState {
     acp_ops: AtomicUsize,
     scan_cache: Mutex<HashMap<PathBuf, CachedLog>>,
     history_markers: Mutex<HashMap<String, String>>,
+    history_offsets: Mutex<HashMap<String, (String, u64, i64)>>,
     meta_markers: Mutex<HashMap<String, String>>,
     active_sessions: Mutex<HashSet<String>>,
     inflight_prompts: Mutex<HashSet<String>>,
+    live_dirty: Mutex<HashSet<String>>,
     log_paths: Mutex<HashMap<String, PathBuf>>,
     model_catalog: Mutex<Option<Vec<Value>>>,
+    model_catalog_path: PathBuf,
     session_map: Mutex<SessionMapFile>,
 }
 
@@ -355,6 +361,8 @@ impl DshState {
         map_path: PathBuf,
     ) -> Self {
         let session_map = load_session_map(&map_path);
+        let model_catalog_path = map_path.with_file_name("dsh-model-catalog.json");
+        let cached_models = load_model_catalog(&model_catalog_path);
         Self {
             runtime_id,
             connector_id,
@@ -368,11 +376,14 @@ impl DshState {
             acp_ops: AtomicUsize::new(0),
             scan_cache: Mutex::new(HashMap::new()),
             history_markers: Mutex::new(HashMap::new()),
+            history_offsets: Mutex::new(HashMap::new()),
             meta_markers: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(HashSet::new()),
             inflight_prompts: Mutex::new(HashSet::new()),
+            live_dirty: Mutex::new(HashSet::new()),
             log_paths: Mutex::new(HashMap::new()),
-            model_catalog: Mutex::new(None),
+            model_catalog: Mutex::new(cached_models),
+            model_catalog_path,
             session_map: Mutex::new(session_map),
         }
     }
@@ -536,6 +547,28 @@ impl DshState {
         self.inflight_prompts.lock().unwrap().remove(external_id);
     }
 
+    pub fn is_prompting(&self, external_id: &str) -> bool {
+        self.inflight_prompts.lock().unwrap().contains(external_id)
+    }
+
+    /// Remember that live ACP items were written for this session; the
+    /// turn-end history sync then runs a complete calibration so those
+    /// transient items are replaced by the authoritative log projection.
+    pub fn mark_live_items(&self, external_id: &str) {
+        self.live_dirty
+            .lock()
+            .unwrap()
+            .insert(external_id.to_string());
+    }
+
+    pub fn live_items_pending(&self, external_id: &str) -> bool {
+        self.live_dirty.lock().unwrap().contains(external_id)
+    }
+
+    pub fn clear_live_items(&self, external_id: &str) {
+        self.live_dirty.lock().unwrap().remove(external_id);
+    }
+
     pub fn history_changed(&self, external_id: &str, fingerprint: &str) -> bool {
         self.history_markers
             .lock()
@@ -550,6 +583,58 @@ impl DshState {
             .lock()
             .unwrap()
             .insert(external_id.to_string(), fingerprint.to_string());
+    }
+
+    /// Incremental history state: the log fingerprint (len:mtime) the
+    /// projection last read, how many log events (plus the derived `orderSeq`)
+    /// were already produced. A later append resumes from `next_event` instead
+    /// of re-projecting the whole session.
+    pub fn history_offset(&self, external_id: &str) -> Option<(String, u64, i64)> {
+        self.history_offsets
+            .lock()
+            .unwrap()
+            .get(external_id)
+            .cloned()
+    }
+
+    /// Resume point for a log that only grew since the last projection.
+    /// Rewrites (shorter log or older mtime) return `None` so the caller does
+    /// a full projection.
+    pub fn history_resume(
+        &self,
+        external_id: &str,
+        len: u64,
+        mtime_ns: u128,
+    ) -> Option<(u64, i64)> {
+        let offsets = self.history_offsets.lock().unwrap();
+        let (fingerprint, next_event, order_seq) = offsets.get(external_id)?;
+        let mut parts = fingerprint.split(':');
+        let saved_len: u64 = parts.next()?.parse().ok()?;
+        let saved_mtime: u128 = parts.next()?.parse().ok()?;
+        if len > saved_len && mtime_ns >= saved_mtime {
+            Some((*next_event, *order_seq))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_history_offset(
+        &self,
+        external_id: &str,
+        fingerprint: &str,
+        next_event: u64,
+        order_seq: i64,
+    ) {
+        self.history_offsets.lock().unwrap().insert(
+            external_id.to_string(),
+            (fingerprint.to_string(), next_event, order_seq),
+        );
+    }
+
+    /// Forget the incremental cursor for a session (for example when the log
+    /// was rewritten and the incremental parse failed).
+    pub fn clear_history_offset(&self, external_id: &str) {
+        self.history_offsets.lock().unwrap().remove(external_id);
     }
 
     /// Compare visible sessions with the previous meta markers, atomically
@@ -618,8 +703,31 @@ impl DshState {
 
     pub fn update_config_options(&self, config_options: &Value) {
         if let Some(options) = config_options.as_array() {
-            *self.model_catalog.lock().unwrap() = Some(models_from_config_options(options));
+            let models = models_from_config_options(options);
+            if !models.is_empty() {
+                *self.model_catalog.lock().unwrap() = Some(models.clone());
+                let path = self.model_catalog_path.clone();
+                std::thread::spawn(move || {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if let Ok(text) = serde_json::to_string(&models) {
+                        let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+                        if std::fs::write(&temporary, text).is_ok() {
+                            let _ = std::fs::rename(&temporary, &path);
+                        }
+                    }
+                });
+            }
         }
+    }
+
+    pub fn model_catalog_is_empty(&self) -> bool {
+        self.model_catalog
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|models| models.is_empty())
     }
 
     pub fn model_catalog_payload(&self) -> Value {
@@ -1007,6 +1115,31 @@ pub fn project_history(
     platform_id: &str,
     log_path: &Path,
 ) -> Result<Vec<Value>, String> {
+    Ok(project_history_from(external_id, platform_id, log_path, 0, 0)?.items)
+}
+
+/// Result of projecting a session log from a saved event cursor.
+pub struct ProjectedHistory {
+    /// Items produced by this pass (all items when `start_event` is 0).
+    pub items: Vec<Value>,
+    /// Number of log events consumed, including the header line.
+    pub next_event: u64,
+    /// Highest `orderSeq` produced so far.
+    pub max_order: i64,
+}
+
+/// Project persisted log events starting at `start_event`, resuming the
+/// `orderSeq` sequence at `base_order`. Reading and decompression start from
+/// the beginning (the log is a single zstd frame) but the projection work
+/// only touches events from `start_event` on, so a long session that gained
+/// one reply does not re-hash or re-build its entire history.
+pub fn project_history_from(
+    external_id: &str,
+    platform_id: &str,
+    log_path: &Path,
+    start_event: u64,
+    base_order: i64,
+) -> Result<ProjectedHistory, String> {
     let file = File::open(log_path).map_err(|error| error.to_string())?;
     let decoder = zstd::stream::read::Decoder::new(file).map_err(|error| error.to_string())?;
     let mut reader = BufReader::new(decoder);
@@ -1022,7 +1155,8 @@ pub fn project_history(
         serde_json::from_str(header_line.trim()).map_err(|error| error.to_string())?;
     let created_ms = header.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
     let mut items: Vec<Value> = Vec::new();
-    let mut next_order = 0i64;
+    let mut next_order = base_order;
+    let mut event_index: u64 = 1;
     let mut turn_start: Option<i64> = None;
     let mut step_starts: HashMap<(i64, i64), i64> = HashMap::new();
     loop {
@@ -1038,8 +1172,38 @@ pub fn project_history(
             continue;
         }
         let Ok(event) = serde_json::from_str::<Value>(trimmed) else {
+            event_index += 1;
             continue;
         };
+        if event_index < start_event {
+            // Only the small amount of cross-boundary state used by later
+            // events is carried forward; items and hashes are skipped.
+            let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
+            let seq = event.get("seq").and_then(Value::as_i64).unwrap_or(-1);
+            match event_type {
+                "turn/start" => {
+                    if seq >= 0 {
+                        turn_start = Some(seq);
+                    }
+                }
+                "step/start" => {
+                    let turn = event
+                        .pointer("/data/turn")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let step = event
+                        .pointer("/data/step")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    if seq >= 0 {
+                        step_starts.insert((turn, step), seq);
+                    }
+                }
+                _ => {}
+            }
+            event_index += 1;
+            continue;
+        }
         let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
         let seq = event.get("seq").and_then(Value::as_i64).unwrap_or(-1);
         let time = event
@@ -1068,6 +1232,7 @@ pub fn project_history(
             }
             "user/message" => {
                 if event.pointer("/data/source/kind").and_then(Value::as_str) != Some("user") {
+                    event_index += 1;
                     continue;
                 }
                 let message_id = event
@@ -1081,6 +1246,7 @@ pub fn project_history(
                     .cloned()
                     .unwrap_or(Value::Null);
                 let Some(blocks) = event.pointer("/data/content").and_then(Value::as_array) else {
+                    event_index += 1;
                     continue;
                 };
                 for (index, block) in blocks.iter().enumerate() {
@@ -1153,6 +1319,7 @@ pub fn project_history(
                     .pointer("/data/message/content")
                     .and_then(Value::as_array)
                 else {
+                    event_index += 1;
                     continue;
                 };
                 for (index, block) in blocks.iter().enumerate() {
@@ -1196,8 +1363,13 @@ pub fn project_history(
             }
             _ => {}
         }
+        event_index += 1;
     }
-    Ok(items)
+    Ok(ProjectedHistory {
+        items,
+        next_event: event_index,
+        max_order: next_order,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1614,6 +1786,23 @@ mod tests {
         assert!(first
             .iter()
             .all(|item| item["content"]["text"] != json!("think")));
+
+        // Incremental projection from a saved cursor yields exactly the
+        // suffix of items a full projection would produce.
+        let full = project_history_from("session-visible", &platform, &path, 0, 0).unwrap();
+        assert_eq!(full.items, first);
+        assert_eq!(full.next_event, 8);
+        let tail = project_history_from("session-visible", &platform, &path, 6, 1).unwrap();
+        assert_eq!(tail.next_event, 8);
+        assert_eq!(tail.items.len(), 2);
+        assert_eq!(tail.items[0]["orderSeq"], json!(2));
+        assert_eq!(tail.items[0]["content"]["text"], json!("收到"));
+        assert_eq!(tail.items[1]["orderSeq"], json!(3));
+        assert_eq!(tail.max_order, 3);
+        // Cursor past the end produces no new items.
+        let beyond = project_history_from("session-visible", &platform, &path, 99, 3).unwrap();
+        assert!(beyond.items.is_empty());
+        assert_eq!(beyond.max_order, 3);
     }
 
     #[test]

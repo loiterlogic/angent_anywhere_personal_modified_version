@@ -43,6 +43,46 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
         "0006_drop_fs_preview_tokens",
         include_str!("../migrations/0006_drop_fs_preview_tokens.sql"),
     ),
+    (
+        "0007_backfill_session_projects",
+        include_str!("../migrations/0007_backfill_session_projects.sql"),
+    ),
+    (
+        "0008_runtime_notices",
+        include_str!("../migrations/0008_runtime_notices.sql"),
+    ),
+    (
+        "0009_session_run_ids",
+        include_str!("../migrations/0009_session_run_ids.sql"),
+    ),
+    (
+        "0010_message_operations",
+        include_str!("../migrations/0010_message_operations.sql"),
+    ),
+    (
+        "0011_attachment_uploads",
+        include_str!("../migrations/0011_attachment_uploads.sql"),
+    ),
+    (
+        "0012_runtime_projections",
+        include_str!("../migrations/0012_runtime_projections.sql"),
+    ),
+    (
+        "0013_oauth_refresh_tokens",
+        include_str!("../migrations/0013_oauth_refresh_tokens.sql"),
+    ),
+    (
+        "0014_drop_unused_budget_registration",
+        include_str!("../migrations/0014_drop_unused_budget_registration.sql"),
+    ),
+    (
+        "0015_merge_trae_raccoon_into_claude",
+        include_str!("../migrations/0015_merge_trae_raccoon_into_claude.sql"),
+    ),
+    (
+        "0016_session_runtime_usage",
+        include_str!("../migrations/0016_session_runtime_usage.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

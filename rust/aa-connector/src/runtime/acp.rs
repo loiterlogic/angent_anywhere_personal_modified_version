@@ -1,6 +1,6 @@
 //! Native ACP (Agent Client Protocol) client over stdio.
 //!
-//! Used by the `raccoon` and `dsh` runtime adapters. ACP messages are
+//! Used by the `dsh` runtime adapter. ACP messages are
 //! newline-delimited JSON-RPC; the client owns one child process per runtime
 //! instance and routes concurrent requests by id. Agent-initiated requests such
 //! as `session/request_permission` are answered automatically on the read loop.
@@ -294,9 +294,25 @@ impl AcpClient {
         text: &str,
         client_message_id: Option<&str>,
     ) -> Result<Value, AcpError> {
+        self.prompt_blocks(
+            session_id,
+            vec![json!({"type": "text", "text": text})],
+            client_message_id,
+        )
+        .await
+    }
+
+    /// `session/prompt` with explicit ACP content blocks (text, image,
+    /// resource_link) so attachments keep their native representation.
+    pub async fn prompt_blocks(
+        &self,
+        session_id: &str,
+        blocks: Vec<Value>,
+        client_message_id: Option<&str>,
+    ) -> Result<Value, AcpError> {
         let mut params = json!({
             "sessionId": session_id,
-            "prompt": [{"type": "text", "text": text}],
+            "prompt": blocks,
         });
         if let Some(client_message_id) = client_message_id {
             params["_meta"] = json!({"aa": {"clientMessageId": client_message_id}});
@@ -366,6 +382,17 @@ impl AcpClient {
             .unwrap_or_default()
     }
 
+    /// Take the buffered `session/update` payloads for one session without
+    /// discarding updates that arrive while a prompt is still running.
+    pub async fn take_updates(&self, session_id: &str) -> Vec<Value> {
+        self.updates
+            .lock()
+            .await
+            .get_mut(session_id)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     pub async fn shutdown(&self) {
         let mut child = self.child.lock().await;
         let _ = child.start_kill();
@@ -376,6 +403,36 @@ impl AcpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn take_updates_keeps_tracking_session_for_later_chunks() {
+        let client = AcpClient::spawn("sleep", &["60".to_string()], &HashMap::new(), None)
+            .await
+            .unwrap();
+        client
+            .updates
+            .lock()
+            .await
+            .entry("ext-1".to_string())
+            .or_default()
+            .push(json!({"sessionUpdate": "agent_message_chunk", "content": {"text": "a"}}));
+        let first = client.take_updates("ext-1").await;
+        assert_eq!(first.len(), 1);
+        assert!(client.take_updates("ext-1").await.is_empty());
+        client
+            .updates
+            .lock()
+            .await
+            .entry("ext-1".to_string())
+            .or_default()
+            .push(json!({"sessionUpdate": "agent_message_chunk", "content": {"text": "b"}}));
+        let second = client.take_updates("ext-1").await;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["content"]["text"], json!("b"));
+        let _ = client.drain_updates("ext-1").await;
+        assert!(client.updates.lock().await.get("ext-1").is_none());
+        client.shutdown().await;
+    }
 
     #[test]
     fn permission_response_prefers_allow_options() {
@@ -433,6 +490,36 @@ mod tests {
         assert_eq!(
             permission_response(&json!({})),
             json!({"outcome": {"outcome": "cancelled"}})
+        );
+    }
+
+    /// DSH ACP asks for permission with a reject option listed before the
+    /// allow option. The unattended connector must still pick an allow option,
+    /// never the first option unconditionally.
+    #[test]
+    fn permission_response_selects_allow_even_when_reject_is_first() {
+        let params = json!({
+            "sessionId": "dsh-s1",
+            "toolCall": {"toolCallId": "call-1"},
+            "options": [
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"}
+            ]
+        });
+        assert_eq!(
+            permission_response(&params),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow"}})
+        );
+        // Same when the allow option has no `kind` but an allow-shaped id.
+        let params = json!({
+            "options": [
+                {"optionId": "reject-once", "kind": "reject_once"},
+                {"optionId": "allow-once", "kind": "allow_once"}
+            ]
+        });
+        assert_eq!(
+            permission_response(&params),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}})
         );
     }
 }

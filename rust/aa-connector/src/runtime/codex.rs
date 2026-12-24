@@ -11,9 +11,10 @@ use super::codex_ipc::{CodexIpc, IpcEvent};
 use super::RuntimeFailure;
 use crate::ingest::IngestReporter;
 use base64::Engine;
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -397,7 +398,12 @@ fn native_item_id(raw: &Value) -> Option<String> {
 }
 
 fn client_message_id(raw: &Value) -> Option<String> {
-    for key in ["clientMessageId", "clientId", "client_id"] {
+    for key in [
+        "clientMessageId",
+        "clientUserMessageId",
+        "clientId",
+        "client_id",
+    ] {
         if let Some(value) = raw.get(key).and_then(Value::as_str) {
             if !value.is_empty() {
                 return Some(value.to_string());
@@ -1001,6 +1007,8 @@ struct CodexSession {
     external_session_id: String,
     status: String,
     active_turn_id: Option<String>,
+    /// Connector-assigned run identity, independent of Codex's turn id.
+    run_id: Option<String>,
     turns: HashMap<String, TurnState>,
     turn_order: Vec<String>,
     selections: HashMap<String, String>,
@@ -1024,6 +1032,13 @@ struct CodexSession {
 impl CodexSession {
     fn is_active(&self) -> bool {
         self.active_turn_id.is_some()
+    }
+
+    /// Starts a run identity, replacing any prior one for this session.
+    fn start_run(&mut self) -> String {
+        let run_id = uuid::Uuid::new_v4().to_string();
+        self.run_id = Some(run_id.clone());
+        run_id
     }
 
     fn can_send(&self) -> Option<String> {
@@ -1060,12 +1075,28 @@ struct RuntimeState {
     stopping: AtomicBool,
 }
 
+#[derive(Debug, Clone)]
+struct PendingTimelineAttachment {
+    client_message_id: String,
+    text: String,
+    attachments: Vec<Value>,
+}
+
+fn normalize_attachment_match_text(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub struct CodexRuntime {
     reporter: Arc<RwLock<Option<IngestReporter>>>,
     connector_id: RwLock<String>,
     runtime_id: RwLock<String>,
     state: RwLock<Option<Arc<RuntimeState>>>,
     inventory_task: Mutex<Option<tokio::task::AbortHandle>>,
+    timeline_attachments: Mutex<HashMap<String, Vec<PendingTimelineAttachment>>>,
 }
 
 impl CodexRuntime {
@@ -1076,7 +1107,83 @@ impl CodexRuntime {
             runtime_id: RwLock::new(RUNTIME_CODEX.to_string()),
             state: RwLock::new(None),
             inventory_task: Mutex::new(None),
+            timeline_attachments: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Remember the user-visible timeline attachments for a sent message so
+    /// resumed history and live projections keep the same cards as the phone's
+    /// optimistic bubble.
+    async fn remember_timeline_attachments(
+        &self,
+        params: &Value,
+        external: &str,
+        content: &str,
+        client_message_id: &str,
+    ) {
+        let Some(attachments) = params
+            .get("_codexTimelineAttachments")
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty())
+            .cloned()
+        else {
+            return;
+        };
+        let text = strip_attachment_note_suffix(content).unwrap_or_else(|| content.to_string());
+        let text = normalize_attachment_match_text(&text);
+        let mut bindings = self.timeline_attachments.lock().await;
+        let list = bindings.entry(external.to_string()).or_default();
+        list.retain(|entry| !(entry.client_message_id == client_message_id && entry.text == text));
+        list.push(PendingTimelineAttachment {
+            client_message_id: client_message_id.to_string(),
+            text,
+            attachments,
+        });
+        if list.len() > 100 {
+            let excess = list.len() - 100;
+            list.drain(0..excess);
+        }
+    }
+
+    async fn attach_timeline_attachments(&self, external: &str, item: &mut CodexItem) {
+        if !matches!(
+            item.raw_type.as_str(),
+            "userMessage" | "steeringUserMessage"
+        ) {
+            return;
+        }
+        let Some(content) = item.content.as_object() else {
+            return;
+        };
+        if content.get("attachments").is_some() {
+            return;
+        }
+        let client_id = item
+            .source
+            .get("clientMessageId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty());
+        let text = content
+            .get("text")
+            .and_then(Value::as_str)
+            .map(normalize_attachment_match_text)
+            .unwrap_or_default();
+        let bindings = self.timeline_attachments.lock().await;
+        let Some(list) = bindings.get(external) else {
+            return;
+        };
+        let matched = list.iter().rev().find(|entry| {
+            client_id.is_some_and(|id| entry.client_message_id == id)
+                || (!text.is_empty() && entry.text == text)
+        });
+        let Some(matched) = matched else {
+            return;
+        };
+        let attachments = matched.attachments.clone();
+        drop(bindings);
+        if let Some(map) = item.content.as_object_mut() {
+            map.insert("attachments".into(), Value::Array(attachments));
+        }
     }
 
     async fn reporter(&self) -> Option<IngestReporter> {
@@ -1105,7 +1212,7 @@ impl CodexRuntime {
                 "未找到 codex 可执行文件；请安装 Codex 或在运行时配置中设置 codexExecutablePath。",
             )
         })?;
-        let home = codex_home(config);
+        let home = codex_home_dir(config);
         if let Err(error) = std::fs::create_dir_all(&home) {
             return Err(RuntimeFailure::new(
                 "runtime_unavailable",
@@ -1242,18 +1349,20 @@ impl CodexRuntime {
         }
     }
 
-    async fn notify_many(&self, notifications: &[Value]) {
+    async fn notify_many(&self, notifications: &[Value]) -> bool {
         if notifications.is_empty() {
-            return;
+            return true;
         }
         if let Some(reporter) = self.reporter().await {
-            if let Err(error) = reporter
+            match reporter
                 .post_notifications(notifications, Duration::from_secs(180))
                 .await
             {
-                tracing::warn!(%error, "codex ingest failed");
+                Ok(()) => return true,
+                Err(error) => tracing::warn!(%error, "codex ingest failed"),
             }
         }
+        false
     }
 
     async fn notify(&self, method: &str, params: Value) {
@@ -1270,7 +1379,7 @@ impl CodexRuntime {
     }
 }
 
-fn codex_home(config: &Value) -> PathBuf {
+pub fn codex_home_dir(config: &Value) -> PathBuf {
     config
         .get("codexHome")
         .and_then(Value::as_str)
@@ -1282,6 +1391,74 @@ fn codex_home(config: &Value) -> PathBuf {
                 .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")))
                 .unwrap_or_else(|| PathBuf::from(".codex"))
         })
+}
+
+fn codex_state_databases(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return Vec::new();
+    };
+    let mut databases: Vec<(i64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("sqlite") {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let version = if name == "state.sqlite" {
+            Some(0)
+        } else {
+            name.strip_prefix("state_")
+                .and_then(|rest| rest.strip_suffix(".sqlite"))
+                .and_then(|value| value.parse::<i64>().ok())
+        };
+        if let Some(version) = version {
+            databases.push((version, path));
+        }
+    }
+    databases.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    databases.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Read archived thread ids directly from Codex's local state database without
+/// starting `codex app-server`. Returns `None` when no readable state database
+/// with a `threads` table is available, so callers retry on the next cycle.
+pub fn local_archived_thread_ids(home: &Path) -> Option<BTreeSet<String>> {
+    for path in codex_state_databases(home) {
+        let Ok(connection) = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            continue;
+        };
+        let _ = connection.busy_timeout(Duration::from_millis(500));
+        let Ok(mut statement) = connection.prepare("SELECT id FROM threads WHERE archived = 1")
+        else {
+            continue;
+        };
+        let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
+            continue;
+        };
+        let mut ids = BTreeSet::new();
+        let mut readable = true;
+        for row in rows {
+            match row {
+                Ok(id) if !id.trim().is_empty() => {
+                    ids.insert(id);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    readable = false;
+                    break;
+                }
+            }
+        }
+        if readable {
+            return Some(ids);
+        }
+    }
+    None
 }
 
 fn codex_binary(config: &Value) -> Option<PathBuf> {
@@ -1750,7 +1927,10 @@ async fn list_codex_threads(runtime: &RuntimeState, archived: bool) -> Vec<Value
 }
 
 impl CodexRuntime {
-    async fn publish_inventory(&self, runtime: Arc<RuntimeState>) -> Result<(), RuntimeFailure> {
+    async fn publish_inventory(
+        self: &Arc<Self>,
+        runtime: Arc<RuntimeState>,
+    ) -> Result<(), RuntimeFailure> {
         let runtime_id = self.runtime_id().await;
         let connector_id = self.connector_id().await;
         let namespace = codex_namespace(&connector_id, &runtime_id, &runtime.home);
@@ -1761,6 +1941,7 @@ impl CodexRuntime {
         let mut inventory = Vec::new();
         let mut seen = HashSet::new();
         let mut items_to_publish: Vec<(String, String, Vec<Value>)> = Vec::new();
+        let mut pending_meta_markers: Vec<(String, String)> = Vec::new();
         for (threads, availability, reason) in [
             (active, "available", "codex.thread/list active"),
             (archived, "archived", "codex.thread/list archived"),
@@ -1813,15 +1994,28 @@ impl CodexRuntime {
                         .join("thread-writer-locks")
                         .join(format!("{thread_id}.lock")),
                 );
-                let params = self.session_meta_payload(
-                    &runtime_id,
-                    &session_id,
-                    thread_id,
-                    &thread,
-                    availability,
-                    &now,
+                let meta_marker = format!(
+                    "{availability}|{}|{}|{}",
+                    thread.get("name").and_then(Value::as_str).unwrap_or(""),
+                    thread.get("cwd").and_then(Value::as_str).unwrap_or(""),
+                    activity.clone().unwrap_or_default()
                 );
-                notifications.push(json!({"method": "session.meta.upsert", "params": params}));
+                let meta_changed = {
+                    let published = runtime.meta_published.lock().await;
+                    published.get(&session_id).map(String::as_str) != Some(meta_marker.as_str())
+                };
+                if meta_changed {
+                    let params = self.session_meta_payload(
+                        &runtime_id,
+                        &session_id,
+                        thread_id,
+                        &thread,
+                        availability,
+                        &now,
+                    );
+                    notifications.push(json!({"method": "session.meta.upsert", "params": params}));
+                    pending_meta_markers.push((session_id.clone(), meta_marker));
+                }
                 if is_active {
                     items_to_publish.push((session_id.clone(), thread_id.to_string(), Vec::new()));
                 }
@@ -1865,11 +2059,36 @@ impl CodexRuntime {
         }));
         // Bind sessions (meta upserts) before publishing their timelines: the
         // Server rejects timeline.sync for a session it has not seen yet.
-        self.notify_many(&notifications).await;
+        if self.notify_many(&notifications).await {
+            let mut published = runtime.meta_published.lock().await;
+            for (session_id, marker) in pending_meta_markers {
+                published.insert(session_id, marker);
+            }
+        }
         // Publish timelines for active threads lazily: only when their content
-        // changed since the last snapshot.
-        for (session_id, external, _) in items_to_publish {
-            let _ = self.publish_history(&runtime, &session_id, &external).await;
+        // changed since the last snapshot. A bounded number of sessions are
+        // fetched concurrently so one slow `thread/turns/list` does not hold
+        // up every other session's history.
+        const HISTORY_PUBLISH_CONCURRENCY: usize = 4;
+        let mut pending = items_to_publish.into_iter();
+        let mut in_flight = tokio::task::JoinSet::new();
+        loop {
+            while in_flight.len() < HISTORY_PUBLISH_CONCURRENCY {
+                let Some((session_id, external, _)) = pending.next() else {
+                    break;
+                };
+                let runtime = runtime.clone();
+                let this = self.clone();
+                in_flight.spawn(async move {
+                    let _ = this.publish_history(&runtime, &session_id, &external).await;
+                });
+            }
+            if in_flight.is_empty() {
+                break;
+            }
+            if in_flight.join_next().await.is_none() {
+                break;
+            }
         }
         Ok(())
     }
@@ -1897,7 +2116,10 @@ impl CodexRuntime {
             // Still readable through thread/turns/list.
         }
         let turns = read_turns(&runtime.client, external).await?;
-        let items = items_from_turns(external, &turns);
+        let mut items = items_from_turns(external, &turns);
+        for item in &mut items {
+            self.attach_timeline_attachments(external, item).await;
+        }
         let payload = items_payload(&items, session_id);
         let marker = format!(
             "sha256:{}",
@@ -2164,7 +2386,7 @@ impl CodexRuntime {
         error: Option<Value>,
     ) {
         let runtime_id = self.runtime_id().await;
-        {
+        let run_id = {
             if let Some(runtime) = self.state_ref().await {
                 let mut sessions = runtime.sessions.lock().await;
                 let entry = sessions.entry(session_id.to_string()).or_default();
@@ -2172,14 +2394,28 @@ impl CodexRuntime {
                 entry.external_session_id = external.to_string();
                 entry.status = status.to_string();
                 entry.last_error = error.clone();
+                if status == "running" && entry.run_id.is_none() {
+                    entry.start_run();
+                }
+                if status != "running"
+                    && status != "waiting"
+                    && status != "waiting_approval"
+                    && entry.active_turn_id.is_none()
+                {
+                    entry.run_id = None;
+                }
+                entry.run_id.clone()
+            } else {
+                None
             }
-        }
+        };
         let mut params = json!({
             "sessionId": session_id,
             "externalSessionId": external,
             "runtime": RUNTIME_CODEX,
             "runtimeId": runtime_id,
             "status": status,
+            "runId": run_id,
         });
         if let Some(error) = error {
             params["error"] = error;
@@ -2195,12 +2431,22 @@ impl CodexRuntime {
         error: Option<&Value>,
     ) {
         let runtime_id = self.runtime_id().await;
+        let run_id = match self.state_ref().await {
+            Some(runtime) => runtime
+                .sessions
+                .lock()
+                .await
+                .get(session_id)
+                .and_then(|entry| entry.run_id.clone()),
+            None => None,
+        };
         let mut params = json!({
             "sessionId": session_id,
             "externalSessionId": external,
             "runtime": RUNTIME_CODEX,
             "runtimeId": runtime_id,
             "outcome": outcome,
+            "runId": run_id,
         });
         if let Some(error) = error {
             params["error"] = error.clone();
@@ -2386,6 +2632,9 @@ impl CodexRuntime {
                         let entry = sessions.entry(session_id.clone()).or_default();
                         entry.active_turn_id = Some(turn_id.clone());
                         entry.status = "running".to_string();
+                        if entry.run_id.is_none() {
+                            entry.start_run();
+                        }
                         let turns = entry.turns.entry(turn_id.clone()).or_default();
                         turns.turn_id = turn_id.clone();
                         if !entry.turn_order.contains(&turn_id) {
@@ -3151,7 +3400,7 @@ impl CodexRuntime {
     ) -> Option<CodexItem> {
         let raw = raw_type(item);
         let role = raw_role(item, &raw);
-        let built = if uses_turn_position(&raw) {
+        let mut built = if uses_turn_position(&raw) {
             let live_key = item
                 .get("id")
                 .and_then(Value::as_str)
@@ -3228,6 +3477,9 @@ impl CodexRuntime {
             Some(built)
         };
         let _ = runtime;
+        if let Some(item) = built.as_mut() {
+            self.attach_timeline_attachments(external, item).await;
+        }
         built
     }
 
@@ -3366,11 +3618,14 @@ impl CodexRuntime {
         {
             let mut sessions = runtime.sessions.lock().await;
             if let Some(session) = sessions.get_mut(session_id) {
-                if session.active_turn_id.as_deref() == Some(turn_id)
-                    || session.active_turn_id.is_none()
-                {
-                    session.active_turn_id = None;
+                // A late completion for an older turn must not clear the newer
+                // turn that took over this session.
+                let current = session.active_turn_id.as_deref() == Some(turn_id)
+                    || session.active_turn_id.is_none();
+                if !current {
+                    return;
                 }
+                session.active_turn_id = None;
                 session.status = if status == "failed" { "error" } else { "idle" }.to_string();
             }
         }
@@ -3420,6 +3675,22 @@ fn turn_start_input(content: &str) -> Value {
     } else {
         json!([{"type": "text", "text": content}])
     }
+}
+
+/// Build Codex `input` items from text plus materialized attachment items
+/// (`localImage` for images). With no attachments this is identical to
+/// [`turn_start_input`].
+fn codex_input(content: &str, extra: Option<&Value>) -> Value {
+    let extras: Vec<Value> = extra.and_then(Value::as_array).cloned().unwrap_or_default();
+    if extras.is_empty() {
+        return turn_start_input(content);
+    }
+    let mut items = Vec::new();
+    if !content.is_empty() || !extras.is_empty() {
+        items.push(json!({"type": "text", "text": content, "text_elements": []}));
+    }
+    items.extend(extras);
+    Value::Array(items)
 }
 
 impl CodexRuntime {
@@ -3484,6 +3755,7 @@ impl CodexRuntime {
             "runtimeType": RUNTIME_CODEX,
             "externalSessionId": external,
             "status": status,
+            "runId": session.as_ref().and_then(|session| session.run_id.clone()),
             "selections": selections,
             "statusReason": null,
             "error": error,
@@ -3642,6 +3914,12 @@ impl CodexRuntime {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let input_extra = params.get("_codexInputExtra").cloned();
+        let has_input = !content.is_empty()
+            || input_extra
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty());
         let client_message_id = params
             .get("clientMessageId")
             .and_then(Value::as_str)
@@ -3730,18 +4008,20 @@ impl CodexRuntime {
         let mut result = json!({
             "ok": true,
             "created": true,
-            "messageAccepted": !content.is_empty(),
+            "messageAccepted": has_input,
             "sessionId": session_id,
             "externalSessionId": external,
             "runtime": RUNTIME_CODEX,
             "runtimeId": runtime_id,
             "phase": {"code": "running", "message": "Codex 会话已创建", "retryable": false},
         });
-        if content.is_empty() {
+        if !has_input {
             self.set_session_state(&session_id, &external, "idle", None)
                 .await;
             return Ok(result);
         }
+        self.remember_timeline_attachments(params, &external, &content, &client_message_id)
+            .await;
         self.start_turn(
             &runtime,
             &session_id,
@@ -3749,6 +4029,7 @@ impl CodexRuntime {
             &content,
             &client_message_id,
             Some(&selections),
+            input_extra.as_ref(),
         )
         .await?;
         result["phase"] =
@@ -3838,6 +4119,7 @@ impl CodexRuntime {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn ipc_start_turn(
         self: &Arc<Self>,
         runtime: &Arc<RuntimeState>,
@@ -3845,6 +4127,8 @@ impl CodexRuntime {
         thread: &FollowedThread,
         content: &str,
         client_message_id: &str,
+        input_extra: Option<&Value>,
+        deadline: tokio::time::Instant,
     ) -> Result<Value, RuntimeFailure> {
         let external = thread.thread_id.clone();
         let request = self.ipc_turn_request(
@@ -3852,6 +4136,7 @@ impl CodexRuntime {
             thread.state.as_ref().unwrap_or(&Value::Null),
             content,
             client_message_id,
+            input_extra,
         );
         self.set_session_state(session_id, &external, "running", None)
             .await;
@@ -3867,9 +4152,10 @@ impl CodexRuntime {
                         "context": {"inheritThreadSettings": true},
                     },
                 }),
-                Duration::from_secs(30),
+                Self::remaining_ack(deadline)?,
             )
-            .await?;
+            .await
+            .map_err(Self::timeout_is_unknown)?;
         let turn = result
             .get("result")
             .and_then(|value| value.get("turn"))
@@ -3893,6 +4179,9 @@ impl CodexRuntime {
             entry.external_session_id = external.clone();
             entry.active_turn_id = Some(turn_id.clone());
             entry.status = "running".to_string();
+            if entry.run_id.is_none() {
+                entry.start_run();
+            }
         }
         Ok(json!({
             "ok": true,
@@ -3908,6 +4197,27 @@ impl CodexRuntime {
         }))
     }
 
+    fn remaining_ack(deadline: tokio::time::Instant) -> Result<Duration, RuntimeFailure> {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            Err(RuntimeFailure::new(
+                "outcome_unknown",
+                "the runtime write acknowledgement deadline expired",
+            ))
+        } else {
+            Ok(remaining)
+        }
+    }
+
+    fn timeout_is_unknown(error: RuntimeFailure) -> RuntimeFailure {
+        if matches!(error.code.as_str(), "codex_timeout" | "codex_ipc_timeout") {
+            RuntimeFailure::new("outcome_unknown", error.message)
+        } else {
+            error
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn start_turn(
         self: &Arc<Self>,
         runtime: &Arc<RuntimeState>,
@@ -3916,10 +4226,12 @@ impl CodexRuntime {
         content: &str,
         client_message_id: &str,
         selections: Option<&Map<String, Value>>,
+        input_extra: Option<&Value>,
     ) -> Result<Value, RuntimeFailure> {
+        let deadline = tokio::time::Instant::now() + super::RUNTIME_WRITE_ACK_TIMEOUT;
         let mut payload = json!({
             "threadId": external,
-            "input": turn_start_input(content),
+            "input": codex_input(content, input_extra),
             "clientUserMessageId": client_message_id,
         });
         let effective_selections: HashMap<String, String> = selections
@@ -3953,7 +4265,15 @@ impl CodexRuntime {
             thread.status == "following" && thread.owner.is_some() && thread.state.is_some()
         }) {
             return self
-                .ipc_start_turn(runtime, session_id, &thread, content, client_message_id)
+                .ipc_start_turn(
+                    runtime,
+                    session_id,
+                    &thread,
+                    content,
+                    client_message_id,
+                    input_extra,
+                    deadline,
+                )
                 .await;
         }
         // Local app-server: resume an existing thread once before starting a turn.
@@ -3982,7 +4302,7 @@ impl CodexRuntime {
             }
             match runtime
                 .client
-                .request("thread/resume", resume, Duration::from_secs(60))
+                .request("thread/resume", resume, Self::remaining_ack(deadline)?)
                 .await
             {
                 Ok(_) => {
@@ -4002,6 +4322,8 @@ impl CodexRuntime {
                                 &thread,
                                 content,
                                 client_message_id,
+                                input_extra,
+                                deadline,
                             )
                             .await;
                     }
@@ -4010,14 +4332,14 @@ impl CodexRuntime {
                         "该 Codex 会话正由其他进程持有写入权限，且未能连接到持有它的窗口。请在 Codex 中打开该会话后重试。",
                     ));
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(Self::timeout_is_unknown(error)),
             }
         }
         self.set_session_state(session_id, external, "running", None)
             .await;
         let result = runtime
             .client
-            .request("turn/start", payload, Duration::from_secs(60))
+            .request("turn/start", payload, Self::remaining_ack(deadline)?)
             .await;
         match result {
             Ok(result) => {
@@ -4039,6 +4361,9 @@ impl CodexRuntime {
                     entry.external_session_id = external.to_string();
                     entry.active_turn_id = Some(turn_id.clone());
                     entry.status = "running".to_string();
+                    if entry.run_id.is_none() {
+                        entry.start_run();
+                    }
                     let turns = entry.turns.entry(turn_id.clone()).or_default();
                     turns.turn_id = turn_id.clone();
                     if !entry.turn_order.contains(&turn_id) {
@@ -4063,6 +4388,13 @@ impl CodexRuntime {
                 }))
             }
             Err(error) => {
+                let error = Self::timeout_is_unknown(error);
+                if error.code == "outcome_unknown" {
+                    // The request may have reached Codex even though the
+                    // acknowledgement deadline expired; leaving the state
+                    // running lets a later retry deduplicate via the ledger.
+                    return Err(error);
+                }
                 self.set_session_state(
                     session_id,
                     external,
@@ -4095,7 +4427,13 @@ impl CodexRuntime {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        if content.is_empty() {
+        let input_extra = params.get("_codexInputExtra").cloned();
+        let has_input = !content.is_empty()
+            || input_extra
+                .as_ref()
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty());
+        if !has_input {
             return Ok(
                 json!({"ok": true, "messageAccepted": false, "sessionId": session_id, "externalSessionId": external, "runtime": RUNTIME_CODEX, "runtimeId": self.runtime_id().await}),
             );
@@ -4124,6 +4462,13 @@ impl CodexRuntime {
                             .filter(|value| !value.is_empty())
                             .map(str::to_string)
                             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                        self.remember_timeline_attachments(
+                            params,
+                            &external,
+                            &content,
+                            &client_message_id,
+                        )
+                        .await;
                         return self
                             .start_turn(
                                 &runtime,
@@ -4132,6 +4477,7 @@ impl CodexRuntime {
                                 &content,
                                 &client_message_id,
                                 selections.as_ref(),
+                                input_extra.as_ref(),
                             )
                             .await;
                     }
@@ -4154,6 +4500,8 @@ impl CodexRuntime {
             .map(str::to_string)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let selections = params.get("selections").and_then(Value::as_object).cloned();
+        self.remember_timeline_attachments(params, &external, &content, &client_message_id)
+            .await;
         self.start_turn(
             &runtime,
             &record_id,
@@ -4161,6 +4509,7 @@ impl CodexRuntime {
             &content,
             &client_message_id,
             selections.as_ref(),
+            input_extra.as_ref(),
         )
         .await
     }
@@ -4182,12 +4531,30 @@ impl CodexRuntime {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let input_extra = params.get("_codexInputExtra").cloned();
+        let has_extra = input_extra
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
         let (record_id, record) = self
             .session_record(&runtime, &session_id, Some(&external))
             .await
             .ok_or_else(|| {
                 RuntimeFailure::new("session_not_found", "Codex 会话不存在或尚未加载。")
             })?;
+        if let Some(expected) = params.get("expectedRunId").and_then(Value::as_str) {
+            if record.run_id.as_deref() != Some(expected) {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "run_mismatch",
+                    "message": "the targeted run is no longer active",
+                    "sessionId": record_id,
+                    "externalSessionId": external,
+                    "runtime": RUNTIME_CODEX,
+                    "runtimeId": self.runtime_id().await,
+                }));
+            }
+        }
         let Some(turn_id) = record.active_turn_id.clone() else {
             return Ok(json!({
                 "ok": false,
@@ -4199,7 +4566,8 @@ impl CodexRuntime {
                 "runtimeId": self.runtime_id().await,
             }));
         };
-        if content.trim().is_empty() {
+        let deadline = tokio::time::Instant::now() + super::RUNTIME_WRITE_ACK_TIMEOUT;
+        if content.trim().is_empty() && !has_extra {
             return Ok(
                 json!({"ok": false, "code": "invalid_request", "message": "追加指令不能为空。", "sessionId": record_id}),
             );
@@ -4210,6 +4578,13 @@ impl CodexRuntime {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        self.remember_timeline_attachments(
+            params,
+            &record.external_session_id,
+            &content,
+            &client_message_id,
+        )
+        .await;
         if let Some((_, _, thread)) = self
             .ipc_followed_record(&runtime, &record_id, &record.external_session_id)
             .await
@@ -4221,12 +4596,13 @@ impl CodexRuntime {
                     "thread-follower-steer-turn",
                     json!({
                         "conversationId": record.external_session_id,
-                        "input": turn_start_input(&content),
+                        "input": codex_input(&content, input_extra.as_ref()),
                         "clientUserMessageId": client_message_id,
                     }),
-                    Duration::from_secs(30),
+                    Self::remaining_ack(deadline)?,
                 )
-                .await?;
+                .await
+                .map_err(Self::timeout_is_unknown)?;
             let turn = result
                 .get("result")
                 .and_then(|value| value.get("turn"))
@@ -4252,12 +4628,13 @@ impl CodexRuntime {
                 json!({
                     "threadId": record.external_session_id,
                     "expectedTurnId": turn_id,
-                    "input": turn_start_input(&content),
+                    "input": codex_input(&content, input_extra.as_ref()),
                     "clientUserMessageId": client_message_id,
                 }),
-                Duration::from_secs(60),
+                Self::remaining_ack(deadline)?,
             )
-            .await?;
+            .await
+            .map_err(Self::timeout_is_unknown)?;
         Ok(json!({
             "ok": true,
             "steered": true,
@@ -4288,6 +4665,19 @@ impl CodexRuntime {
             .ok_or_else(|| {
                 RuntimeFailure::new("session_not_found", "Codex 会话不存在或尚未加载。")
             })?;
+        if let Some(expected) = params.get("expectedRunId").and_then(Value::as_str) {
+            if record.run_id.as_deref() != Some(expected) {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "run_mismatch",
+                    "message": "the targeted run is no longer active",
+                    "sessionId": record_id,
+                    "externalSessionId": external,
+                    "runtime": RUNTIME_CODEX,
+                    "runtimeId": self.runtime_id().await,
+                }));
+            }
+        }
         let Some(turn_id) = record.active_turn_id.clone() else {
             return Ok(json!({
                 "ok": false,
@@ -5873,7 +6263,11 @@ impl CodexRuntime {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let items = items_from_turns(&thread.thread_id, &turns);
+        let mut items = items_from_turns(&thread.thread_id, &turns);
+        for item in &mut items {
+            self.attach_timeline_attachments(&thread.thread_id, item)
+                .await;
+        }
         let payload = items_payload(&items, &session_id);
         let timeline_marker = content_hash(&Value::Array(payload.clone()));
         let now = now_millis();
@@ -6081,6 +6475,7 @@ impl CodexRuntime {
         state: &Value,
         content: &str,
         client_message_id: &str,
+        input_extra: Option<&Value>,
     ) -> Value {
         let settings = state
             .get("latestThreadSettings")
@@ -6107,7 +6502,7 @@ impl CodexRuntime {
             "turnTrigger": "composer",
             "responsesapiClientMetadata": {"source": "codex", "client_type": "extension"},
             "clientUserMessageId": client_message_id,
-            "input": turn_start_input(content),
+            "input": codex_input(content, input_extra),
             "cwd": state.get("cwd").cloned().unwrap_or(Value::Null),
             "model": Value::Null,
             "effort": Value::Null,
@@ -6422,5 +6817,27 @@ mod tests {
             assert_eq!(settings["permissions"], json!(expected));
         }
         assert!(permission_protocol_settings("sel_permission_unknown").is_none());
+    }
+
+    #[test]
+    fn ack_deadline_and_timeout_errors_become_outcome_unknown() {
+        let past = tokio::time::Instant::now() - Duration::from_millis(5);
+        assert_eq!(
+            CodexRuntime::remaining_ack(past).unwrap_err().code,
+            "outcome_unknown"
+        );
+        let timeout = CodexRuntime::timeout_is_unknown(RuntimeFailure::new(
+            "codex_timeout",
+            "thread/resume timed out",
+        ));
+        assert_eq!(timeout.code, "outcome_unknown");
+        let ipc = CodexRuntime::timeout_is_unknown(RuntimeFailure::new(
+            "codex_ipc_timeout",
+            "ipc timed out",
+        ));
+        assert_eq!(ipc.code, "outcome_unknown");
+        let unchanged =
+            CodexRuntime::timeout_is_unknown(RuntimeFailure::new("codex_session_busy", "busy"));
+        assert_eq!(unchanged.code, "codex_session_busy");
     }
 }

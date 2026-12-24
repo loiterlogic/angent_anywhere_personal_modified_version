@@ -13,6 +13,7 @@ pub mod error;
 pub mod files;
 pub mod fs_transfers;
 pub mod hub;
+pub mod maintenance;
 pub mod migrations;
 pub mod models;
 pub mod queue_dispatcher;
@@ -24,55 +25,29 @@ pub mod thumbnails;
 pub mod tickets;
 pub mod time;
 
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::Router;
 use state::AppState;
+use tower_http::compression::CompressionLayer;
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(routes::web::index))
         .route("/login", get(routes::web::index))
         .route("/api/v2/health", get(routes::health::health))
+        .route("/api/v2/gateway/config", get(routes::gateway::config))
+        .route("/api/v2/gateway/status", get(routes::gateway::status))
         .route("/api/v2/health/live", get(routes::health::health))
         .route("/api/v2/health/ready", get(routes::health::ready))
         .route("/api/v2/auth/config", get(routes::auth::config))
-        .route(
-            "/api/v2/usage/budget",
-            get(routes::budget::read).put(routes::budget::save),
-        )
         .route("/api/v2/usage/settings", get(routes::usage::settings))
         .route(
-            "/api/v2/usage/import/{format}",
-            post(routes::usage::import_usage)
-                .layer(axum::extract::DefaultBodyLimit::max(33 * 1024 * 1024)),
-        )
-        .route(
             "/api/v2/usage/report",
-            get(routes::usage_reports::usage_report),
-        )
-        .route(
-            "/api/v2/usage/session",
-            get(routes::usage_reports::usage_session),
-        )
-        .route(
-            "/api/v2/usage/export",
-            get(routes::usage_reports::usage_export),
+            get(routes::usage_reports::usage_report).layer(CompressionLayer::new()),
         )
         .route(
             "/api/v2/usage/price",
             axum::routing::put(routes::usage::save_price),
-        )
-        .route(
-            "/api/v2/usage/display",
-            axum::routing::put(routes::usage::save_display),
-        )
-        .route(
-            "/api/v2/usage/group",
-            axum::routing::put(routes::usage::save_group),
-        )
-        .route(
-            "/api/v2/usage/channel",
-            axum::routing::put(routes::usage::save_channel),
         )
         .route(
             "/api/v2/auth/password-salt",
@@ -81,39 +56,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/auth/login", post(routes::auth::login))
         .route("/api/v2/auth/me", get(routes::auth::me))
         .route("/api/v2/auth/register", post(routes::auth::register))
-        .route("/api/v2/auth/me/profile", put(routes::auth::update_profile))
-        .route(
-            "/api/v2/auth/me/avatar",
-            put(routes::auth::update_avatar).delete(routes::auth::clear_avatar),
-        )
-        .route("/api/v2/auth/me/email", put(routes::auth::bind_email))
         .route(
             "/api/v2/auth/change-password",
             post(routes::auth::change_password),
-        )
-        .route(
-            "/api/v2/auth/mobile-login/qr",
-            post(routes::auth::mobile_login_qr),
-        )
-        .route(
-            "/api/v2/auth/mobile-login/request",
-            post(routes::auth::mobile_login_request),
-        )
-        .route(
-            "/api/v2/auth/mobile-login/status",
-            post(routes::auth::mobile_login_status),
-        )
-        .route(
-            "/api/v2/auth/mobile-login/confirm",
-            post(routes::auth::mobile_login_confirm),
-        )
-        .route(
-            "/api/v2/auth/mobile-login/exchange",
-            post(routes::auth::mobile_login_exchange),
-        )
-        .route(
-            "/api/v2/auth/mobile-login/refresh",
-            post(routes::auth::mobile_login_refresh),
         )
         .route(
             "/api/v2/ws-ticket",
@@ -140,10 +85,6 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::sessions::mark_read_many),
         )
         .route(
-            "/api/v2/sessions/list",
-            get(routes::sessions::list_inventory),
-        )
-        .route(
             "/api/v2/sessions/{session_id}/meta",
             get(routes::sessions::meta).patch(routes::sessions::patch_meta),
         )
@@ -168,9 +109,14 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::sessions::runtime_state),
         )
         .route(
+            "/api/v2/attachment-uploads",
+            post(routes::session_files::upload_draft_attachment)
+                .layer(axum::extract::DefaultBodyLimit::max(160 * 1024 * 1024)),
+        )
+        .route(
             "/api/v2/sessions/{session_id}/attachments",
             post(routes::session_files::upload_attachment)
-                .layer(axum::extract::DefaultBodyLimit::max(132 * 1024 * 1024)),
+                .layer(axum::extract::DefaultBodyLimit::max(160 * 1024 * 1024)),
         )
         .route(
             "/api/v2/sessions/{session_id}/attachments/{file_id}",
@@ -214,14 +160,6 @@ pub fn build_router(state: AppState) -> Router {
                 .post(routes::runtime_workflows::update_configuration),
         )
         .route(
-            "/api/v2/runtime-workflows/sessions/{session_id}/tree",
-            get(routes::runtime_workflows::session_tree),
-        )
-        .route(
-            "/api/v2/runtime-workflows/sessions/{session_id}/position",
-            post(routes::runtime_workflows::select_position),
-        )
-        .route(
             "/api/v2/runtime-workflows/sessions/{session_id}/close",
             post(routes::runtime_workflows::close_session),
         )
@@ -254,10 +192,6 @@ pub fn build_router(state: AppState) -> Router {
             get(routes::planning::plan_markdown),
         )
         .route(
-            "/api/v2/sessions/{session_id}/ws",
-            get(routes::sessions::session_ws),
-        )
-        .route(
             "/api/v2/sessions/{session_id}/runtime/messages",
             post(routes::sessions::runtime_message),
         )
@@ -273,6 +207,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/sessions/{session_id}/runtime/notices",
             get(routes::sessions::runtime_notices),
+        )
+        .route(
+            "/api/v2/sessions/{session_id}/runtime/usage",
+            get(routes::sessions::runtime_usage),
         )
         .route(
             "/api/v2/sessions/{session_id}/runtime/notices/{notice_id}/respond",
@@ -310,13 +248,13 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v2/sessions/{session_id}/runtime/interrupt",
             post(routes::sessions::runtime_interrupt),
         )
-        .route("/api/v2/dashboard/ws", get(routes::realtime::dashboard_ws))
         .route("/api/v2/realtime/v3", get(routes::realtime_v3::control_ws))
         .route(
             "/api/v2/oauth/authorize",
             get(routes::oauth_flows::authorize_get).post(routes::oauth_flows::authorize_post),
         )
         .route("/api/v2/oauth/token", post(routes::oauth_flows::token))
+        .route("/api/v2/oauth/revoke", post(routes::oauth_flows::revoke))
         .route(
             "/api/v2/connector/auth",
             post(routes::connector::exchange_token),
@@ -398,10 +336,6 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(routes::connectors::patch_device_settings),
         )
         .route(
-            "/api/v2/connectors/{connector_id}/sessions/archive-all",
-            post(routes::connectors::archive_all_sessions),
-        )
-        .route(
             "/api/v2/connectors/{connector_id}/metrics",
             get(routes::device_tools::metrics),
         )
@@ -428,6 +362,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/connectors/{connector_id}/apps/{app_id}/launch",
             post(routes::device_tools::apps_launch),
+        )
+        .route(
+            "/api/v2/connectors/{connector_id}/apps/{app_id}/stop",
+            post(routes::device_tools::apps_stop),
         )
         .route(
             "/api/v2/connectors/{connector_id}/runtime-types",

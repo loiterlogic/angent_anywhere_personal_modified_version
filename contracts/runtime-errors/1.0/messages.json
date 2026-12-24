@@ -94,6 +94,14 @@
       "zh-CN": "当前执行者不支持首条附件。",
       "en": "The current agent does not support attachments on the first message."
     },
+    "auth_required": {
+      "zh-CN": "需要在本机重新登录或配置该 Agent 的凭据。",
+      "en": "Sign in again or configure the agent's credentials on this device."
+    },
+    "cancel_not_supported": {
+      "zh-CN": "当前 Agent 不支持中断正在进行的回合。",
+      "en": "The current agent cannot interrupt a running turn."
+    },
     "capability_unavailable": {
       "zh-CN": "该会话当前不能执行此操作。",
       "en": "This session cannot perform this action right now."
@@ -113,6 +121,14 @@
     "configuration_mapping_unavailable": {
       "zh-CN": "该旧选择没有唯一且无损的 Agent 配置映射。",
       "en": "This earlier selection has no exact agent configuration mapping."
+    },
+    "conversation_not_found": {
+      "zh-CN": "找不到该会话的历史记录。",
+      "en": "The conversation history was not found."
+    },
+    "frame_too_large": {
+      "zh-CN": "Agent 输出的一帧超过大小上限，已截断展示。",
+      "en": "A frame from the agent exceeded the size limit and was truncated."
     },
     "image_input_unsupported": {
       "zh-CN": "当前模型声明不支持图片输入，请移除图片或切换支持图片的模型。",
@@ -197,6 +213,10 @@
     "message_rejected": {
       "zh-CN": "当前权限或用户审批未允许此消息。",
       "en": "The current permissions or approvals do not allow this message."
+    },
+    "model_unavailable": {
+      "zh-CN": "所选模型当前不可用，请切换模型后重试。",
+      "en": "The selected model is currently unavailable. Pick another model and try again."
     },
     "native_history_recovery_failed": {
       "zh-CN": "恢复失败，请查看原生历史后重试。",
@@ -290,9 +310,25 @@
       "zh-CN": "工作区准备已失效，请重新准备。",
       "en": "The workspace preparation is no longer valid. Prepare again."
     },
+    "project_untrusted": {
+      "zh-CN": "该项目目录尚未被信任。",
+      "en": "This project directory is not trusted yet."
+    },
     "project_workspace_mismatch": {
       "zh-CN": "项目不属于所选设备。",
       "en": "The project does not belong to the selected device."
+    },
+    "question_required": {
+      "zh-CN": "Agent 正在等待你的回答。",
+      "en": "The agent is waiting for your answer."
+    },
+    "quota_exceeded": {
+      "zh-CN": "额度已用完。",
+      "en": "Quota exceeded."
+    },
+    "rate_limit": {
+      "zh-CN": "请求被限流，请稍后重试。",
+      "en": "The request was rate limited. Try again shortly."
     },
     "recovery_required": {
       "zh-CN": "会话需要恢复后才能继续。",
@@ -301,6 +337,10 @@
     "response_input_conflict": {
       "zh-CN": "回答身份已用于其他内容。",
       "en": "The answer identity was already used for other content."
+    },
+    "resume_failed": {
+      "zh-CN": "无法恢复该会话。",
+      "en": "The session could not be resumed."
     },
     "run_capacity": {
       "zh-CN": "并发执行已达到上限。",
@@ -313,6 +353,10 @@
     "runtime_stopping": {
       "zh-CN": "Runtime 正在关闭。",
       "en": "The runtime is shutting down."
+    },
+    "session_busy": {
+      "zh-CN": "会话正在运行，请等待完成或先中断。",
+      "en": "The session is busy. Wait for it to finish or interrupt it first."
     },
     "session_not_ready": {
       "zh-CN": "会话尚未空闲或需要恢复。",
@@ -329,6 +373,10 @@
     "unsupported_operation": {
       "zh-CN": "Agent 尚未提供此操作。",
       "en": "The agent does not provide this operation yet."
+    },
+    "usage_limit": {
+      "zh-CN": "用量已达上限，请等待额度重置后再试。",
+      "en": "Usage limit reached. Try again after the limit resets."
     },
     "worker_capacity": {
       "zh-CN": "Agent 执行进程已达到上限。",

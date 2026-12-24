@@ -283,6 +283,108 @@ fn project_name_conflict(name: &str) -> ApiError {
     )
 }
 
+/// Find or auto-create the project that owns a connector session workspace.
+///
+/// Mirrors the Python server's `_ensure_project_for_workspace`: connector
+/// sessions are grouped into workspace projects automatically, and an empty,
+/// relative or Connector-state cwd stays unprojected. Returns the resolved
+/// project id and normalized workspace path, or `None` when there is no
+/// usable workspace.
+pub async fn ensure_project_for_workspace(
+    pool: &PgPool,
+    connector_id: &str,
+    workspace_path: Option<&str>,
+    now: &str,
+) -> Result<Option<(String, String)>, String> {
+    let Some(raw) = workspace_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    for attempt in 0..3 {
+        let connector: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT user_id, device_os FROM connectors WHERE id = $1 AND revoked = 0 LIMIT 1",
+        )
+        .bind(connector_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        let Some((user_id, device_os)) = connector else {
+            return Err("connector is not active".to_string());
+        };
+        let (cleaned_path, workspace_key) = match clean_workspace_path(raw, device_os.as_deref()) {
+            Ok(value) => value,
+            Err(_) => return Ok(None),
+        };
+        if is_connector_state_path(&cleaned_path) {
+            return Ok(None);
+        }
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM projects WHERE user_id = $1 AND connector_id = $2 \
+             AND workspace_key = $3 ORDER BY created_at ASC, id ASC LIMIT 1",
+        )
+        .bind(&user_id)
+        .bind(connector_id)
+        .bind(&workspace_key)
+        .fetch_optional(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        if let Some(project_id) = existing {
+            return Ok(Some((project_id, cleaned_path)));
+        }
+        let existing_names: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM projects WHERE user_id = $1")
+                .bind(&user_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|error| error.to_string())?;
+        let base_name = cleaned_path
+            .rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(&cleaned_path);
+        let name = next_project_name(base_name, &existing_names);
+        let project_id = format!("proj_{}", crate::repo::accounts::random_hex(10));
+        let inserted = sqlx::query(
+            "INSERT INTO projects (id, user_id, connector_id, name, workspace_path, \
+             workspace_key, manually_created, pinned, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, FALSE, 0, $7, $7)",
+        )
+        .bind(&project_id)
+        .bind(&user_id)
+        .bind(connector_id)
+        .bind(&name)
+        .bind(&cleaned_path)
+        .bind(&workspace_key)
+        .bind(now)
+        .execute(pool)
+        .await;
+        match inserted {
+            Ok(_) => return Ok(Some((project_id, cleaned_path))),
+            Err(error) if is_unique_violation(&error) && attempt < 2 => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("project resolution exhausted retries".to_string())
+}
+
+fn next_project_name(base: &str, existing_names: &[String]) -> String {
+    let base: String = base.chars().take(255).collect();
+    if !existing_names.iter().any(|name| name == &base) {
+        return base;
+    }
+    let mut suffix = 1usize;
+    loop {
+        let ending = format!(" ({suffix})");
+        let keep = 255usize.saturating_sub(ending.chars().count());
+        let candidate = format!("{}{}", base.chars().take(keep).collect::<String>(), ending);
+        if !existing_names.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 pub async fn update_project(
     pool: &PgPool,
     user_id: &str,
@@ -361,7 +463,7 @@ pub async fn delete_project(
     pool: &PgPool,
     user_id: &str,
     project_id: &str,
-) -> Result<(), ApiError> {
+) -> Result<i64, ApiError> {
     let mut tx = pool.begin().await?;
     let owned: Option<String> =
         sqlx::query_scalar("SELECT id FROM projects WHERE id = $1 AND user_id = $2 LIMIT 1")
@@ -372,20 +474,16 @@ pub async fn delete_project(
     if owned.is_none() {
         return Err(ApiError::not_found("project not found"));
     }
-    let attached: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE project_id = $1")
+    let detached = sqlx::query("UPDATE sessions SET project_id = NULL WHERE project_id = $1")
         .bind(project_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if attached > 0 {
-        return Err(ApiError::conflict(
-            "project has sessions; archive or move them before deleting it",
-        ));
-    }
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
     sqlx::query("DELETE FROM projects WHERE id = $1 AND user_id = $2")
         .bind(project_id)
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(detached)
 }

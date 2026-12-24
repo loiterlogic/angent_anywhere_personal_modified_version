@@ -144,6 +144,7 @@ pub async fn ingest_notifications_with_wake(
     let mut rejected: Vec<RejectedNotification> = Vec::new();
     let mut timeline_groups: BTreeMap<String, Vec<PreparedTimeline>> = BTreeMap::new();
     let mut immediate_changes: Vec<SessionChange> = Vec::new();
+    let mut notice_changes: Vec<crate::repo::notices::NoticeChange> = Vec::new();
     let mut queue_wake_needed = false;
 
     for (index, notification) in notifications.iter().enumerate() {
@@ -288,8 +289,48 @@ pub async fn ingest_notifications_with_wake(
                     )),
                 }
             }
-            "notice.upsert"
-            | "runtime.capability.updated"
+            "session.usage.updated" | "runtime.usage.updated" => {
+                match crate::repo::notices::apply_usage_notification(
+                    pool,
+                    connector_id,
+                    &notification.params,
+                )
+                .await
+                {
+                    Ok(_) => accepted += 1,
+                    Err(error) => rejected.push(rejection(
+                        index,
+                        &notification.method,
+                        "usage_update_failed",
+                        &error,
+                        true,
+                    )),
+                }
+            }
+            "notice.upsert" | "runtime.notice.updated" => {
+                match crate::repo::notices::apply_notification(
+                    pool,
+                    connector_id,
+                    &notification.params,
+                )
+                .await
+                {
+                    Ok(change) => {
+                        if let Some(change) = change {
+                            notice_changes.push(change);
+                        }
+                        accepted += 1;
+                    }
+                    Err(error) => rejected.push(rejection(
+                        index,
+                        &notification.method,
+                        "notice_update_failed",
+                        &error,
+                        true,
+                    )),
+                }
+            }
+            "runtime.capability.updated"
             | "session.capability.updated"
             | "runtime.catalog.updated"
             | "catalog.model.update"
@@ -297,9 +338,25 @@ pub async fn ingest_notifications_with_wake(
             | "planning.observed"
             | "session.planning.updated"
             | "session.goal.updated" => {
-                // The Rust server reads these live over Connector RPC; accepting
-                // them keeps older Connector sync batches from being rejected.
-                accepted += 1;
+                match crate::repo::runtime_projections::ingest_method(
+                    pool,
+                    hub,
+                    user_id,
+                    connector_id,
+                    &notification.method,
+                    &notification.params,
+                )
+                .await
+                {
+                    Ok(_) => accepted += 1,
+                    Err(error) => rejected.push(rejection(
+                        index,
+                        &notification.method,
+                        "projection_update_failed",
+                        &error,
+                        true,
+                    )),
+                }
             }
             "timeline.sync" | "timeline.itemUpsert" => {
                 match prepare_timeline_notification(
@@ -360,6 +417,14 @@ pub async fn ingest_notifications_with_wake(
             session_id: change.session_id.clone(),
             seq: change.seq,
             item_ids: change.item_ids.clone(),
+        });
+    }
+
+    for change in notice_changes {
+        hub.publish(HubEvent::RuntimeNoticeChanged {
+            user_id: user_id.to_string(),
+            session_id: change.session_id,
+            notice_id: change.notice_id,
         });
     }
 
@@ -1245,7 +1310,7 @@ fn session_meta_kind(params: &Value) -> (Option<&'static str>, Option<&str>) {
 /// Resolve the server session id for a connector notification, creating a
 /// minimal imported row when the connector announces a session the server has
 /// not seen yet. Existing rows owned by another connector are rejected.
-async fn resolve_or_create_connector_session(
+pub(crate) async fn resolve_or_create_connector_session(
     pool: &PgPool,
     connector_id: &str,
     params: &Value,
@@ -1297,15 +1362,22 @@ async fn resolve_or_create_connector_session(
     let now = crate::time::utc_now();
     let title = notification_str(params, "title");
     let cwd = notification_str(params, "cwd");
+    let workspace =
+        crate::repo::projects::ensure_project_for_workspace(pool, connector_id, cwd, &now).await?;
+    let (project_id, cwd) = match workspace {
+        Some((project_id, cleaned_path)) => (Some(project_id), Some(cleaned_path)),
+        None => (None, None),
+    };
     sqlx::query(
-        "INSERT INTO sessions (id, connector_id, runtime, runtime_id, origin, \
+        "INSERT INTO sessions (id, connector_id, project_id, runtime, runtime_id, origin, \
          external_session_id, title, cwd, status, sort_at, seq, seq_allocated_high, \
          updated_seq, created_at, updated_at, kind, parent_external_session_id) \
-         VALUES ($1, $2, $3, $4, 'connector_import', $5, $6, $7, 'idle', $8, 0, 0, 0, \
-         $8, $8, $9, $10)",
+         VALUES ($1, $2, $3, $4, $5, 'connector_import', $6, $7, $8, 'idle', $9, 0, 0, 0, \
+         $9, $9, $10, $11)",
     )
     .bind(requested_id)
     .bind(connector_id)
+    .bind(project_id)
     .bind(&runtime)
     .bind(&runtime_id)
     .bind(external)
@@ -1352,7 +1424,7 @@ async fn apply_session_meta_upsert(
             }
         });
     let title = notification_str(params, "title");
-    let cwd = notification_str(params, "cwd");
+    let requested_cwd = notification_str(params, "cwd");
     let external = notification_str(params, "externalSessionId");
     let last_synced = notification_str(params, "lastSyncedAt");
     let source_observed = notification_str(params, "sourceObservedAt");
@@ -1360,34 +1432,62 @@ async fn apply_session_meta_upsert(
     let source_reason = source_state_str(params, "reason");
     let source_origin = source_state_str(params, "observationOrigin");
     let now = crate::time::utc_now();
+    let cwd_provided = requested_cwd.is_some();
+    let workspace = crate::repo::projects::ensure_project_for_workspace(
+        pool,
+        connector_id,
+        requested_cwd,
+        &now,
+    )
+    .await?;
+    let (project_id, normalized_cwd) = match workspace {
+        Some((project_id, cleaned_path)) => (Some(project_id), Some(cleaned_path)),
+        None => (None, None),
+    };
     sqlx::query(
         "UPDATE sessions SET \
          title = CASE WHEN $2::text IS NOT NULL AND COALESCE(title_source, '') <> 'user' \
            THEN $2 ELSE title END, \
          title_source = CASE WHEN $2::text IS NOT NULL AND COALESCE(title_source, '') <> 'user' \
            THEN 'connector' ELSE title_source END, \
-         cwd = COALESCE($3, cwd), external_session_id = COALESCE($4, external_session_id), \
+         cwd = CASE WHEN $14::boolean THEN $3::text ELSE cwd END, \
+         project_id = CASE WHEN $14::boolean THEN $15::text ELSE project_id END, \
+         external_session_id = COALESCE($4, external_session_id), \
          last_synced_at = COALESCE($5, last_synced_at), \
          source_observed_at = COALESCE($6, source_observed_at), \
          last_activity_at = COALESCE($7, last_activity_at), \
          sort_at = COALESCE($7, sort_at), \
          kind = COALESCE($8, kind), \
          parent_external_session_id = COALESCE($9, parent_external_session_id), \
-         source_state = COALESCE($10, source_state), \
-         source_state_reason = CASE WHEN $10::text IS NOT NULL THEN $12::text ELSE source_state_reason END, \
-         source_observation_origin = CASE WHEN $10::text IS NOT NULL THEN $13::text ELSE source_observation_origin END, \
-         source_state_at = CASE WHEN $10::text IS NOT NULL THEN $11 ELSE source_state_at END, \
+         source_state = CASE WHEN $10::text IS NULL THEN source_state \
+           WHEN archived = 1 AND $10::text NOT IN ('archived', 'deleted', 'missing') \
+             THEN source_state ELSE $10::text END, \
+         source_state_reason = CASE WHEN $10::text IS NOT NULL \
+           AND NOT (archived = 1 AND $10::text NOT IN ('archived', 'deleted', 'missing')) \
+           THEN $12::text ELSE source_state_reason END, \
+         source_observation_origin = CASE WHEN $10::text IS NOT NULL \
+           AND NOT (archived = 1 AND $10::text NOT IN ('archived', 'deleted', 'missing')) \
+           THEN $13::text ELSE source_observation_origin END, \
+         source_state_at = CASE WHEN $10::text IS NOT NULL \
+           AND NOT (archived = 1 AND $10::text NOT IN ('archived', 'deleted', 'missing')) \
+           THEN $11 ELSE source_state_at END, \
          source_changed_seq = CASE WHEN $10::text IS NOT NULL \
+           AND NOT (archived = 1 AND $10::text NOT IN ('archived', 'deleted', 'missing')) \
            THEN nextval('session_source_change_seq') ELSE source_changed_seq END, \
          archived = CASE WHEN $10::text IN ('archived', 'deleted', 'missing') \
-           AND COALESCE($8, kind) <> 'subagent' THEN 1 ELSE archived END, \
+           AND COALESCE($8, kind) <> 'subagent' AND archived = 0 \
+           AND COALESCE(source_state, '') IN ('', 'visible', 'available') \
+           THEN 1 ELSE archived END, \
          archived_at = CASE WHEN $10::text IN ('archived', 'deleted', 'missing') \
-           AND COALESCE($8, kind) <> 'subagent' THEN COALESCE(archived_at, $11) ELSE archived_at END, \
+           AND COALESCE($8, kind) <> 'subagent' \
+           AND (archived = 1 OR (archived = 0 \
+             AND COALESCE(source_state, '') IN ('', 'visible', 'available'))) \
+           THEN COALESCE(archived_at, $11) ELSE archived_at END, \
          updated_at = $11 WHERE id = $1",
     )
     .bind(&session_id)
     .bind(title)
-    .bind(cwd)
+    .bind(normalized_cwd.as_deref())
     .bind(external)
     .bind(last_synced)
     .bind(source_observed)
@@ -1398,6 +1498,8 @@ async fn apply_session_meta_upsert(
     .bind(&now)
     .bind(source_reason)
     .bind(source_origin)
+    .bind(cwd_provided)
+    .bind(project_id.as_deref())
     .execute(pool)
     .await
     .map_err(|error| error.to_string())?;
@@ -1438,16 +1540,26 @@ async fn update_session_source_state(
     }
     let now = crate::time::utc_now();
     sqlx::query(
-        "UPDATE sessions SET source_state = $2, source_state_reason = $3, \
-         source_state_at = COALESCE($4, $7), source_observation_origin = $5, \
+        "UPDATE sessions SET \
+         source_state = CASE WHEN archived = 1 \
+           AND $2 NOT IN ('archived', 'deleted', 'missing') THEN source_state ELSE $2 END, \
+         source_state_reason = CASE WHEN archived = 1 \
+           AND $2 NOT IN ('archived', 'deleted', 'missing') THEN source_state_reason ELSE $3 END, \
+         source_state_at = CASE WHEN archived = 1 \
+           AND $2 NOT IN ('archived', 'deleted', 'missing') THEN source_state_at ELSE COALESCE($4, $7) END, \
+         source_observation_origin = CASE WHEN archived = 1 \
+           AND $2 NOT IN ('archived', 'deleted', 'missing') THEN source_observation_origin ELSE $5 END, \
          source_observed_at = COALESCE($4, source_observed_at), \
-         source_changed_seq = nextval('session_source_change_seq'), \
+         source_changed_seq = CASE WHEN archived = 1 \
+           AND $2 NOT IN ('archived', 'deleted', 'missing') THEN source_changed_seq \
+           ELSE nextval('session_source_change_seq') END, \
          archived = CASE WHEN $2 = 'archived' \
            AND COALESCE(source_state, '') IN ('', 'visible', 'available') \
            AND archived = 0 THEN 1 ELSE archived END, \
          archived_at = CASE WHEN $2 = 'archived' \
-           AND COALESCE(source_state, '') IN ('', 'visible', 'available') \
-           AND archived = 0 THEN COALESCE($4, $7) ELSE archived_at END, \
+           AND (archived = 1 OR (COALESCE(source_state, '') IN ('', 'visible', 'available') \
+             AND archived = 0)) \
+           THEN COALESCE(archived_at, $4, $7) ELSE archived_at END, \
          updated_at = $7 \
          WHERE id = $1 AND connector_id = $6 AND kind <> 'subagent'",
     )
@@ -1511,7 +1623,7 @@ async fn apply_session_inventory_complete(
     connector_id: &str,
     params: &Value,
 ) -> Result<Vec<SessionChange>, String> {
-    let (_, runtime_id) = session_runtime_identity(params);
+    let (runtime, runtime_id) = session_runtime_identity(params);
     let sessions = params
         .get("sessions")
         .and_then(Value::as_array)
@@ -1522,31 +1634,47 @@ async fn apply_session_inventory_complete(
     // One read for the whole scan: the previous per-entry lookup issued two
     // statements per session, which made a full DSH inventory (hundreds of
     // rows) outlast the reverse proxy's request timeout.
+    // Match either the exact runtime instance or (for lightweight archive-only
+    // reports that may not know the instance id) the same runtime type.
     let rows = sqlx::query(
-        "SELECT id, external_session_id, source_state, source_state_reason, \
-         source_observation_origin FROM sessions \
-         WHERE connector_id = $1 AND runtime_id = $2",
+        "SELECT id, external_session_id, runtime, runtime_id, source_state, \
+         source_state_reason, source_observation_origin, archived FROM sessions \
+         WHERE connector_id = $1 AND (runtime_id = $2 OR runtime = $3)",
     )
     .bind(connector_id)
     .bind(&runtime_id)
+    .bind(&runtime)
     .fetch_all(pool)
     .await
     .map_err(|error| error.to_string())?;
-    let mut by_id: HashMap<String, (String, Option<String>, Option<String>)> = HashMap::new();
+    let mut by_id: HashMap<String, (String, Option<String>, Option<String>, i32)> = HashMap::new();
     let mut by_external: HashMap<String, String> = HashMap::new();
+    let mut by_external_type: HashMap<String, String> = HashMap::new();
     for row in &rows {
         let id: String = row.get("id");
         let external: Option<String> = row.get("external_session_id");
+        let row_runtime: String = row.get("runtime");
+        let row_runtime_id: String = row.get("runtime_id");
         let state: String = row.get("source_state");
         let reason: Option<String> = row.get("source_state_reason");
         let origin: Option<String> = row.get("source_observation_origin");
+        let archived: i32 = row.get("archived");
         if let Some(external) = external.filter(|value| !value.is_empty()) {
-            by_external.entry(external).or_insert_with(|| id.clone());
+            if row_runtime_id == runtime_id {
+                by_external
+                    .entry(external.clone())
+                    .or_insert_with(|| id.clone());
+            }
+            if row_runtime == runtime {
+                by_external_type
+                    .entry(external)
+                    .or_insert_with(|| id.clone());
+            }
         }
-        by_id.insert(id, (state, reason, origin));
+        by_id.insert(id, (state, reason, origin, archived));
     }
 
-    let mut observations: Vec<InventoryObservation> = Vec::new();
+    let mut observation_by_session: HashMap<String, InventoryObservation> = HashMap::new();
     for entry in sessions {
         let Some(entry) = entry.as_object() else {
             continue;
@@ -1561,7 +1689,14 @@ async fn apply_session_inventory_complete(
             .filter(|value| !value.is_empty());
         let session_id = entry_session_id
             .and_then(|value| by_id.contains_key(value).then(|| value.to_string()))
-            .or_else(|| external.and_then(|value| by_external.get(value).cloned()));
+            .or_else(|| {
+                external.and_then(|value| {
+                    by_external
+                        .get(value)
+                        .or_else(|| by_external_type.get(value))
+                        .cloned()
+                })
+            });
         let Some(session_id) = session_id else {
             continue;
         };
@@ -1589,10 +1724,18 @@ async fn apply_session_inventory_complete(
         if !SESSION_SOURCE_STATES.contains(&availability) {
             return Err("invalid session source availability".to_string());
         }
+        let stored = by_id.get(&session_id);
+        let archived = stored.is_some_and(|row| row.3 != 0);
+        let archive_observation = matches!(availability, "archived" | "deleted" | "missing");
+        // A native archive cannot be overridden by a stale active observation
+        // from another runtime page or a manual archive.
+        if archived && !archive_observation {
+            continue;
+        }
         // An observation that matches the stored row writes nothing, so
         // source_state_at keeps recording the last real change instead of the
         // last scan that confirmed it.
-        if let Some((state, stored_reason, origin)) = by_id.get(&session_id) {
+        if let Some((state, stored_reason, origin, _)) = stored {
             if state == availability
                 && stored_reason.as_deref() == reason
                 && origin.as_deref() == Some("inventory")
@@ -1600,13 +1743,27 @@ async fn apply_session_inventory_complete(
                 continue;
             }
         }
-        observations.push(InventoryObservation {
-            session_id,
+        let observation = InventoryObservation {
+            session_id: session_id.clone(),
             availability: availability.to_string(),
             reason: reason.map(str::to_string),
             observed_at: observed_at.map(str::to_string),
-        });
+        };
+        let replace = observation_by_session
+            .get(&session_id)
+            .map(|existing| {
+                archive_observation
+                    || !matches!(
+                        existing.availability.as_str(),
+                        "archived" | "deleted" | "missing"
+                    )
+            })
+            .unwrap_or(true);
+        if replace {
+            observation_by_session.insert(session_id, observation);
+        }
     }
+    let observations: Vec<InventoryObservation> = observation_by_session.into_values().collect();
     if observations.is_empty() {
         return Ok(Vec::new());
     }
@@ -1630,18 +1787,29 @@ async fn apply_session_inventory_complete(
         .collect();
     let updated = sqlx::query(
         "UPDATE sessions s SET \
-           source_state = u.availability, \
-           source_state_reason = u.reason, \
-           source_state_at = COALESCE(u.observed_at, $4), \
-           source_observation_origin = 'inventory', \
+           source_state = CASE WHEN s.archived = 1 \
+             AND u.availability NOT IN ('archived', 'deleted', 'missing') \
+             THEN s.source_state ELSE u.availability END, \
+           source_state_reason = CASE WHEN s.archived = 1 \
+             AND u.availability NOT IN ('archived', 'deleted', 'missing') \
+             THEN s.source_state_reason ELSE u.reason END, \
+           source_state_at = CASE WHEN s.archived = 1 \
+             AND u.availability NOT IN ('archived', 'deleted', 'missing') \
+             THEN s.source_state_at ELSE COALESCE(u.observed_at, $4) END, \
+           source_observation_origin = CASE WHEN s.archived = 1 \
+             AND u.availability NOT IN ('archived', 'deleted', 'missing') \
+             THEN s.source_observation_origin ELSE 'inventory' END, \
            source_observed_at = COALESCE(u.observed_at, s.source_observed_at), \
-           source_changed_seq = nextval('session_source_change_seq'), \
+           source_changed_seq = CASE WHEN s.archived = 1 \
+             AND u.availability NOT IN ('archived', 'deleted', 'missing') \
+             THEN s.source_changed_seq ELSE nextval('session_source_change_seq') END, \
            archived = CASE WHEN u.availability = 'archived' \
              AND COALESCE(s.source_state, '') IN ('', 'visible', 'available') \
              AND s.archived = 0 THEN 1 ELSE s.archived END, \
            archived_at = CASE WHEN u.availability = 'archived' \
-             AND COALESCE(s.source_state, '') IN ('', 'visible', 'available') \
-             AND s.archived = 0 THEN COALESCE(u.observed_at, $4) ELSE s.archived_at END, \
+             AND (s.archived = 1 OR (COALESCE(s.source_state, '') IN ('', 'visible', 'available') \
+               AND s.archived = 0)) \
+             THEN COALESCE(s.archived_at, u.observed_at, $4) ELSE s.archived_at END, \
            updated_at = $4 \
          FROM UNNEST($1::text[], $2::text[], $3::text[], $5::text[]) \
            AS u(session_id, availability, reason, observed_at) \
@@ -1673,6 +1841,40 @@ async fn apply_session_state_updated(
     params: &Value,
 ) -> Result<(SessionChange, bool), String> {
     let session_id = resolve_or_create_connector_session(pool, connector_id, params).await?;
+    let event_run_id = notification_str(params, "runId");
+    let incoming_status = notification_str(params, "status").unwrap_or("idle");
+    // A late finish/idle/error from an older run must not overwrite the active
+    // run that has since replaced it. A "running" notification with a new id
+    // is authoritative: the Connector started a replacement run.
+    if incoming_status != "running" {
+        if let Some(event_run_id) = event_run_id {
+            let current: Option<String> =
+                sqlx::query_scalar("SELECT run_id FROM session_active_runs WHERE session_id = $1")
+                    .bind(&session_id)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .flatten();
+            if current
+                .as_deref()
+                .is_some_and(|current| current != event_run_id)
+            {
+                let seq: i64 = sqlx::query_scalar("SELECT updated_seq FROM sessions WHERE id = $1")
+                    .bind(&session_id)
+                    .fetch_one(pool)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                return Ok((
+                    SessionChange {
+                        session_id,
+                        seq,
+                        item_ids: Vec::new(),
+                    },
+                    false,
+                ));
+            }
+        }
+    }
     let status = match notification_str(params, "status") {
         Some(
             value @ ("idle" | "waiting" | "pending" | "running" | "stopping" | "waiting_approval"
@@ -1692,20 +1894,25 @@ async fn apply_session_state_updated(
         .execute(&mut *tx)
         .await
         .map_err(|error| error.to_string())?;
+    let run_id = notification_str(params, "runId");
     if status == "running" {
+        // UPDATE preserves a known run id when an older Connector omits it;
+        // a changed non-null value starts the new run's identity.
         sqlx::query(
             "INSERT INTO session_active_runs (session_id, runtime, runtime_id, \
-             external_session_id, status, started_at, updated_at) \
-             VALUES ($1, $2, $3, $4, 'running', $5, $5) \
+             external_session_id, run_id, status, started_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, 'running', $6, $6) \
              ON CONFLICT (session_id) DO UPDATE SET runtime = EXCLUDED.runtime, \
              runtime_id = EXCLUDED.runtime_id, \
              external_session_id = EXCLUDED.external_session_id, \
+             run_id = COALESCE(EXCLUDED.run_id, session_active_runs.run_id), \
              status = EXCLUDED.status, updated_at = EXCLUDED.updated_at",
         )
         .bind(&session_id)
         .bind(&runtime)
         .bind(&runtime_id)
         .bind(external)
+        .bind(run_id)
         .bind(&now)
         .execute(&mut *tx)
         .await
@@ -1716,6 +1923,17 @@ async fn apply_session_state_updated(
             .execute(&mut *tx)
             .await
             .map_err(|error| error.to_string())?;
+    } else {
+        // Waiting states keep the run id so a stop can target the same run.
+        sqlx::query(
+            "UPDATE session_active_runs SET status = $2, updated_at = $3 WHERE session_id = $1",
+        )
+        .bind(&session_id)
+        .bind(status)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
     }
     let seq: i64 = sqlx::query_scalar("SELECT updated_seq FROM sessions WHERE id = $1")
         .bind(&session_id)
@@ -1739,6 +1957,33 @@ async fn apply_turn_ended(
     params: &Value,
 ) -> Result<(SessionChange, bool), String> {
     let session_id = resolve_or_create_connector_session(pool, connector_id, params).await?;
+    if let Some(event_run_id) = notification_str(params, "runId") {
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT run_id FROM session_active_runs WHERE session_id = $1")
+                .bind(&session_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|error| error.to_string())?
+                .flatten();
+        if current
+            .as_deref()
+            .is_some_and(|current| current != event_run_id)
+        {
+            let seq: i64 = sqlx::query_scalar("SELECT updated_seq FROM sessions WHERE id = $1")
+                .bind(&session_id)
+                .fetch_one(pool)
+                .await
+                .map_err(|error| error.to_string())?;
+            return Ok((
+                SessionChange {
+                    session_id,
+                    seq,
+                    item_ids: Vec::new(),
+                },
+                false,
+            ));
+        }
+    }
     let outcome = notification_str(params, "outcome")
         .ok_or_else(|| "session.turnEnded requires outcome".to_string())?;
     if !matches!(

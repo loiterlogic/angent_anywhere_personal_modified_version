@@ -70,8 +70,9 @@ Connector 的 `rust/aa-connector/src/runtime/dsh.rs` 不再依赖 DSH 插件或 
   列表与一键切换、浏览器 OAuth 添加账号、5 小时/周额度进度条与重置倒计时、重命名/删除、整库 JSON
   导入导出，每 60 秒刷新额度）；新增「模型定价」页（模型列表/搜索/新增、
   谷价与可选峰价编辑、定价历史，调用 `/usage/settings` 与 `/usage/price`），以及状态页（设备/Connector
-  状态、日志诊断、运行时检测与配置）与设置页（完整账号管理：浏览器 OAuth 登录/切换服务器/退出登录/
-  重新绑定设备、Connector 设置、开机自启、退出）。关闭窗口后 GUI/WebKit 进程完全退出。
+  状态、日志诊断、运行时检测与配置）与设置页（账号：浏览器 OAuth 登录/退出登录；设备：重新绑定设备、
+  服务迁移；另有 Connector 设置、开机自启、退出）。服务器地址固定保存在本地 `settings.json`，
+  不提供日常切换界面。关闭窗口后 GUI/WebKit 进程完全退出。
 - **`agentary-daemon`（常驻守护，纯 Rust + ksni DBus 托盘，无 GTK/WebKit）**：唯一托管内置
   `aa-connector`（物化到 `~/.agentary/desktop/connector-bin/3.1.0/aa-connector`、写
   `connector.json`、`rpc --config` 启动/守护/退避重启/日志/退出停止）、托盘菜单（打开窗口 / 切换账号
@@ -84,7 +85,7 @@ Connector 的 `rust/aa-connector/src/runtime/dsh.rs` 不再依赖 DSH 插件或 
 ```
 GUI 打开窗口（日常；GUI 自动拉起 daemon）
 开机自启（~/.config/autostart/agentary.desktop → AppImage `--autostart`，只启动 daemon 到托盘）
-CLI 手动启动 → rust/target/{debug,release}/anywhere-cli start --config <connector.json>
+CLI 手动启动 → rust/target/{debug,release}/aa-connector start --config <connector.json>
 ```
 
 均共用 connector 身份 `conn_-hxrAnWXxP_t9w`，手机端看到同一台设备。Connector 启动时带
@@ -92,38 +93,61 @@ CLI 手动启动 → rust/target/{debug,release}/anywhere-cli start --config <co
 
 ### 3. 凭据目录 `~/.agentary/desktop/`
 
-首次启动自动从 `~/.agentary/dsh-bridge-next/` 复制迁移 `settings.json`、`account.json`、
-`bindings/`、`connector-settings.json`、`connector/` 目录与 `usage/`（改写 `connector.json` 的
-`statePath`），复用 `conn_-hxrAnWXxP_t9w`，旧目录保留不删。当前使用的文件：
+`~/.agentary/desktop/` 是唯一权威目录（绑定、Connector 身份与 Codex 账号库都在此处）。
+旧 `~/.agentary/dsh-bridge-next/` 与 `~/.codex-switcher/` 保留不删，启动时不再读取或迁移。当前使用的文件：
 
 | 位置 | 作用 |
 | --- | --- |
 | `settings.json` | `apiBaseUrl` |
-| `account.json` | 登录账号：`userId` / `displayName` / `email` / `avatar` / `apiBaseUrl` / `accessToken` / `expiresAt` |
+| `account.json` | 登录账号：`userId` / `displayName` / `email` / `apiBaseUrl` / `accessToken` / `expiresAt`（旧 `avatar` 字段保留但不再读取） |
 | `bindings/<hash>.json` | 设备凭据，文件名 `sha256(apiBaseUrl + "\n" + userId)` |
 | `connector-settings.json` | `connectorProxy` / `syncIntervalSeconds` |
 | `connector/connector.json` | Connector 配置：`serverUrl` / `connectorId` / `connectorToken` / `statePath` / `heartbeatSeconds` / `reconnectSeconds` / `syncIntervalSeconds` / `syncExistingOnConnect` |
 | `connector/dsh-session-map.json` | DSH 原生会话 ↔ 平台会话映射 |
 | `connector-bin/3.1.0/aa-connector` | 内置 Connector 二进制 |
-| `codex-accounts.json` | Codex ChatGPT OAuth 账号库（0600；首次启动从 `~/.codex-switcher/accounts.json` 迁移，只保留 ChatGPT 账号；切换直接写 `~/.codex/auth.json`） |
+| `codex-accounts.json` | Codex ChatGPT OAuth 账号库（0600；手动导入/导出；切换直接写 `~/.codex/auth.json`） |
 | `codex-usage-cache.json` | Codex 账号额度缓存（0600，GUI 与 daemon 共享合并写入） |
 | `codex-accounts.lock` | Codex 账号库与 `auth.json` 读改写的跨进程 `flock` 锁 |
-| `logs/`、`daemon.sock`、`daemon.lock`、`desktop.json`、`migration.json` | 日志、daemon IPC/锁与运行状态 |
+| `logs/`、`daemon.sock`、`daemon.lock`、`desktop.json` | 日志、daemon IPC/锁与运行状态（旧 `migration.json` 保留但不再读写） |
 
 改服务器地址时 `settings.json`、`account.json`、`bindings/<hash>.json` 与 `connector/connector.json`
 必须一致：`apiBaseUrl` 不一致会读不到账号；账号一换 `bindings/` 文件名不匹配，改内容也读不到。
+设置页「服务迁移」是唯一入口：校验新地址后同时重写 `settings.json` 并清空 `account.json`、
+`bindings/*.json` 与 `connector/connector.json`，随后重新登录。
 
-桌面端登录复用 Server 现有 OAuth 公共客户端 id `agentary-dsh-plugin`（Server 代码中未改名）
-与登录页 `#/plugin-oauth`（PKCE + `127.0.0.1` loopback 回调）；Server 无需改协议或重新部署。
+桌面端登录使用 OAuth 公共客户端 id `agentary-desktop-app` 与登录页 `#/desktop-oauth`
+（PKCE + `127.0.0.1` loopback 回调）；旧 `agentary-dsh-plugin` / `#/plugin-oauth` 标识已移除。
 
 ## 桌面端登录页
 
 唯一保留的网页：`rust/aa-server/web/index.html`（`include_str!` 内嵌，`GET /`、`GET /login`）。
-只处理服务器初始化、邮箱密码登录、OAuth 授权确认/取消；接受 `#/plugin-oauth`（桌面应用复用）
+只处理服务器初始化、邮箱密码登录、OAuth 授权确认/取消；接受 `#/desktop-oauth`（桌面应用）
 与 `#/mobile-oauth`，其它路径只显示提示。没有构建步骤，改它就是一个 HTML 文件。改后需重新编译镜像。
+
+## P3 数据库清理（2026-12-22）
+
+- 新增迁移 `0014_drop_unused_budget_registration`：删除已无读写的 `usage_budgets`（原
+  `/usage/budget`）和 `instance_settings`（原 `registration_open`），其余 `user_id`、外键与
+  Goal/Plan/工作流投影表保留。
+- 升级/恢复演练脚本 `scripts/p3-schema-drill.sh`（一次性 `aa-rust-test-pg` 容器）：备份
+  `aa_rust_test` → 隔离库 `aa_p3_drill` 升 0014 → 校验行计数与删表 → `pg_restore` 到
+  `aa_p3_restore` 并校验恢复。生产迁移仍走 `sync-to-vm.sh --prod` 重建镜像后的 `aa-server migrate`。
 
 ## 当前已知问题
 
+- Claude（P1 常驻 stream-json）：真机端到端已对 `claude 2.1.354` 验证——同一会话两轮只起一个进程、
+  流式文本/思考/工具卡片、`can_use_tool` 审批允许与拒绝、运行中改模型（`set_model`）、中断
+  （`interrupt` 返回 `aborted_streaming`，按 interrupted 收尾）、空闲 30s 回收、历史刷新 item id
+  一致。CLI 走桌面同款本地桥接（`ANTHROPIC_BASE_URL=http://127.0.0.1:18765`、
+  `ANTHROPIC_AUTH_TOKEN=claude-desktop-local-key`、`CLAUDE_CODE_ENTRYPOINT=claude-desktop-3p`）；
+  `claudeHome` 非默认时会同时作为 CLI 的 `CLAUDE_CONFIG_DIR`。`supported_models` 控制请求在
+  2.1.354 不支持（`unsupported_request`），模型列表取自 `initialize` 的 `models`。审批能力靠
+  `initialize` 响应是否带 `models`/`commands` 判定，无 `can_use_tool` 时 capability 标
+  `approval: unsupported`。`permissionMode = "auto"` 是唯一本地自动放行的档位。
+- 本机模型网关（`aa-gateway`）的 workbuddy 渠道新增对 Claude Agent SDK 开场白
+  （`You are a Claude agent, built on Anthropic's Claude Agent SDK.`）的中和，否则 2.1.354 CLI
+  经桌面桥接的所有请求都会被上游 11128 拒绝（429 重试）。修改在
+  `rust/aa-gateway/src/providers/workbuddy.rs` 的 `UNAPPROVED_OPENINGS`。
 - Codex：真机端到端已验证，但 `create-and-start` 后 Codex 适配器会同时产生平台会话（空）与
   inventory 原生会话（承载时间线）；会话详情仍显示「设备已离线，暂时不能聊天。」占位（发送实际可用）。
   后续需让 inventory 与事件复用已绑定的平台会话，并修复手机端实时连接状态。
@@ -132,8 +156,9 @@ CLI 手动启动 → rust/target/{debug,release}/anywhere-cli start --config <co
 - Android：`:macrobenchmark` 可编译；未做 Baseline Profile 生成（Gradle 插件网络不可达）与真机
   前后台/杀进程/飞行模式验收。
 - DSH ACP：仅投影 user/assistant 文本消息（工具调用/推理未投影），无 token 级流式（回合结束后
-  发布历史时间线），不支持 transcript 回放与计划/命令/提问表单等富交互，权限请求自动允许；
-  会话恢复可能受 DSH 活跃占用限制。
+  发布历史时间线），不支持 transcript 回放与计划/命令/提问表单等富交互；`session/request_permission`
+  由 `runtime/acp.rs` 读循环自动回包，优先选 `allow_once`/`allow_always`，没有允许选项时回复
+  `cancelled`，不会挂起请求（P3 已核查并补单测）；会话恢复可能受 DSH 活跃占用限制。
 - 桌面应用：OAuth 完整浏览器登录与运行时配置保存尚未做人工点击验收。
 
 ## 部署与构建
@@ -163,16 +188,16 @@ VM 跑 Rust `aa-server` 镜像，无热重载；改 Rust 或登录页需重建�
 
 - **compose override 相对路径**：`docker-compose.vm-dev.yml` 挂载必须写绝对路径，相对路径按第一个
   compose 文件目录解析，挂错容器直接崩。
-- **登录页地址**：桌面应用打开 `http://<server>/#/plugin-oauth?...`（OAuth 客户端 id 仍为
-  `agentary-dsh-plugin`）；手工打开 `/` 只看到提示。
+- **登录页地址**：桌面应用打开 `http://<server>/#/desktop-oauth?...`（OAuth 客户端 id 为
+  `agentary-desktop-app`）；手工打开 `/` 只看到提示。
 - **登录页内嵌**：`AGENT_SERVER_STATIC_DIR` 已不存在，改 `index.html` 必须重新 `cargo build`。
 - **桌面依赖与打包**：缺 WebKitGTK/GTK/AppIndicator 开发包无法编译；`build-appimage.sh` 缺少
   `appimagetool`/runtime 时会下载到 `/tmp/aa-build`，需网络。
 - **关闭窗口**：GUI/WebKit 进程完全退出，daemon 与 Connector 继续常驻（PSS 约 3MB + 25MB）；
   退出 daemon 用托盘菜单或设置页。
-- **首次迁移**：`~/.agentary/dsh-bridge-next/` 只用于首次复制到
-  `~/.agentary/desktop/`，旧目录保留不删；实际读写的是 `desktop/`。旧
-  `~/Applications/Agentary.AppImage.old` 是替换前版本的备份。
+- **旧目录**：`~/.agentary/dsh-bridge-next/`、`~/.codex-switcher/` 与
+  `~/Applications/Agentary.AppImage.old` 仅为历史遗留保留，启动流程不再读取；实际读写的是
+  `~/.agentary/desktop/`。
 
 ## 其它
 
@@ -187,3 +212,12 @@ VM 跑 Rust `aa-server` 镜像，无热重载；改 Rust 或登录页需重建�
   文件在 turn 持久化后会消失，因此每 2 秒轮询一次，按 `token_usage` 事件逐次调用记录。每个 Connector 的用量 SQLite
   （`~/.agentary/.../usage/*.sqlite3`）在启动时及之后每 24 小时维护一次：确认上传时记录
   `acknowledged_at`，删除超过 30 天的已确认记录，删除过记录或存在空闲页时执行 `VACUUM` 与 WAL checkpoint。
+
+## 本机模型网关（aa-gateway）
+
+- `rust/aa-gateway`：独立本机进程，`127.0.0.1:18832`，由 systemd 用户单元 `aa-gateway.service` 托管（唯一托管方：`install.sh` 写入并 `enable`，daemon 启动时 `ensure_started` 校对二进制/单元并拉起，桌面端「启动/停止/重启」走 `systemctl --user`，不再自己 spawn 子进程）。
+- 共享配置 `~/.agentary/desktop/gateway.json`（白名单/账号顺序/冷却/API key），凭据 `gateway-credentials.json`（0600）。
+- 渠道仅 `trae` / `raccoon` / `workbuddy`（含国际版）/ `minimax`；`/v1/models` 只列白名单模型。
+- 桌面端「模型网关」页（`GatewayPage.tsx`）可勾选模型、拖拽账号顺序、JSON 导入/网页登录、刷新清单、查看冷却；Android 通过 `GET /api/v2/gateway/config` 只读同一份配置。
+- 迁移：`aa-gateway migrate` 幂等导入 DSH 插件现有文件；DSH 接入用 `scripts/dsh-gateway-profile.sh`，Claude 桌面端仅换 managed-settings 的 `inferenceGatewayBaseUrl`。
+- 文档见 [docs/gateway.md](docs/gateway.md) 与 [docs/api/gateway.md](docs/api/gateway.md)。

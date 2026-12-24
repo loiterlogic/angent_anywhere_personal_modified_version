@@ -1,16 +1,10 @@
 use crate::error::ApiError;
-use crate::repo::events::{
-    event_cursor, parse_event_cursor, protocol_event, DEFAULT_RECOVERY_LIMIT,
-};
+use crate::repo::events::event_cursor;
 use crate::routes::require_user;
 use crate::state::AppState;
-use crate::tickets::TicketManager;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use axum::response::Response;
 use axum::Json;
-use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -27,7 +21,7 @@ pub async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
-    let (sessions, has_more, next_cursor) = crate::repo::sessions::list_sessions(
+    let (mut sessions, has_more, next_cursor) = crate::repo::sessions::list_sessions(
         &state.pool,
         &user_id,
         query.archived.unwrap_or(false),
@@ -35,22 +29,11 @@ pub async fn list(
         query.cursor.as_deref(),
     )
     .await?;
+    crate::repo::session_runtime::reconcile_active_statuses(&state, &user_id, &mut sessions).await;
     Ok(Json(json!({
         "sessions": sessions,
         "hasMore": has_more,
         "nextCursor": next_cursor,
-        "serverTime": crate::time::utc_now(),
-    })))
-}
-
-pub async fn list_inventory(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
-    let user_id = require_user(&state, &headers).await?;
-    let sessions = crate::repo::sessions::list_session_inventory(&state.pool, &user_id).await?;
-    Ok(Json(json!({
-        "sessions": sessions,
         "serverTime": crate::time::utc_now(),
     })))
 }
@@ -216,7 +199,7 @@ pub async fn snapshot(
         .unwrap_or(Value::Null),
         "timeline": timeline,
         "approvals": [],
-        "notices": [],
+        "notices": crate::repo::notices::list_for_session(&state.pool, &session_id).await?,
         "effectiveCapabilities": {"revision": 0, "capabilities": []},
         "runtimeCapabilities": {"revision": 0, "capabilities": []},
         "catalogs": {},
@@ -227,235 +210,6 @@ pub async fn snapshot(
         "serverTime": crate::time::utc_now(),
     })))
 }
-
-#[derive(Debug, Deserialize)]
-pub struct SessionWsQuery {
-    pub ticket: Option<String>,
-    pub after: Option<String>,
-}
-
-/// `GET /api/v2/sessions/{id}/ws` — scoped subscription to committed revisions.
-pub async fn session_ws(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Query(query): Query<SessionWsQuery>,
-    upgrade: WebSocketUpgrade,
-) -> Result<Response, ApiError> {
-    let (user_id, client_id) = if let Some(ticket_value) = query.ticket.as_deref() {
-        let ticket = state
-            .tickets
-            .consume(ticket_value, &session_id)
-            .ok_or_else(|| ApiError::unauthorized("invalid ticket"))?;
-        (ticket.user_id, ticket.client_id)
-    } else {
-        let user_id = require_user(&state, &headers).await?;
-        (user_id, "v3-bearer".to_string())
-    };
-    if crate::repo::sessions::get_session(&state.pool, &user_id, &session_id)
-        .await?
-        .is_none()
-    {
-        return Err(ApiError::not_found("session not found"));
-    }
-    let after = query.after.clone();
-    Ok(upgrade.on_upgrade(move |socket| {
-        handle_session_socket(socket, state, session_id, user_id, client_id, after)
-    }))
-}
-
-async fn handle_session_socket(
-    socket: WebSocket,
-    state: AppState,
-    session_id: String,
-    _user_id: String,
-    client_id: String,
-    after: Option<String>,
-) {
-    state.hub.add_connection();
-    let (mut sink, mut stream) = socket.split();
-    let mut receiver = state.hub.subscribe();
-    let max_bytes = state.config.max_ws_message_bytes;
-    let current_seq = match crate::repo::sessions::get_session_seq(&state.pool, &session_id).await {
-        Ok(Some(seq)) => seq,
-        _ => {
-            let _ = sink.send(Message::Close(None)).await;
-            state.hub.remove_connection();
-            return;
-        }
-    };
-    let reset_seq = crate::repo::sessions::get_timeline_reset_seq(&state.pool, &session_id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0);
-    let mut last_sent_seq = current_seq;
-
-    let mut initial_messages: Vec<Value> = Vec::new();
-    match after.as_deref() {
-        None => {
-            initial_messages.push(crate::repo::events::subscribed_event(
-                &session_id,
-                current_seq,
-                &client_id,
-            ));
-        }
-        Some(cursor) => match parse_event_cursor(cursor) {
-            Ok(after_seq) if after_seq <= current_seq && after_seq >= reset_seq => {
-                match crate::repo::sessions::list_timeline_since(
-                    &state.pool,
-                    &session_id,
-                    after_seq,
-                    DEFAULT_RECOVERY_LIMIT,
-                )
-                .await
-                {
-                    Ok((items, has_more)) if !has_more => {
-                        if let Ok(events) =
-                            crate::repo::events::timeline_events(&session_id, &items)
-                        {
-                            initial_messages.extend(events);
-                        }
-                    }
-                    _ => {
-                        initial_messages.push(protocol_event(
-                            &session_id,
-                            current_seq,
-                            "session.snapshotRequired",
-                            json!({"nextCursor": event_cursor(current_seq)}),
-                        ));
-                    }
-                }
-            }
-            _ => {
-                initial_messages.push(protocol_event(
-                    &session_id,
-                    current_seq,
-                    "session.snapshotRequired",
-                    json!({"nextCursor": event_cursor(current_seq)}),
-                ));
-            }
-        },
-    }
-
-    for message in initial_messages {
-        if send_json(&mut sink, &state, max_bytes, &message)
-            .await
-            .is_err()
-        {
-            state.hub.remove_connection();
-            return;
-        }
-    }
-
-    let mut keepalive = tokio::time::interval_at(
-        tokio::time::Instant::now() + std::time::Duration::from_secs(15),
-        std::time::Duration::from_secs(15),
-    );
-    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
-    loop {
-        tokio::select! {
-            incoming = stream.next() => {
-                match incoming {
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(_)) => {}
-                }
-            }
-            received = receiver.recv() => {
-                let event = match received {
-                    Ok(event) => event,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        state.hub.record_lag();
-                        let current = crate::repo::sessions::get_session_seq(&state.pool, &session_id).await.ok().flatten().unwrap_or(last_sent_seq);
-                        let message = protocol_event(&session_id, current, "session.snapshotRequired", json!({"nextCursor": event_cursor(current)}));
-                        if send_json(&mut sink, &state, max_bytes, &message).await.is_err() { break; }
-                        last_sent_seq = current;
-                        continue;
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                };
-                let crate::hub::HubEvent::SessionCommitted { session_id: changed, seq, .. } = event;
-                if changed != session_id || seq <= last_sent_seq {
-                    continue;
-                }
-                let result = crate::repo::sessions::list_timeline_since(
-                    &state.pool,
-                    &session_id,
-                    last_sent_seq,
-                    DEFAULT_RECOVERY_LIMIT,
-                ).await;
-                let Ok((items, has_more)) = result else { continue; };
-                if has_more {
-                    let current = crate::repo::sessions::get_session_seq(&state.pool, &session_id).await.ok().flatten().unwrap_or(seq);
-                    let message = protocol_event(&session_id, current, "session.snapshotRequired", json!({"nextCursor": event_cursor(current)}));
-                    if send_json(&mut sink, &state, max_bytes, &message).await.is_err() { break; }
-                    last_sent_seq = current;
-                    continue;
-                }
-                let Ok(events) = crate::repo::events::timeline_events(&session_id, &items) else { continue; };
-                for message in events {
-                    if send_json(&mut sink, &state, max_bytes, &message).await.is_err() { break; }
-                }
-                if let Ok(Some(session)) = crate::repo::sessions::get_session_unscoped(&state.pool, &session_id).await {
-                    // Ownership is fixed at subscribe time; only session fields are needed here.
-                    if session.updated_seq > last_sent_seq {
-                        let message = protocol_event(
-                            &session_id,
-                            session.updated_seq,
-                            "session.meta.updated",
-                            json!({"session": session}),
-                        );
-                        if send_json(&mut sink, &state, max_bytes, &message).await.is_err() { break; }
-                    }
-                    last_sent_seq = last_sent_seq.max(session.updated_seq).max(seq);
-                } else {
-                    last_sent_seq = last_sent_seq.max(seq);
-                }
-            }
-            _ = keepalive.tick() => {
-                let message = json!({"type": "keepalive", "serverTime": crate::time::utc_now()});
-                if send_json(&mut sink, &state, max_bytes, &message).await.is_err() { break; }
-            }
-        }
-    }
-    state.hub.remove_connection();
-}
-
-async fn send_json(
-    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    state: &AppState,
-    max_bytes: usize,
-    value: &Value,
-) -> Result<(), ()> {
-    let text = serde_json::to_string(value).map_err(|_| ())?;
-    if text.len() > max_bytes {
-        let _ = sink
-            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                code: 1009,
-                reason: "message exceeds byte budget".into(),
-            })))
-            .await;
-        return Err(());
-    }
-    let len = text.len();
-    sink.send(Message::Text(text.into()))
-        .await
-        .map_err(|_| ())?;
-    state.hub.record_bytes(len);
-    Ok(())
-}
-
-pub fn ticket_response(ticket: String, expires_at: String) -> Json<Value> {
-    Json(json!({
-        "ticket": ticket,
-        "expiresAt": expires_at,
-        "serverTime": crate::time::utc_now(),
-    }))
-}
-
-#[allow(dead_code)]
-pub fn unused_marker(_: &TicketManager) {}
 
 // ---------------------------------------------------------------------------
 // Mutations: rename/pin/archive and bulk archive/read
@@ -624,38 +378,198 @@ pub struct MessageCreateRequest {
     pub client_message_id: Option<String>,
     #[serde(default)]
     pub queue: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<crate::repo::attachments::AttachmentRefInput>,
 }
 
-pub async fn runtime_message(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Json(payload): Json<MessageCreateRequest>,
+const MESSAGE_OPERATION_LEASE: std::time::Duration = std::time::Duration::from_secs(120);
+
+fn may_have_executed(error: &ApiError) -> bool {
+    if error.status == axum::http::StatusCode::GATEWAY_TIMEOUT {
+        return true;
+    }
+    error
+        .detail
+        .get("code")
+        .and_then(Value::as_str)
+        .is_some_and(|code| matches!(code, "connector_timeout" | "outcome_unknown"))
+}
+
+async fn finish_message_operation(
+    state: &AppState,
+    session_id: &str,
+    client_message_id: &str,
+    owner: &str,
+    result: Result<Value, ApiError>,
+) -> Result<Value, ApiError> {
+    match result {
+        Ok(body) => {
+            // A nested `result.ok=false` is a runtime rejection: nothing ran,
+            // so drop the receipt and let the user retry the same key.
+            let rejected = body
+                .get("result")
+                .and_then(|result| result.get("ok"))
+                .and_then(Value::as_bool)
+                == Some(false);
+            let stored = if rejected {
+                crate::repo::message_operations::fail_known(
+                    &state.pool,
+                    session_id,
+                    client_message_id,
+                    owner,
+                )
+                .await
+                .map(|_| ())
+            } else {
+                crate::repo::message_operations::complete(
+                    &state.pool,
+                    session_id,
+                    client_message_id,
+                    owner,
+                    200,
+                    &body,
+                )
+                .await
+                .map(|_| ())
+            };
+            if let Err(error) = stored {
+                tracing::error!(%error, %session_id, "failed to store accepted message operation");
+            }
+            Ok(body)
+        }
+        Err(error) => {
+            let stored = if may_have_executed(&error) {
+                crate::repo::message_operations::release_unknown(
+                    &state.pool,
+                    session_id,
+                    client_message_id,
+                    owner,
+                )
+                .await
+            } else {
+                crate::repo::message_operations::fail_known(
+                    &state.pool,
+                    session_id,
+                    client_message_id,
+                    owner,
+                )
+                .await
+            };
+            if let Err(store_error) = stored {
+                tracing::error!(%store_error, %session_id, "failed to update message operation");
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Run a runtime send/steer under `clientMessageId` idempotency. The dispatch
+/// future runs in a detached task so a timed-out client cannot cancel the RPC
+/// halfway and leave an executed operation without a receipt.
+#[allow(clippy::too_many_arguments)]
+async fn run_idempotent_message(
+    state: AppState,
+    session_id: String,
+    method: &'static str,
+    content: &str,
+    queue: Option<&str>,
+    client_message_id: Option<&str>,
+    attachment_ids: &[String],
+    dispatch: impl std::future::Future<Output = Result<Value, ApiError>> + Send + 'static,
 ) -> Result<Json<Value>, ApiError> {
-    let user_id = require_user(&state, &headers).await?;
-    if payload.content.is_empty() {
-        return Err(ApiError::unprocessable("content must not be empty"));
-    }
-    if !matches!(
-        payload.queue.as_deref(),
-        None | Some("never") | Some("auto") | Some("interrupt")
-    ) {
-        return Err(ApiError::unprocessable(
-            "queue must be auto, interrupt or never",
-        ));
-    }
-    let session = crate::repo::sessions::get_session(&state.pool, &user_id, &session_id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("session not found"))?;
-    let busy = crate::repo::queue::is_busy_status(&session.status);
-    let queue_mode = payload.queue.as_deref();
-    if matches!(queue_mode, Some("auto") | Some("interrupt"))
-        && (busy || crate::repo::queue::has_items(&state.pool, &session_id).await?)
+    let Some(client_message_id) = client_message_id.filter(|value| !value.is_empty()) else {
+        return Ok(Json(dispatch.await?));
+    };
+    let hash =
+        crate::repo::message_operations::request_hash(method, content, queue, attachment_ids);
+    match crate::repo::message_operations::begin(
+        &state.pool,
+        &session_id,
+        client_message_id,
+        method,
+        &hash,
+        MESSAGE_OPERATION_LEASE,
+    )
+    .await?
     {
+        crate::repo::message_operations::BeginOutcome::Accepted { body, .. } => Ok(Json(body)),
+        crate::repo::message_operations::BeginOutcome::Conflict => Err(ApiError::coded(
+            axum::http::StatusCode::CONFLICT,
+            "idempotency_key_conflict",
+            "clientMessageId was already used with a different request",
+        )),
+        crate::repo::message_operations::BeginOutcome::InProgress => Err(ApiError::coded(
+            axum::http::StatusCode::CONFLICT,
+            "message_in_progress",
+            "the message is already being sent",
+        )),
+        crate::repo::message_operations::BeginOutcome::Proceed { owner } => {
+            let task_state = state.clone();
+            let task_session = session_id.clone();
+            let task_client_id = client_message_id.to_string();
+            let task_owner = owner.clone();
+            let task = tokio::spawn(async move {
+                let result = dispatch.await;
+                finish_message_operation(
+                    &task_state,
+                    &task_session,
+                    &task_client_id,
+                    &task_owner,
+                    result,
+                )
+                .await
+            });
+            match task.await {
+                Ok(result) => Ok(Json(result?)),
+                Err(error) => {
+                    if let Err(store_error) = crate::repo::message_operations::release_unknown(
+                        &state.pool,
+                        &session_id,
+                        client_message_id,
+                        &owner,
+                    )
+                    .await
+                    {
+                        tracing::error!(%store_error, %session_id, "failed to release message operation");
+                    }
+                    tracing::error!(%error, %session_id, "message dispatch task failed");
+                    Err(ApiError::internal("message dispatch failed"))
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch_runtime_message(
+    state: AppState,
+    user_id: String,
+    session_id: String,
+    content: String,
+    queue_mode: Option<String>,
+    client_message_id: Option<String>,
+    attachments: Vec<crate::repo::attachments::AttachmentRecord>,
+) -> Result<Value, ApiError> {
+    let send_lock =
+        crate::repo::queue::SessionSendLock::try_acquire(&state.session_send_pool, &session_id)
+            .await?;
+    let session =
+        match crate::repo::sessions::get_session(&state.pool, &user_id, &session_id).await? {
+            Some(session) => session,
+            None => {
+                drop(send_lock);
+                return Err(ApiError::not_found("session not found"));
+            }
+        };
+    let busy = crate::repo::queue::is_busy_status(&session.status);
+    let queue_mode = queue_mode.as_deref();
+    if queue_mode.is_some_and(|mode| matches!(mode, "auto" | "interrupt"))
+        && (send_lock.is_none()
+            || busy
+            || crate::repo::queue::has_items(&state.pool, &session_id).await?)
+    {
+        drop(send_lock);
         let at_head = queue_mode == Some("interrupt");
-        let client_message_id = payload
-            .client_message_id
-            .clone()
+        let client_message_id = client_message_id
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| format!("queue_{}", crate::repo::accounts::random_hex(16)));
         let (item, queue, _created) = crate::repo::queue::enqueue(
@@ -663,12 +577,17 @@ pub async fn runtime_message(
             &session_id,
             &user_id,
             &client_message_id,
-            &payload.content,
+            &content,
             at_head,
+            &crate::repo::attachments::timeline_payloads(&attachments),
         )
         .await?;
+        state.publish(crate::hub::HubEvent::SessionQueueChanged {
+            user_id: user_id.clone(),
+            session_id: session_id.clone(),
+        });
         state.wake_queue();
-        return Ok(Json(json!({
+        return Ok(json!({
             "ok": true,
             "result": {
                 "delivery": "queued",
@@ -677,9 +596,17 @@ pub async fn runtime_message(
                 "queue": queue,
             },
             "error": null,
-        })));
+        }));
     }
+    let Some(send_lock) = send_lock else {
+        return Err(ApiError::coded(
+            axum::http::StatusCode::CONFLICT,
+            "session_busy",
+            "another message is being sent to this session",
+        ));
+    };
     if busy {
+        send_lock.release().await?;
         return Err(ApiError::coded(
             axum::http::StatusCode::CONFLICT,
             "session_busy",
@@ -690,11 +617,106 @@ pub async fn runtime_message(
         &state,
         &user_id,
         &session_id,
-        &payload.content,
-        payload.client_message_id.as_deref(),
+        &content,
+        client_message_id.as_deref(),
+        &attachments,
     )
-    .await?;
-    Ok(Json(json!({"ok": true, "result": result, "error": null})))
+    .await;
+    send_lock.release().await?;
+    let result = result?;
+    Ok(json!({"ok": true, "result": result, "error": null}))
+}
+
+async fn dispatch_runtime_steer(
+    state: AppState,
+    user_id: String,
+    session_id: String,
+    content: String,
+    client_message_id: Option<String>,
+    attachments: Vec<crate::repo::attachments::AttachmentRecord>,
+) -> Result<Value, ApiError> {
+    let send_lock =
+        crate::repo::queue::SessionSendLock::try_acquire(&state.session_send_pool, &session_id)
+            .await?
+            .ok_or_else(|| {
+                ApiError::coded(
+                    axum::http::StatusCode::CONFLICT,
+                    "session_busy",
+                    "another message is being sent to this session",
+                )
+            })?;
+    let result = crate::repo::sessions::steer_runtime_session(
+        &state,
+        &user_id,
+        &session_id,
+        &content,
+        client_message_id.as_deref(),
+        &attachments,
+    )
+    .await;
+    send_lock.release().await?;
+    let result = result?;
+    Ok(json!({"ok": true, "result": result, "error": null}))
+}
+
+pub async fn runtime_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Json(payload): Json<MessageCreateRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    let attachment_ids: Vec<String> = payload
+        .attachments
+        .iter()
+        .map(|attachment| attachment.file_id.clone())
+        .collect();
+    if payload.content.is_empty() && attachment_ids.is_empty() {
+        return Err(ApiError::unprocessable(
+            "content or attachments is required",
+        ));
+    }
+    if !matches!(
+        payload.queue.as_deref(),
+        None | Some("never") | Some("auto") | Some("interrupt")
+    ) {
+        return Err(ApiError::unprocessable(
+            "queue must be auto, interrupt or never",
+        ));
+    }
+    if crate::repo::sessions::get_session(&state.pool, &user_id, &session_id)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::not_found("session not found"));
+    }
+    let attachments =
+        crate::repo::attachments::resolve(&state, &session_id, &attachment_ids).await?;
+    let client_message_id = payload
+        .client_message_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let dispatch = dispatch_runtime_message(
+        state.clone(),
+        user_id,
+        session_id.clone(),
+        payload.content.clone(),
+        payload.queue.clone(),
+        client_message_id.clone(),
+        attachments,
+    );
+    run_idempotent_message(
+        state,
+        session_id,
+        "send",
+        &payload.content,
+        payload.queue.as_deref(),
+        client_message_id.as_deref(),
+        &attachment_ids,
+        dispatch,
+    )
+    .await
 }
 
 pub async fn runtime_steer(
@@ -704,25 +726,75 @@ pub async fn runtime_steer(
     Json(payload): Json<MessageCreateRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
-    let result = crate::repo::sessions::steer_runtime_session(
-        &state,
-        &user_id,
-        &session_id,
+    let attachment_ids: Vec<String> = payload
+        .attachments
+        .iter()
+        .map(|attachment| attachment.file_id.clone())
+        .collect();
+    if payload.content.is_empty() && attachment_ids.is_empty() {
+        return Err(ApiError::unprocessable(
+            "content or attachments is required",
+        ));
+    }
+    if crate::repo::sessions::get_session(&state.pool, &user_id, &session_id)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::not_found("session not found"));
+    }
+    let attachments =
+        crate::repo::attachments::resolve(&state, &session_id, &attachment_ids).await?;
+    let client_message_id = payload
+        .client_message_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let dispatch = dispatch_runtime_steer(
+        state.clone(),
+        user_id,
+        session_id.clone(),
+        payload.content.clone(),
+        client_message_id.clone(),
+        attachments,
+    );
+    run_idempotent_message(
+        state,
+        session_id,
+        "steer",
         &payload.content,
-        payload.client_message_id.as_deref(),
+        None,
+        client_message_id.as_deref(),
+        &attachment_ids,
+        dispatch,
     )
-    .await?;
-    Ok(Json(json!({"ok": true, "result": result, "error": null})))
+    .await
 }
 
 pub async fn runtime_interrupt(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(session_id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
-    let result =
-        crate::repo::sessions::interrupt_runtime_session(&state, &user_id, &session_id).await?;
+    let expected_run_id = if body.is_empty() {
+        None
+    } else {
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|_| ApiError::unprocessable("interrupt body must be JSON"))?;
+        value
+            .get("expectedRunId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let result = crate::repo::sessions::interrupt_runtime_session(
+        &state,
+        &user_id,
+        &session_id,
+        expected_run_id.as_deref(),
+    )
+    .await?;
     Ok(Json(json!({"ok": true, "result": result, "error": null})))
 }
 
@@ -945,6 +1017,20 @@ pub struct InteractionRespondRequest {
     pub action_id: String,
     #[serde(default)]
     pub input: Option<Value>,
+}
+
+pub async fn runtime_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let _user_id = require_user(&state, &headers).await?;
+    let usage = crate::repo::notices::usage_for_session(&state.pool, &session_id).await?;
+    Ok(Json(json!({
+        "sessionId": session_id,
+        "usage": usage,
+        "serverTime": crate::time::utc_now(),
+    })))
 }
 
 pub async fn runtime_notice_respond(

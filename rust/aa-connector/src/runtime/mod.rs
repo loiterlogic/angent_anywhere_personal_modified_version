@@ -3,7 +3,8 @@
 //! Replaces the Python runtime worker. The manager owns configured runtime
 //! instances and routes the connector RPC surface to native adapters:
 //!
-//! * `raccoon` and `dsh` speak ACP over stdio directly;
+//! * `dsh` speaks ACP over stdio directly;
+//! * `claude` drives the installed Claude Code CLI in headless stream-json mode;
 //! * `antigravity-desktop` drives the running Antigravity desktop through its
 //!   official sidecar bridge (`antigravity_desktop`);
 //! * `codex` exposes discovery/config and lifecycle, with its session
@@ -14,22 +15,32 @@
 
 pub mod acp;
 pub mod antigravity_desktop;
+pub mod attachments;
+pub mod claude;
+pub mod claude_protocol;
+pub mod claude_translate;
 pub mod codex;
+pub mod codex_driver;
 pub mod codex_ipc;
+pub mod driver;
+pub mod driver_host;
 pub mod dsh;
 pub mod http;
 
 use crate::ingest::IngestReporter;
 use crate::local;
+use crate::state::{OperationClaim, StateStore};
 use crate::time::utc_now;
 use acp::AcpClient;
+use driver::AgentDriver;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::{Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeFailure {
@@ -54,6 +65,25 @@ struct SessionRecord {
     selections: HashMap<String, String>,
     metadata: Value,
     order_seq: i64,
+    /// Connector-assigned identity of the run currently executing this session.
+    run_id: Option<String>,
+}
+
+impl SessionRecord {
+    /// Marks a new run and returns its identity. Every status notification for
+    /// this run carries it; a stop request targets this exact value.
+    fn start_run(&mut self) -> String {
+        self.status = "running".to_string();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        self.run_id = Some(run_id.clone());
+        run_id
+    }
+
+    /// A stop request without a target preserves the legacy behaviour; with
+    /// one it may only match the run currently owning this session.
+    fn matches_run(&self, expected: Option<&str>) -> bool {
+        expected.is_none() || self.run_id.as_deref() == expected
+    }
 }
 
 struct Instance {
@@ -64,8 +94,70 @@ struct Instance {
     dsh: Option<Arc<dsh::DshState>>,
     codex: Option<Arc<codex::CodexRuntime>>,
     desktop: Option<Arc<antigravity_desktop::DesktopBridge>>,
-    sync_task: Option<tokio::task::AbortHandle>,
+    claude: Option<Arc<claude::ClaudeSyncState>>,
     sessions: HashMap<String, SessionRecord>,
+}
+
+/// Launch parameters for one Claude session connection.
+struct ClaudeLaunch<'a> {
+    cwd: &'a str,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+    permission_mode: Option<&'a str>,
+    extra_args: Vec<String>,
+    environment: HashMap<String, String>,
+}
+
+/// One live Claude session connection, shared between the RPC handlers and
+/// the background event pump.
+struct ClaudeSession {
+    driver: Arc<claude::ClaudeDriver>,
+    host: Arc<Mutex<driver_host::DriverHost>>,
+}
+
+impl Instance {
+    fn new(runtime_type: &str) -> Self {
+        Self {
+            runtime_type: runtime_type.to_string(),
+            config: json!({}),
+            running: false,
+            acp: None,
+            dsh: None,
+            codex: None,
+            desktop: None,
+            claude: None,
+            sessions: HashMap::new(),
+        }
+    }
+}
+
+/// Connector budget for acknowledging an interactive session write (send or
+/// steer). It is intentionally below the Server's 60s RPC budget and the
+/// Android client's 75s read timeout so an acknowledgement always has a
+/// transport in which to travel back.
+pub(crate) const RUNTIME_WRITE_ACK_TIMEOUT: Duration = Duration::from_secs(45);
+/// Idle period after which the lazily spawned DSH ACP child is reclaimed.
+const DSH_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Interval between periodic DSH local session scans while the runtime runs.
+const DSH_SYNC_INTERVAL: Duration = Duration::from_secs(60);
+/// How long an accepted send/steer receipt is replayed before expiry.
+const OPERATION_ACCEPTED_TTL_SECONDS: i64 = 24 * 60 * 60;
+/// How long a pending receipt blocks a duplicate before it may be re-executed.
+const OPERATION_PENDING_TTL_SECONDS: i64 = 60;
+/// Interval between lightweight native archive scans while the connector is
+/// online, independent of `runtime.start`.
+const ARCHIVE_SYNC_INTERVAL: Duration = Duration::from_secs(30);
+/// Sidecar file remembering configured runtime identities for archive sync.
+const ARCHIVE_SYNC_TARGETS_FILE: &str = "runtime-archive-targets.json";
+const ARCHIVE_SYNC_RUNTIMES: &[&str] = &["codex", "dsh", "antigravity-desktop"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveSyncTarget {
+    runtime: String,
+    runtime_id: String,
+    #[serde(default)]
+    config: Value,
 }
 
 pub struct RuntimeManager {
@@ -73,15 +165,13 @@ pub struct RuntimeManager {
     reporter: Arc<RwLock<Option<IngestReporter>>>,
     connector_id: RwLock<String>,
     state_dir: RwLock<Option<PathBuf>>,
+    operations: RwLock<Option<Arc<StateStore>>>,
+    attachment_source: RwLock<Option<attachments::AttachmentSource>>,
+    archive_sync_targets: RwLock<HashMap<String, ArchiveSyncTarget>>,
+    archive_sync_wake: Arc<Notify>,
+    /// Claude driver sessions keyed by `(runtime_id, session_id)`.
+    claude_sessions: Mutex<HashMap<(String, String), Arc<ClaudeSession>>>,
 }
-
-const RACCOON_DEFAULT_HOME: &str = "~/.config/office-raccoon/agent";
-/// Idle period after which the lazily spawned DSH ACP child is reclaimed.
-const DSH_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Interval between periodic DSH local session scans while the runtime runs.
-const DSH_SYNC_INTERVAL: Duration = Duration::from_secs(60);
-/// Interval between periodic raccoon archive index checks while it runs.
-const RACCOON_SYNC_INTERVAL: Duration = Duration::from_secs(60);
 /// Capabilities the native adapter actually implements. Preparation/creation
 /// workflows, session recovery and telemetry are not implemented here, so they
 /// must not be advertised: clients use this set to choose the workflow path
@@ -133,24 +223,6 @@ fn which(program: &str) -> Option<PathBuf> {
     })
 }
 
-fn find_executable(config: &Value, key: &str, name: &str, candidates: &[&str]) -> Option<PathBuf> {
-    if let Some(configured) = config.get(key).and_then(Value::as_str) {
-        if !configured.trim().is_empty() {
-            let path = expand_home(configured.trim());
-            if path.is_file() {
-                return Some(path);
-            }
-        }
-    }
-    for candidate in candidates {
-        let path = expand_home(candidate);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    which(name)
-}
-
 /// Spawn and initialize one ACP stdio child for the requested runtime.
 async fn spawn_acp_client(
     name: &str,
@@ -158,29 +230,6 @@ async fn spawn_acp_client(
     cwd: Option<&str>,
 ) -> Result<Arc<AcpClient>, RuntimeFailure> {
     let (program, args, mut env) = match name {
-        "raccoon" => {
-            let program = find_executable(
-                config,
-                "cliPath",
-                "box-agent-acp",
-                &[
-                    "/opt/商汤小浣熊/resources/box-agent-runtime/bin/box-agent-acp",
-                    "~/.raccoon/resources/box-agent-runtime/bin/box-agent-acp",
-                ],
-            )
-            .ok_or_else(|| {
-                RuntimeFailure::new(
-                    "runtime_unavailable",
-                    "box-agent-acp was not found on this device",
-                )
-            })?;
-            let mut env = HashMap::new();
-            env.insert(
-                "BOX_AGENT_HOME".to_string(),
-                raccoon_home(config).display().to_string(),
-            );
-            (program, Vec::new(), env)
-        }
         "dsh" => {
             let launch = dsh::resolve_launch(config)
                 .map_err(|reason| RuntimeFailure::new("runtime_unavailable", reason))?;
@@ -214,120 +263,96 @@ async fn spawn_acp_client(
     Ok(client)
 }
 
-fn raccoon_home(config: &Value) -> PathBuf {
-    config
-        .get("raccoonHome")
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(expand_home)
-        .unwrap_or_else(|| expand_home(RACCOON_DEFAULT_HOME))
+fn persist_archive_targets(path: &Path, targets: &HashMap<String, ArchiveSyncTarget>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut list: Vec<ArchiveSyncTarget> = targets.values().cloned().collect();
+    list.sort_by(|left, right| {
+        left.runtime
+            .cmp(&right.runtime)
+            .then_with(|| left.runtime_id.cmp(&right.runtime_id))
+    });
+    let Ok(text) = serde_json::to_string_pretty(&list) else {
+        return;
+    };
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    if std::fs::write(&temporary, format!("{text}\n")).is_err() {
+        return;
+    }
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        tracing::warn!(%error, path = %path.display(), "failed to persist archive sync targets");
+    }
 }
 
-fn raccoon_archives_dir(home: &Path) -> PathBuf {
-    let user_data = match home.parent() {
-        Some(parent) => parent.join("user-data"),
-        None => home.join("user-data"),
+fn archive_sync_config(runtime: &str, config: &Value) -> Value {
+    let keys: &[&str] = match runtime {
+        "dsh" => &["dshHome"],
+        "codex" => &["codexHome"],
+        _ => &[],
     };
-    user_data.join("conversation-archives")
-}
-
-pub(crate) fn parse_raccoon_archive(value: &Value) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
-    let Some(items) = value.as_array() else {
-        return ids;
-    };
-    for item in items {
-        let Some(object) = item.as_object() else {
-            continue;
-        };
-        if object.get("source").and_then(Value::as_str) != Some("local") {
-            continue;
-        }
-        let Some(id) = object
-            .get("id")
+    let mut sanitized = serde_json::Map::new();
+    for key in keys {
+        if let Some(value) = config
+            .get(*key)
             .and_then(Value::as_str)
-            .filter(|id| !id.trim().is_empty())
-        else {
-            continue;
-        };
-        ids.insert(id.to_string());
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            sanitized.insert((*key).to_string(), json!(value));
+        }
     }
-    ids
+    Value::Object(sanitized)
 }
 
-/// Read the most recently modified valid archive index under
-/// `<raccoonHome 父目录>/user-data/conversation-archives/*.json`. Missing
-/// directories, unreadable files and non-array JSON fall back to the next
-/// newest file and finally to an empty set.
-pub(crate) fn raccoon_archived_session_ids(home: &Path) -> BTreeSet<String> {
-    let directory = raccoon_archives_dir(home);
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return BTreeSet::new();
-    };
-    let mut files: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-            continue;
+fn effective_archive_targets(
+    stored: &HashMap<String, ArchiveSyncTarget>,
+) -> Vec<ArchiveSyncTarget> {
+    let mut targets: Vec<ArchiveSyncTarget> = stored.values().cloned().collect();
+    for runtime in ARCHIVE_SYNC_RUNTIMES {
+        if !targets.iter().any(|target| target.runtime == *runtime) {
+            targets.push(ArchiveSyncTarget {
+                runtime: (*runtime).to_string(),
+                runtime_id: (*runtime).to_string(),
+                config: json!({}),
+            });
         }
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
-        let name = entry.file_name().to_string_lossy().into_owned();
-        files.push((modified, name, path));
     }
-    files.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
-    for (_, _, path) in files {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) => {
-                tracing::debug!(%error, path = %path.display(), "raccoon archive index unreadable");
-                continue;
-            }
-        };
-        let value: Value = match serde_json::from_str(&text) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::debug!(%error, path = %path.display(), "raccoon archive index is not valid JSON");
-                continue;
-            }
-        };
-        if !value.is_array() {
-            tracing::debug!(path = %path.display(), "raccoon archive index is not a JSON array");
-            continue;
-        }
-        return parse_raccoon_archive(&value);
-    }
-    BTreeSet::new()
+    targets.sort_by(|left, right| {
+        left.runtime
+            .cmp(&right.runtime)
+            .then_with(|| left.runtime_id.cmp(&right.runtime_id))
+    });
+    targets
 }
 
-fn raccoon_inventory_changed(
-    last_reported: &Option<BTreeSet<String>>,
-    current: &BTreeSet<String>,
-) -> bool {
-    last_reported.as_ref() != Some(current)
+fn archive_sync_reason(runtime: &str) -> &'static str {
+    match runtime {
+        "codex" => "codex.thread/list archived",
+        "dsh" => "archived_in_dsh",
+        "antigravity-desktop" => "archived_in_antigravity",
+        _ => "archived_in_native",
+    }
 }
 
-fn raccoon_inventory_payload(
-    runtime_id: &str,
+fn archive_inventory_payload(
+    target: &ArchiveSyncTarget,
     archived_ids: &BTreeSet<String>,
     observed_at: &str,
 ) -> Value {
+    let reason = archive_sync_reason(&target.runtime);
     let sessions: Vec<Value> = archived_ids
         .iter()
         .map(|id| {
             json!({
                 "sessionId": id,
                 "externalSessionId": id,
-                "runtime": "raccoon",
-                "runtimeId": runtime_id,
+                "runtime": target.runtime,
+                "runtimeId": target.runtime_id,
                 "sourceState": {
                     "availability": "archived",
-                    "reason": "archived_in_raccoon",
+                    "reason": reason,
                     "observedAt": observed_at,
                     "observationOrigin": "inventory"
                 }
@@ -335,65 +360,48 @@ fn raccoon_inventory_payload(
         })
         .collect();
     json!({
-        "runtime": "raccoon",
-        "runtimeId": runtime_id,
+        "runtime": target.runtime,
+        "runtimeId": target.runtime_id,
         "complete": true,
         "sessions": sessions,
     })
 }
 
-async fn raccoon_archive_sync_loop(
-    instance: Arc<Mutex<Instance>>,
-    runtime_id: String,
-    home: PathBuf,
-    reporter: Arc<RwLock<Option<IngestReporter>>>,
-) {
-    let mut last_reported: Option<BTreeSet<String>> = None;
-    loop {
-        if !instance.lock().await.running {
-            break;
+fn scan_archive_target(target: &ArchiveSyncTarget) -> Result<BTreeSet<String>, String> {
+    match target.runtime.as_str() {
+        "dsh" => Ok(dsh::load_archived_ids(&dsh::dsh_home(&target.config))
+            .into_iter()
+            .collect()),
+        "codex" => {
+            let home = codex::codex_home_dir(&target.config);
+            codex::local_archived_thread_ids(&home)
+                .ok_or_else(|| format!("no readable Codex state database under {}", home.display()))
         }
-        if let Some(reporter) = reporter.read().await.clone() {
-            let scan_home = home.clone();
-            match tokio::task::spawn_blocking(move || raccoon_archived_session_ids(&scan_home))
-                .await
-            {
-                Ok(archived_ids) => {
-                    if raccoon_inventory_changed(&last_reported, &archived_ids) {
-                        if archived_ids.is_empty() {
-                            // 从非空变空只更新本地记录，不上报空条目。
-                            last_reported = Some(archived_ids);
-                        } else {
-                            let params =
-                                raccoon_inventory_payload(&runtime_id, &archived_ids, &utc_now());
-                            match reporter.notify("session.inventory.complete", params).await {
-                                Ok(()) => last_reported = Some(archived_ids),
-                                Err(error) => {
-                                    tracing::warn!(%error, "raccoon archive inventory sync failed");
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "raccoon archive index scan failed");
-                }
-            }
+        "antigravity-desktop" => {
+            let app_data = target
+                .config
+                .get("appData")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(antigravity_desktop::app_data_dir);
+            Ok(
+                antigravity_desktop::read_archived_conversation_ids(&app_data)
+                    .into_iter()
+                    .collect(),
+            )
         }
-        tokio::time::sleep(RACCOON_SYNC_INTERVAL).await;
+        other => Err(format!("unsupported archive sync runtime: {other}")),
     }
 }
 
 fn config_schema(runtime_type: &str) -> Value {
     let (properties, defaults, revision, order) = match runtime_type {
-        "raccoon" => (
-            json!({
-                "cliPath": {"type": "string", "title": "本机 box-agent-acp 路径（可选）", "maxLength": 4096},
-                "raccoonHome": {"type": "string", "title": "小浣熊 Agent 目录（可选）", "maxLength": 4096}
-            }),
-            json!({"raccoonHome": RACCOON_DEFAULT_HOME}),
+        "claude" => (
+            claude::config_fields(),
+            json!({"permissionMode": "acceptEdits"}),
             1,
-            json!(["cliPath", "raccoonHome"]),
+            json!(["cliPath", "model", "permissionMode"]),
         ),
         "antigravity-desktop" => (json!({}), json!({}), 1, json!([])),
         "codex" => (
@@ -442,16 +450,11 @@ fn config_schema(runtime_type: &str) -> Value {
             json!(["dshHome", "environment"]),
         ),
     };
-    let mut schema = json!({
+    let schema = json!({
         "type": "object",
         "additionalProperties": false,
         "properties": properties,
     });
-    if runtime_type == "raccoon" {
-        if let Some(object) = schema.as_object_mut() {
-            object.insert("additionalProperties".into(), json!(true));
-        }
-    }
     json!({
         "runtime": runtime_type,
         "revision": revision,
@@ -557,7 +560,7 @@ fn descriptor(runtime_type: &str) -> Value {
             let available = antigravity_desktop::sidecar_reachable();
             json!({
                 "runtimeType": "antigravity-desktop",
-                "displayName": "Antigravity Desktop (Bridge)",
+                "displayName": "Antigravity",
                 "description": "Drive the running Google Antigravity desktop through its official Agentary bridge plugin. Never launches Antigravity.",
                 "available": available,
                 "reason": if available { Value::Null } else { json!("Antigravity 桌面未运行，或 Agentary Bridge 插件未启用") },
@@ -575,31 +578,23 @@ fn descriptor(runtime_type: &str) -> Value {
                 "maxInstances": null
             })
         }
-        _ => {
-            let binary = find_executable(
-                &json!({}),
-                "cliPath",
-                "box-agent-acp",
-                &[
-                    "/opt/商汤小浣熊/resources/box-agent-runtime/bin/box-agent-acp",
-                    "~/.raccoon/resources/box-agent-runtime/bin/box-agent-acp",
-                ],
-            );
+        "claude" => {
+            let binary = claude::resolve_cli(&json!({}));
             json!({
-                "runtimeType": "raccoon",
-                "displayName": "商汤小浣熊",
-                "description": "Drive the installed SenseTime Raccoon desktop runtime over its own ACP entry point.",
+                "runtimeType": "claude",
+                "displayName": claude::DISPLAY_NAME,
+                "description": "Drive the installed Claude Code CLI in headless stream-json mode.",
                 "available": binary.is_some(),
-                "reason": if binary.is_some() { Value::Null } else { json!("box-agent-acp was not found on this device") },
-                "implementationType": "acp-stdio",
+                "reason": if binary.is_some() { Value::Null } else { json!("claude CLI was not found on this device") },
+                "implementationType": "native-stdio",
                 "configSchema": {
                     "revision": 1,
-                    "schema": config_schema("raccoon")["schema"],
-                    "uiSchema": config_schema("raccoon")["uiSchema"],
-                    "defaults": config_schema("raccoon")["defaults"],
+                    "schema": config_schema("claude")["schema"],
+                    "uiSchema": config_schema("claude")["uiSchema"],
+                    "defaults": config_schema("claude")["defaults"],
                     "metadata": {}
                 },
-                "capabilities": {"workspacePreparation": false, "asyncCreation": false, "attachments": true},
+                "capabilities": {"workspacePreparation": false, "asyncCreation": false, "attachments": false},
                 "metadata": {
                     "localInstallation": true,
                     "nativeHistory": false,
@@ -610,6 +605,19 @@ fn descriptor(runtime_type: &str) -> Value {
                 "maxInstances": null
             })
         }
+        _ => json!({
+            "runtimeType": runtime_type,
+            "displayName": runtime_type,
+            "description": "Unknown runtime",
+            "available": false,
+            "reason": "unsupported runtime type",
+            "implementationType": "unsupported",
+            "configSchema": config_schema(runtime_type),
+            "capabilities": {},
+            "metadata": {},
+            "instancePolicy": "single",
+            "maxInstances": 1
+        }),
     }
 }
 
@@ -725,7 +733,27 @@ impl RuntimeManager {
             reporter: Arc::new(RwLock::new(None)),
             connector_id: RwLock::new(String::new()),
             state_dir: RwLock::new(None),
+            operations: RwLock::new(None),
+            attachment_source: RwLock::new(None),
+            archive_sync_targets: RwLock::new(HashMap::new()),
+            archive_sync_wake: Arc::new(Notify::new()),
+            claude_sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Configure the Server connection used to download session attachments.
+    pub async fn set_attachment_source(
+        &self,
+        server_url: String,
+        tokens: Arc<crate::ingest::TokenSource>,
+        root: PathBuf,
+    ) {
+        *self.attachment_source.write().await =
+            Some(attachments::AttachmentSource::new(server_url, tokens, root));
+    }
+
+    pub(crate) async fn attachment_source(&self) -> Option<attachments::AttachmentSource> {
+        self.attachment_source.read().await.clone()
     }
 
     pub async fn set_reporter(&self, reporter: IngestReporter) {
@@ -742,6 +770,50 @@ impl RuntimeManager {
         *self.state_dir.write().await = Some(directory);
     }
 
+    /// Durable ledger used to deduplicate `session.send_message` / `steer`
+    /// retries by `clientMessageId`. Absent in unit tests that do not need it.
+    pub async fn set_operations_store(&self, store: Arc<StateStore>) {
+        *self.operations.write().await = Some(store);
+    }
+
+    fn epoch_seconds() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    /// Fingerprint of the fields that make two requests the same operation.
+    fn operation_fingerprint(method: &str, params: &Value) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(method.as_bytes());
+        hasher.update([0]);
+        for key in [
+            "attachments",
+            "content",
+            "expectedRunId",
+            "externalSessionId",
+            "runtime",
+            "runtimeId",
+            "selections",
+            "sessionId",
+        ] {
+            hasher.update(key.as_bytes());
+            hasher.update([0]);
+            if let Some(value) = params.get(key) {
+                let encoded = serde_json::to_vec(value).unwrap_or_default();
+                hasher.update(encoded);
+            }
+            hasher.update([0]);
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    }
+
     async fn dsh_map_path(&self) -> PathBuf {
         match self.state_dir.read().await.clone() {
             Some(directory) => directory.join("dsh-session-map.json"),
@@ -749,23 +821,153 @@ impl RuntimeManager {
         }
     }
 
+    async fn archive_targets_path(&self) -> PathBuf {
+        match self.state_dir.read().await.clone() {
+            Some(directory) => directory.join(ARCHIVE_SYNC_TARGETS_FILE),
+            None => expand_home("~/.agentary/desktop/connector").join(ARCHIVE_SYNC_TARGETS_FILE),
+        }
+    }
+
+    /// Remember a configured runtime's identity/home for lightweight archive
+    /// sync. Only path fields are persisted, never environment or credentials.
+    pub(crate) async fn remember_runtime_for_archive_sync(
+        &self,
+        runtime_type: &str,
+        runtime_id: &str,
+        config: &Value,
+    ) {
+        if !ARCHIVE_SYNC_RUNTIMES.contains(&runtime_type) || runtime_id.trim().is_empty() {
+            return;
+        }
+        let target = ArchiveSyncTarget {
+            runtime: runtime_type.to_string(),
+            runtime_id: runtime_id.to_string(),
+            config: archive_sync_config(runtime_type, config),
+        };
+        let path = self.archive_targets_path().await;
+        let snapshot = {
+            let mut targets = self.archive_sync_targets.write().await;
+            targets.insert(target.runtime_id.clone(), target);
+            targets.clone()
+        };
+        persist_archive_targets(&path, &snapshot);
+        self.archive_sync_wake.notify_one();
+    }
+
+    async fn load_archive_targets(&self) {
+        let path = self.archive_targets_path().await;
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_str::<Vec<ArchiveSyncTarget>>(&text) else {
+            tracing::debug!(path = %path.display(), "ignoring invalid archive sync target file");
+            return;
+        };
+        let mut targets = self.archive_sync_targets.write().await;
+        for target in saved {
+            if ARCHIVE_SYNC_RUNTIMES.contains(&target.runtime.as_str())
+                && !target.runtime_id.trim().is_empty()
+            {
+                targets.insert(target.runtime_id.clone(), target);
+            }
+        }
+    }
+
+    /// Start lightweight native archive synchronization for the connector's
+    /// online lifetime. It only reads local marker files/databases and never
+    /// starts an ACP or app-server child.
+    pub async fn start_archive_sync(self: Arc<Self>) -> tokio::task::AbortHandle {
+        self.load_archive_targets().await;
+        let manager = self.clone();
+        tokio::spawn(async move {
+            manager.archive_sync_loop().await;
+        })
+        .abort_handle()
+    }
+
+    async fn archive_sync_loop(self: Arc<Self>) {
+        let mut last_reported: HashMap<String, BTreeSet<String>> = HashMap::new();
+        loop {
+            let Some(reporter) = self.reporter().await else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            self.archive_sync_cycle(&reporter, &mut last_reported).await;
+            tokio::select! {
+                _ = tokio::time::sleep(ARCHIVE_SYNC_INTERVAL) => {}
+                _ = self.archive_sync_wake.notified() => {}
+            }
+        }
+    }
+
+    async fn archive_sync_cycle(
+        &self,
+        reporter: &IngestReporter,
+        last_reported: &mut HashMap<String, BTreeSet<String>>,
+    ) {
+        let stored = self.archive_sync_targets.read().await.clone();
+        for target in effective_archive_targets(&stored) {
+            let scan_target = target.clone();
+            let result =
+                tokio::task::spawn_blocking(move || scan_archive_target(&scan_target)).await;
+            let archived_ids = match result {
+                Ok(Ok(ids)) => ids,
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, runtime = %target.runtime, runtimeId = %target.runtime_id, "native archive scan skipped");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, runtime = %target.runtime, "native archive scan failed");
+                    continue;
+                }
+            };
+            let key = format!("{}:{}", target.runtime, target.runtime_id);
+            if last_reported.get(&key) == Some(&archived_ids) {
+                continue;
+            }
+            if archived_ids.is_empty() {
+                // 从非空变空只更新本地记录，不上报空条目。
+                last_reported.insert(key, archived_ids);
+                continue;
+            }
+            let count = archived_ids.len();
+            let params = archive_inventory_payload(&target, &archived_ids, &utc_now());
+            match reporter.notify("session.inventory.complete", params).await {
+                Ok(()) => {
+                    last_reported.insert(key, archived_ids);
+                    tracing::debug!(runtime = %target.runtime, runtimeId = %target.runtime_id, count, "native archive inventory synced");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, runtime = %target.runtime, runtimeId = %target.runtime_id, "native archive inventory sync failed");
+                }
+            }
+        }
+    }
+
     pub async fn stop_all(&self) {
+        let claude_sessions: Vec<Arc<ClaudeSession>> = self
+            .claude_sessions
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        for session in claude_sessions {
+            session.driver.close().await;
+        }
+        self.claude_sessions.lock().await.clear();
         let instances: Vec<Arc<Mutex<Instance>>> =
             self.instances.lock().await.values().cloned().collect();
         for instance in instances {
-            let (dsh_state, codex_runtime, client, bridge, sync_task) = {
+            let (dsh_state, codex_runtime, client, bridge) = {
                 let mut guard = instance.lock().await;
                 (
                     guard.dsh.take(),
                     guard.codex.take(),
                     guard.acp.take(),
                     guard.desktop.take(),
-                    guard.sync_task.take(),
                 )
             };
-            if let Some(task) = sync_task {
-                task.abort();
-            }
             if let Some(dsh_state) = dsh_state {
                 dsh_state.stop().await;
             }
@@ -791,7 +993,7 @@ impl RuntimeManager {
                 descriptor("codex"),
                 descriptor("dsh"),
                 descriptor("antigravity-desktop"),
-                descriptor("raccoon"),
+                descriptor("claude"),
             ],
             "features": []
         })
@@ -801,19 +1003,7 @@ impl RuntimeManager {
         let mut instances = self.instances.lock().await;
         instances
             .entry(runtime_id.to_string())
-            .or_insert_with(|| {
-                Arc::new(Mutex::new(Instance {
-                    runtime_type: runtime_type.to_string(),
-                    config: json!({}),
-                    running: false,
-                    acp: None,
-                    dsh: None,
-                    codex: None,
-                    desktop: None,
-                    sync_task: None,
-                    sessions: HashMap::new(),
-                }))
-            })
+            .or_insert_with(|| Arc::new(Mutex::new(Instance::new(runtime_type))))
             .clone()
     }
 
@@ -865,6 +1055,102 @@ impl RuntimeManager {
     }
 
     pub async fn dispatch(&self, method: &str, params: &Value) -> Result<Value, RuntimeFailure> {
+        let dedupe = matches!(method, "session.send_message" | "session.steer")
+            && params
+                .get("clientMessageId")
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty());
+        if !dedupe {
+            return self.dispatch_unrecorded(method, params).await;
+        }
+        let store = self.operations.read().await.clone();
+        let Some(store) = store else {
+            return self.dispatch_unrecorded(method, params).await;
+        };
+        let client_message_id = params
+            .get("clientMessageId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        let key = format!("{method}:{runtime_type}:{runtime_id}:{session_id}:{client_message_id}");
+        let fingerprint = Self::operation_fingerprint(method, params);
+        let now = Self::epoch_seconds();
+        let claim = store
+            .operation_claim(&key, &fingerprint, now, now + OPERATION_PENDING_TTL_SECONDS)
+            .map_err(|error| {
+                RuntimeFailure::new("operation_ledger_unavailable", error.to_string())
+            })?;
+        match claim {
+            OperationClaim::Conflict => {
+                return Err(RuntimeFailure::new(
+                    "idempotency_key_conflict",
+                    "clientMessageId was already used with a different request",
+                ))
+            }
+            OperationClaim::Pending => {
+                return Err(RuntimeFailure::new(
+                    "outcome_unknown",
+                    "the previous attempt is still unresolved",
+                ))
+            }
+            OperationClaim::Accepted(result) => return Ok(result),
+            OperationClaim::Claimed => {}
+        }
+        let result = self.dispatch_unrecorded(method, params).await;
+        let finished = Self::epoch_seconds();
+        match result {
+            Ok(value) => {
+                if value.get("ok").and_then(Value::as_bool) == Some(false) {
+                    let _ = store.operation_delete(&key);
+                } else {
+                    if let Err(error) = store.operation_put(
+                        &key,
+                        &fingerprint,
+                        "accepted",
+                        Some(&value),
+                        finished,
+                        finished + OPERATION_ACCEPTED_TTL_SECONDS,
+                    ) {
+                        tracing::warn!(%error, %key, "failed to store accepted runtime operation");
+                    }
+                    let _ = store.operation_prune(finished);
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if error.code == "outcome_unknown" {
+                    let _ = store.operation_put(
+                        &key,
+                        &fingerprint,
+                        "pending",
+                        None,
+                        finished,
+                        finished + OPERATION_PENDING_TTL_SECONDS,
+                    );
+                } else {
+                    let _ = store.operation_delete(&key);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn dispatch_unrecorded(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, RuntimeFailure> {
+        if method == "runtime.archiveSync.configure" {
+            let (runtime_type, runtime_id) = runtime_identity(params);
+            let config = params.get("config").cloned().unwrap_or(json!({}));
+            self.remember_runtime_for_archive_sync(&runtime_type, &runtime_id, &config)
+                .await;
+            return Ok(json!({"ok": true, "runtime": runtime_type, "runtimeId": runtime_id}));
+        }
         if let Some(result) = self.dispatch_desktop(method, params).await {
             return result;
         }
@@ -872,6 +1158,9 @@ impl RuntimeManager {
             return result;
         }
         if let Some(result) = self.dispatch_dsh(method, params).await {
+            return result;
+        }
+        if let Some(result) = self.dispatch_claude(method, params).await {
             return result;
         }
         match method {
@@ -998,12 +1287,68 @@ impl RuntimeManager {
                 )),
             });
         };
+        let codex_params = if matches!(
+            method,
+            "session.create" | "session.send_message" | "session.steer"
+        ) {
+            let session_id = params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let content = params.get("content").and_then(Value::as_str).unwrap_or("");
+            match self.codex_prompt_input(params, session_id, content).await {
+                Ok(materialized) => {
+                    let mut enriched = params.clone();
+                    if let Some(map) = enriched.as_object_mut() {
+                        map.insert("content".into(), json!(materialized.text));
+                        map.insert(
+                            "_codexInputExtra".into(),
+                            Value::Array(materialized.input_extra),
+                        );
+                        map.insert(
+                            "_codexTimelineAttachments".into(),
+                            Value::Array(materialized.timeline),
+                        );
+                    }
+                    enriched
+                }
+                Err(error) => return Some(Err(error)),
+            }
+        } else {
+            params.clone()
+        };
+        let params = &codex_params;
+        // Session-level operations go through the Codex driver adapter so the
+        // driver trait stays the single entry point for every runtime.
         let result = match method {
             "runtime.capabilities" => codex.runtime_capabilities(params).await,
             "runtime.modelCatalog" => codex.model_catalog().await,
             "runtime.permissionCatalog" => codex.permission_catalog().await,
             "session.create" => codex.session_create(params).await,
-            "session.send_message" => codex.session_send_message(params).await,
+            "session.send_message" => {
+                let driver = self.codex_driver(&codex, &runtime_id, params).await;
+                match driver {
+                    Some(driver) => driver
+                        .send_turn(driver::TurnInput {
+                            content: vec![json!({"type": "text", "text": codex_params.get("content").and_then(Value::as_str).unwrap_or("")})],
+                            client_message_id: params.get("clientMessageId").and_then(Value::as_str).map(str::to_string),
+                        })
+                        .await
+                        .map(|()| {
+                            json!({
+                                "ok": true,
+                                "messageAccepted": true,
+                                "phase": "accepted",
+                                "clientMessageId": params.get("clientMessageId").cloned().unwrap_or(Value::Null),
+                                "sessionId": params.get("sessionId").cloned().unwrap_or(Value::Null),
+                                "externalSessionId": params.get("externalSessionId").cloned().unwrap_or(Value::Null),
+                                "runtime": runtime_type,
+                                "runtimeId": runtime_id,
+                            })
+                        }),
+                    None => codex.session_send_message(params).await,
+                }
+            }
             "session.steer" => codex.session_steer(params).await,
             "session.interrupt" => codex.session_interrupt(params).await,
             "session.state" => codex.session_state(params).await,
@@ -1032,8 +1377,1037 @@ impl RuntimeManager {
         Some(result)
     }
 
-    /// DSH operations route to the ACP-backed DSH runtime. `runtime.start` and
-    /// generic configuration RPCs stay in the shared path.
+    /// Build a Codex driver handle bound to the session named in `params`.
+    async fn codex_driver(
+        &self,
+        runtime: &Arc<codex::CodexRuntime>,
+        runtime_id: &str,
+        params: &Value,
+    ) -> Option<Arc<codex_driver::CodexDriver>> {
+        let session_id = params.get("sessionId").and_then(Value::as_str)?;
+        let external = params
+            .get("externalSessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        Some(
+            codex_driver::CodexDriver::new(runtime.clone(), runtime_id)
+                .with_session(session_id, external),
+        )
+    }
+
+    /// Claude operations route to the stream-json driver. Lifecycle and config
+    /// RPCs stay in the generic path; everything session-scoped below is
+    /// handled via `claude_driver` selection, never a per-method runtime check.
+    async fn dispatch_claude(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> Option<Result<Value, RuntimeFailure>> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        match driver::DriverKind::parse(&runtime_type) {
+            Some(driver::DriverKind::Claude) => {}
+            _ => return None,
+        }
+        match method {
+            "runtime.start"
+            | "runtime.stop"
+            | "runtime.configSchema"
+            | "runtime.validateConfig"
+            | "runtime.config"
+            | "runtime.discover"
+            | "runtime.capabilities"
+            | "runtime.modelCatalog"
+            | "runtime.permissionCatalog"
+            | "runtime.commands"
+            | "session.commands"
+            | "session.capabilities"
+            | "session.state"
+            | "session.selections.update"
+            | "session.steer"
+            | "session.planning.get"
+            | "session.planning.execute"
+            | "session.planning.operation"
+            | "session.goal.get"
+            | "session.goal.execute"
+            | "session.goal.operation"
+            | "session.goal.forget" => return None,
+            _ => {}
+        }
+        let instance = self.instance("claude", &runtime_id).await;
+        let state = instance.lock().await.claude.clone();
+        let result = match method {
+            "session.discover" => {
+                if let Some(state) = &state {
+                    let reporter = self.reporter().await;
+                    claude_sync_once(state, reporter).await;
+                }
+                Ok(json!({
+                    "sessions": [],
+                    "nextCursor": null,
+                    "runtime": "claude",
+                    "runtimeId": runtime_id,
+                }))
+            }
+            "session.create" => self.claude_session_create(params).await,
+            "session.send_message" => self.claude_session_send(params).await,
+            "session.interrupt" => self.claude_session_interrupt(params).await,
+            "session.close" => self.claude_session_close(params).await,
+            "session.notices" => self.claude_session_notices(params).await,
+            "interaction.respond" => self.claude_interaction_respond(params).await,
+            "session.sync" => self.claude_session_sync(params).await,
+            other => Err(RuntimeFailure::new(
+                "unsupported_method",
+                format!("native connector does not implement {other}"),
+            )),
+        };
+        Some(result)
+    }
+
+    /// Start (or keep) the Claude runtime: validates the CLI, stores config,
+    /// registers the Claude sync state and starts the transcript sync loop.
+    async fn start_claude(
+        &self,
+        runtime_id: &str,
+        config: &Value,
+    ) -> Result<Value, RuntimeFailure> {
+        if claude::resolve_cli(config).is_none() {
+            return Err(RuntimeFailure::new(
+                "runtime_unavailable",
+                "claude CLI was not found on this device",
+            ));
+        }
+        let connector_id = self.connector_id.read().await.clone();
+        let config = if config.is_object() {
+            config.clone()
+        } else {
+            json!({})
+        };
+        let home = claude::claude_home(&config);
+        let instance = self.instance("claude", runtime_id).await;
+        let already_syncing = {
+            let mut guard = instance.lock().await;
+            guard.runtime_type = "claude".to_string();
+            guard.config = config;
+            guard.running = true;
+            guard.claude.is_some()
+        };
+        if !already_syncing {
+            let namespace = format!("{connector_id}:claude:{runtime_id}:{}", home.display());
+            let state = Arc::new(claude::ClaudeSyncState::new(
+                namespace,
+                runtime_id.to_string(),
+                home,
+            ));
+            instance.lock().await.claude = Some(state.clone());
+            let reporter = self.reporter.clone();
+            tokio::spawn(async move {
+                loop {
+                    let current_reporter = reporter.read().await.clone();
+                    claude_sync_once(&state, current_reporter).await;
+                    tokio::time::sleep(DSH_SYNC_INTERVAL).await;
+                }
+            });
+        }
+        Ok(json!({
+            "runtimeId": runtime_id,
+            "runtime": "claude",
+            "status": "running",
+            "instanceId": format!("native-{runtime_id}")
+        }))
+    }
+
+    /// Build (or reuse) the `ClaudeDriver` for one platform session, spawn its
+    /// resident CLI process and start the event pump.
+    async fn open_claude_session(
+        &self,
+        runtime_id: &str,
+        session_id: &str,
+        external_id: &str,
+        launch: ClaudeLaunch<'_>,
+    ) -> Result<Arc<ClaudeSession>, RuntimeFailure> {
+        let ClaudeLaunch {
+            cwd,
+            model,
+            effort,
+            permission_mode,
+            extra_args,
+            environment,
+        } = launch;
+        let key = (runtime_id.to_string(), session_id.to_string());
+        if let Some(existing) = self.claude_sessions.lock().await.get(&key).cloned() {
+            return Ok(existing);
+        }
+        let instance = self.instance("claude", runtime_id).await;
+        let program = {
+            let guard = instance.lock().await;
+            claude::resolve_cli(&guard.config)
+        }
+        .or_else(|| claude::resolve_cli(&json!({})))
+        .ok_or_else(|| {
+            RuntimeFailure::new(
+                "runtime_unavailable",
+                "claude CLI was not found on this device",
+            )
+        })?;
+        let driver =
+            claude::ClaudeDriver::new(external_id.to_string(), program, PathBuf::from(cwd));
+        let reporter = self.reporter().await;
+        let host = Arc::new(Mutex::new(driver_host::DriverHost::new(
+            reporter,
+            Some(self.reporter.clone()),
+            "claude",
+            runtime_id,
+            session_id,
+            external_id,
+        )));
+        let auto_approve = {
+            let guard = instance.lock().await;
+            guard.config.get("permissionMode").and_then(Value::as_str) == Some("auto")
+        };
+        let session = Arc::new(ClaudeSession {
+            driver: driver.clone(),
+            host: host.clone(),
+        });
+        self.claude_sessions
+            .lock()
+            .await
+            .insert(key.clone(), session.clone());
+        // Open the connection (spawns the CLI and performs `initialize`).
+        let outcome = driver
+            .open(
+                Path::new(cwd),
+                driver::OpenOptions {
+                    native_id: None,
+                    cwd: PathBuf::from(cwd),
+                    model: model.map(str::to_string),
+                    effort: effort.map(str::to_string),
+                    permission_mode: permission_mode.map(str::to_string),
+                    environment,
+                    extra_args,
+                },
+            )
+            .await;
+        if let Err(error) = outcome {
+            self.claude_sessions.lock().await.remove(&key);
+            return Err(error);
+        }
+        // Arm idle reclaim; the pump re-arms it after every turn end.
+        driver.arm_idle_reclaim(claude::IDLE_TIMEOUT).await;
+        // Event pump: driver broadcast → DriverHost → Server notifications.
+        let pump_driver = driver.clone();
+        let pump_host = host.clone();
+        let pump_session_id = session_id.to_string();
+        let pump_instance = instance.clone();
+        let pump_auto_approve = auto_approve;
+        tokio::spawn(async move {
+            let mut rx = pump_driver.subscribe();
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        let turn_end = match &event {
+                            driver::DriverEvent::TurnEnd { outcome, .. } => Some(outcome.clone()),
+                            _ => None,
+                        };
+                        let state_error = matches!(
+                            &event,
+                            driver::DriverEvent::State { status, .. } if status == "error"
+                        );
+                        let host_run_id = {
+                            let host = pump_host.lock().await;
+                            host.run_id().map(str::to_string)
+                        };
+                        // `permissionMode = "auto"` is the only configuration
+                        // that lets the Connector answer `can_use_tool` by
+                        // itself. Every other mode goes to the phone as an
+                        // approval notice.
+                        let event = if pump_auto_approve {
+                            if let driver::DriverEvent::Notice {
+                                kind: driver::NoticeKind::Approval,
+                                payload,
+                            } = &event
+                            {
+                                if let Some(request_id) = payload["context"]["approvalSource"]
+                                    ["requestId"]
+                                    .as_str()
+                                    .map(str::to_string)
+                                {
+                                    let requested = payload
+                                        .get("title")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Claude approval");
+                                    let answer = driver::Answer::Approval {
+                                        action_id: claude_protocol::ACTION_APPROVE.to_string(),
+                                        input: None,
+                                    };
+                                    if let Err(error) =
+                                        pump_driver.respond(&request_id, answer).await
+                                    {
+                                        tracing::warn!(
+                                            code = %error.code,
+                                            "claude auto approval failed: {}",
+                                            error.message
+                                        );
+                                    }
+                                    tracing::info!(%requested, "claude approval auto-allowed (permissionMode=auto)");
+                                    driver::DriverEvent::State {
+                                        status: "running".to_string(),
+                                        run_id: None,
+                                    }
+                                } else {
+                                    event
+                                }
+                            } else {
+                                event
+                            }
+                        } else {
+                            event
+                        };
+                        let notifications = {
+                            let mut host = pump_host.lock().await;
+                            host.on_event(event).await
+                        };
+                        if !notifications.is_empty() {
+                            // Hold the notice-order lock while delivering.
+                            let host = pump_host.lock().await;
+                            let _order = host.notice_chain.lock().await;
+                            let reporter = host.reporter().await;
+                            if let Some(reporter) = reporter {
+                                if let Err(error) = reporter.notify_many(&notifications).await {
+                                    tracing::warn!(%error, "claude notification failed");
+                                }
+                            }
+                        }
+                        if let Some(outcome) = turn_end {
+                            // The authoritative session record flips back to
+                            // idle/error only when the run that ended is the
+                            // one the record still names.
+                            {
+                                let mut guard = pump_instance.lock().await;
+                                if let Some(record) = guard.sessions.get_mut(&pump_session_id) {
+                                    let matches = match (&record.run_id, &host_run_id) {
+                                        (Some(record_run), Some(host_run)) => {
+                                            record_run == host_run
+                                        }
+                                        (None, _) => true,
+                                        _ => false,
+                                    };
+                                    if matches {
+                                        record.status = match outcome.as_str() {
+                                            "completed" | "interrupted" => "idle".to_string(),
+                                            _ => "error".to_string(),
+                                        };
+                                        record.run_id = None;
+                                    }
+                                }
+                            }
+                            pump_driver.mark_idle();
+                            pump_driver.arm_idle_reclaim(claude::IDLE_TIMEOUT).await;
+                        } else if state_error {
+                            // The reader hit EOF: mark a still-running record
+                            // as error so the next send is not rejected as busy.
+                            let mut guard = pump_instance.lock().await;
+                            if let Some(record) = guard.sessions.get_mut(&pump_session_id) {
+                                if record.status == "running" {
+                                    record.status = "error".to_string();
+                                }
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        Ok(session)
+    }
+
+    async fn claude_session_create(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| RuntimeFailure::new("invalid_request", "sessionId is required"))?
+            .to_string();
+        let cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| std::env::var("HOME").ok())
+            .unwrap_or_else(|| ".".to_string());
+        let content = params
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let client_message_id = params
+            .get("clientMessageId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut selections: HashMap<String, String> = HashMap::new();
+        if let Some(map) = params.get("selections").and_then(Value::as_object) {
+            for (key, value) in map {
+                if let Some(value) = value.as_str() {
+                    selections.insert(key.clone(), value.to_string());
+                }
+            }
+        }
+        let instance = self.instance(&runtime_type, &runtime_id).await;
+        {
+            let mut guard = instance.lock().await;
+            guard.running = true;
+            if guard.config.is_null() || !guard.config.is_object() {
+                guard.config = json!({});
+            }
+            if let Some(object) = guard.config.as_object_mut() {
+                object.insert("cwd".into(), json!(cwd));
+            }
+        }
+        // Claude's --session-id must be a UUID; the external id doubles as it.
+        let external = uuid::Uuid::new_v4().to_string();
+        let has_content = !content.trim().is_empty();
+        let mut record = SessionRecord {
+            session_id: session_id.clone(),
+            external_session_id: external.clone(),
+            status: "idle".to_string(),
+            selections,
+            metadata: json!({"cwd": cwd}),
+            order_seq: 0,
+            run_id: None,
+        };
+        let created_run_id = if has_content {
+            Some(record.start_run())
+        } else {
+            None
+        };
+        instance
+            .lock()
+            .await
+            .sessions
+            .insert(session_id.clone(), record);
+        if has_content {
+            self.claude_dispatch_turn(
+                &runtime_id,
+                &session_id,
+                &external,
+                &cwd,
+                content,
+                client_message_id,
+                created_run_id,
+            )
+            .await?;
+        }
+        Ok(json!({
+            "ok": true,
+            "created": true,
+            "messageAccepted": true,
+            "phase": if has_content { "accepted" } else { "created" },
+            "sessionId": session_id,
+            "externalSessionId": external,
+            "runtime": runtime_type,
+            "runtimeId": runtime_id
+        }))
+    }
+
+    async fn claude_session_send(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RuntimeFailure::new("invalid_request", "sessionId is required"))?
+            .to_string();
+        let content = params
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let client_message_id = params
+            .get("clientMessageId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        // Attachments go through the same materialization path as ACP: images
+        // inline as base64, other files as `resource_link` blocks. The
+        // Claude CLI stream-json user message only takes text and base64
+        // image blocks; `resource_link` blocks are rendered as a text note.
+        let raw_blocks = self
+            .acp_prompt_input("claude", params, &session_id, &content)
+            .await?;
+        let prompt_blocks = claude_user_blocks(&raw_blocks);
+        let instance = self.instance(&runtime_type, &runtime_id).await;
+        let (external, cwd, run_id) = {
+            let mut guard = instance.lock().await;
+            let record = guard.sessions.get_mut(&session_id).ok_or_else(|| {
+                RuntimeFailure::new("session_not_found", format!("unknown session {session_id}"))
+            })?;
+            if record.status == "running" {
+                return Err(RuntimeFailure::new(
+                    "session_busy",
+                    "该 Claude 会话正在生成回复，请等待完成或先中断。",
+                ));
+            }
+            let run_id = record.start_run();
+            let external = record.external_session_id.clone();
+            let cwd = record
+                .metadata
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    params
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .or_else(|| std::env::var("HOME").ok())
+                .unwrap_or_else(|| ".".to_string());
+            (external, cwd, run_id)
+        };
+        if let Err(error) = self
+            .claude_dispatch_turn_with_blocks(
+                &runtime_id,
+                &session_id,
+                &external,
+                &cwd,
+                prompt_blocks,
+                client_message_id.clone(),
+                Some(run_id.clone()),
+            )
+            .await
+        {
+            let mut guard = instance.lock().await;
+            if let Some(record) = guard.sessions.get_mut(&session_id) {
+                if record.run_id.as_deref() == Some(run_id.as_str()) {
+                    record.status = "idle".to_string();
+                    record.run_id = None;
+                }
+            }
+            return Err(error);
+        }
+        Ok(json!({
+            "ok": true,
+            "messageAccepted": true,
+            "phase": "accepted",
+            "clientMessageId": client_message_id,
+            "sessionId": session_id,
+            "externalSessionId": external,
+            "runtime": runtime_type,
+            "runtimeId": runtime_id
+        }))
+    }
+
+    /// Shared turn entry: resolve runtime defaults, open the driver (lazy
+    /// spawn), set the run identity and send the user line.
+    #[allow(clippy::too_many_arguments)]
+    async fn claude_dispatch_turn(
+        &self,
+        runtime_id: &str,
+        session_id: &str,
+        external_id: &str,
+        cwd: &str,
+        content: String,
+        client_message_id: Option<String>,
+        run_id: Option<String>,
+    ) -> Result<(), RuntimeFailure> {
+        let blocks = if content.is_empty() {
+            Vec::new()
+        } else {
+            vec![json!({"type": "text", "text": content})]
+        };
+        self.claude_dispatch_turn_with_blocks(
+            runtime_id,
+            session_id,
+            external_id,
+            cwd,
+            blocks,
+            client_message_id,
+            run_id,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn claude_dispatch_turn_with_blocks(
+        &self,
+        runtime_id: &str,
+        session_id: &str,
+        external_id: &str,
+        cwd: &str,
+        blocks: Vec<Value>,
+        client_message_id: Option<String>,
+        run_id: Option<String>,
+    ) -> Result<(), RuntimeFailure> {
+        let instance = self.instance("claude", runtime_id).await;
+        let (config, selections) = {
+            let guard = instance.lock().await;
+            let selections = guard
+                .sessions
+                .get(session_id)
+                .map(|record| record.selections.clone())
+                .unwrap_or_default();
+            (guard.config.clone(), selections)
+        };
+        let config_model = config
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string);
+        let config_effort = config
+            .get("effort")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string);
+        let raw_permission_mode = selections.get("permissionMode").cloned().or_else(|| {
+            config
+                .get("permissionMode")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        // `auto` is the Connector-local "allow everything" policy, not a CLI
+        // permission mode. The CLI keeps its default mode and the planner
+        // auto-answers approvals (see `approval_policy`).
+        let permission_mode = raw_permission_mode
+            .as_deref()
+            .and_then(claude_protocol::normalize_permission_mode)
+            .map(str::to_string);
+        let extra_args = config
+            .get("extraArgs")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut environment = HashMap::new();
+        if let Some(extra) = config.get("environment").and_then(Value::as_object) {
+            for (key, value) in extra {
+                if let Some(value) = value.as_str() {
+                    environment.insert(key.clone(), value.to_string());
+                }
+            }
+        }
+        // `claudeHome` is the directory the CLI writes transcripts to and the
+        // sync loop scans; it must be the CLI's config dir too, otherwise the
+        // two sides look at different places.
+        if config
+            .get("claudeHome")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            environment
+                .entry("CLAUDE_CONFIG_DIR".to_string())
+                .or_insert_with(|| claude::claude_home(&config).display().to_string());
+        }
+        let (selection_model, selection_effort) = match selections.get("model").map(String::as_str)
+        {
+            Some(raw) => {
+                let (model, effort) = split_claude_selection(raw);
+                (Some(model), effort)
+            }
+            None => (None, None),
+        };
+        let model = selection_model.or(config_model);
+        let effort = selection_effort
+            .or_else(|| selections.get("reasoning").cloned())
+            .or(config_effort);
+        let session = self
+            .open_claude_session(
+                runtime_id,
+                session_id,
+                external_id,
+                ClaudeLaunch {
+                    cwd,
+                    model: model.as_deref(),
+                    effort: effort.as_deref(),
+                    permission_mode: permission_mode.as_deref(),
+                    extra_args,
+                    environment,
+                },
+            )
+            .await?;
+        // Run identity for notices/turnEnded, and tell the Server the run
+        // started before the first item arrives.
+        let running = {
+            let mut host = session.host.lock().await;
+            host.begin_run(run_id.clone())
+        };
+        if let Some(notification) = running {
+            if let Some(reporter) = self.reporter().await {
+                if let (Some(method), Some(params)) = (
+                    notification.get("method").and_then(Value::as_str),
+                    notification.get("params"),
+                ) {
+                    let _ = reporter.notify(method, params.clone()).await;
+                }
+            }
+        }
+        session.driver.send_user_content(blocks).await?;
+        let _ = client_message_id;
+        Ok(())
+    }
+
+    async fn claude_session_interrupt(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let expected = params.get("expectedRunId").and_then(Value::as_str);
+        let instance = self.instance(&runtime_type, &runtime_id).await;
+        // The instance lock covers the target check and the cancel send so a
+        // new run cannot start between them and receive the old stop.
+        let mut guard = instance.lock().await;
+        let Some(record) = guard.sessions.get(session_id).cloned() else {
+            return Ok(
+                json!({"ok": true, "sessionId": session_id, "runtime": runtime_type, "runtimeId": runtime_id}),
+            );
+        };
+        if !record.matches_run(expected) {
+            return Ok(json!({
+                "ok": false,
+                "code": "run_mismatch",
+                "message": "the targeted run is no longer active",
+                "sessionId": session_id,
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            }));
+        }
+        let session = self
+            .claude_sessions
+            .lock()
+            .await
+            .get(&(runtime_id.clone(), session_id.to_string()))
+            .cloned();
+        if let Some(session) = session {
+            let _ = session.driver.interrupt(expected).await;
+        }
+        if let Some(record) = guard.sessions.get_mut(session_id) {
+            record.status = "idle".to_string();
+            record.run_id = None;
+        }
+        Ok(
+            json!({"ok": true, "sessionId": session_id, "runtime": runtime_type, "runtimeId": runtime_id}),
+        )
+    }
+
+    async fn claude_session_close(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let instance = self.instance(&runtime_type, &runtime_id).await;
+        let mut guard = instance.lock().await;
+        let external = guard
+            .sessions
+            .remove(session_id)
+            .map(|record| record.external_session_id);
+        drop(guard);
+        if let Some(external) = external {
+            self.close_claude_session(&runtime_id, session_id, &external)
+                .await;
+        }
+        Ok(json!({
+            "sessionId": session_id,
+            "ownerGeneration": params.get("ownerGeneration").cloned().unwrap_or(json!(1)),
+            "phase": "closed",
+            "runtime": runtime_type,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    async fn close_claude_session(&self, runtime_id: &str, session_id: &str, _external: &str) {
+        if let Some(session) = self
+            .claude_sessions
+            .lock()
+            .await
+            .remove(&(runtime_id.to_string(), session_id.to_string()))
+        {
+            session.driver.close().await;
+        }
+    }
+
+    async fn apply_claude_selection(
+        &self,
+        runtime_id: &str,
+        session_id: &str,
+        model_selection: Option<&str>,
+        reasoning: Option<&str>,
+        permission_mode: Option<&str>,
+    ) -> Result<(), RuntimeFailure> {
+        let session = self
+            .claude_sessions
+            .lock()
+            .await
+            .get(&(runtime_id.to_string(), session_id.to_string()))
+            .cloned();
+        let Some(session) = session else {
+            // Not yet connected: the selection is stored and applied on open.
+            return Ok(());
+        };
+        if !session.driver.is_connected().await {
+            // Idle-reclaimed connection: the selection is stored and applied
+            // on the next open. A selection change must never resurrect the
+            // CLI process.
+            return Ok(());
+        }
+        let (model, effort) = match model_selection {
+            Some(raw) => {
+                let (model, effort) = split_claude_selection(raw);
+                (Some(model), effort)
+            }
+            None => (None, None),
+        };
+        let mut patch = driver::SelectionPatch::default();
+        if model
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            patch.model = model;
+        }
+        if let Some(effort) = effort.or_else(|| reasoning.map(str::to_string)) {
+            patch.effort = Some(effort);
+        }
+        if let Some(mode) = permission_mode.filter(|value| !value.trim().is_empty()) {
+            patch.permission_mode = Some(mode.to_string());
+        }
+        if patch.model.is_none() && patch.effort.is_none() && patch.permission_mode.is_none() {
+            return Ok(());
+        }
+        session.driver.set_options(patch).await
+    }
+
+    async fn claude_session_notices(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let session = self
+            .claude_sessions
+            .lock()
+            .await
+            .get(&(runtime_id.clone(), session_id.to_string()))
+            .cloned();
+        let mut notices = Vec::new();
+        if let Some(session) = session {
+            let translator = session.driver.pending_notices().await;
+            notices = translator;
+        }
+        Ok(json!({
+            "notices": notices,
+            "runtime": runtime_type,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    async fn claude_interaction_respond(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let notice_id = params.get("noticeId").and_then(Value::as_str).unwrap_or("");
+        let action_id = params
+            .get("actionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let input_data = params.get("inputData").cloned();
+        let session = self
+            .claude_sessions
+            .lock()
+            .await
+            .get(&(runtime_id.clone(), session_id.to_string()))
+            .cloned();
+        let Some(session) = session else {
+            return Ok(json!({
+                "ok": false,
+                "code": "notice_not_found",
+                "message": "这个待处理请求已失效，请刷新会话。",
+                "sessionId": session_id,
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            }));
+        };
+        let request_id = {
+            let host = session.host.lock().await;
+            host.request_id_for_notice(notice_id).map(str::to_string)
+        };
+        let Some(request_id) = request_id else {
+            return Ok(json!({
+                "ok": false,
+                "code": "notice_not_found",
+                "message": "这个待处理请求已失效，请刷新会话。",
+                "sessionId": session_id,
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            }));
+        };
+        let answer = driver::Answer::Approval {
+            action_id: action_id.clone(),
+            input: input_data,
+        };
+        if let Err(error) = session.driver.respond(&request_id, answer).await {
+            return Ok(json!({
+                "ok": false,
+                "code": error.code,
+                "message": error.message,
+                "sessionId": session_id,
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            }));
+        }
+        // Emit the resolved notice to the Server so the card closes.
+        let mut resolved_notice = session
+            .driver
+            .pending_notice(&request_id)
+            .await
+            .unwrap_or_else(|| json!({"noticeId": notice_id, "context": {"approvalSource": {"requestId": request_id}}}));
+        resolved_notice["noticeId"] = json!(notice_id);
+        resolved_notice["status"] = json!(if action_id.starts_with("reject")
+            || action_id.starts_with("cancel")
+        {
+            "cancelled"
+        } else {
+            "resolved"
+        });
+        resolved_notice["metadata"] = json!({"outcome": action_id});
+        let notifications = {
+            let mut host = session.host.lock().await;
+            host.forget_request(&request_id);
+            host.on_event(driver::DriverEvent::NoticeUpdate {
+                payload: resolved_notice,
+            })
+            .await
+        };
+        {
+            let host = session.host.lock().await;
+            let _guard = host.notice_chain.lock().await;
+            if let Some(reporter) = self.reporter().await {
+                let _ = reporter.notify_many(&notifications).await;
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "noticeId": notice_id,
+            "actionId": action_id,
+            "sessionId": session_id,
+            "runtime": runtime_type,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    async fn claude_session_sync(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params.get("sessionId").cloned().unwrap_or(Value::Null);
+        let instance = self.instance(&runtime_type, &runtime_id).await;
+        let state = instance.lock().await.claude.clone();
+        let external = params
+            .get("externalSessionId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                let guard = instance.try_lock().ok()?;
+                let sid = session_id.as_str()?;
+                guard
+                    .sessions
+                    .get(sid)
+                    .map(|record| record.external_session_id.clone())
+            });
+        let Some(state) = state else {
+            return Err(RuntimeFailure::new(
+                "runtime_unavailable",
+                "Claude 运行时尚未启动，无法刷新历史。",
+            ));
+        };
+        let Some(external) = external.filter(|value| !value.is_empty()) else {
+            return Err(RuntimeFailure::new(
+                "invalid_request",
+                "externalSessionId is required",
+            ));
+        };
+        let Some(path) = claude::find_transcript(&state.home, &external) else {
+            return Ok(json!({
+                "accepted": true,
+                "background": false,
+                "sessionId": session_id,
+                "externalSessionId": external,
+                "items": 0,
+                "complete": true,
+                "pending": false,
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            }));
+        };
+        let platform = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| claude::platform_session_id(&state.namespace, &external));
+        let ext = external.clone();
+        let plat = platform.clone();
+        let items =
+            match tokio::task::spawn_blocking(move || claude::project_history(&ext, &plat, &path))
+                .await
+            {
+                Ok(Ok(items)) => items,
+                Ok(Err(error)) => {
+                    return Err(RuntimeFailure::new(
+                        "runtime_upstream_error",
+                        format!("读取历史失败：{error}"),
+                    ))
+                }
+                Err(error) => {
+                    return Err(RuntimeFailure::new(
+                        "runtime_upstream_error",
+                        format!("读取历史失败：{error}"),
+                    ))
+                }
+            };
+        let count = items.len();
+        if count > 0 {
+            let source_observed = items.iter().rev().find_map(|item| item.updated_at.clone());
+            let wire: Vec<Value> = items
+                .into_iter()
+                .map(|item| item.to_json(&platform, "claude", &external, &item.id))
+                .collect();
+            let payload = json!({
+                "sessionId": platform,
+                "externalSessionId": external,
+                "runtime": "claude",
+                "runtimeId": state.runtime_id,
+                "complete": true,
+                "items": wire,
+                "sourceObservedAt": source_observed,
+            });
+            if let Some(reporter) = self.reporter().await {
+                let _ = reporter.notify("timeline.sync", payload).await;
+            }
+        }
+        Ok(json!({
+            "accepted": true,
+            "background": false,
+            "sessionId": session_id,
+            "externalSessionId": external,
+            "items": count,
+            "complete": true,
+            "pending": false,
+            "runtime": runtime_type,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    /// Select the driver for `runtime_type`. P1 knows `claude` (resident
+    /// stream-json driver); the other runtimes keep their dedicated adapters
+    /// until P2/P3 move them behind `AgentDriver`.
+    pub(crate) fn driver_kind(runtime_type: &str) -> Option<driver::DriverKind> {
+        driver::DriverKind::parse(runtime_type)
+    }
+
     async fn dispatch_dsh(
         &self,
         method: &str,
@@ -1113,11 +2487,20 @@ impl RuntimeManager {
                 "runtime": runtime_type,
                 "runtimeId": runtime_id,
             })),
-            "runtime.modelCatalog" => Ok(json!({
-                "catalog": state.model_catalog_payload(),
-                "runtime": runtime_type,
-                "runtimeId": runtime_id,
-            })),
+            "runtime.modelCatalog" => {
+                // Only refresh through an already running ACP child: read-only
+                // discovery RPCs must never spawn the DSH process.
+                if state.model_catalog_is_empty() && instance.lock().await.acp.is_some() {
+                    if let Err(error) = self.dsh_refresh_model_catalog(&instance, &state).await {
+                        tracing::warn!(%error.code, %error.message, "DSH model catalog refresh failed");
+                    }
+                }
+                Ok(json!({
+                    "catalog": state.model_catalog_payload(),
+                    "runtime": runtime_type,
+                    "runtimeId": runtime_id,
+                }))
+            }
             "runtime.permissionCatalog" => Ok(json!({
                 "catalog": {"runtime": runtime_type, "runtimeId": runtime_id, "revision": 1, "permissions": []},
                 "runtime": runtime_type,
@@ -1162,6 +2545,43 @@ impl RuntimeManager {
             _ => return None,
         };
         Some(result)
+    }
+
+    /// Fetch the DSH model catalog when the in-memory cache is empty (e.g.
+    /// right after the Connector restarts and before any session is opened).
+    /// ACP only exposes configOptions from session/new; spawn a throwaway
+    /// session, read them, then close it again.
+    async fn dsh_refresh_model_catalog(
+        &self,
+        instance: &Arc<Mutex<Instance>>,
+        state: &Arc<dsh::DshState>,
+    ) -> Result<(), RuntimeFailure> {
+        let (client, op_guard) = self.dsh_ensure_acp(instance, state).await?;
+        let cwd = instance
+            .lock()
+            .await
+            .config
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| std::env::var("HOME").ok())
+            .unwrap_or_else(|| "/tmp".to_string());
+        let result = match client.new_session(&cwd, json!({})).await {
+            Ok(result) => result,
+            Err(error) => {
+                drop(op_guard);
+                return Err(map_acp_error(&error));
+            }
+        };
+        let options = result.get("configOptions").cloned().unwrap_or(json!([]));
+        if !options.as_array().is_some_and(|items| items.is_empty()) {
+            state.update_config_options(&options);
+        }
+        if let Some(external) = result.get("sessionId").and_then(Value::as_str) {
+            let _ = client.close_session(external).await;
+        }
+        drop(op_guard);
+        Ok(())
     }
 
     async fn dsh_session_discover(
@@ -1221,6 +2641,10 @@ impl RuntimeManager {
             }
             state
         };
+        let prompt_blocks = self
+            .acp_prompt_input("dsh", params, &session_id, &content)
+            .await?;
+        let has_content = !prompt_blocks.is_empty();
         let (client, op_guard) = self.dsh_ensure_acp(&instance, &state).await?;
         let result = match client.new_session(&cwd, json!({})).await {
             Ok(result) => result,
@@ -1257,15 +2681,10 @@ impl RuntimeManager {
                 }
             }
         }
-        let record = SessionRecord {
+        let mut record = SessionRecord {
             session_id: session_id.clone(),
             external_session_id: external.clone(),
-            status: if content.is_empty() {
-                "idle"
-            } else {
-                "running"
-            }
-            .to_string(),
+            status: "idle".to_string(),
             selections,
             metadata: json!({
                 "cwd": cwd,
@@ -1273,13 +2692,18 @@ impl RuntimeManager {
                 "modes": result.get("modes").cloned().unwrap_or(Value::Null)
             }),
             order_seq: 0,
+            run_id: None,
+        };
+        let created_run_id = if has_content {
+            Some(record.start_run())
+        } else {
+            None
         };
         instance
             .lock()
             .await
             .sessions
             .insert(session_id.clone(), record);
-        let has_content = !content.is_empty();
         if has_content {
             let reporter = self.reporter().await;
             let client_for_turn = client.clone();
@@ -1288,7 +2712,9 @@ impl RuntimeManager {
             let external_for_turn = external.clone();
             let session_for_turn = session_id.clone();
             let runtime_id_for_turn = runtime_id.clone();
+            let blocks_for_turn = prompt_blocks;
             let message_id_for_turn = client_message_id.clone();
+            let run_id_for_turn = created_run_id;
             if state_for_turn.begin_prompt(&external_for_turn) {
                 tokio::spawn(async move {
                     finish_dsh_turn(
@@ -1299,11 +2725,18 @@ impl RuntimeManager {
                         runtime_id_for_turn,
                         session_for_turn,
                         external_for_turn,
-                        content,
+                        blocks_for_turn,
                         message_id_for_turn,
+                        run_id_for_turn,
                     )
                     .await;
                 });
+            } else {
+                let mut guard = instance_for_turn.lock().await;
+                if let Some(record) = guard.sessions.get_mut(&session_for_turn) {
+                    record.status = "idle".to_string();
+                    record.run_id = None;
+                }
             }
         }
         drop(op_guard);
@@ -1336,6 +2769,9 @@ impl RuntimeManager {
             .get("clientMessageId")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let prompt_blocks = self
+            .acp_prompt_input("dsh", params, &session_id, &content)
+            .await?;
         let instance = self.instance(&runtime_type, &runtime_id).await;
         let state = instance.lock().await.dsh.clone().ok_or_else(|| {
             RuntimeFailure::new(
@@ -1347,7 +2783,7 @@ impl RuntimeManager {
             let reporter = self.reporter().await;
             let _ = sync_dsh_sessions(&instance, &state, reporter).await;
         }
-        let (external, cwd) = {
+        let (external, cwd, send_run_id) = {
             let mut guard = instance.lock().await;
             let external = guard
                 .sessions
@@ -1375,8 +2811,8 @@ impl RuntimeManager {
                 })
                 .or_else(|| std::env::var("HOME").ok())
                 .unwrap_or_else(|| ".".to_string());
-            guard.sessions.get_mut(&session_id).unwrap().status = "running".to_string();
-            (external, cwd)
+            let run_id = guard.sessions.get_mut(&session_id).unwrap().start_run();
+            (external, cwd, run_id)
         };
         let (client, op_guard) = match self.dsh_ensure_acp(&instance, &state).await {
             Ok(value) => value,
@@ -1384,6 +2820,7 @@ impl RuntimeManager {
                 let mut guard = instance.lock().await;
                 if let Some(record) = guard.sessions.get_mut(&session_id) {
                     record.status = "idle".to_string();
+                    record.run_id = None;
                 }
                 return Err(error);
             }
@@ -1406,6 +2843,7 @@ impl RuntimeManager {
                     let mut guard = instance.lock().await;
                     if let Some(record) = guard.sessions.get_mut(&session_id) {
                         record.status = "idle".to_string();
+                        record.run_id = None;
                     }
                     drop(guard);
                     drop(op_guard);
@@ -1416,6 +2854,12 @@ impl RuntimeManager {
             }
         }
         if !state.begin_prompt(&external) {
+            let mut guard = instance.lock().await;
+            if let Some(record) = guard.sessions.get_mut(&session_id) {
+                record.status = "idle".to_string();
+                record.run_id = None;
+            }
+            drop(guard);
             drop(op_guard);
             schedule_dsh_idle_shutdown(instance.clone(), state.clone(), DSH_IDLE_TIMEOUT).await;
             return Err(RuntimeFailure::new(
@@ -1430,7 +2874,9 @@ impl RuntimeManager {
         let session_for_turn = session_id.clone();
         let external_for_turn = external.clone();
         let runtime_id_for_turn = runtime_id.clone();
+        let blocks_for_turn = prompt_blocks;
         let message_id_for_turn = client_message_id.clone();
+        let run_id_for_turn = Some(send_run_id);
         tokio::spawn(async move {
             finish_dsh_turn(
                 client_for_turn,
@@ -1440,8 +2886,9 @@ impl RuntimeManager {
                 runtime_id_for_turn,
                 session_for_turn,
                 external_for_turn,
-                content,
+                blocks_for_turn,
                 message_id_for_turn,
+                run_id_for_turn,
             )
             .await;
         });
@@ -1466,30 +2913,41 @@ impl RuntimeManager {
             .and_then(Value::as_str)
             .unwrap_or("");
         let instance = self.instance(&runtime_type, &runtime_id).await;
-        let (external, client) = {
-            let mut guard = instance.lock().await;
-            let Some(record) = guard.sessions.get_mut(session_id) else {
-                return Ok(json!({
-                    "ok": true,
-                    "sessionId": session_id,
-                    "runtime": runtime_type,
-                    "runtimeId": runtime_id,
-                }));
-            };
-            let external = record.external_session_id.clone();
-            record.status = "idle".to_string();
-            (external, guard.acp.clone())
+        let expected = params.get("expectedRunId").and_then(Value::as_str);
+        // The same instance lock covers the target check and the cancel send,
+        // so a new run cannot start between them and receive the old stop.
+        let mut guard = instance.lock().await;
+        let Some(record) = guard.sessions.get(session_id) else {
+            return Ok(json!({
+                "ok": true,
+                "sessionId": session_id,
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            }));
         };
-        let active = instance
-            .lock()
-            .await
+        if !record.matches_run(expected) {
+            return Ok(json!({
+                "ok": false,
+                "code": "run_mismatch",
+                "message": "the targeted run is no longer active",
+                "sessionId": session_id,
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            }));
+        }
+        let external = record.external_session_id.clone();
+        let active = guard
             .dsh
             .as_ref()
             .is_some_and(|state| state.is_active(&external));
         if active {
-            if let Some(client) = client {
+            if let Some(client) = guard.acp.clone() {
                 let _ = client.cancel(&external).await;
             }
+        }
+        if let Some(record) = guard.sessions.get_mut(session_id) {
+            record.status = "idle".to_string();
+            record.run_id = None;
         }
         Ok(json!({
             "ok": true,
@@ -1610,6 +3068,7 @@ impl RuntimeManager {
             "runtimeId": runtime_id,
             "externalSessionId": record.external_session_id,
             "status": record.status,
+            "runId": record.run_id,
             "selections": selections_map,
             "statusReason": null,
             "error": null,
@@ -1776,6 +3235,10 @@ impl RuntimeManager {
                     "config must be an object",
                 ));
             }
+            if config.is_object() {
+                self.remember_runtime_for_archive_sync(&runtime_type, &runtime_id, config)
+                    .await;
+            }
         }
         Ok(json!({
             "runtimeId": runtime_id,
@@ -1787,6 +3250,10 @@ impl RuntimeManager {
     async fn start(&self, params: &Value) -> Result<Value, RuntimeFailure> {
         let (runtime_type, runtime_id) = runtime_identity(params);
         let config = params.get("config").cloned().unwrap_or(json!({}));
+        // Record the target before validating the executable/bridge so archive
+        // sync still runs when the conversation process cannot start.
+        self.remember_runtime_for_archive_sync(&runtime_type, &runtime_id, &config)
+            .await;
         if runtime_type == "dsh" {
             return self.start_dsh(params, &runtime_id, &config).await;
         }
@@ -1796,34 +3263,11 @@ impl RuntimeManager {
         if runtime_type == "antigravity-desktop" {
             return self.start_desktop(&runtime_id, &config).await;
         }
-        if runtime_type == "raccoon"
-            && find_executable(
-                &config,
-                "cliPath",
-                "box-agent-acp",
-                &[
-                    "/opt/商汤小浣熊/resources/box-agent-runtime/bin/box-agent-acp",
-                    "~/.raccoon/resources/box-agent-runtime/bin/box-agent-acp",
-                ],
-            )
-            .is_none()
-        {
-            return Err(RuntimeFailure::new(
-                "runtime_unavailable",
-                "box-agent-acp was not found on this device",
-            ));
+        if Self::driver_kind(&runtime_type) == Some(driver::DriverKind::Claude) {
+            return self.start_claude(&runtime_id, &config).await;
         }
         let instance = self.instance(&runtime_type, &runtime_id).await;
-        let is_raccoon = runtime_type == "raccoon";
-        let raccoon_config = if is_raccoon {
-            config.clone()
-        } else {
-            json!({})
-        };
         let mut guard = instance.lock().await;
-        if let Some(previous) = guard.sync_task.take() {
-            previous.abort();
-        }
         guard.runtime_type = runtime_type.clone();
         guard.config = if config.is_object() {
             config
@@ -1831,15 +3275,6 @@ impl RuntimeManager {
             json!({})
         };
         guard.running = true;
-        if is_raccoon {
-            let task = tokio::spawn(raccoon_archive_sync_loop(
-                instance.clone(),
-                runtime_id.clone(),
-                raccoon_home(&raccoon_config),
-                self.reporter.clone(),
-            ));
-            guard.sync_task = Some(task.abort_handle());
-        }
         Ok(json!({
             "runtimeId": runtime_id,
             "runtime": runtime_type,
@@ -2095,10 +3530,7 @@ impl RuntimeManager {
                 "agent_capability_unsupported",
                 "这个 Agent 不支持运行中追加指令",
             )),
-            "session.interrupt" => Err(RuntimeFailure::new(
-                "agent_capability_unsupported",
-                "Antigravity 桌面侧不提供中断接口；任务仍会在桌面继续运行。",
-            )),
+            "session.interrupt" => bridge.session_interrupt(params).await,
             other => Err(RuntimeFailure::new(
                 "unsupported_method",
                 format!("native connector does not implement {other}"),
@@ -2110,7 +3542,7 @@ impl RuntimeManager {
     async fn stop(&self, params: &Value) -> Result<Value, RuntimeFailure> {
         let (runtime_type, runtime_id) = runtime_identity(params);
         let instance = self.instance(&runtime_type, &runtime_id).await;
-        let (dsh_state, codex_runtime, client, bridge, sync_task) = {
+        let (dsh_state, codex_runtime, client, bridge) = {
             let mut guard = instance.lock().await;
             guard.running = false;
             guard.sessions.clear();
@@ -2119,12 +3551,8 @@ impl RuntimeManager {
                 guard.codex.take(),
                 guard.acp.take(),
                 guard.desktop.take(),
-                guard.sync_task.take(),
             )
         };
-        if let Some(task) = sync_task {
-            task.abort();
-        }
         if let Some(dsh_state) = dsh_state {
             dsh_state.stop().await;
         }
@@ -2157,11 +3585,32 @@ impl RuntimeManager {
     async fn model_catalog(&self, params: &Value) -> Result<Value, RuntimeFailure> {
         let (runtime_type, runtime_id) = runtime_identity(params);
         let mut models: Vec<Value> = Vec::new();
-        if runtime_type == "raccoon" {
+        if Self::driver_kind(&runtime_type) == Some(driver::DriverKind::Claude) {
             let instance = self.instance(&runtime_type, &runtime_id).await;
             let config = instance.lock().await.config.clone();
-            let home = raccoon_home(&config);
-            models = raccoon_models(&home);
+            let configured = config
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            // The real model list lives in the Agentary gateway
+            // (`/control/claude-models`), which is the same model list the
+            // Claude Desktop bridge serves through `/v1/models`. Prefer the
+            // bridge for claude-facing selection ids (claude --model accepts
+            // those ids); when the bridge is unavailable, build the catalog
+            // from the gateway's enabled models directly; finally fall back
+            // to built-in aliases.
+            let bridge = claude::discover_bridge_models().await;
+            if !bridge.is_empty() {
+                models = claude_models_from_bridge(&bridge, configured);
+            } else {
+                let gateway = claude::discover_gateway_models().await;
+                if !gateway.is_empty() {
+                    models = claude_models_from_gateway(&gateway, configured);
+                } else {
+                    models = claude_models(configured);
+                }
+            }
         }
         Ok(json!({
             "catalog": {
@@ -2190,143 +3639,15 @@ impl RuntimeManager {
     }
 
     async fn session_create(&self, params: &Value) -> Result<Value, RuntimeFailure> {
-        let (runtime_type, runtime_id) = runtime_identity(params);
-        if runtime_type == "dsh" {
-            return self.dsh_session_create(params).await;
-        }
-        let session_id = params
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| RuntimeFailure::new("invalid_request", "sessionId is required"))?
-            .to_string();
-        let cwd = params
-            .get("cwd")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-            .or_else(|| std::env::var("HOME").ok())
-            .unwrap_or_else(|| ".".to_string());
-        let content = params
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let client_message_id = params
-            .get("clientMessageId")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-
-        if runtime_type != "raccoon" {
-            return Err(RuntimeFailure::new(
+        let (runtime_type, _runtime_id) = runtime_identity(params);
+        match Self::driver_kind(&runtime_type) {
+            Some(driver::DriverKind::Dsh) => self.dsh_session_create(params).await,
+            Some(driver::DriverKind::Claude) => self.claude_session_create(params).await,
+            _ => Err(RuntimeFailure::new(
                 "runtime_unavailable",
                 format!("{runtime_type} native session adapter is not available in this build"),
-            ));
+            )),
         }
-
-        let instance = self.instance(&runtime_type, &runtime_id).await;
-        {
-            let mut guard = instance.lock().await;
-            guard.running = true;
-            if guard.config.is_null() || !guard.config.is_object() {
-                guard.config = json!({});
-            }
-            if let Some(object) = guard.config.as_object_mut() {
-                object.insert("cwd".into(), json!(cwd));
-            }
-        }
-        let client = self.acp_client(&instance).await?;
-        let mut meta = json!({});
-        if runtime_type == "raccoon" {
-            let config = instance.lock().await.config.clone();
-            let home = raccoon_home(&config);
-            let selections = params.get("selections").cloned().unwrap_or(json!({}));
-            let selected_model = selections.get("model").and_then(Value::as_str);
-            if let Some(binding) = raccoon_binding(&home, selected_model) {
-                meta["llm_binding"] = binding;
-            }
-        }
-        let result = client
-            .new_session(&cwd, meta)
-            .await
-            .map_err(|error| RuntimeFailure::new(error.code, error.message))?;
-        let external = result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                RuntimeFailure::new(
-                    "agent_session_failed",
-                    "ACP session/new returned no sessionId",
-                )
-            })?
-            .to_string();
-        let mut selections: HashMap<String, String> = HashMap::new();
-        if let Some(map) = params.get("selections").and_then(Value::as_object) {
-            for (key, value) in map {
-                if let Some(value) = value.as_str() {
-                    selections.insert(key.clone(), value.to_string());
-                }
-            }
-        }
-        let record = SessionRecord {
-            session_id: session_id.clone(),
-            external_session_id: external.clone(),
-            status: if content.is_empty() {
-                "idle"
-            } else {
-                "running"
-            }
-            .to_string(),
-            selections,
-            metadata: json!({
-                "configOptions": result.get("configOptions").cloned().unwrap_or(json!([])),
-                "modes": result.get("modes").cloned().unwrap_or(Value::Null)
-            }),
-            order_seq: 0,
-        };
-        instance
-            .lock()
-            .await
-            .sessions
-            .insert(session_id.clone(), record);
-
-        if !content.is_empty() {
-            let reporter = self.reporter().await;
-            let client_for_turn = client.clone();
-            let instance_for_turn = instance.clone();
-            let external_for_turn = external.clone();
-            let session_for_turn = session_id.clone();
-            let content_for_turn = content.clone();
-            let client_message_id_for_turn = client_message_id.clone();
-            let runtime_type_for_turn = runtime_type.clone();
-            let runtime_id_for_turn = runtime_id.clone();
-            tokio::spawn(async move {
-                finish_turn(
-                    client_for_turn,
-                    instance_for_turn,
-                    reporter,
-                    runtime_type_for_turn,
-                    runtime_id_for_turn,
-                    session_for_turn,
-                    external_for_turn,
-                    content_for_turn,
-                    client_message_id_for_turn,
-                )
-                .await;
-            });
-        }
-
-        Ok(json!({
-            "ok": true,
-            "created": true,
-            "messageAccepted": true,
-            "phase": if content.is_empty() { "created" } else { "accepted" },
-            "sessionId": session_id,
-            "externalSessionId": external,
-            "runtime": runtime_type,
-            "runtimeId": runtime_id
-        }))
     }
 
     async fn session_send_message(&self, params: &Value) -> Result<Value, RuntimeFailure> {
@@ -2335,6 +3656,14 @@ impl RuntimeManager {
             .get("sessionId")
             .and_then(Value::as_str)
             .ok_or_else(|| RuntimeFailure::new("invalid_request", "sessionId is required"))?;
+        match Self::driver_kind(&runtime_type) {
+            Some(driver::DriverKind::Claude) => return self.claude_session_send(params).await,
+            Some(driver::DriverKind::Dsh) => {}
+            _ => {}
+        }
+        if runtime_type == "dsh" {
+            return self.dsh_session_send_message(params).await;
+        }
         let content = params
             .get("content")
             .and_then(Value::as_str)
@@ -2344,23 +3673,37 @@ impl RuntimeManager {
             .get("clientMessageId")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let prompt_blocks = self
+            .acp_prompt_input(&runtime_type, params, session_id, &content)
+            .await?;
         let instance = self.instance(&runtime_type, &runtime_id).await;
-        let (external, client) = {
+        let (external, client, send_run_id) = {
             let mut guard = instance.lock().await;
             let record = guard.sessions.get_mut(session_id).ok_or_else(|| {
                 RuntimeFailure::new("session_not_found", format!("unknown session {session_id}"))
             })?;
-            record.status = "running".to_string();
+            let run_id = record.start_run();
             let external = record.external_session_id.clone();
             drop(guard);
-            let client = self.acp_client(&instance).await?;
-            (external, client)
+            let client = match self.acp_client(&instance).await {
+                Ok(client) => client,
+                Err(error) => {
+                    let mut guard = instance.lock().await;
+                    if let Some(record) = guard.sessions.get_mut(session_id) {
+                        record.status = "idle".to_string();
+                        record.run_id = None;
+                    }
+                    return Err(error);
+                }
+            };
+            (external, client, run_id)
         };
         let reporter = self.reporter().await;
         let client_for_turn = client.clone();
         let instance_for_turn = instance.clone();
         let session_for_turn = session_id.to_string();
         let external_for_turn = external.clone();
+        let blocks_for_turn = prompt_blocks;
         let client_message_id_for_turn = client_message_id.clone();
         let runtime_type_for_turn = runtime_type.clone();
         let runtime_id_for_turn = runtime_id.clone();
@@ -2373,8 +3716,9 @@ impl RuntimeManager {
                 runtime_id_for_turn,
                 session_for_turn,
                 external_for_turn,
-                content,
+                blocks_for_turn,
                 client_message_id_for_turn,
+                Some(send_run_id),
             )
             .await;
         });
@@ -2422,16 +3766,33 @@ impl RuntimeManager {
             .unwrap_or("");
         let instance = self.instance(&runtime_type, &runtime_id).await;
         let mut guard = instance.lock().await;
-        let external = guard
+        let record = guard
             .sessions
             .get(session_id)
-            .map(|record| record.external_session_id.clone())
             .ok_or_else(|| RuntimeFailure::new("session_not_found", "session not found"))?;
-        if let Some(client) = guard.acp.clone() {
+        let external = record.external_session_id.clone();
+        let expected = params.get("expectedRunId").and_then(Value::as_str);
+        if !record.matches_run(expected) {
+            // Do not mutate the record: a mismatched stop must not make a
+            // newer running session idle.
+            return Ok(json!({
+                "ok": false,
+                "code": "run_mismatch",
+                "message": "the targeted run is no longer active",
+                "sessionId": session_id,
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            }));
+        }
+        if Self::driver_kind(&runtime_type) == Some(driver::DriverKind::Claude) {
+            drop(guard);
+            return self.claude_session_interrupt(params).await;
+        } else if let Some(client) = guard.acp.clone() {
             let _ = client.cancel(&external).await;
         }
         if let Some(record) = guard.sessions.get_mut(session_id) {
             record.status = "idle".to_string();
+            record.run_id = None;
         }
         Ok(
             json!({"ok": true, "sessionId": session_id, "runtime": runtime_type, "runtimeId": runtime_id}),
@@ -2461,6 +3822,7 @@ impl RuntimeManager {
                 "runtimeId": runtime_id,
                 "externalSessionId": record.external_session_id,
                 "status": record.status,
+                "runId": record.run_id,
                 "selections": selections,
                 "statusReason": null,
                 "error": null,
@@ -2498,20 +3860,6 @@ impl RuntimeManager {
                 "session not found",
             ));
         };
-        if runtime_type == "raccoon" {
-            for (key, value) in &selections {
-                if key == "model" {
-                    let current = record.selections.get("model").map(String::as_str);
-                    let requested = value.as_str();
-                    if requested.is_some() && requested != current {
-                        return Err(RuntimeFailure::new(
-                            "model_locked",
-                            "小浣熊的模型在新建会话时确定；如需更换模型，请新建会话。",
-                        ));
-                    }
-                }
-            }
-        }
         for (key, value) in selections {
             match value.as_str() {
                 Some(value) => {
@@ -2523,6 +3871,11 @@ impl RuntimeManager {
             }
         }
         let external = record.external_session_id.clone();
+        let (model_selection, reasoning_selection, permission_selection) = (
+            record.selections.get("model").cloned(),
+            record.selections.get("reasoning").cloned(),
+            record.selections.get("permissionMode").cloned(),
+        );
         let selections_map: serde_json::Map<String, Value> = record
             .selections
             .iter()
@@ -2534,12 +3887,23 @@ impl RuntimeManager {
             "runtimeId": runtime_id,
             "externalSessionId": external,
             "status": record.status,
+            "runId": record.run_id,
             "selections": selections_map,
             "statusReason": null,
             "error": null,
             "metadata": record.metadata,
         });
         drop(guard);
+        if Self::driver_kind(&runtime_type) == Some(driver::DriverKind::Claude) {
+            self.apply_claude_selection(
+                &runtime_id,
+                session_id,
+                model_selection.as_deref(),
+                reasoning_selection.as_deref(),
+                permission_selection.as_deref(),
+            )
+            .await?;
+        }
         Ok(json!({"ok": true, "state": state, "runtime": runtime_type, "runtimeId": runtime_id}))
     }
 
@@ -2551,7 +3915,21 @@ impl RuntimeManager {
             .unwrap_or("");
         let instance = self.instance(&runtime_type, &runtime_id).await;
         let mut guard = instance.lock().await;
-        guard.sessions.remove(session_id);
+        if let Some(record) = guard.sessions.remove(session_id) {
+            if Self::driver_kind(&runtime_type) == Some(driver::DriverKind::Claude) {
+                let external = record.external_session_id.clone();
+                drop(guard);
+                self.close_claude_session(&runtime_id, session_id, &external)
+                    .await;
+                return Ok(json!({
+                    "sessionId": session_id,
+                    "ownerGeneration": params.get("ownerGeneration").cloned().unwrap_or(json!(1)),
+                    "phase": "closed",
+                    "runtime": runtime_type,
+                    "runtimeId": runtime_id,
+                }));
+            }
+        }
         Ok(json!({
             "sessionId": session_id,
             "ownerGeneration": params.get("ownerGeneration").cloned().unwrap_or(json!(1)),
@@ -2571,22 +3949,28 @@ async fn finish_turn(
     runtime_id: String,
     session_id: String,
     external_session_id: String,
-    content: String,
+    blocks: Vec<Value>,
     client_message_id: Option<String>,
+    run_id: Option<String>,
 ) {
-    let binding = json!({
+    let mut binding = json!({
         "sessionId": session_id,
         "runtime": runtime_type,
         "runtimeId": runtime_id,
         "externalSessionId": external_session_id,
     });
+    if let Some(run_id) = &run_id {
+        binding["runId"] = json!(run_id);
+    }
     if let Some(reporter) = reporter.as_ref() {
         let mut running = binding.clone();
         running["status"] = json!("running");
+        // Enqueue only: delivery runs on its own worker, so a slow Server does
+        // not delay prompt start, while the queue preserves ordering.
         let _ = reporter.notify("session.state.updated", running).await;
     }
     let result = client
-        .prompt(&external_session_id, &content, client_message_id.as_deref())
+        .prompt_blocks(&external_session_id, blocks, client_message_id.as_deref())
         .await;
     let ok = result.is_ok();
     let updates = client.drain_updates(&external_session_id).await;
@@ -2611,7 +3995,10 @@ async fn finish_turn(
         let Some(record) = guard.sessions.get_mut(&session_id) else {
             return;
         };
-        record.status = if ok { "idle" } else { "error" }.to_string();
+        if record.run_id == run_id {
+            record.status = if ok { "idle" } else { "error" }.to_string();
+            record.run_id = None;
+        }
         if !text.is_empty() {
             record.order_seq += 1;
         }
@@ -2674,7 +4061,7 @@ fn map_acp_error(error: &acp::AcpError) -> RuntimeFailure {
 
 fn map_dsh_resume_error(error: &acp::AcpError) -> RuntimeFailure {
     let raw = &error.message;
-    if raw.contains("already active") {
+    if raw.contains("already active") || raw.contains("already owned by an active write handle") {
         RuntimeFailure::new(
             "session_active",
             "该会话正在 DSH 桌面端或本机其他进程中打开，请先关闭后再试。",
@@ -2760,6 +4147,189 @@ fn dsh_meta_payload(
     })
 }
 
+/// One round of the periodic Claude transcript sync: scan `~/.claude/projects`
+/// and publish metadata/inventory/timeline for every session.
+async fn claude_sync_once(state: &Arc<claude::ClaudeSyncState>, reporter: Option<IngestReporter>) {
+    let Some(reporter) = reporter else {
+        return;
+    };
+    let scan_state = state.clone();
+    let scan =
+        match tokio::task::spawn_blocking(move || claude::scan_sessions(&scan_state.home)).await {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                tracing::warn!(%error, "claude transcript scan failed");
+                return;
+            }
+        };
+    let now = crate::time::utc_now();
+    let mut notifications: Vec<Value> = Vec::new();
+    let mut inventory: Vec<Value> = Vec::new();
+    let mut changed: Vec<(String, String)> = Vec::new();
+    for session in &scan {
+        let platform = claude::platform_session_id(&state.namespace, &session.external_id);
+        let last_iso = dsh::millis_iso(session.last_activity_ms.max(session.created_at_ms));
+        let created_iso = dsh::millis_iso(session.created_at_ms);
+        let meta = json!({
+            "runtime": "claude",
+            "runtimeId": state.runtime_id,
+            "sessionId": platform,
+            "externalSessionId": session.external_id,
+            "title": session.title,
+            "cwd": session.cwd,
+            "orderingTime": created_iso,
+            "lastActivityAt": last_iso,
+            "sourceObservedAt": last_iso,
+            "sourceState": {
+                "availability": "available",
+                "reason": "claude.local_sessions",
+                "observedAt": now,
+                "observationOrigin": "inventory"
+            },
+            "metadata": {
+                "source": "claude.transcripts",
+                "hidden": false,
+                "local_state": "active",
+                "subagent": false
+            }
+        });
+        let previous = state
+            .published
+            .lock()
+            .unwrap()
+            .get(&session.external_id)
+            .cloned();
+        let transcript_changed = previous.as_deref() != Some(session.fingerprint.as_str());
+        if transcript_changed {
+            notifications.push(json!({"method": "session.meta.upsert", "params": meta}));
+            changed.push((platform.clone(), session.external_id.clone()));
+        }
+        // Claude Code writes the transcript while a turn is running. Derive
+        // "running" from a transcript change observed since the last scan, and
+        // fall back to "idle" once a scan sees no change. On the first scan
+        // after startup, only a very recently written transcript counts as
+        // running so a restart doesn't mark every session busy.
+        let seen_before = previous.is_some();
+        let fresh_startup_activity = !seen_before
+            && session
+                .log_path
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|changed| changed.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| {
+                    let modified = duration.as_millis() as i64;
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|value| value.as_millis() as i64)
+                        .unwrap_or(modified);
+                    now_ms.saturating_sub(modified) <= 120_000
+                })
+                .unwrap_or(false);
+        let derived_status = if (transcript_changed && seen_before) || fresh_startup_activity {
+            "running"
+        } else {
+            "idle"
+        };
+        let previous_status = state
+            .last_status
+            .lock()
+            .unwrap()
+            .get(&session.external_id)
+            .cloned();
+        if previous_status.as_deref() != Some(derived_status) {
+            state
+                .last_status
+                .lock()
+                .unwrap()
+                .insert(session.external_id.clone(), derived_status.to_string());
+            notifications.push(json!({
+                "method": "session.state.updated",
+                "params": {
+                    "sessionId": platform,
+                    "externalSessionId": session.external_id,
+                    "runtime": "claude",
+                    "runtimeId": state.runtime_id,
+                    "status": derived_status,
+                }
+            }));
+        }
+        inventory.push(json!({
+            "sessionId": platform,
+            "externalSessionId": session.external_id,
+            "runtime": "claude",
+            "runtimeId": state.runtime_id,
+            "sourceState": {
+                "availability": "available",
+                "reason": "claude.local_sessions",
+                "observedAt": now,
+                "observationOrigin": "inventory"
+            }
+        }));
+    }
+    notifications.push(json!({
+        "method": "session.inventory.begin",
+        "params": {"runtime": "claude", "runtimeId": state.runtime_id},
+    }));
+    notifications.push(json!({
+        "method": "session.inventory.complete",
+        "params": {
+            "runtime": "claude",
+            "runtimeId": state.runtime_id,
+            "complete": true,
+            "sessions": inventory,
+        },
+    }));
+    let _ = post_dsh_notifications(&reporter, &notifications).await;
+    // Publish timelines for the sessions whose transcript changed.
+    for (platform, external) in changed {
+        let Some(session) = scan.iter().find(|s| s.external_id == external) else {
+            continue;
+        };
+        let ext = external.clone();
+        let plat = platform.clone();
+        let path = session.log_path.clone();
+        let items =
+            match tokio::task::spawn_blocking(move || claude::project_history(&ext, &plat, &path))
+                .await
+            {
+                Ok(Ok(items)) => items,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "claude history projection failed");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "claude history projection panicked");
+                    continue;
+                }
+            };
+        if items.is_empty() {
+            continue;
+        }
+        let source_observed = items.iter().rev().find_map(|item| item.updated_at.clone());
+        let items: Vec<Value> = items
+            .into_iter()
+            .map(|item| item.to_json(&platform, "claude", &external, &item.id))
+            .collect();
+        let params = json!({
+            "sessionId": platform,
+            "externalSessionId": external,
+            "runtime": "claude",
+            "runtimeId": state.runtime_id,
+            "complete": true,
+            "items": items,
+            "sourceObservedAt": source_observed,
+        });
+        let _ = reporter.notify("timeline.sync", params).await;
+    }
+    {
+        let mut published = state.published.lock().unwrap();
+        for session in &scan {
+            published.insert(session.external_id.clone(), session.fingerprint.clone());
+        }
+    }
+}
+
 /// One round of the periodic DSH sync: local scan plus ingest, logging failures
 /// so the background loop keeps going.
 async fn dsh_sync_once(
@@ -2820,6 +4390,7 @@ async fn sync_dsh_sessions(
                     selections: HashMap::new(),
                     metadata: json!({}),
                     order_seq: 0,
+                    run_id: None,
                 });
             entry.external_session_id = session.external_id.clone();
             if entry.status != "running" {
@@ -2979,7 +4550,7 @@ async fn resync_dsh_history(
         )
     })?;
     let metadata = std::fs::metadata(&log_path).ok();
-    let fingerprint = metadata.map(|metadata| {
+    let fingerprint = metadata.as_ref().map(|metadata| {
         let len = metadata.len();
         let mtime = metadata
             .modified()
@@ -2989,46 +4560,103 @@ async fn resync_dsh_history(
             .unwrap_or(0);
         format!("{len}:{mtime}")
     });
+    // Resume from the saved event cursor when the log was only appended to.
+    // Any other fingerprint (rewrite, rotation) falls back to a full
+    // projection. While a prompt is still running its live items are not in
+    // the log yet, so only the turn-end calibration runs.
+    if state.is_prompting(external_id) {
+        return Ok(());
+    }
+    // Live ACP items are transient: the next history sync is a complete
+    // calibration that replaces them with the authoritative log projection.
+    let live_pending = state.live_items_pending(external_id);
+    let resume = if live_pending {
+        None
+    } else {
+        let len = metadata
+            .as_ref()
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        let mtime_ns = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        state.history_resume(external_id, len, mtime_ns)
+    };
+    let (start_event, base_order, full) = match resume {
+        Some((next_event, order_seq)) => (next_event, order_seq, false),
+        None => (0, 0, true),
+    };
     let path = log_path.clone();
     let external = external_id.to_string();
     let platform = platform_id.to_string();
-    let projected =
-        tokio::task::spawn_blocking(move || dsh::project_history(&external, &platform, &path))
-            .await
-            .map_err(|error| {
-                RuntimeFailure::new("runtime_unavailable", format!("DSH 历史读取失败：{error}"))
-            })?;
-    let items = projected.map_err(|message| {
+    let projected = tokio::task::spawn_blocking(move || {
+        dsh::project_history_from(&external, &platform, &path, start_event, base_order)
+    })
+    .await
+    .map_err(|error| {
+        RuntimeFailure::new("runtime_unavailable", format!("DSH 历史读取失败：{error}"))
+    })?;
+    let projected = projected.map_err(|message| {
         RuntimeFailure::new(
             "runtime_unavailable",
             format!("DSH 历史解析失败：{message}"),
         )
     })?;
-    let max_order = items
-        .iter()
-        .filter_map(|item| item.get("orderSeq").and_then(Value::as_i64))
-        .max()
-        .unwrap_or(0);
+    let items = projected.items;
+    if items.is_empty() && !full {
+        // Nothing new was appended (the log grew by non-projected events).
+        if let Some(fingerprint) = fingerprint {
+            state.set_history_offset(
+                external_id,
+                &fingerprint,
+                projected.next_event,
+                projected.max_order,
+            );
+        }
+        return Ok(());
+    }
+    let max_order = projected.max_order;
     let source_observed = items.iter().rev().find_map(|item| {
         item.get("updatedAt")
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    let params = json!({
-        "sessionId": platform_id,
-        "externalSessionId": external_id,
-        "runtime": "dsh",
-        "runtimeId": runtime_id,
-        "complete": true,
-        "items": items,
-        "sourceObservedAt": source_observed,
-    });
+    let params = if full {
+        json!({
+            "sessionId": platform_id,
+            "externalSessionId": external_id,
+            "runtime": "dsh",
+            "runtimeId": runtime_id,
+            "complete": true,
+            "items": items,
+            "sourceObservedAt": source_observed,
+        })
+    } else {
+        // Incremental append: publish only the new items and let the Server
+        // merge them without resetting the timeline.
+        json!({
+            "sessionId": platform_id,
+            "externalSessionId": external_id,
+            "runtime": "dsh",
+            "runtimeId": runtime_id,
+            "complete": false,
+            "items": items,
+            "sourceObservedAt": source_observed,
+        })
+    };
     reporter
         .notify("timeline.sync", params)
         .await
         .map_err(|error| RuntimeFailure::new("runtime_unavailable", error.to_string()))?;
     if let Some(fingerprint) = fingerprint {
         state.set_history_marker(external_id, &fingerprint);
+        state.set_history_offset(external_id, &fingerprint, projected.next_event, max_order);
+    }
+    if full {
+        state.clear_live_items(external_id);
     }
     let mut guard = instance.lock().await;
     if let Some(record) = guard.sessions.get_mut(platform_id) {
@@ -3073,6 +4701,231 @@ async fn schedule_dsh_idle_shutdown(
     state.set_idle_task(task).await;
 }
 
+#[derive(Default)]
+struct DshLiveTurn {
+    /// Stable timeline item id of the assistant message currently streaming.
+    message_item_id: Option<String>,
+    /// Current `orderSeq` of the streaming assistant item.
+    order_seq: i64,
+    revision: i64,
+    text: String,
+    /// Tool call id → (last status, orderSeq) so updates keep their slot.
+    tools: HashMap<String, (String, i64)>,
+    wrote_message: bool,
+}
+
+impl DshLiveTurn {
+    fn next_message_item_id(&self, external_session_id: &str) -> String {
+        dsh::item_id(
+            external_session_id,
+            "live",
+            &format!("message:{}", uuid::Uuid::new_v4()),
+        )
+    }
+}
+
+const LIVE_PROJECTION_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Convert one drained batch of ACP `session/update` payloads into Server
+/// `timeline.itemUpsert` notifications for a DSH turn.
+#[allow(clippy::too_many_arguments)]
+async fn project_dsh_live_updates(
+    instance: &Arc<Mutex<Instance>>,
+    reporter: &Option<IngestReporter>,
+    session_id: &str,
+    external_session_id: &str,
+    runtime_id: &str,
+    live: &mut DshLiveTurn,
+    updates: &[Value],
+) {
+    let notifications = build_dsh_live_notifications(
+        instance,
+        session_id,
+        external_session_id,
+        runtime_id,
+        live,
+        updates,
+    )
+    .await;
+    let Some(reporter) = reporter.as_ref() else {
+        return;
+    };
+    if !notifications.is_empty() {
+        if let Err(error) = reporter.notify_many(&notifications).await {
+            tracing::warn!(%error, "DSH live timeline notifications failed");
+        }
+    }
+}
+
+async fn build_dsh_live_notifications(
+    instance: &Arc<Mutex<Instance>>,
+    session_id: &str,
+    external_session_id: &str,
+    runtime_id: &str,
+    live: &mut DshLiveTurn,
+    updates: &[Value],
+) -> Vec<Value> {
+    let mut notifications: Vec<Value> = Vec::new();
+    for update in updates {
+        let kind = update
+            .get("sessionUpdate")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match kind {
+            "agent_message_chunk" | "agent_message" => {
+                let Some(chunk) = update
+                    .get("content")
+                    .and_then(|value| value.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                else {
+                    continue;
+                };
+                let item_id = if let Some(id) = live.message_item_id.clone() {
+                    id
+                } else {
+                    let id = live.next_message_item_id(external_session_id);
+                    live.message_item_id = Some(id.clone());
+                    let mut guard = instance.lock().await;
+                    if let Some(record) = guard.sessions.get_mut(session_id) {
+                        record.order_seq += 1;
+                        live.order_seq = record.order_seq;
+                    }
+                    live.revision = 1;
+                    id
+                };
+                live.text.push_str(chunk);
+                live.wrote_message = true;
+                live.revision += 1;
+                let now = crate::time::utc_now();
+                let content = json!({"kind": "markdown", "format": "markdown", "text": live.text});
+                let digest = content_hash_text(&live.text);
+                notifications.push(json!({
+                    "method": "timeline.itemUpsert",
+                    "params": {
+                        "sessionId": session_id,
+                        "runtime": "dsh",
+                        "runtimeId": runtime_id,
+                        "externalSessionId": external_session_id,
+                        "item": {
+                            "id": item_id,
+                            "sessionId": session_id,
+                            "type": "message",
+                            "status": "done",
+                            "role": "assistant",
+                            "content": content,
+                            "source": {
+                                "runtime": "dsh",
+                                "sessionId": external_session_id,
+                                "itemId": item_id,
+                                "itemType": "assistant/live",
+                                "seq": 0,
+                                "lastSeq": 0,
+                                "streaming": true,
+                            },
+                            "orderSeq": live.order_seq,
+                            "revision": live.revision,
+                            "contentHash": digest,
+                            "createdAt": now,
+                            "updatedAt": now,
+                        }
+                    }
+                }));
+            }
+            "tool_call" | "tool_call_update" => {
+                let Some(tool_call_id) = update
+                    .get("toolCallId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                let status = update
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("in_progress");
+                let existing = live.tools.get(tool_call_id).cloned();
+                if let Some((previous_status, _)) = &existing {
+                    if previous_status == status {
+                        continue;
+                    }
+                }
+                let order_seq = match &existing {
+                    Some((_, order)) => *order,
+                    None => {
+                        let mut guard = instance.lock().await;
+                        let next = guard
+                            .sessions
+                            .get_mut(session_id)
+                            .map(|record| {
+                                record.order_seq += 1;
+                                record.order_seq
+                            })
+                            .unwrap_or(0);
+                        next
+                    }
+                };
+                live.tools
+                    .insert(tool_call_id.to_string(), (status.to_string(), order_seq));
+                let title = update.get("title").and_then(Value::as_str);
+                let tool_kind = update.get("kind").and_then(Value::as_str);
+                let item_id = dsh::item_id(external_session_id, "tool", tool_call_id);
+                let now = crate::time::utc_now();
+                let content = json!({
+                    "kind": "tool",
+                    "toolCallId": tool_call_id,
+                    "title": title,
+                    "toolKind": tool_kind,
+                    "status": status,
+                    "input": update.get("rawInput").cloned().unwrap_or(Value::Null),
+                    "output": update.get("rawOutput").cloned().unwrap_or(Value::Null),
+                });
+                let digest = content_hash_text(&content.to_string());
+                notifications.push(json!({
+                    "method": "timeline.itemUpsert",
+                    "params": {
+                        "sessionId": session_id,
+                        "runtime": "dsh",
+                        "runtimeId": runtime_id,
+                        "externalSessionId": external_session_id,
+                        "item": {
+                            "id": item_id,
+                            "sessionId": session_id,
+                            "type": "tool",
+                            "status": status,
+                            "role": null,
+                            "content": content,
+                            "source": {
+                                "runtime": "dsh",
+                                "sessionId": external_session_id,
+                                "itemId": item_id,
+                                "itemType": "tool/live",
+                                "seq": 0,
+                                "lastSeq": 0,
+                            },
+                            "orderSeq": order_seq,
+                            "revision": 1,
+                            "contentHash": digest,
+                            "createdAt": now,
+                            "updatedAt": now,
+                        }
+                    }
+                }));
+            }
+            "agent_thought_chunk" => {
+                // Reasoning deltas stay out of the durable timeline; the
+                // final history projection keeps only user/assistant text.
+            }
+            _ => {}
+        }
+    }
+    notifications
+}
+
+fn content_hash_text(text: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finish_dsh_turn(
     client: Arc<AcpClient>,
@@ -3082,24 +4935,71 @@ async fn finish_dsh_turn(
     runtime_id: String,
     session_id: String,
     external_session_id: String,
-    content: String,
+    blocks: Vec<Value>,
     client_message_id: Option<String>,
+    run_id: Option<String>,
 ) {
-    let binding = json!({
+    let mut binding = json!({
         "sessionId": session_id,
         "runtime": "dsh",
         "runtimeId": runtime_id,
         "externalSessionId": external_session_id,
     });
+    if let Some(run_id) = &run_id {
+        binding["runId"] = json!(run_id);
+    }
     if let Some(reporter) = reporter.as_ref() {
         let mut running = binding.clone();
         running["status"] = json!("running");
+        // Enqueue only: delivery runs on its own worker, so a slow Server does
+        // not delay prompt start, while the queue preserves ordering.
         let _ = reporter.notify("session.state.updated", running).await;
     }
-    let result = client
-        .prompt(&external_session_id, &content, client_message_id.as_deref())
+    let mut live = DshLiveTurn::default();
+    let result = {
+        let prompt_future =
+            client.prompt_blocks(&external_session_id, blocks, client_message_id.as_deref());
+        tokio::pin!(prompt_future);
+        // Consume ACP session/update payloads while the prompt is still
+        // running so the phone sees streaming text and tool activity instead
+        // of nothing until the turn finishes.
+        let mut poll = tokio::time::interval(LIVE_PROJECTION_INTERVAL);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                result = &mut prompt_future => break result,
+                _ = poll.tick() => {
+                    let updates = client.take_updates(&external_session_id).await;
+                    if !updates.is_empty() {
+                        project_dsh_live_updates(
+                            &instance,
+                            &reporter,
+                            &session_id,
+                            &external_session_id,
+                            &runtime_id,
+                            &mut live,
+                            &updates,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    };
+    // Flush whatever arrived between the last poll and the prompt response.
+    let tail = client.take_updates(&external_session_id).await;
+    if !tail.is_empty() {
+        project_dsh_live_updates(
+            &instance,
+            &reporter,
+            &session_id,
+            &external_session_id,
+            &runtime_id,
+            &mut live,
+            &tail,
+        )
         .await;
-    let _ = client.drain_updates(&external_session_id).await;
+    }
     let (ok, outcome) = match &result {
         Ok(value) => {
             let stop_reason = value
@@ -3125,12 +5025,36 @@ async fn finish_dsh_turn(
     {
         let mut guard = instance.lock().await;
         if let Some(record) = guard.sessions.get_mut(&session_id) {
-            record.status = if ok { "idle" } else { "error" }.to_string();
+            if record.run_id == run_id {
+                record.status = if ok { "idle" } else { "error" }.to_string();
+                record.run_id = None;
+            }
         }
     }
     state.end_prompt(&external_session_id);
+    if live.wrote_message || !live.tools.is_empty() {
+        // The turn wrote transient live items; the turn-end history sync is a
+        // complete calibration that replaces them with the log projection.
+        state.mark_live_items(&external_session_id);
+    }
     schedule_dsh_idle_shutdown(instance.clone(), state.clone(), DSH_IDLE_TIMEOUT).await;
     if let Some(reporter) = reporter.as_ref() {
+        let mut updated = binding.clone();
+        updated["status"] = json!(if ok { "idle" } else { "error" });
+        let mut ended = binding;
+        ended["outcome"] = json!(outcome);
+        if let Some(message_id) = client_message_id {
+            ended["sourceEventId"] = json!(format!("{session_id}:{message_id}:turnEnd"));
+        }
+        // End-of-turn state is published before the history resync so the
+        // phone stops showing "running" even while the snapshot upload lags.
+        let notifications = [
+            json!({"method": "session.state.updated", "params": updated}),
+            json!({"method": "session.turnEnded", "params": ended}),
+        ];
+        if let Err(error) = reporter.notify_many(&notifications).await {
+            tracing::warn!(%error, "DSH turn notifications failed");
+        }
         if let Err(error) = resync_dsh_history(
             &instance,
             &state,
@@ -3143,191 +5067,189 @@ async fn finish_dsh_turn(
         {
             tracing::warn!(%error.code, %error.message, "DSH turn history sync failed");
         }
-        let mut updated = binding.clone();
-        updated["status"] = json!(if ok { "idle" } else { "error" });
-        let mut ended = binding;
-        ended["outcome"] = json!(outcome);
-        if let Some(message_id) = client_message_id {
-            ended["sourceEventId"] = json!(format!("{session_id}:{message_id}:turnEnd"));
-        }
-        let notifications = [
-            json!({"method": "session.state.updated", "params": updated}),
-            json!({"method": "session.turnEnded", "params": ended}),
-        ];
-        if let Err(error) = reporter.notify_many(&notifications).await {
-            tracing::warn!(%error, "DSH turn notifications failed");
-        }
     }
 }
 
-fn raccoon_models(home: &Path) -> Vec<Value> {
-    let mut models: Vec<Value> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let profile = std::fs::read_to_string(home.join("config/model-profiles.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.get("profiles").and_then(Value::as_object).cloned())
-        .and_then(|profiles| {
-            let mut rows: Vec<(String, Value)> = profiles.into_iter().collect();
-            rows.sort_by_key(|(_, profile)| {
-                std::cmp::Reverse(
-                    profile
-                        .get("createdAt")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                )
-            });
-            rows.into_iter().next().map(|(_, profile)| profile)
-        });
-    let configured = std::fs::read_to_string(home.join("config/config.yaml"))
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                line.strip_prefix("model:")
-                    .map(|value| {
-                        value
-                            .split(" #")
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .trim_matches('\'')
-                            .trim_matches('"')
-                            .to_string()
-                    })
-                    .filter(|value| !value.is_empty())
-            })
-        });
-    if let Some(default) = configured.clone() {
-        if seen.insert(default.clone()) {
-            models.push(json!({
-                "id": default,
-                "displayName": default,
-                "selectionId": default,
-                "default": true,
-                "reasoningItems": [],
-                "group": null,
-                "metadata": {"enabled": true}
-            }));
-        }
-    }
-    if let Some(profile) = profile {
-        let default_model = profile
-            .get("defaultModel")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let thinking = profile
-            .get("raccoonThinkingModels")
-            .and_then(Value::as_object);
-        if let Some(capabilities) = thinking {
-            let mut names: Vec<&String> = capabilities.keys().collect();
-            names.sort();
-            for name in names {
-                if !seen.insert(name.clone()) {
-                    continue;
+/// Built-in Claude Code model aliases offered to the client when the runtime
+/// config has no explicit `model`. `claude --model` accepts both the aliases
+/// and full model names; the configured value (when present) is listed first.
+const CLAUDE_MODEL_ALIASES: &[&str] = &["opus", "sonnet", "haiku", "fable"];
+
+/// Convert ACP-style prompt blocks into Claude CLI stream-json user content
+/// blocks. Images stay inline (base64 `image` source); other attachments
+/// become a text note with their local path.
+pub(crate) fn claude_user_blocks(blocks: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    out.push(json!({"type": "text", "text": text}));
                 }
-                let entry = capabilities.get(name).cloned().unwrap_or(json!({}));
-                let default = default_model.as_deref() == Some(name.as_str());
-                let mut reasoning: Vec<Value> = entry
-                    .get("display_levels")
-                    .and_then(Value::as_array)
-                    .map(|levels| {
-                        levels
-                            .iter()
-                            .filter_map(|level| {
-                                let value = level.get("value").and_then(Value::as_str)?;
-                                Some(json!({
-                                    "id": value,
-                                    "displayName": level.get("label").and_then(Value::as_str).unwrap_or(value),
-                                    "selectionId": format!("{name}:{value}"),
-                                    "default": entry.get("default_level").and_then(Value::as_str) == Some(value),
-                                    "metadata": {"enabled": true}
-                                }))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if entry.get("can_disable").and_then(Value::as_bool) == Some(true)
-                    && !reasoning.iter().any(|item| item["id"] == json!("off"))
-                {
-                    reasoning.push(json!({
-                        "id": "off",
-                        "displayName": "关闭",
-                        "selectionId": format!("{name}:off"),
-                        "default": false,
-                        "metadata": {"enabled": true}
+            }
+            Some("image") => {
+                if let (Some(data), Some(media_type)) = (
+                    block.get("data").and_then(Value::as_str),
+                    block
+                        .get("mimeType")
+                        .or_else(|| block.get("mediaType"))
+                        .and_then(Value::as_str),
+                ) {
+                    out.push(json!({
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": media_type, "data": data},
                     }));
                 }
-                models.push(json!({
-                    "id": name,
-                    "displayName": name,
-                    "selectionId": name,
-                    "default": default,
-                    "reasoningItems": reasoning,
-                    "group": null,
-                    "metadata": {"enabled": true}
+            }
+            Some("resource_link") => {
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("attachment");
+                let uri = block.get("uri").and_then(Value::as_str).unwrap_or("");
+                out.push(json!({
+                    "type": "text",
+                    "text": format!("[Attached file: {name}] {uri}"),
                 }));
             }
+            _ => {}
         }
     }
-    models
+    out
 }
 
-fn raccoon_binding(home: &Path, requested_model: Option<&str>) -> Option<Value> {
-    let text = std::fs::read_to_string(home.join("config/model-profiles.json")).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    let profiles = value.get("profiles")?.as_object()?;
-    let (revision, profile) = profiles.iter().max_by_key(|(_, profile)| {
-        profile
-            .get("createdAt")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    })?;
-    let profile_id = profile.get("profileId")?.as_str()?;
-    let configured = std::fs::read_to_string(home.join("config/config.yaml"))
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| {
-                line.strip_prefix("model:")
-                    .map(|value| {
-                        value
-                            .split(" #")
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .trim_matches('\'')
-                            .trim_matches('"')
-                            .to_string()
-                    })
-                    .filter(|value| !value.is_empty())
+/// Reasoning-effort choices for a Claude model, mirroring what `claude
+/// --effort` accepts. Each item's selectionId encodes both the model and the
+/// reasoning level (`<model>|<level>`) so the client's single "model" selection
+/// carries both; the connector splits it back in `finish_claude_turn`.
+const CLAUDE_EFFORT_SENTINEL: &str = "effort";
+const CLAUDE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Split a client selection id (`<model>` or `<model>|effort:<level>`) into
+/// `(model, Option<effort>)`. Unknown shapes return `(raw, None)`.
+pub(crate) fn split_claude_selection(selection: &str) -> (String, Option<String>) {
+    match selection.rsplit_once('|') {
+        Some((model, tail)) => match tail.strip_prefix("effort:") {
+            Some(level) if !level.is_empty() && !model.is_empty() => {
+                (model.to_string(), Some(level.to_string()))
+            }
+            _ => (selection.to_string(), None),
+        },
+        None => (selection.to_string(), None),
+    }
+}
+
+/// Build one model selection id for `(model, effort)`. The plain model id is
+/// kept for `effort == None` so existing sessions keep working.
+fn claude_model_selection_id(model: &str, effort: Option<&str>) -> String {
+    match effort {
+        Some(level) if !level.is_empty() => {
+            format!("{model}|{}:{level}", CLAUDE_EFFORT_SENTINEL)
+        }
+        _ => model.to_string(),
+    }
+}
+
+fn claude_reasoning_items(model: &str) -> Vec<Value> {
+    CLAUDE_EFFORT_LEVELS
+        .iter()
+        .enumerate()
+        .map(|(index, level)| {
+            json!({
+                "id": *level,
+                "selectionId": claude_model_selection_id(model, Some(level)),
+                "fullModelId": model,
+                "displayName": *level,
+                "description": Value::Null,
+                "default": index == 2, // "high"
+                "metadata": {"enabled": true, "source": "claude.effort"}
             })
-        });
-    let model = requested_model
-        .map(str::to_string)
-        .or_else(|| {
-            profile
-                .get("defaultModel")
-                .and_then(Value::as_str)
-                .map(str::to_string)
         })
-        .or(configured)?;
-    let mut binding = json!({
-        "source": "profile",
-        "version": 2,
-        "bindingId": uuid::Uuid::new_v4().to_string(),
-        "profileId": profile_id,
-        "profileRevision": revision,
-        "routingMode": "manual",
-        "model": model
-    });
-    if let Some(context_window) = profile.get("contextWindow").and_then(Value::as_i64) {
-        binding["contextWindow"] = json!(context_window);
+        .collect()
+}
+
+fn claude_model_entry(model: &str, display: &str, default: bool, source: &str) -> Value {
+    json!({
+        "id": model,
+        "displayName": display,
+        "selectionId": Value::Null,
+        "default": default,
+        "reasoningItems": claude_reasoning_items(model),
+        "group": null,
+        "metadata": {"enabled": true, "source": source},
+    })
+}
+
+fn claude_models(configured: Option<&str>) -> Vec<Value> {
+    let mut seen: Vec<String> = Vec::new();
+    if let Some(model) = configured {
+        seen.push(model.to_string());
     }
-    if let Some(max_tokens) = profile.get("maxTokens").and_then(Value::as_i64) {
-        binding["maxTokens"] = json!(max_tokens);
+    for alias in CLAUDE_MODEL_ALIASES {
+        if !seen.iter().any(|value| value == alias) {
+            seen.push((*alias).to_string());
+        }
     }
-    Some(binding)
+    seen.iter()
+        .enumerate()
+        .map(|(index, model)| claude_model_entry(model, model, index == 0, "claude.aliases"))
+        .collect()
+}
+
+/// Model catalog derived from the local Claude Desktop gateway bridge: each
+/// entry keeps the bridge's Claude-facing id (`claude-opus-5-6`, …) and shows
+/// its human label (`渠道 · 真实模型名`) as the display name.
+fn claude_models_from_bridge(bridge: &[(String, String)], configured: Option<&str>) -> Vec<Value> {
+    let mut ordered: Vec<(String, String)> = Vec::new();
+    if let Some(model) = configured {
+        let name = bridge
+            .iter()
+            .find(|(id, _)| id == model)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| model.to_string());
+        ordered.push((model.to_string(), name));
+    }
+    for (id, name) in bridge {
+        if !ordered.iter().any(|(existing, _)| existing == id) {
+            ordered.push((id.clone(), name.clone()));
+        }
+    }
+    ordered
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name))| claude_model_entry(id, name, index == 0, "claude.bridge.models"))
+        .collect()
+}
+
+/// Model catalog derived directly from the Agentary gateway when the local
+/// Claude Desktop bridge is not serving `/v1/models`. Gateway ids
+/// (`channel/model`) become the display-name suffix so the picker still
+/// shows which channel serves each model.
+fn claude_models_from_gateway(
+    gateway: &[(String, String)],
+    configured: Option<&str>,
+) -> Vec<Value> {
+    let mut ordered: Vec<(String, String)> = Vec::new();
+    if let Some(model) = configured {
+        let name = gateway
+            .iter()
+            .find(|(id, _)| id == model)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| model.to_string());
+        ordered.push((model.to_string(), name));
+    }
+    for (id, name) in gateway {
+        if !ordered.iter().any(|(existing, _)| existing == id) {
+            ordered.push((id.clone(), name.clone()));
+        }
+    }
+    ordered
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name))| {
+            claude_model_entry(id, name, index == 0, "agentary.gateway.models")
+        })
+        .collect()
 }
 
 #[allow(dead_code)]
@@ -3338,6 +5260,90 @@ fn _unused_local_marker() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingest::TokenSource;
+
+    #[test]
+    fn claude_model_catalog_defaults_to_aliases_and_prefers_configured() {
+        // Without a configured model the catalog still lists usable aliases,
+        // so the client's model picker is not empty.
+        let models = claude_models(None);
+        let ids: Vec<&str> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, vec!["opus", "sonnet", "haiku", "fable"]);
+        assert_eq!(models[0]["default"], json!(true));
+        assert_eq!(models[1]["default"], json!(false));
+
+        // A configured model is listed first and marked default, without
+        // duplicating its alias entry.
+        let models = claude_models(Some("sonnet"));
+        let ids: Vec<&str> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, vec!["sonnet", "opus", "haiku", "fable"]);
+        assert_eq!(models[0]["default"], json!(true));
+        assert_eq!(ids.iter().filter(|id| **id == "sonnet").count(), 1);
+    }
+
+    #[test]
+    fn claude_models_expose_reasoning_effort_items() {
+        for models in [
+            claude_models(None),
+            claude_models_from_bridge(&[("claude-opus-5-6".to_string(), "x".to_string())], None),
+            claude_models_from_gateway(&[("trae/m".to_string(), "TRAE · M".to_string())], None),
+        ] {
+            let model = &models[0];
+            // The model itself has no plain selectionId: the client picks a
+            // (model, effort) pair, each carrying its own selectionId.
+            assert!(model["selectionId"].is_null());
+            let items = model["reasoningItems"].as_array().unwrap();
+            assert_eq!(items.len(), 5);
+            let levels: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
+            assert_eq!(levels, vec!["low", "medium", "high", "xhigh", "max"]);
+            assert_eq!(items[2]["default"], json!(true));
+            let id = model["id"].as_str().unwrap();
+            for item in items {
+                let selection = item["selectionId"].as_str().unwrap();
+                let (m, effort) = split_claude_selection(selection);
+                assert_eq!(m, id);
+                assert_eq!(effort.as_deref(), item["id"].as_str());
+            }
+        }
+        // A plain model id (no suffix) still parses to itself.
+        assert_eq!(
+            split_claude_selection("claude-opus-5-6"),
+            ("claude-opus-5-6".to_string(), None)
+        );
+        // A model id that contains "|" but no effort marker is not a pair.
+        assert_eq!(
+            split_claude_selection("odd|model"),
+            ("odd|model".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn claude_bridge_models_keep_real_ids_and_labels() {
+        let bridge = vec![
+            (
+                "claude-opus-5-6".to_string(),
+                "商汤小浣熊 · DeepSeek-V4.1-Flash".to_string(),
+            ),
+            (
+                "claude-sonnet-5-6".to_string(),
+                "WorkBuddy · DeepSeek-V4.1-Flash".to_string(),
+            ),
+        ];
+        let models = claude_models_from_bridge(&bridge, None);
+        let ids: Vec<&str> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, vec!["claude-opus-5-6", "claude-sonnet-5-6"]);
+        assert_eq!(
+            models[0]["displayName"],
+            json!("商汤小浣熊 · DeepSeek-V4.1-Flash")
+        );
+        assert_eq!(models[0]["default"], json!(true));
+
+        // A configured model already present in the bridge list is not duplicated.
+        let models = claude_models_from_bridge(&bridge, Some("claude-sonnet-5-6"));
+        let ids: Vec<&str> = models.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, vec!["claude-sonnet-5-6", "claude-opus-5-6"]);
+        assert_eq!(models[0]["default"], json!(true));
+    }
 
     #[test]
     fn descriptors_cover_all_four_runtimes() {
@@ -3350,10 +5356,7 @@ mod tests {
             .iter()
             .map(|item| item["runtimeType"].as_str().unwrap())
             .collect();
-        assert_eq!(
-            names,
-            vec!["codex", "dsh", "antigravity-desktop", "raccoon"]
-        );
+        assert_eq!(names, vec!["codex", "dsh", "antigravity-desktop", "claude"]);
         for item in value["runtimeTypes"].as_array().unwrap() {
             assert!(item["available"].is_boolean());
             if item["instancePolicy"] == "single" {
@@ -3378,7 +5381,7 @@ mod tests {
     fn only_implemented_capabilities_are_advertised() {
         // These RPCs have no native implementation; advertising them makes the
         // client choose the workspace-preparation workflow and stall creation.
-        for runtime in ["raccoon"] {
+        for runtime in ["claude"] {
             let set = capability_set(runtime, runtime, None);
             let ids: Vec<&str> = set["capabilities"]
                 .as_array()
@@ -3402,7 +5405,7 @@ mod tests {
         for item in discovery["runtimeTypes"].as_array().unwrap() {
             if matches!(
                 item["runtimeType"].as_str(),
-                Some("codex" | "raccoon" | "antigravity-desktop" | "dsh")
+                Some("codex" | "claude" | "antigravity-desktop" | "dsh")
             ) {
                 assert_eq!(item["capabilities"]["workspacePreparation"], json!(false));
                 assert_eq!(item["capabilities"]["asyncCreation"], json!(false));
@@ -3533,7 +5536,7 @@ mod tests {
             dsh: Some(state),
             codex: None,
             desktop: None,
-            sync_task: None,
+            claude: None,
             sessions: HashMap::new(),
         }))
     }
@@ -3634,134 +5637,549 @@ mod tests {
         assert!(!ids.contains(&"runtime.attachment"));
     }
 
-    fn write_raccoon_archive(path: &Path, contents: &Value, modified_secs: u64) {
-        std::fs::write(path, serde_json::to_string(contents).unwrap()).unwrap();
-        set_file_modified(path, modified_secs);
-    }
-
-    fn set_file_modified(path: &Path, modified_secs: u64) {
-        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
-        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(modified_secs))
-            .unwrap();
-    }
-
     #[test]
-    fn parse_raccoon_archive_filters_cloud_and_invalid_entries() {
-        let value = json!([
-            {"id": "local-1", "source": "local", "title": "a"},
-            {"id": "cloud-1", "source": "cloud", "title": "b"},
-            {"id": "", "source": "local"},
-            {"source": "local"},
-            {"id": 42, "source": "local"},
-            "not-an-object",
-            {"id": "local-2", "source": "LOCAL"},
-            {"id": "local-3", "source": "local", "project": ""}
-        ]);
-        let ids = parse_raccoon_archive(&value);
-        assert_eq!(
-            ids,
-            BTreeSet::from(["local-1".to_string(), "local-3".to_string()])
-        );
-        assert!(parse_raccoon_archive(&json!({"id": "x", "source": "local"})).is_empty());
-    }
-
-    #[test]
-    fn raccoon_archived_session_ids_reads_latest_valid_archive_file() {
+    fn codex_local_archived_ids_read_state_db_without_app_server() {
         let directory = tempfile::tempdir().unwrap();
-        let home = directory.path().join("agent");
-        let archives = directory.path().join("user-data/conversation-archives");
-        // 目录不存在返回空集合
-        assert!(raccoon_archived_session_ids(&home).is_empty());
-        std::fs::create_dir_all(&archives).unwrap();
-        let old = archives.join("account-old.json");
-        let new = archives.join("account-new.json");
-        write_raccoon_archive(
-            &old,
-            &json!([{"id": "old-session", "source": "local"}]),
-            1_000,
-        );
-        write_raccoon_archive(
-            &new,
-            &json!([
-                {"id": "new-session", "source": "local"},
-                {"id": "cloud-session", "source": "cloud"}
-            ]),
-            2_000,
+        let home = directory.path().join("codex");
+        std::fs::create_dir_all(&home).unwrap();
+        let old = rusqlite::Connection::open(home.join("state_4.sqlite")).unwrap();
+        old.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER NOT NULL);
+             INSERT INTO threads (id, archived) VALUES ('old-archived', 1);",
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER NOT NULL);
+             INSERT INTO threads (id, archived) VALUES ('thread-archived', 1);
+             INSERT INTO threads (id, archived) VALUES ('thread-active', 0);",
+        )
+        .unwrap();
+        assert_eq!(
+            codex::local_archived_thread_ids(&home),
+            Some(BTreeSet::from(["thread-archived".to_string()]))
         );
         assert_eq!(
-            raccoon_archived_session_ids(&home),
-            BTreeSet::from(["new-session".to_string()])
+            codex::local_archived_thread_ids(&directory.path().join("missing")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_sync_target_is_persisted_without_secrets() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_dir = directory.path().join("state");
+        let manager = RuntimeManager::new();
+        manager.set_state_dir(state_dir.clone()).await;
+        manager
+            .dispatch(
+                "runtime.validateConfig",
+                &json!({
+                    "runtime": "codex",
+                    "runtimeId": "rti_codex_1",
+                    "config": {
+                        "codexHome": "/tmp/codex-home",
+                        "environment": {"SECRET_TOKEN": "must-not-persist"}
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        let text = std::fs::read_to_string(state_dir.join(ARCHIVE_SYNC_TARGETS_FILE)).unwrap();
+        assert!(text.contains("rti_codex_1"));
+        assert!(text.contains("/tmp/codex-home"));
+        assert!(!text.contains("SECRET_TOKEN"));
+        assert!(!text.contains("must-not-persist"));
+
+        let restored = RuntimeManager::new();
+        restored.set_state_dir(state_dir).await;
+        restored.load_archive_targets().await;
+        let targets = restored.archive_sync_targets.read().await;
+        let target = targets.get("rti_codex_1").expect("persisted target");
+        assert_eq!(target.runtime, "codex");
+        assert_eq!(
+            target.config.get("codexHome").and_then(Value::as_str),
+            Some("/tmp/codex-home")
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct MockIngestState {
+        notifications: Arc<Mutex<Vec<Value>>>,
+    }
+
+    async fn mock_auth() -> impl axum::response::IntoResponse {
+        axum::Json(json!({
+            "accessToken": format!("conn_1.{}.sig", chrono::Utc::now().timestamp() + 3600),
+            "expiresIn": 3600
+        }))
+    }
+
+    async fn mock_ingest(
+        axum::extract::State(state): axum::extract::State<MockIngestState>,
+        axum::Json(body): axum::Json<Value>,
+    ) -> impl axum::response::IntoResponse {
+        if let Some(items) = body.get("notifications").and_then(Value::as_array) {
+            state
+                .notifications
+                .lock()
+                .await
+                .extend(items.iter().cloned());
+        }
+        axum::Json(json!({"accepted": 1, "rejected": []}))
+    }
+
+    async fn spawn_mock_ingest() -> (String, MockIngestState, tokio::task::JoinHandle<()>) {
+        let state = MockIngestState::default();
+        let app = axum::Router::new()
+            .route("/api/v2/connector/auth", axum::routing::post(mock_auth))
+            .route("/api/v2/connector/ingest", axum::routing::post(mock_ingest))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), state, server)
+    }
+
+    #[tokio::test]
+    async fn archive_sync_reports_native_archives_without_runtime_start() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_dir = directory.path().join("state");
+        let dsh_home = directory.path().join("dsh");
+        std::fs::create_dir_all(dsh_home.join("storages")).unwrap();
+        std::fs::write(
+            dsh_home.join("storages/workspace.json"),
+            serde_json::to_string(&json!({
+                "global": {"archivedSessionIds": ["dsh-archived-1"]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let codex_home = directory.path().join("codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        let codex_db = rusqlite::Connection::open(codex_home.join("state_5.sqlite")).unwrap();
+        codex_db
+            .execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER NOT NULL);
+                 INSERT INTO threads (id, archived) VALUES ('codex-archived-1', 1);",
+            )
+            .unwrap();
+
+        let antigravity_app_data = directory.path().join("antigravity");
+        std::fs::create_dir_all(antigravity_app_data.join("annotations")).unwrap();
+        std::fs::write(
+            antigravity_app_data.join("annotations/conv-archived-1.pbtxt"),
+            r#"title:"A" archived:true"#,
+        )
+        .unwrap();
+
+        let manager = Arc::new(RuntimeManager::new());
+        manager.set_connector_id("conn_test").await;
+        manager.set_state_dir(state_dir).await;
+        {
+            let mut targets = manager.archive_sync_targets.write().await;
+            for (runtime, runtime_id, config) in [
+                (
+                    "dsh",
+                    "rti_dsh",
+                    json!({"dshHome": dsh_home.to_string_lossy()}),
+                ),
+                (
+                    "codex",
+                    "rti_codex",
+                    json!({"codexHome": codex_home.to_string_lossy()}),
+                ),
+                (
+                    "antigravity-desktop",
+                    "rti_antigravity",
+                    json!({"appData": antigravity_app_data.to_string_lossy()}),
+                ),
+            ] {
+                targets.insert(
+                    runtime_id.to_string(),
+                    ArchiveSyncTarget {
+                        runtime: runtime.to_string(),
+                        runtime_id: runtime_id.to_string(),
+                        config,
+                    },
+                );
+            }
+        }
+        let (server_url, mock, server) = spawn_mock_ingest().await;
+        manager
+            .set_reporter(IngestReporter::new(TokenSource::new(
+                server_url,
+                "conn_1",
+                "connector-token",
+            )))
+            .await;
+        let reporter = manager.reporter().await.expect("reporter");
+        let mut last_reported = HashMap::new();
+        manager
+            .archive_sync_cycle(&reporter, &mut last_reported)
+            .await;
+
+        // No runtime instance or ACP/app-server process was started.
+        assert!(manager.instances.lock().await.is_empty());
+        let reported: Vec<(String, String)> = mock
+            .notifications
+            .lock()
+            .await
+            .iter()
+            .filter(|notification| {
+                notification.get("method").and_then(Value::as_str)
+                    == Some("session.inventory.complete")
+            })
+            .flat_map(|notification| {
+                let runtime = notification["params"]["runtime"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                notification["params"]["sessions"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(move |entry| {
+                        let external = entry["externalSessionId"].as_str()?.to_string();
+                        assert_eq!(entry["sourceState"]["availability"], json!("archived"));
+                        Some((runtime.clone(), external))
+                    })
+            })
+            .collect();
+        let reported_set: BTreeSet<(String, String)> = reported.into_iter().collect();
+        assert_eq!(
+            reported_set,
+            BTreeSet::from([
+                ("codex".to_string(), "codex-archived-1".to_string()),
+                ("dsh".to_string(), "dsh-archived-1".to_string()),
+                (
+                    "antigravity-desktop".to_string(),
+                    "conv-archived-1".to_string()
+                ),
+            ])
+        );
+        let initial_count = mock.notifications.lock().await.len();
+        manager
+            .archive_sync_cycle(&reporter, &mut last_reported)
+            .await;
+        assert_eq!(
+            mock.notifications.lock().await.len(),
+            initial_count,
+            "unchanged archive sets must not be republished"
         );
 
-        // 最新文件损坏时回退到次新有效文件
-        let broken = archives.join("account-broken.json");
-        std::fs::write(&broken, "{not json").unwrap();
-        set_file_modified(&broken, 3_000);
-        assert_eq!(
-            raccoon_archived_session_ids(&home),
-            BTreeSet::from(["new-session".to_string()])
-        );
+        std::fs::write(
+            dsh_home.join("storages/workspace.json"),
+            serde_json::to_string(&json!({
+                "global": {"archivedSessionIds": ["dsh-archived-1", "dsh-archived-2"]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        manager
+            .archive_sync_cycle(&reporter, &mut last_reported)
+            .await;
+        let notifications = mock.notifications.lock().await;
+        let added: Vec<&Value> = notifications
+            .iter()
+            .filter(|notification| {
+                notification["params"]["runtime"] == json!("dsh")
+                    && notification["params"]["sessions"]
+                        .as_array()
+                        .is_some_and(|items| items.len() == 2)
+            })
+            .collect();
+        assert_eq!(added.len(), 1);
+        assert!(added[0]["params"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["externalSessionId"] == json!("dsh-archived-2")));
+        drop(notifications);
+        server.abort();
+    }
 
-        // 最新文件不是 JSON 数组时同样回退
-        let not_array = archives.join("account-not-array.json");
-        write_raccoon_archive(&not_array, &json!({"id": "x", "source": "local"}), 4_000);
-        assert_eq!(
-            raccoon_archived_session_ids(&home),
-            BTreeSet::from(["new-session".to_string()])
-        );
+    #[tokio::test]
+    async fn interrupt_target_check_keeps_newer_run_and_clears_matching_run() {
+        let manager = RuntimeManager::new();
+        let instance = manager.instance("claude", "claude").await;
+        {
+            let mut guard = instance.lock().await;
+            guard.sessions.insert(
+                "s1".into(),
+                SessionRecord {
+                    session_id: "s1".into(),
+                    external_session_id: "ext-1".into(),
+                    status: "running".into(),
+                    selections: HashMap::new(),
+                    metadata: json!({}),
+                    order_seq: 0,
+                    run_id: Some("run-b".into()),
+                },
+            );
+        }
+        let stale = manager
+            .session_interrupt(&json!({
+                "runtime": "claude",
+                "runtimeId": "claude",
+                "sessionId": "s1",
+                "expectedRunId": "run-a",
+            }))
+            .await
+            .expect("stale stop is reported, not an error");
+        assert_eq!(stale["ok"], json!(false));
+        assert_eq!(stale["code"], json!("run_mismatch"));
+        {
+            let guard = instance.lock().await;
+            let record = guard.sessions.get("s1").unwrap();
+            assert_eq!(record.status, "running");
+            assert_eq!(record.run_id.as_deref(), Some("run-b"));
+        }
+        let current = manager
+            .session_interrupt(&json!({
+                "runtime": "claude",
+                "runtimeId": "claude",
+                "sessionId": "s1",
+                "expectedRunId": "run-b",
+            }))
+            .await
+            .expect("matching stop");
+        assert_eq!(current["ok"], json!(true));
+        {
+            let guard = instance.lock().await;
+            let record = guard.sessions.get("s1").unwrap();
+            assert_eq!(record.status, "idle");
+            assert!(record.run_id.is_none());
+        }
+    }
 
-        // 去掉有效文件后只剩无效索引，返回空集合
-        std::fs::remove_file(&new).unwrap();
-        assert_eq!(
-            raccoon_archived_session_ids(&home),
-            BTreeSet::from(["old-session".to_string()])
-        );
-        std::fs::remove_file(&old).unwrap();
-        assert!(raccoon_archived_session_ids(&home).is_empty());
+    #[tokio::test]
+    async fn dsh_interrupt_with_stale_target_reports_mismatch_without_changing_state() {
+        let manager = RuntimeManager::new();
+        let instance = manager.instance("dsh", "dsh").await;
+        {
+            let mut guard = instance.lock().await;
+            guard.sessions.insert(
+                "s1".into(),
+                SessionRecord {
+                    session_id: "s1".into(),
+                    external_session_id: "ext-1".into(),
+                    status: "running".into(),
+                    selections: HashMap::new(),
+                    metadata: json!({}),
+                    order_seq: 0,
+                    run_id: Some("run-b".into()),
+                },
+            );
+        }
+        let stale = manager
+            .dsh_session_interrupt(&json!({
+                "runtime": "dsh",
+                "runtimeId": "dsh",
+                "sessionId": "s1",
+                "expectedRunId": "run-a",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(stale["code"], json!("run_mismatch"));
+        let record = instance.lock().await.sessions.get("s1").unwrap().clone();
+        assert_eq!(record.status, "running");
+        assert_eq!(record.run_id.as_deref(), Some("run-b"));
     }
 
     #[test]
-    fn raccoon_archive_inventory_is_not_republished_when_unchanged() {
-        let first = BTreeSet::from(["session-a".to_string()]);
-        let mut last_reported: Option<BTreeSet<String>> = None;
-        assert!(raccoon_inventory_changed(&last_reported, &first));
+    fn session_record_runs_receive_distinct_identities() {
+        let mut record = SessionRecord {
+            session_id: "s".into(),
+            external_session_id: "e".into(),
+            status: "idle".into(),
+            selections: HashMap::new(),
+            metadata: json!({}),
+            order_seq: 0,
+            run_id: None,
+        };
+        let first = record.start_run();
+        assert!(!first.is_empty());
+        let mut snapshot: Value = serde_json::to_value(&record.run_id).unwrap();
+        assert_eq!(snapshot.as_str(), Some(first.as_str()));
+        let second = record.start_run();
+        assert_ne!(first, second);
+        snapshot = json!(record.run_id);
+        assert_eq!(snapshot.as_str(), Some(second.as_str()));
+        assert!(record.matches_run(None));
+        assert!(record.matches_run(Some(second.as_str())));
+        assert!(!record.matches_run(Some(first.as_str())));
+        record.run_id = None;
+        assert!(!record.matches_run(Some(second.as_str())));
+        assert!(record.matches_run(None));
+    }
 
-        let params = raccoon_inventory_payload("raccoon", &first, "2026-01-01T00:00:00Z");
-        assert_eq!(params["runtime"], json!("raccoon"));
-        assert_eq!(params["runtimeId"], json!("raccoon"));
-        assert_eq!(params["complete"], json!(true));
-        let sessions = params["sessions"].as_array().unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0]["sessionId"], json!("session-a"));
-        assert_eq!(sessions[0]["externalSessionId"], json!("session-a"));
-        assert_eq!(sessions[0]["runtime"], json!("raccoon"));
-        assert_eq!(sessions[0]["runtimeId"], json!("raccoon"));
+    #[tokio::test]
+    async fn runtime_dispatch_replays_and_rejects_reused_message_ids() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::state::StateStore::open(&directory.path().join("operations.sqlite3")).unwrap(),
+        );
+        let manager = RuntimeManager::new();
+        manager.set_operations_store(store.clone()).await;
+        let params = json!({
+            "sessionId": "sess-dedupe",
+            "runtime": "claude",
+            "runtimeId": "claude",
+            "content": "hello",
+            "clientMessageId": "cm-dedupe",
+        });
+        let key = "session.send_message:claude:claude:sess-dedupe:cm-dedupe";
+        let fingerprint = RuntimeManager::operation_fingerprint("session.send_message", &params);
+        let now = RuntimeManager::epoch_seconds();
+        store
+            .operation_put(
+                key,
+                &fingerprint,
+                "accepted",
+                Some(&json!({"ok": true, "messageAccepted": true, "replayed": true})),
+                now,
+                now + OPERATION_ACCEPTED_TTL_SECONDS,
+            )
+            .unwrap();
+        let replayed = manager
+            .dispatch("session.send_message", &params)
+            .await
+            .expect("accepted result is replayed");
+        assert_eq!(replayed["replayed"], json!(true));
+
+        let mut conflicting = params.clone();
+        conflicting["content"] = json!("different");
+        let error = manager
+            .dispatch("session.send_message", &conflicting)
+            .await
+            .expect_err("different content conflicts");
+        assert_eq!(error.code, "idempotency_key_conflict");
+
+        store
+            .operation_put(key, &fingerprint, "pending", None, now, now + 60)
+            .unwrap();
+        let error = manager
+            .dispatch("session.send_message", &params)
+            .await
+            .expect_err("live pending row blocks execution");
+        assert_eq!(error.code, "outcome_unknown");
+    }
+
+    #[tokio::test]
+    async fn runtime_dispatch_clears_ledger_after_definitive_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::state::StateStore::open(&directory.path().join("operations.sqlite3")).unwrap(),
+        );
+        let manager = RuntimeManager::new();
+        manager.set_operations_store(store.clone()).await;
+        let params = json!({
+            "sessionId": "sess-fail",
+            "runtime": "dsh",
+            "runtimeId": "dsh",
+            "content": "hello",
+            "clientMessageId": "cm-fail",
+        });
+        let error = manager
+            .dispatch("session.send_message", &params)
+            .await
+            .expect_err("unstarted dsh runtime rejects");
+        assert_eq!(error.code, "runtime_unavailable");
+        let key = "session.send_message:dsh:dsh:sess-fail:cm-fail";
+        assert!(
+            store.operation_get(key).unwrap().is_none(),
+            "definitive failure must remove the pending receipt"
+        );
+    }
+}
+
+#[cfg(test)]
+mod live_projection_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dsh_live_turn_projects_text_and_tool_updates_into_stable_items() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(dsh::DshState::new(
+            "dsh".to_string(),
+            "conn_test".to_string(),
+            "conn_test".to_string(),
+            directory.path().to_path_buf(),
+            directory.path().join("map.json"),
+        ));
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            "sess_1".to_string(),
+            SessionRecord {
+                session_id: "sess_1".to_string(),
+                external_session_id: "ext-1".to_string(),
+                status: "running".to_string(),
+                selections: HashMap::new(),
+                metadata: json!({}),
+                order_seq: 5,
+                run_id: Some("run-1".to_string()),
+            },
+        );
+        let instance = std::sync::Arc::new(Mutex::new(Instance {
+            runtime_type: "dsh".to_string(),
+            config: json!({}),
+            running: true,
+            acp: None,
+            dsh: Some(state),
+            codex: None,
+            desktop: None,
+            claude: None,
+            sessions,
+        }));
+        let mut live = DshLiveTurn::default();
+        let updates = vec![
+            json!({"sessionUpdate": "agent_chunk", "content": {"text": "ignored"}}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"text": "您好"}}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"text": "，世界"}}),
+            json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "shell", "status": "in_progress"}),
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed", "rawOutput": "ok"}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"text": " 完成"}}),
+        ];
+        let notifications =
+            build_dsh_live_notifications(&instance, "sess_1", "ext-1", "dsh", &mut live, &updates)
+                .await;
+        assert!(live.wrote_message);
+        assert_eq!(live.text, "您好，世界 完成");
+        assert_eq!(live.order_seq, 6);
+        // Two assistant chunks coalesce into one item id; the tool call is
+        // one item whose second update keeps the original slot.
+        let assistant_items: Vec<&Value> = notifications
+            .iter()
+            .filter(|notification| notification["params"]["item"]["role"] == json!("assistant"))
+            .collect();
+        assert_eq!(assistant_items.len(), 3);
+        let first_id = assistant_items[0]["params"]["item"]["id"].clone();
+        assert_eq!(assistant_items[1]["params"]["item"]["id"].clone(), first_id);
+        assert_eq!(assistant_items[2]["params"]["item"]["id"].clone(), first_id);
+        assert_eq!(assistant_items[2]["params"]["item"]["revision"], json!(4));
         assert_eq!(
-            sessions[0]["sourceState"]["availability"],
-            json!("archived")
+            assistant_items[2]["params"]["item"]["content"]["text"],
+            json!("您好，世界 完成")
+        );
+        let tool_items: Vec<&Value> = notifications
+            .iter()
+            .filter(|notification| notification["params"]["item"]["type"] == json!("tool"))
+            .collect();
+        assert_eq!(tool_items.len(), 2);
+        assert_eq!(tool_items[0]["params"]["item"]["orderSeq"], json!(7));
+        assert_eq!(tool_items[1]["params"]["item"]["orderSeq"], json!(7));
+        assert_eq!(
+            tool_items[1]["params"]["item"]["status"],
+            json!("completed")
         );
         assert_eq!(
-            sessions[0]["sourceState"]["reason"],
-            json!("archived_in_raccoon")
+            tool_items[1]["params"]["item"]["content"]["output"],
+            json!("ok")
         );
-        assert_eq!(
-            sessions[0]["sourceState"]["observedAt"],
-            json!("2026-01-01T00:00:00Z")
-        );
-        assert_eq!(
-            sessions[0]["sourceState"]["observationOrigin"],
-            json!("inventory")
-        );
-
-        last_reported = Some(first.clone());
-        assert!(!raccoon_inventory_changed(&last_reported, &first));
-
-        let empty = BTreeSet::new();
-        assert!(raccoon_inventory_changed(&last_reported, &empty));
-        last_reported = Some(empty.clone());
-        assert!(!raccoon_inventory_changed(&last_reported, &empty));
-
-        let added = BTreeSet::from(["session-a".to_string(), "session-b".to_string()]);
-        assert!(raccoon_inventory_changed(&last_reported, &added));
     }
 }
