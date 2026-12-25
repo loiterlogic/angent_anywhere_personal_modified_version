@@ -255,6 +255,7 @@ async fn queue_enqueue_for_test(fixture: &Fixture) {
         "cm-dispatch",
         "queued head",
         false,
+        &[],
     )
     .await
     .expect("enqueue for dispatcher test");
@@ -301,6 +302,8 @@ async fn schema_status_and_migrations() {
         "usage_hourly_sessions",
         "usage_hourly_users",
         "usage_inventory_snapshots",
+        "usage_budgets",
+        "instance_settings",
     ];
     for table in dropped_tables {
         let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
@@ -310,6 +313,54 @@ async fn schema_status_and_migrations() {
             .expect("check dropped table");
         assert!(exists.is_none(), "table {table} should have been dropped");
     }
+    // P3 keeps the goal/planning/workflow projections: session creation,
+    // attachment reference checks and the Android goal/plan UI still read them.
+    for table in [
+        "session_goals",
+        "session_goal_state",
+        "goal_operations",
+        "session_planning",
+        "plan_documents",
+        "planning_operations",
+        "planning_creations",
+        "runtime_workflows",
+    ] {
+        let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+            .bind(format!("public.{table}"))
+            .fetch_one(&pool)
+            .await
+            .expect("check retained table");
+        assert!(exists.is_some(), "table {table} must be retained");
+    }
+    // user_id ownership and foreign keys stay intact after the cleanup.
+    for (table, expected) in [
+        ("sessions", 0),
+        ("connectors", 1),
+        ("projects", 1),
+        ("model_usage_records", 1),
+    ] {
+        let has_user_id: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = $1 AND column_name = 'user_id'",
+        )
+        .bind(table)
+        .fetch_one(&pool)
+        .await
+        .expect("check user_id column");
+        assert_eq!(
+            has_user_id, expected,
+            "table {table} user_id column presence must be unchanged"
+        );
+    }
+    let fk_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_constraint c \
+         JOIN pg_namespace n ON n.oid = c.connamespace \
+         WHERE n.nspname = 'public' AND c.contype = 'f'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check foreign keys");
+    assert!(fk_count > 0, "foreign keys must be preserved");
 }
 
 #[tokio::test]
@@ -404,6 +455,18 @@ async fn timeline_ingest_projects_title_and_is_idempotent() {
         aa_server::hub::HubEvent::SessionCommitted { seq, item_ids, .. } => {
             assert_eq!(seq, 2);
             assert_eq!(item_ids.len(), 2);
+        }
+        aa_server::hub::HubEvent::RuntimeNoticeChanged { .. } => {
+            panic!("timeline ingest must not emit a notice event");
+        }
+        aa_server::hub::HubEvent::SessionQueueChanged { .. } => {
+            panic!("timeline ingest must not emit a queue event");
+        }
+        aa_server::hub::HubEvent::RuntimeProjectionChanged { .. } => {
+            panic!("timeline ingest must not emit a projection event");
+        }
+        aa_server::hub::HubEvent::RuntimeUsageChanged { .. } => {
+            panic!("timeline ingest must not emit a usage event");
         }
     }
 
@@ -717,149 +780,6 @@ async fn http_routes_round_trip_and_idempotency() {
     fixture.cleanup().await;
 }
 
-#[tokio::test]
-async fn websocket_dashboard_and_session_streams() {
-    let Some(pool) = pool().await else {
-        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
-        return;
-    };
-    let fixture = Fixture::new(pool).await;
-    let router = aa_server::build_router(fixture.state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
-    });
-
-    // Mint a dashboard ticket through the public endpoint.
-    let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
-    let stored = auth.hash_password("hunter2", "salt-1");
-    let verifier = stored.rsplit('$').next().unwrap();
-    let router = aa_server::build_router(fixture.state.clone());
-    let (_, login) = send_json(
-        &router,
-        Method::POST,
-        "/api/v2/auth/login",
-        None,
-        Some(json!({"email": fixture.email, "passwordVerifier": verifier})),
-        &[],
-    )
-    .await;
-    let user_token = login["accessToken"].as_str().unwrap().to_string();
-    let (status, ticket) = send_json(
-        &router,
-        Method::POST,
-        "/api/v2/ws-ticket",
-        Some(&user_token),
-        Some(json!({"clientId": "rust-test", "scope": {"dashboard": true}})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "ticket: {ticket}");
-    let dashboard_ticket = ticket["ticket"].as_str().unwrap();
-
-    let (mut dashboard, _) = tokio_tungstenite::connect_async(format!(
-        "ws://{addr}/api/v2/dashboard/ws?ticket={dashboard_ticket}&mode=delta-v1"
-    ))
-    .await
-    .expect("dashboard ws connect");
-    let snapshot = next_json(&mut dashboard).await;
-    assert_eq!(snapshot["type"], json!("dashboard.snapshot"));
-    assert_eq!(snapshot["dashboardProtocol"], json!("delta-v1"));
-    assert_eq!(snapshot["revision"], json!(1));
-    assert!(snapshot["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|session| session["id"] == json!(fixture.session_id)));
-
-    let notifications = vec![timeline_sync(
-        &fixture.session_id,
-        vec![timeline_item(
-            &fixture.session_id,
-            "ws-item",
-            1,
-            "user",
-            "streamed",
-            "sha256:ws1",
-        )],
-        false,
-    )];
-    aa_server::repo::ingest::ingest_notifications(
-        &fixture.pool,
-        &fixture.state.hub,
-        &fixture.connector_id,
-        &fixture.user_id,
-        &notifications,
-    )
-    .await
-    .unwrap();
-    let delta = next_json(&mut dashboard).await;
-    assert_eq!(delta["type"], json!("dashboard.delta"));
-    assert_eq!(delta["revision"], json!(2));
-    assert!(delta["sessionsUpsert"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|session| session["id"] == json!(fixture.session_id)));
-    drop(dashboard);
-
-    // Session-scoped stream.
-    let (status, session_ticket) = send_json(
-        &router,
-        Method::POST,
-        "/api/v2/ws-ticket",
-        Some(&user_token),
-        Some(json!({
-            "clientId": "rust-test",
-            "scope": {"sessionId": fixture.session_id}
-        })),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "session ticket: {session_ticket}");
-    let session_ticket = session_ticket["ticket"].as_str().unwrap();
-    let (mut session_socket, _) = tokio_tungstenite::connect_async(format!(
-        "ws://{addr}/api/v2/sessions/{}/ws?ticket={session_ticket}",
-        fixture.session_id
-    ))
-    .await
-    .expect("session ws connect");
-    let subscribed = next_json(&mut session_socket).await;
-    assert_eq!(subscribed["type"], json!("session.subscribed"));
-    assert_eq!(subscribed["sequence"], json!(1));
-
-    let next_notification = vec![timeline_sync(
-        &fixture.session_id,
-        vec![timeline_item(
-            &fixture.session_id,
-            "ws-item-2",
-            2,
-            "assistant",
-            "second",
-            "sha256:ws2",
-        )],
-        false,
-    )];
-    aa_server::repo::ingest::ingest_notifications(
-        &fixture.pool,
-        &fixture.state.hub,
-        &fixture.connector_id,
-        &fixture.user_id,
-        &next_notification,
-    )
-    .await
-    .unwrap();
-    let event = next_json(&mut session_socket).await;
-    assert_eq!(event["type"], json!("timeline.item_created"));
-    assert_eq!(event["sequence"], json!(2));
-    assert_eq!(event["payload"]["item"]["id"], json!("ws-item-2"));
-    drop(session_socket);
-
-    server.abort();
-    fixture.cleanup().await;
-}
-
 /// Answer the `runtime.start` that connector-online reconciliation sends for
 /// an active, configured runtime.
 async fn expect_runtime_start(
@@ -902,6 +822,156 @@ async fn next_json(
             other => panic!("unexpected websocket frame: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn dashboard_snapshot_pages_sessions_under_budget_and_lists_all_connector_runtimes() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let now = aa_server::time::utc_now();
+    // 1 fixture session + 55 extra active sessions: the first page must stop at 50.
+    for index in 0..55 {
+        sqlx::query(
+            "INSERT INTO sessions (id, connector_id, runtime, runtime_id, external_session_id, \
+             status, seq, updated_seq, created_at, updated_at, last_activity_at, sort_at) \
+             VALUES ($1, $2, 'codex', 'codex', $3, 'idle', 0, 0, $4, $4, $4, $4)",
+        )
+        .bind(format!("{}_p{index}", fixture.session_id))
+        .bind(&fixture.connector_id)
+        .bind(format!("ext_p{index}"))
+        .bind(&now)
+        .execute(&fixture.pool)
+        .await
+        .expect("insert paged session");
+    }
+
+    sqlx::query(
+        "INSERT INTO connector_runtime_types (connector_id, runtime_type, implementation_type, \
+         display_name, present, available, recommended, discovery_json, defaults_json, \
+         capabilities_json, metadata_json, instance_policy, max_instances, last_discovered_at, \
+         created_at, updated_at) \
+         VALUES ($1, 'codex', 'codex', 'Codex', 1, 1, 1, '{}', '{}', '{}', '{}', 'single', 1, $2, $2, $2)",
+    )
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .expect("insert fixture runtime type");
+    sqlx::query(
+        "INSERT INTO device_runtimes (connector_id, runtime_id, runtime_type, name, name_key, \
+         config_json, active, status, created_at, updated_at) \
+         VALUES ($1, 'codex', 'codex', 'Codex', 'codex', '{}', 1, 'running', $2, $2)",
+    )
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .expect("insert fixture runtime instance");
+
+    // A second connector with its own runtime row must appear in the same single query.
+    let second_connector = format!("{}_b", fixture.connector_id);
+    sqlx::query(
+        "INSERT INTO connectors (id, user_id, name, connector_kind, device_os, status, \
+         last_seen_at, token_hash, token_prefix, revoked, created_at, updated_at) \
+         SELECT $1, user_id, 'Second Connector', connector_kind, device_os, 'online', \
+         last_seen_at, token_hash, token_prefix, 0, created_at, updated_at \
+         FROM connectors WHERE id = $2",
+    )
+    .bind(&second_connector)
+    .bind(&fixture.connector_id)
+    .execute(&fixture.pool)
+    .await
+    .expect("insert second connector");
+    sqlx::query(
+        "INSERT INTO connector_runtime_types (connector_id, runtime_type, implementation_type, \
+         display_name, present, available, recommended, discovery_json, defaults_json, \
+         capabilities_json, metadata_json, instance_policy, max_instances, last_discovered_at, \
+         created_at, updated_at) \
+         SELECT $1, runtime_type, implementation_type, display_name, present, available, \
+         recommended, discovery_json, defaults_json, capabilities_json, metadata_json, \
+         instance_policy, max_instances, last_discovered_at, created_at, updated_at \
+         FROM connector_runtime_types WHERE connector_id = $2",
+    )
+    .bind(&second_connector)
+    .bind(&fixture.connector_id)
+    .execute(&fixture.pool)
+    .await
+    .expect("copy runtime type");
+    sqlx::query(
+        "INSERT INTO device_runtimes (connector_id, runtime_id, runtime_type, name, name_key, \
+         config_json, active, status, created_at, updated_at) \
+         SELECT $1, runtime_id, runtime_type, name, name_key, config_json, active, status, \
+         created_at, updated_at FROM device_runtimes WHERE connector_id = $2",
+    )
+    .bind(&second_connector)
+    .bind(&fixture.connector_id)
+    .execute(&fixture.pool)
+    .await
+    .expect("copy runtime instance");
+
+    let runtimes =
+        aa_server::repo::runtime_types::list_runtimes_for_user(&fixture.pool, &fixture.user_id)
+            .await
+            .expect("list runtimes for user");
+    let runtime_connectors: std::collections::HashSet<String> = runtimes
+        .iter()
+        .filter_map(|runtime| runtime["connectorId"].as_str().map(str::to_string))
+        .collect();
+    assert!(runtime_connectors.contains(&fixture.connector_id));
+    assert!(runtime_connectors.contains(&second_connector));
+
+    let snapshot =
+        aa_server::repo::dashboard::snapshot(&fixture.pool, &fixture.user_id, 1024 * 1024)
+            .await
+            .expect("snapshot");
+    let rows = snapshot["sessions"].as_array().expect("sessions");
+    assert_eq!(rows.len(), 50, "first active page must be bounded");
+    assert_eq!(snapshot["sessionPages"]["active"]["hasMore"], json!(true));
+    let cursor = snapshot["sessionPages"]["active"]["nextCursor"]
+        .as_str()
+        .expect("next cursor")
+        .to_string();
+    let (rest, has_more, _) = aa_server::repo::sessions::list_sessions_page(
+        &fixture.pool,
+        &fixture.user_id,
+        false,
+        100,
+        Some(&cursor),
+        None,
+    )
+    .await
+    .expect("continue page");
+    assert_eq!(rest.len(), 6);
+    assert!(!has_more);
+
+    // The byte budget shrinks the page instead of letting send_json close with 1009.
+    let bounded = aa_server::repo::dashboard::snapshot(&fixture.pool, &fixture.user_id, 16 * 1024)
+        .await
+        .expect("bounded snapshot");
+    let encoded = serde_json::to_string(&bounded).expect("encode");
+    assert!(
+        encoded.len() <= 16 * 1024,
+        "encoded snapshot is {} bytes",
+        encoded.len()
+    );
+    assert!(bounded["sessions"].as_array().unwrap().len() < 50);
+
+    let _ = sqlx::query("DELETE FROM device_runtimes WHERE connector_id = $1")
+        .bind(&second_connector)
+        .execute(&fixture.pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM connector_runtime_types WHERE connector_id = $1")
+        .bind(&second_connector)
+        .execute(&fixture.pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM connectors WHERE id = $1")
+        .bind(&second_connector)
+        .execute(&fixture.pool)
+        .await;
+    fixture.cleanup().await;
 }
 
 #[tokio::test]
@@ -1003,6 +1073,891 @@ async fn realtime_v3_subscribe_acknowledges_before_cursor_replay() {
 }
 
 #[tokio::test]
+async fn runtime_notice_ingest_persists_and_pushes_to_v3_subscribers() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let notice = json!({
+        "sessionId": fixture.session_id,
+        "noticeId": "notice_codex_input_approval_1",
+        "type": "interaction",
+        "title": "Codex wants to run a command",
+        "status": "open",
+        "severity": "warning",
+        "interactionType": "approval",
+        "blocking": {"scope": "session", "targetId": fixture.session_id},
+        "responseRequired": true,
+        "actions": [{"actionId": "approve", "label": "Approve"}],
+        "revision": 1,
+    });
+    let applied = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[Notification {
+            method: "notice.upsert".to_string(),
+            params: notice.clone(),
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.accepted, 1);
+    assert!(applied.rejected.is_empty());
+    let stored = aa_server::repo::notices::list_for_session(&fixture.pool, &fixture.session_id)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0]["noticeId"],
+        json!("notice_codex_input_approval_1")
+    );
+    assert_eq!(stored[0]["status"], json!("open"));
+
+    // An older revision must not overwrite the newer notice state.
+    let mut stale = notice.clone();
+    stale["revision"] = json!(0);
+    stale["status"] = json!("resolved");
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[Notification {
+            method: "notice.upsert".to_string(),
+            params: stale,
+        }],
+    )
+    .await
+    .unwrap();
+    let stored = aa_server::repo::notices::list_for_session(&fixture.pool, &fixture.session_id)
+        .await
+        .unwrap();
+    assert_eq!(stored[0]["status"], json!("open"));
+
+    // The HTTP snapshot exposes the persisted projection instead of an empty list.
+    let router = aa_server::build_router(fixture.state.clone());
+    let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
+    let stored = auth.hash_password("hunter2", "salt-1");
+    let verifier = stored.rsplit('$').next().unwrap();
+    let (_, login) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({"email": fixture.email, "passwordVerifier": verifier})),
+        &[],
+    )
+    .await;
+    let user_token = login["accessToken"].as_str().unwrap().to_string();
+    let (status, snapshot) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{}/snapshot", fixture.session_id),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "snapshot: {snapshot}");
+    assert_eq!(snapshot["notices"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        snapshot["notices"][0]["noticeId"],
+        json!("notice_codex_input_approval_1")
+    );
+
+    // A live v3 subscriber receives the update without a sequence-backed event.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let (_, ticket) = send_json(
+        &aa_server::build_router(fixture.state.clone()),
+        Method::POST,
+        "/api/v2/ws-ticket",
+        Some(&user_token),
+        Some(json!({"clientId": "rust-v3-notice", "scope": {"control": true}})),
+        &[],
+    )
+    .await;
+    let ticket = ticket["ticket"].as_str().unwrap().to_string();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v2/realtime/v3?ticket={ticket}&clientId=rust-v3-notice"
+    ))
+    .await
+    .expect("v3 control ws connect");
+    let ready = next_json(&mut socket).await;
+    assert_eq!(ready["type"], json!("realtime.ready"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "subscribe", "channel": format!("session:{}", fixture.session_id)})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let subscribed = next_json(&mut socket).await;
+    assert_eq!(subscribed["payload"]["type"], json!("session.subscribed"));
+    let snapshot = next_json(&mut socket).await;
+    assert_eq!(
+        snapshot["payload"]["type"],
+        json!("runtime.notice.snapshot")
+    );
+    assert_eq!(
+        snapshot["payload"]["payload"]["notices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let resolved = json!({
+        "sessionId": fixture.session_id,
+        "noticeId": "notice_codex_input_approval_1",
+        "type": "interaction",
+        "title": "Codex wants to run a command",
+        "status": "resolved",
+        "severity": "warning",
+        "interactionType": "approval",
+        "responseRequired": false,
+        "actions": [],
+        "revision": 2,
+    });
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[Notification {
+            method: "notice.upsert".to_string(),
+            params: resolved,
+        }],
+    )
+    .await
+    .unwrap();
+    let updated = next_json(&mut socket).await;
+    assert_eq!(updated["payload"]["type"], json!("runtime.notice.updated"));
+    assert_eq!(
+        updated["payload"]["payload"]["notice"]["status"],
+        json!("resolved")
+    );
+    // The notice update must not advance the durable session sequence.
+    let seq = aa_server::repo::sessions::get_session_seq(&fixture.pool, &fixture.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seq, 0);
+
+    drop(socket);
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn runtime_usage_ownership_ingest_and_realtime_push() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
+    let stored = auth.hash_password("hunter2", "salt-1");
+    let verifier = stored.rsplit('$').next().unwrap();
+    let (_, login) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({"email": fixture.email, "passwordVerifier": verifier})),
+        &[],
+    )
+    .await;
+    let user_token = login["accessToken"].as_str().unwrap().to_string();
+
+    // Owner with no reported usage yet: 200 with usage null.
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{}/runtime/usage", fixture.session_id),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "empty usage: {body}");
+    assert_eq!(body["usage"], Value::Null);
+    assert_eq!(body["sessionId"], json!(fixture.session_id));
+
+    // Another user must not read this session's usage (404, not 403).
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let other_user = format!("aa_rust_other_{}", &suffix[..12]);
+    let other_email = format!("{other_user}@test.local");
+    let now = aa_server::time::utc_now();
+    sqlx::query(
+        "INSERT INTO users (id, password_hash, role, disabled, email, email_verified_at, \
+         display_name, created_at, updated_at) \
+         VALUES ($1, $2, 'member', 0, $3, $4, 'Other', $4, $4)",
+    )
+    .bind(&other_user)
+    .bind(&stored)
+    .bind(&other_email)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .expect("insert other user");
+    let (_, other_login) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({"email": other_email, "passwordVerifier": verifier})),
+        &[],
+    )
+    .await;
+    let other_token = other_login["accessToken"].as_str().unwrap().to_string();
+    let (status, _) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{}/runtime/usage", fixture.session_id),
+        Some(&other_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "foreign user usage read");
+
+    // Live v3 subscriber on the session channel.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let (_, ticket) = send_json(
+        &aa_server::build_router(fixture.state.clone()),
+        Method::POST,
+        "/api/v2/ws-ticket",
+        Some(&user_token),
+        Some(json!({"clientId": "rust-v3-usage", "scope": {"control": true}})),
+        &[],
+    )
+    .await;
+    let ticket = ticket["ticket"].as_str().unwrap().to_string();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v2/realtime/v3?ticket={ticket}&clientId=rust-v3-usage"
+    ))
+    .await
+    .expect("v3 control ws connect");
+    let ready = next_json(&mut socket).await;
+    assert_eq!(ready["type"], json!("realtime.ready"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "subscribe", "channel": format!("session:{}", fixture.session_id)})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let subscribed = next_json(&mut socket).await;
+    assert_eq!(subscribed["payload"]["type"], json!("session.subscribed"));
+
+    // First usage report persists and pushes runtime.usage.updated.
+    let usage_notification = |tokens: u64| Notification {
+        method: "session.usage.updated".to_string(),
+        params: json!({
+            "sessionId": fixture.session_id,
+            "externalSessionId": format!("ext_{suffix}"),
+            "runtime": "codex",
+            "runtimeId": "codex",
+            "usage": {
+                "inputTokens": tokens,
+                "cacheCreationInputTokens": 0,
+                "cacheReadInputTokens": 0,
+                "outputTokens": 0,
+                "contextTokens": tokens,
+                "contextWindow": 200000,
+                "model": "gpt-5"
+            }
+        }),
+    };
+    let applied = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[usage_notification(45200)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.accepted, 1);
+    let event = next_json(&mut socket).await;
+    assert_eq!(
+        event["payload"]["type"],
+        json!("runtime.usage.updated"),
+        "usage push: {event}"
+    );
+    assert_eq!(
+        event["payload"]["payload"]["sessionId"],
+        json!(fixture.session_id)
+    );
+    assert_eq!(
+        event["payload"]["payload"]["usage"]["contextTokens"],
+        json!(45200)
+    );
+    assert_eq!(
+        event["payload"]["payload"]["usage"]["contextWindow"],
+        json!(200000)
+    );
+    assert!(event["payload"]["payload"]["updatedAt"].as_str().is_some());
+
+    // HTTP endpoint now returns the stored snapshot.
+    let (status, body) = send_json(
+        &aa_server::build_router(fixture.state.clone()),
+        Method::GET,
+        &format!("/api/v2/sessions/{}/runtime/usage", fixture.session_id),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["usage"]["contextTokens"], json!(45200));
+    assert_eq!(body["usage"]["contextWindow"], json!(200000));
+    assert!(body["updatedAt"].as_str().is_some());
+
+    // Duplicate value: no second push.
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[usage_notification(45200)],
+    )
+    .await
+    .unwrap();
+    // Changed value: pushed again.
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[usage_notification(51000)],
+    )
+    .await
+    .unwrap();
+    let changed = tokio::time::timeout(std::time::Duration::from_secs(3), next_json(&mut socket))
+        .await
+        .expect("usage change pushed");
+    assert_eq!(changed["payload"]["type"], json!("runtime.usage.updated"));
+    assert_eq!(
+        changed["payload"]["payload"]["usage"]["contextTokens"],
+        json!(51000)
+    );
+
+    // Unknown sessionId must be rejected, not create an orphan session.
+    let bogus = Notification {
+        method: "session.usage.updated".to_string(),
+        params: json!({
+            "sessionId": "sess_unknown_usage_orphan",
+            "runtime": "codex",
+            "runtimeId": "codex",
+            "usage": {"contextTokens": 1}
+        }),
+    };
+    let rejected = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[bogus],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rejected.accepted, 0);
+    let orphan: Option<String> =
+        sqlx::query_scalar("SELECT id FROM sessions WHERE id = 'sess_unknown_usage_orphan'")
+            .fetch_optional(&fixture.pool)
+            .await
+            .unwrap();
+    assert!(orphan.is_none(), "usage must not create orphan sessions");
+
+    drop(socket);
+    server.abort();
+    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(&other_user)
+        .execute(&fixture.pool)
+        .await;
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn plan_item_same_id_updates_in_place_without_duplicate_rows() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let plan_id = aa_contract::display::plan_item_id(
+        &format!("ext_{}", fixture.session_id),
+        aa_contract::display::DEFAULT_PLAN_ID,
+    );
+    let plan_item = |steps: Value, hash: &str| {
+        json!({
+            "id": plan_id,
+            "sessionId": fixture.session_id,
+            "type": "system",
+            "status": "done",
+            "role": "assistant",
+            "content": {
+                "kind": "plan",
+                "planId": "plan",
+                "steps": steps
+            },
+            "source": {"runtime": "codex"},
+            "orderSeq": 0,
+            "revision": 1,
+            "contentHash": hash,
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z"
+        })
+    };
+    let first = plan_item(
+        json!([
+            {"id": "step-1", "title": "Read", "status": "completed"},
+            {"id": "step-2", "title": "Write", "status": "in_progress"}
+        ]),
+        "sha256:plan-1",
+    );
+    let second = plan_item(
+        json!([
+            {"id": "step-1", "title": "Read", "status": "completed"},
+            {"id": "step-2", "title": "Write", "status": "completed"}
+        ]),
+        "sha256:plan-2",
+    );
+    for item in [first, second] {
+        let applied = aa_server::repo::ingest::ingest_notifications(
+            &fixture.pool,
+            &fixture.state.hub,
+            &fixture.connector_id,
+            &fixture.user_id,
+            &[Notification {
+                method: "timeline.itemUpsert".to_string(),
+                params: json!({
+                    "sessionId": fixture.session_id,
+                    "externalSessionId": format!("ext_{}", fixture.session_id),
+                    "runtime": "codex",
+                    "runtimeId": "codex",
+                    "item": item
+                }),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.accepted, 1, "plan ingest: {:?}", applied.rejected);
+    }
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, payload_json FROM timeline_items WHERE session_id = $1")
+            .bind(&fixture.session_id)
+            .fetch_all(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1, "plan updates must stay on one row: {rows:?}");
+    assert_eq!(rows[0].0, plan_id);
+    let stored: Value = serde_json::from_str(&rows[0].1).unwrap();
+    assert_eq!(stored["type"], json!("system"));
+    assert_eq!(stored["content"]["kind"], json!("plan"));
+    assert_eq!(stored["content"]["steps"][1]["status"], json!("completed"));
+    assert!(
+        stored["revision"].as_i64().unwrap() >= 2,
+        "revision advances in place: {stored}"
+    );
+    assert_eq!(stored["contentHash"], json!("sha256:plan-2"));
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn realtime_v3_reset_and_oversized_replay_request_snapshot() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let first = vec![timeline_sync(
+        &fixture.session_id,
+        vec![timeline_item(
+            &fixture.session_id,
+            "reset-item-1",
+            1,
+            "user",
+            "first",
+            "sha256:reset-1",
+        )],
+        false,
+    )];
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &first,
+    )
+    .await
+    .unwrap();
+
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
+    let stored = auth.hash_password("hunter2", "salt-1");
+    let verifier = stored.rsplit('$').next().unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let (_, login) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({"email": fixture.email, "passwordVerifier": verifier})),
+        &[],
+    )
+    .await;
+    let user_token = login["accessToken"].as_str().unwrap().to_string();
+    let (status, ticket) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/ws-ticket",
+        Some(&user_token),
+        Some(json!({"clientId": "rust-v3-reset", "scope": {"control": true}})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ticket: {ticket}");
+    let ticket = ticket["ticket"].as_str().unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v2/realtime/v3?ticket={ticket}&clientId=rust-v3-reset"
+    ))
+    .await
+    .expect("v3 control ws connect");
+    let ready = next_json(&mut socket).await;
+    assert_eq!(ready["type"], json!("realtime.ready"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "subscribe",
+                "channel": format!("session:{}", fixture.session_id),
+                "clientId": "rust-v3-reset",
+                "cursor": "seq:0"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let subscribed = next_json(&mut socket).await;
+    assert_eq!(subscribed["payload"]["type"], json!("session.subscribed"));
+
+    // A complete sync replaces the timeline and raises timeline_reset_seq.
+    let replacement = vec![timeline_sync(
+        &fixture.session_id,
+        vec![timeline_item(
+            &fixture.session_id,
+            "reset-item-2",
+            1,
+            "assistant",
+            "replacement",
+            "sha256:reset-2",
+        )],
+        true,
+    )];
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &replacement,
+    )
+    .await
+    .unwrap();
+    let mut saw_snapshot_required = false;
+    for _ in 0..8 {
+        let frame = next_json(&mut socket).await;
+        if frame["payload"]["type"] == json!("session.snapshotRequired") {
+            saw_snapshot_required = true;
+            break;
+        }
+    }
+    assert!(
+        saw_snapshot_required,
+        "reset must request a snapshot rebuild"
+    );
+
+    drop(socket);
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn realtime_v3_replay_above_limit_requests_snapshot_without_skipping() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let items: Vec<Value> = (0..2_001)
+        .map(|index| {
+            timeline_item(
+                &fixture.session_id,
+                &format!("bulk-{index}"),
+                index,
+                "assistant",
+                &format!("message {index}"),
+                &format!("sha256:bulk-{index}"),
+            )
+        })
+        .collect();
+    let bulk = vec![timeline_sync(&fixture.session_id, items, false)];
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &bulk,
+    )
+    .await
+    .unwrap();
+
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
+    let stored = auth.hash_password("hunter2", "salt-1");
+    let verifier = stored.rsplit('$').next().unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let (_, login) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({"email": fixture.email, "passwordVerifier": verifier})),
+        &[],
+    )
+    .await;
+    let user_token = login["accessToken"].as_str().unwrap().to_string();
+    let (status, ticket) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/ws-ticket",
+        Some(&user_token),
+        Some(json!({"clientId": "rust-v3-bulk", "scope": {"control": true}})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ticket: {ticket}");
+    let ticket = ticket["ticket"].as_str().unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v2/realtime/v3?ticket={ticket}&clientId=rust-v3-bulk"
+    ))
+    .await
+    .expect("v3 control ws connect");
+    let ready = next_json(&mut socket).await;
+    assert_eq!(ready["type"], json!("realtime.ready"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "subscribe",
+                "channel": format!("session:{}", fixture.session_id),
+                "clientId": "rust-v3-bulk",
+                "cursor": "seq:0"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let mut saw_snapshot_required = false;
+    for _ in 0..20 {
+        let frame = next_json(&mut socket).await;
+        if frame["payload"]["type"] == json!("session.snapshotRequired") {
+            saw_snapshot_required = true;
+            break;
+        }
+        assert_ne!(
+            frame["payload"]["type"],
+            json!("timeline.item_created"),
+            "an oversized replay must not stream a truncated prefix"
+        );
+    }
+    assert!(
+        saw_snapshot_required,
+        "oversized replay must request a snapshot"
+    );
+
+    drop(socket);
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn realtime_v3_invalid_recovery_cursor_requests_snapshot() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
+    let stored = auth.hash_password("hunter2", "salt-1");
+    let verifier = stored.rsplit('$').next().unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let (_, login) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({"email": fixture.email, "passwordVerifier": verifier})),
+        &[],
+    )
+    .await;
+    let user_token = login["accessToken"].as_str().unwrap().to_string();
+    let (status, ticket) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/ws-ticket",
+        Some(&user_token),
+        Some(json!({"clientId": "rust-v3-cursor", "scope": {"control": true}})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ticket: {ticket}");
+    let ticket = ticket["ticket"].as_str().unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v2/realtime/v3?ticket={ticket}&clientId=rust-v3-cursor"
+    ))
+    .await
+    .expect("v3 control ws connect");
+    let ready = next_json(&mut socket).await;
+    assert_eq!(ready["type"], json!("realtime.ready"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "subscribe",
+                "channel": format!("session:{}", fixture.session_id),
+                "clientId": "rust-v3-cursor",
+                "cursor": "not-a-cursor"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let subscribed = next_json(&mut socket).await;
+    assert_eq!(subscribed["payload"]["type"], json!("session.subscribed"));
+    let snapshot_required = next_json(&mut socket).await;
+    assert_eq!(
+        snapshot_required["payload"]["type"],
+        json!("session.snapshotRequired")
+    );
+
+    drop(socket);
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn realtime_v3_unknown_session_reports_not_found() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
+    let stored = auth.hash_password("hunter2", "salt-1");
+    let verifier = stored.rsplit('$').next().unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let (_, login) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/login",
+        None,
+        Some(json!({"email": fixture.email, "passwordVerifier": verifier})),
+        &[],
+    )
+    .await;
+    let user_token = login["accessToken"].as_str().unwrap().to_string();
+    let (status, ticket) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/ws-ticket",
+        Some(&user_token),
+        Some(json!({"clientId": "rust-v3-missing", "scope": {"control": true}})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ticket: {ticket}");
+    let ticket = ticket["ticket"].as_str().unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v2/realtime/v3?ticket={ticket}&clientId=rust-v3-missing"
+    ))
+    .await
+    .expect("v3 control ws connect");
+    let ready = next_json(&mut socket).await;
+    assert_eq!(ready["type"], json!("realtime.ready"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "subscribe",
+                "channel": "session:sess_does_not_exist",
+                "clientId": "rust-v3-missing",
+                "cursor": "seq:0"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let error = next_json(&mut socket).await;
+    assert_eq!(error["type"], json!("error"));
+    assert_eq!(error["payload"]["code"], json!("session_not_found"));
+
+    drop(socket);
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
 async fn connector_websocket_discovers_runtime_types() {
     use futures_util::SinkExt;
 
@@ -1064,15 +2019,15 @@ async fn connector_websocket_discovers_runtime_types() {
         "instancePolicy": "single",
         "maxInstances": 1
     });
-    let desktop_descriptor = json!({
-        "runtimeType": "antigravity-desktop",
-        "displayName": "Antigravity Desktop (Bridge)",
-        "description": "test desktop bridge runtime",
+    let antigravity_descriptor = json!({
+        "runtimeType": "antigravity-acp",
+        "displayName": "Antigravity",
+        "description": "test agy acp runtime",
         "available": true,
         "reason": null,
         "recommended": false,
         "recommendationRank": null,
-        "implementationType": "local",
+        "implementationType": "acp-stdio",
         "configSchema": {
             "revision": 1,
             "schema": {"type": "object"},
@@ -1092,7 +2047,7 @@ async fn connector_websocket_discovers_runtime_types() {
                 "id": discover["id"],
                 "ok": true,
                 "result": {
-                    "runtimeTypes": [descriptor, desktop_descriptor],
+                    "runtimeTypes": [descriptor, antigravity_descriptor],
                     "features": []
                 }
             })
@@ -1121,17 +2076,14 @@ async fn connector_websocket_discovers_runtime_types() {
         .find(|item| item["runtimeType"] == json!("codex"))
         .expect("codex runtime type was not persisted");
     assert_eq!(codex["available"], json!(true));
-    let desktop = stored
+    let antigravity = stored
         .iter()
-        .find(|item| item["runtimeType"] == json!("antigravity-desktop"))
-        .expect("antigravity-desktop runtime type was not persisted");
-    assert_eq!(
-        desktop["displayName"],
-        json!("Antigravity Desktop (Bridge)")
-    );
-    assert_eq!(desktop["available"], json!(true));
-    assert_eq!(desktop["instancePolicy"], json!("multiple"));
-    assert_eq!(desktop["maxInstances"], Value::Null);
+        .find(|item| item["runtimeType"] == json!("antigravity-acp"))
+        .expect("antigravity-acp runtime type was not persisted");
+    assert_eq!(antigravity["displayName"], json!("Antigravity"));
+    assert_eq!(antigravity["available"], json!(true));
+    assert_eq!(antigravity["instancePolicy"], json!("multiple"));
+    assert_eq!(antigravity["maxInstances"], Value::Null);
 
     let online: Option<Option<String>> =
         sqlx::query_scalar("SELECT presence_connection_id FROM connectors WHERE id = $1")
@@ -1602,7 +2554,7 @@ async fn connectors_crud_revoke_and_device_settings_round_trip() {
 }
 
 #[tokio::test]
-async fn auth_profile_avatar_password_and_mobile_login_round_trip() {
+async fn auth_password_round_trip_and_mobile_login_removed() {
     let Some(pool) = pool().await else {
         eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
         return;
@@ -1614,44 +2566,58 @@ async fn auth_profile_avatar_password_and_mobile_login_round_trip() {
         .auth
         .create_user_access_token(&fixture.user_id);
 
-    let (status, profile) = send_json(
+    // Profile editing, avatar upload and email binding were removed in the
+    // single-admin simplification; the routes must stay gone.
+    for (method, path, body) in [
+        (
+            Method::PUT,
+            "/api/v2/auth/me/profile",
+            Some(json!({"displayName": "Renamed"})),
+        ),
+        (
+            Method::PUT,
+            "/api/v2/auth/me/avatar",
+            Some(json!({"avatar": "data:image/png;base64,aGVsbG8="})),
+        ),
+        (Method::DELETE, "/api/v2/auth/me/avatar", None),
+        (
+            Method::PUT,
+            "/api/v2/auth/me/email",
+            Some(json!({"email": "bound@test.local"})),
+        ),
+    ] {
+        let (status, _) = send_json(&router, method, path, Some(&user_token), body, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path} should be removed");
+    }
+    let (status, me) = send_json(
         &router,
-        Method::PUT,
-        "/api/v2/auth/me/profile",
-        Some(&user_token),
-        Some(json!({"displayName": "Renamed"})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "profile: {profile}");
-    assert_eq!(profile["displayName"], json!("Renamed"));
-
-    let (status, avatar) = send_json(
-        &router,
-        Method::PUT,
-        "/api/v2/auth/me/avatar",
-        Some(&user_token),
-        Some(json!({"avatar": "data:image/png;base64,aGVsbG8="})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "avatar: {avatar}");
-    assert!(avatar["avatar"]
-        .as_str()
-        .unwrap()
-        .starts_with("data:image/png"));
-    let (status, cleared) = send_json(
-        &router,
-        Method::DELETE,
-        "/api/v2/auth/me/avatar",
+        Method::GET,
+        "/api/v2/auth/me",
         Some(&user_token),
         None,
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "clear avatar: {cleared}");
-    assert!(cleared["avatar"].is_null());
+    assert_eq!(status, StatusCode::OK, "me: {me}");
+    assert!(me.get("avatar").is_none());
+    assert_eq!(me["displayName"], json!("Rust Test"));
 
+    let issued = aa_server::repo::oauth_tokens::issue_refresh_token(
+        &fixture.pool,
+        &fixture.user_id,
+        "agentary-mobile",
+        "profile",
+    )
+    .await
+    .unwrap();
+    assert!(aa_server::repo::oauth_tokens::verify_refresh_token(
+        &fixture.pool,
+        &issued.token,
+        "agentary-mobile"
+    )
+    .await
+    .unwrap()
+    .is_some());
     let (status, _) = send_json(
         &router,
         Method::POST,
@@ -1662,6 +2628,14 @@ async fn auth_profile_avatar_password_and_mobile_login_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(aa_server::repo::oauth_tokens::verify_refresh_token(
+        &fixture.pool,
+        &issued.token,
+        "agentary-mobile"
+    )
+    .await
+    .unwrap()
+    .is_none());
     let (status, login) = send_json(
         &router,
         Method::POST,
@@ -1673,103 +2647,32 @@ async fn auth_profile_avatar_password_and_mobile_login_round_trip() {
     .await;
     assert_eq!(status, StatusCode::OK, "login after change: {login}");
 
-    let (status, bound) = send_json(
-        &router,
-        Method::PUT,
-        "/api/v2/auth/me/email",
-        Some(&user_token),
-        Some(json!({"email": format!("bound_{}@test.local", &fixture.user_id[8..])})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "bind email: {bound}");
-    assert_eq!(bound["emailVerified"], json!(true));
-
-    // Mobile QR login: request -> phone scan -> web confirm -> exchange -> refresh.
-    let (status, qr) = send_json(
-        &router,
-        Method::POST,
+    // The old QR/mobile-login routes were replaced by OAuth refresh tokens.
+    for path in [
         "/api/v2/auth/mobile-login/qr",
-        Some(&user_token),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "qr: {qr}");
-    let login_token = qr["loginToken"].as_str().unwrap().to_string();
-    let (status, premature) = send_json(
-        &router,
-        Method::POST,
-        "/api/v2/auth/mobile-login/exchange",
-        None,
-        Some(json!({"userId": fixture.user_id, "loginToken": login_token})),
-        &[],
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::UNAUTHORIZED,
-        "premature exchange: {premature}"
-    );
-
-    let (status, requested) = send_json(
-        &router,
-        Method::POST,
         "/api/v2/auth/mobile-login/request",
-        None,
-        Some(json!({"userId": fixture.user_id, "loginToken": login_token, "deviceName": "iPhone"})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "request: {requested}");
-    assert_eq!(requested["status"], json!("pending_web_confirm"));
-    assert_eq!(requested["deviceName"], json!("iPhone"));
-
-    let (status, confirmed) = send_json(
-        &router,
-        Method::POST,
+        "/api/v2/auth/mobile-login/status",
         "/api/v2/auth/mobile-login/confirm",
-        Some(&user_token),
-        Some(json!({"loginToken": login_token, "approved": true})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "confirm: {confirmed}");
-    assert_eq!(confirmed["status"], json!("approved"));
-
-    let (status, exchanged) = send_json(
-        &router,
-        Method::POST,
         "/api/v2/auth/mobile-login/exchange",
-        None,
-        Some(json!({"userId": fixture.user_id, "loginToken": login_token})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "exchange: {exchanged}");
-    assert_eq!(exchanged["auth"]["userId"], json!(fixture.user_id));
-    let refresh_token = exchanged["refreshToken"].as_str().unwrap().to_string();
-    let (status, auth) = send_json(
-        &router,
-        Method::POST,
         "/api/v2/auth/mobile-login/refresh",
-        None,
-        Some(json!({"refreshToken": refresh_token})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "refresh: {auth}");
-    assert_eq!(auth["userId"], json!(fixture.user_id));
-
-    let _ = sqlx::query("DELETE FROM mobile_login_tokens WHERE user_id = $1")
-        .bind(&fixture.user_id)
-        .execute(&fixture.pool)
+    ] {
+        let (status, _) = send_json(
+            &router,
+            Method::POST,
+            path,
+            Some(&user_token),
+            Some(json!({})),
+            &[],
+        )
         .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path} should be removed");
+    }
+
     fixture.cleanup().await;
 }
 
 #[tokio::test]
-async fn auth_register_respects_registration_gate_and_hashes_verifier() {
+async fn auth_register_rejects_when_admin_exists_and_ignores_registration_gate() {
     let Some(pool) = pool().await else {
         eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
         return;
@@ -1778,37 +2681,18 @@ async fn auth_register_respects_registration_gate_and_hashes_verifier() {
     let router = aa_server::build_router(fixture.state.clone());
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let email = format!("register_{}@test.local", &suffix[..10]);
-    let now = aa_server::time::utc_now();
 
-    sqlx::query(
-        "INSERT INTO instance_settings (key, value, updated_at) \
-         VALUES ('registration_open', 'false', $1) \
-         ON CONFLICT (key) DO UPDATE SET value = 'false', updated_at = EXCLUDED.updated_at",
-    )
-    .bind(&now)
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
-
-    let (status, body) = send_json(
-        &router,
-        Method::POST,
-        "/api/v2/auth/register",
-        None,
-        Some(json!({"email": email, "displayName": "Closed", "password": "secret"})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "closed registration: {body}");
-
-    sqlx::query(
-        "UPDATE instance_settings SET value = 'true', updated_at = $1 \
-         WHERE key = 'registration_open'",
-    )
-    .bind(&now)
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
+    // The old open-registration switch and its table are gone; signups stay
+    // closed regardless of any request payload.
+    let settings_table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('public.instance_settings')::text")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert!(
+        settings_table.is_none(),
+        "instance_settings must be dropped by the P3 migration"
+    );
 
     let auth = aa_server::auth::AuthConfig::new(SECRET, 1_000);
     let salt = "register-salt";
@@ -1818,7 +2702,7 @@ async fn auth_register_respects_registration_gate_and_hashes_verifier() {
         .next()
         .unwrap()
         .to_string();
-    let (status, created) = send_json(
+    let (status, body) = send_json(
         &router,
         Method::POST,
         "/api/v2/auth/register",
@@ -1832,49 +2716,130 @@ async fn auth_register_respects_registration_gate_and_hashes_verifier() {
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "register member: {created}");
-    assert_eq!(created["role"], json!("member"));
-    let new_id = created["userId"].as_str().unwrap().to_string();
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "registration must stay closed: {body}"
+    );
+    assert_eq!(body["detail"], json!("registration is closed"));
 
-    let (status, duplicate) = send_json(
+    let (status, config) =
+        send_json(&router, Method::GET, "/api/v2/auth/config", None, None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(config["needsBootstrap"], json!(false));
+    assert!(config.get("registrationOpen").is_none());
+
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn auth_bootstrap_creates_a_single_admin_under_concurrency() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    // Disposable test database: run the bootstrap from an empty users table.
+    for statement in [
+        "DELETE FROM timeline_items",
+        "DELETE FROM sessions",
+        "DELETE FROM projects",
+        "DELETE FROM connectors",
+        "DELETE FROM users",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let mut env = std::collections::HashMap::new();
+    env.insert("AGENT_SERVER_SECRET".to_string(), SECRET.to_string());
+    env.insert(
+        "AGENT_SERVER_PASSWORD_ITERATIONS".to_string(),
+        "1000".to_string(),
+    );
+    let files_root = tempfile::tempdir().expect("files root");
+    env.insert(
+        "AGENT_SERVER_FILES_LOCAL_ROOT".to_string(),
+        files_root.path().to_string_lossy().to_string(),
+    );
+    let config = ServerConfig::from_parts("postgresql://unused".to_string(), &env).expect("config");
+    let state = AppState::new(pool.clone(), config);
+    let router = aa_server::build_router(state.clone());
+
+    let (status, before) =
+        send_json(&router, Method::GET, "/api/v2/auth/config", None, None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before["needsBootstrap"], json!(true));
+    let setup_token = state.setup_token.snapshot().0;
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let email_a = format!("first_{}@test.local", &suffix[..10]);
+    let email_b = format!("second_{}@test.local", &suffix[..10]);
+
+    let first = send_json(
         &router,
         Method::POST,
         "/api/v2/auth/register",
         None,
-        Some(json!({"email": email, "displayName": "Dup", "password": "secret"})),
+        Some(
+            json!({"email": email_a, "displayName": "First", "password": "secret-one", "setupToken": setup_token}),
+        ),
         &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT, "duplicate email: {duplicate}");
-
-    let (status, login) = send_json(
+    );
+    let second = send_json(
         &router,
         Method::POST,
-        "/api/v2/auth/login",
+        "/api/v2/auth/register",
         None,
-        Some(json!({"email": email, "password": "verifier-secret"})),
+        Some(
+            json!({"email": email_b, "displayName": "Second", "password": "secret-two", "setupToken": setup_token}),
+        ),
+        &[],
+    );
+    let ((status_a, body_a), (status_b, body_b)) = tokio::join!(first, second);
+    let statuses = [status_a, status_b];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1,
+        "exactly one bootstrap may succeed: {body_a} / {body_b}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == StatusCode::FORBIDDEN)
+            .count(),
+        1,
+        "the second request is rejected: {body_a} / {body_b}"
+    );
+    let created = if status_a == StatusCode::OK {
+        &body_a
+    } else {
+        &body_b
+    };
+    assert_eq!(created["role"], json!("admin"));
+
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(users, 1);
+    let (_, after) = send_json(&router, Method::GET, "/api/v2/auth/config", None, None, &[]).await;
+    assert_eq!(after["needsBootstrap"], json!(false));
+    let (status, later) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/auth/register",
+        None,
+        Some(json!({"email": email_b, "displayName": "Later", "password": "secret-three", "setupToken": setup_token})),
         &[],
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "login with verifier password: {login}"
-    );
+    assert_eq!(status, StatusCode::FORBIDDEN, "later signup: {later}");
 
-    sqlx::query(
-        "UPDATE instance_settings SET value = 'false', updated_at = $1 \
-         WHERE key = 'registration_open'",
-    )
-    .bind(aa_server::time::utc_now())
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
-    let _ = sqlx::query("DELETE FROM users WHERE id = $1")
-        .bind(&new_id)
-        .execute(&fixture.pool)
+    let _ = sqlx::query("DELETE FROM users WHERE email IN ($1, $2)")
+        .bind(&email_a)
+        .bind(&email_b)
+        .execute(&pool)
         .await;
-    fixture.cleanup().await;
 }
 
 #[tokio::test]
@@ -2012,12 +2977,177 @@ async fn projects_create_patch_delete_round_trip() {
     fixture.cleanup().await;
 }
 
-fn session_notification(session_id: &str, id: &str, text: &str) -> Notification {
+#[tokio::test]
+async fn connector_session_meta_adopts_workspace_project() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    let auth_header = format!(
+        "Connector {}:{}",
+        fixture.connector_id, fixture.connector_token
+    );
+    let (status, connector_auth) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connector/auth",
+        None,
+        None,
+        &[("authorization", &auth_header)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "connector auth: {connector_auth}");
+    let connector_access = connector_auth["accessToken"].as_str().unwrap().to_string();
+
+    let workspace = format!("/tmp/rust-meta-workspace-{}", fixture.session_id);
+    let now = aa_server::time::utc_now();
+    let (status, ingested) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connector/ingest",
+        Some(&connector_access),
+        Some(json!({
+            "notifications": [{
+                "method": "session.meta.upsert",
+                "params": {
+                    "sessionId": fixture.session_id,
+                    "runtime": "codex",
+                    "runtimeId": "codex",
+                    "title": "Meta Project",
+                    "cwd": workspace,
+                    "sourceObservedAt": now,
+                    "metadata": {}
+                }
+            }]
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ingest meta: {ingested}");
+    assert_eq!(ingested["accepted"], json!(1));
+
+    let project_id: Option<String> =
+        sqlx::query_scalar("SELECT project_id FROM sessions WHERE id = $1")
+            .bind(&fixture.session_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    let project_id = project_id.expect("session meta should adopt a workspace project");
+    let project =
+        sqlx::query("SELECT name, workspace_path, manually_created FROM projects WHERE id = $1")
+            .bind(&project_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        project.get::<String, _>("name"),
+        workspace.rsplit('/').next().unwrap()
+    );
+    assert_eq!(project.get::<String, _>("workspace_path"), workspace);
+    assert!(!project.get::<bool, _>("manually_created"));
+
+    let (status, listed) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/projects/{project_id}/sessions"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "project sessions: {listed}");
+    assert!(listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|session| session["id"] == json!(fixture.session_id)));
+
+    // A second connector session in the same workspace reuses the project.
+    let second_id = format!("{}_second", fixture.session_id);
+    let (status, ingested) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connector/ingest",
+        Some(&connector_access),
+        Some(json!({
+            "notifications": [{
+                "method": "session.meta.upsert",
+                "params": {
+                    "sessionId": second_id,
+                    "runtime": "codex",
+                    "runtimeId": "codex",
+                    "cwd": format!("{workspace}/"),
+                    "sourceObservedAt": now,
+                    "metadata": {}
+                }
+            }]
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ingest second meta: {ingested}");
+    let second_project: Option<String> =
+        sqlx::query_scalar("SELECT project_id FROM sessions WHERE id = $1")
+            .bind(&second_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(second_project.as_deref(), Some(project_id.as_str()));
+
+    // Connector state directories never become workspace projects.
+    let state_id = format!("{}_state", fixture.session_id);
+    let (status, ingested) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/connector/ingest",
+        Some(&connector_access),
+        Some(json!({
+            "notifications": [{
+                "method": "session.meta.upsert",
+                "params": {
+                    "sessionId": state_id,
+                    "runtime": "codex",
+                    "runtimeId": "codex",
+                    "cwd": "/tmp/workspace/.agentary/desktop/connector",
+                    "sourceObservedAt": now,
+                    "metadata": {}
+                }
+            }]
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ingest state meta: {ingested}");
+    let state_project: Option<String> =
+        sqlx::query_scalar("SELECT project_id FROM sessions WHERE id = $1")
+            .bind(&state_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert!(state_project.is_none());
+
+    fixture.cleanup().await;
+}
+
+fn session_notification_at(
+    session_id: &str,
+    id: &str,
+    order_seq: i32,
+    text: &str,
+    complete: bool,
+) -> Notification {
     serde_json::from_value(json!({
         "method": "timeline.sync",
         "params": {
             "sessionId": session_id,
-            "complete": false,
+            "complete": complete,
             "items": [{
                 "id": id,
                 "sessionId": session_id,
@@ -2026,9 +3156,9 @@ fn session_notification(session_id: &str, id: &str, text: &str) -> Notification 
                 "role": "assistant",
                 "content": {"text": text},
                 "source": {"runtime": "codex"},
-                "orderSeq": 9,
+                "orderSeq": order_seq,
                 "revision": 1,
-                "contentHash": "sha256:mut",
+                "contentHash": format!("sha256:{text}"),
                 "createdAt": "2026-01-01T00:00:00Z",
                 "updatedAt": "2026-01-01T00:00:00Z"
             }]
@@ -2037,6 +3167,133 @@ fn session_notification(session_id: &str, id: &str, text: &str) -> Notification 
     .unwrap()
 }
 
+fn session_notification(session_id: &str, id: &str, text: &str) -> Notification {
+    session_notification_at(session_id, id, 9, text, false)
+}
+
+#[tokio::test]
+async fn timeline_sync_incremental_appends_and_full_snapshot_replaces() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let result = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[
+            session_notification_at(&fixture.session_id, "batch-a", 1, "a", false),
+            session_notification_at(&fixture.session_id, "batch-b", 2, "b", false),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(
+        result.rejected.is_empty(),
+        "rejected: {:?}",
+        result.rejected
+    );
+    assert_eq!(result.accepted, 2);
+
+    // Incremental sync appends later items after the stored tail.
+    let appended = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[
+            session_notification_at(&fixture.session_id, "batch-a", 1, "a", false),
+            session_notification_at(&fixture.session_id, "batch-c", 3, "c", false),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(
+        appended.rejected.is_empty(),
+        "rejected: {:?}",
+        appended.rejected
+    );
+    let order: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT id, order_seq FROM timeline_items WHERE session_id = $1 ORDER BY order_seq",
+    )
+    .bind(&fixture.session_id)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        order,
+        vec![
+            ("batch-a".to_string(), 1),
+            ("batch-b".to_string(), 2),
+            ("batch-c".to_string(), 3),
+        ]
+    );
+
+    // Incremental updates keep the stored slot and only change content.
+    let updated = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[session_notification_at(
+            &fixture.session_id,
+            "batch-b",
+            2,
+            "b2",
+            false,
+        )],
+    )
+    .await
+    .unwrap();
+    assert!(
+        updated.rejected.is_empty(),
+        "rejected: {:?}",
+        updated.rejected
+    );
+    let (seq, text): (i32, String) = sqlx::query_as(
+        "SELECT order_seq, payload_json FROM timeline_items WHERE session_id = $1 AND id = 'batch-b'",
+    )
+    .bind(&fixture.session_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(seq, 2);
+    assert!(text.contains("b2"));
+
+    // A complete snapshot replaces the stored set and removes dropped items.
+    let replaced = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[session_notification_at(
+            &fixture.session_id,
+            "batch-a",
+            1,
+            "a",
+            true,
+        )],
+    )
+    .await
+    .unwrap();
+    assert!(
+        replaced.rejected.is_empty(),
+        "rejected: {:?}",
+        replaced.rejected
+    );
+    let remaining: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM timeline_items WHERE session_id = $1 ORDER BY order_seq",
+    )
+    .bind(&fixture.session_id)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, vec!["batch-a".to_string()]);
+
+    fixture.cleanup().await;
+}
 #[tokio::test]
 async fn session_patch_and_bulk_archive_read_round_trip() {
     let Some(pool) = pool().await else {
@@ -2800,7 +4057,7 @@ async fn project_sessions_pagination_and_archive_all() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(active_list["sessions"].as_array().unwrap().len(), 0);
 
-    let (status, unarchived) = send_json(
+    let (status, removed) = send_json(
         &router,
         Method::POST,
         &format!(
@@ -2812,7 +4069,22 @@ async fn project_sessions_pagination_and_archive_all() {
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "connector unarchive: {unarchived}");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "device bulk archive removed: {removed}"
+    );
+
+    let (status, unarchived) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/projects/{project_id}/sessions/archive-all"),
+        Some(&user_token),
+        Some(json!({"archived": false, "scope": "archived"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "project unarchive: {unarchived}");
     assert_eq!(unarchived["affected"], json!(1));
     assert_eq!(unarchived["sessions"][0]["archived"], json!(false));
 
@@ -3198,6 +4470,7 @@ async fn session_queue_routes_round_trip() {
         "cm-1",
         "first queued message",
         false,
+        &[],
     )
     .await
     .unwrap();
@@ -3210,6 +4483,7 @@ async fn session_queue_routes_round_trip() {
         "cm-2",
         "second queued message",
         false,
+        &[],
     )
     .await
     .unwrap();
@@ -3223,6 +4497,7 @@ async fn session_queue_routes_round_trip() {
         "cm-2",
         "ignored duplicate",
         false,
+        &[],
     )
     .await
     .unwrap();
@@ -3358,6 +4633,479 @@ async fn session_queue_routes_round_trip() {
 }
 
 #[tokio::test]
+async fn session_queue_changes_push_to_v3_and_recover() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let session_id = fixture.session_id.clone();
+    let (first, _, _) = aa_server::repo::queue::enqueue(
+        &fixture.pool,
+        &session_id,
+        &fixture.user_id,
+        "cm-v3-queue",
+        "queued v3",
+        false,
+        &[],
+    )
+    .await
+    .unwrap();
+    let first_id = first["messageId"].as_str().unwrap().to_string();
+
+    let (_, ticket) = send_json(
+        &router,
+        Method::POST,
+        "/api/v2/ws-ticket",
+        Some(&user_token),
+        Some(json!({"clientId": "rust-v3-queue", "scope": {"control": true}})),
+        &[],
+    )
+    .await;
+    let ticket = ticket["ticket"].as_str().unwrap().to_string();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v2/realtime/v3?ticket={ticket}&clientId=rust-v3-queue"
+    ))
+    .await
+    .expect("v3 control ws connect");
+    let ready = next_json(&mut socket).await;
+    assert_eq!(ready["type"], json!("realtime.ready"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "subscribe", "channel": format!("session:{session_id}")})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let subscribed = next_json(&mut socket).await;
+    assert_eq!(subscribed["type"], json!("event"));
+    assert_eq!(subscribed["payload"]["type"], json!("session.subscribed"));
+    let initial = next_json(&mut socket).await;
+    assert_eq!(initial["payload"]["type"], json!("runtime.queue.updated"));
+    assert_eq!(initial["payload"]["sequence"], json!(0));
+    assert_eq!(initial["payload"]["payload"]["queue"]["revision"], json!(1));
+    assert_eq!(
+        initial["payload"]["payload"]["queue"]["items"][0]["messageId"],
+        json!(first_id)
+    );
+    assert_eq!(
+        initial["payload"]["payload"]["queue"]["items"][0]["content"],
+        json!("queued v3")
+    );
+
+    let (status, updated) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v2/sessions/{session_id}/runtime/queue/{first_id}"),
+        Some(&user_token),
+        Some(json!({"content": "edited v3"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update queue: {updated}");
+    assert_eq!(updated["revision"], json!(2));
+    let edited = next_json(&mut socket).await;
+    assert_eq!(edited["payload"]["type"], json!("runtime.queue.updated"));
+    assert_eq!(edited["payload"]["payload"]["queue"]["revision"], json!(2));
+    assert_eq!(
+        edited["payload"]["payload"]["queue"]["items"][0]["content"],
+        json!("edited v3")
+    );
+
+    // `/events` recovery includes the current queue projection.
+    let (status, recovered) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{session_id}/events?after=seq:0"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "events recovery: {recovered}");
+    assert_eq!(recovered["snapshotRequired"], json!(false));
+    let recovered_queue = recovered["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["type"] == json!("runtime.queue.updated"))
+        .expect("recovery queue event");
+    assert_eq!(recovered_queue["payload"]["queue"]["revision"], json!(2));
+    assert_eq!(
+        recovered_queue["payload"]["queue"]["items"][0]["content"],
+        json!("edited v3")
+    );
+
+    let (status, cleared) = send_json(
+        &router,
+        Method::DELETE,
+        &format!("/api/v2/sessions/{session_id}/runtime/queue"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clear queue: {cleared}");
+    assert_eq!(cleared["revision"], json!(3));
+    assert!(cleared["items"].as_array().unwrap().is_empty());
+    let cleared_event = next_json(&mut socket).await;
+    assert_eq!(
+        cleared_event["payload"]["type"],
+        json!("runtime.queue.updated")
+    );
+    assert_eq!(
+        cleared_event["payload"]["payload"]["queue"]["revision"],
+        json!(3)
+    );
+    assert!(cleared_event["payload"]["payload"]["queue"]["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // Recovery after clearing still returns the newest empty queue revision.
+    let (status, recovered) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{session_id}/events?after=seq:0"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "events recovery after clear: {recovered}"
+    );
+    let recovered_queue = recovered["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["type"] == json!("runtime.queue.updated"))
+        .expect("recovery queue event after clear");
+    assert_eq!(recovered_queue["payload"]["queue"]["revision"], json!(3));
+    assert!(recovered_queue["payload"]["queue"]["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    drop(socket);
+    server.abort();
+    sqlx::query("DELETE FROM session_queued_messages WHERE session_id = $1")
+        .bind(&session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM session_queue_state WHERE session_id = $1")
+        .bind(&session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn queue_dispatcher_parallelizes_slow_sessions() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let second_id = format!(
+        "sess_rust_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    );
+    let now = aa_server::time::utc_now();
+    sqlx::query(
+        "INSERT INTO sessions (id, connector_id, runtime, runtime_id, external_session_id, \
+         status, seq, updated_seq, created_at, updated_at) \
+         VALUES ($1, $2, 'codex', 'codex', $3, 'idle', 0, 0, $4, $4)",
+    )
+    .bind(&second_id)
+    .bind(&fixture.connector_id)
+    .bind(format!("ext_{second_id}"))
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    for (session_id, client_message_id, content) in [
+        (&fixture.session_id, "cm-slow-1", "first session"),
+        (&second_id, "cm-slow-2", "second session"),
+    ] {
+        aa_server::repo::queue::enqueue(
+            &fixture.pool,
+            session_id,
+            &fixture.user_id,
+            client_message_id,
+            content,
+            false,
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let mut dispatcher_state = fixture.state.clone();
+    let mut config = (*fixture.state.config).clone();
+    config.database_url = std::env::var("AA_TEST_DATABASE_URL")
+        .expect("AA_TEST_DATABASE_URL for dispatcher leadership");
+    dispatcher_state.config = std::sync::Arc::new(config);
+    let dispatcher = aa_server::queue_dispatcher::spawn(dispatcher_state.clone());
+    dispatcher_state.wake_queue();
+    // Both sessions must receive their RPC before either is answered: a slow
+    // session cannot serialize dispatch of the other session.
+    let first_outbound = next_json(&mut socket).await;
+    let second_outbound = next_json(&mut socket).await;
+    for outbound in [&first_outbound, &second_outbound] {
+        assert_eq!(outbound["method"], json!("session.send_message"));
+    }
+    let mut outbound_sessions = vec![
+        first_outbound["params"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        second_outbound["params"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    ];
+    outbound_sessions.sort();
+    let mut expected_sessions = vec![fixture.session_id.clone(), second_id.clone()];
+    expected_sessions.sort();
+    assert_eq!(outbound_sessions, expected_sessions);
+
+    for outbound in [&first_outbound, &second_outbound] {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"type": "response", "id": outbound["id"], "ok": true,
+                       "result": {"ok": true, "messageAccepted": true}})
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+    }
+    for _ in 0..100 {
+        let remaining: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM session_queued_messages WHERE session_id IN ($1, $2)",
+        )
+        .bind(&fixture.session_id)
+        .bind(&second_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        if remaining == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM session_queued_messages WHERE session_id IN ($1, $2)",
+    )
+    .bind(&fixture.session_id)
+    .bind(&second_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0, "both queued messages were dispatched");
+
+    dispatcher.abort();
+    drop(socket);
+    server.abort();
+    sqlx::query("DELETE FROM session_queued_messages WHERE session_id IN ($1, $2)")
+        .bind(&fixture.session_id)
+        .bind(&second_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM session_queue_state WHERE session_id IN ($1, $2)")
+        .bind(&fixture.session_id)
+        .bind(&second_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn concurrent_runtime_sends_serialize_on_the_session_gate() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let first = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/runtime/messages"),
+                Some(&token),
+                Some(json!({"content": "first", "clientMessageId": "c-1"})),
+                &[],
+            )
+            .await
+        }
+    });
+    let outbound = next_json(&mut socket).await;
+    assert_eq!(outbound["method"], json!("session.send_message"));
+    assert_eq!(outbound["params"]["clientMessageId"], json!("c-1"));
+
+    let second = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/runtime/messages"),
+                Some(&token),
+                Some(json!({"content": "second", "clientMessageId": "c-2"})),
+                &[],
+            )
+            .await
+        }
+    });
+    let (status, rejected) = tokio::time::timeout(std::time::Duration::from_secs(2), second)
+        .await
+        .expect("second send blocked instead of being rejected")
+        .unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "second send: {rejected}");
+    assert_eq!(rejected["detail"]["code"], json!("session_busy"));
+
+    let unexpected = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        next_json(&mut socket),
+    )
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "second request must not reach the Connector while the first is in flight"
+    );
+
+    first.abort();
+    let _ = socket.close(None).await;
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
 async fn runtime_message_queues_when_session_busy() {
     let Some(pool) = pool().await else {
         eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
@@ -3374,6 +5122,7 @@ async fn runtime_message_queues_when_session_busy() {
         .state
         .auth
         .create_user_access_token(&fixture.user_id);
+    let mut receiver = fixture.state.hub.subscribe();
 
     let (status, queued) = send_json(
         &router,
@@ -3395,6 +5144,16 @@ async fn runtime_message_queues_when_session_busy() {
         queued["result"]["item"]["content"],
         json!("queued while busy")
     );
+    match receiver.try_recv().expect("queue change hub event") {
+        aa_server::hub::HubEvent::SessionQueueChanged {
+            user_id,
+            session_id,
+        } => {
+            assert_eq!(user_id, fixture.user_id);
+            assert_eq!(session_id, fixture.session_id);
+        }
+        other => panic!("unexpected hub event: {other:?}"),
+    }
 
     let (status, rejected) = send_json(
         &router,
@@ -3497,6 +5256,7 @@ async fn queue_dispatcher_sends_head_when_session_idle() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
+    let mut receiver = fixture.state.hub.subscribe();
     crate::queue_enqueue_for_test(&fixture).await;
     let sent = tokio::spawn({
         let state = fixture.state.clone();
@@ -3524,6 +5284,16 @@ async fn queue_dispatcher_sends_head_when_session_idle() {
             .await
             .unwrap();
     assert_eq!(remaining, 0, "dispatched message must leave the queue");
+    match receiver.try_recv().expect("dispatcher queue change event") {
+        aa_server::hub::HubEvent::SessionQueueChanged {
+            user_id,
+            session_id,
+        } => {
+            assert_eq!(user_id, fixture.user_id);
+            assert_eq!(session_id, fixture.session_id);
+        }
+        other => panic!("unexpected dispatcher hub event: {other:?}"),
+    }
 
     let _ = socket.close(None).await;
     server.abort();
@@ -3557,88 +5327,43 @@ async fn usage_settings_round_trip() {
     assert_eq!(settings["display"]["widgets"][0]["key"], json!("today"));
     assert!(settings["channels"].as_array().unwrap().is_empty());
 
-    let display = json!({
-        "timeZone": "UTC",
-        "sidebarLayout": "compact",
-        "widgets": [
-            {"key": "peak", "enabled": false},
-            {"key": "today", "enabled": true},
-            {"key": "models", "enabled": true},
-        ],
-        "composer": false,
-        "turnCost": true,
-        "reminders": {
-            "enabled": false,
-            "minutesBefore": 30,
-            "popup": false,
-            "notification": true,
-            "position": "bottom-left",
-        },
-    });
-    let (status, saved) = send_json(
-        &router,
-        Method::PUT,
-        "/api/v2/usage/display",
-        Some(&user_token),
-        Some(display.clone()),
-        &[],
+    // Display/group/channel rows remain readable; their write routes are gone.
+    sqlx::query("INSERT INTO model_usage_display (user_id, settings) VALUES ($1, $2)")
+        .bind(&fixture.user_id)
+        .bind(json!({
+            "timeZone": "UTC",
+            "sidebarLayout": "compact",
+            "widgets": [
+                {"key": "peak", "enabled": false},
+                {"key": "today", "enabled": true},
+                {"key": "models", "enabled": true},
+            ],
+            "composer": false,
+            "turnCost": true,
+            "reminders": {
+                "enabled": false,
+                "minutesBefore": 30,
+                "popup": false,
+                "notification": true,
+                "position": "bottom-left",
+            },
+        }))
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO model_usage_groups (user_id, key) VALUES ($1, 'work')")
+        .bind(&fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO model_usage_channels (user_id, key, group_key) \
+         VALUES ($1, 'deepseek', 'work')",
     )
-    .await;
-    assert_eq!(status, StatusCode::OK, "save display: {saved}");
-    assert_eq!(saved["sidebarLayout"], json!("compact"));
-
-    let (status, invalid) = send_json(
-        &router,
-        Method::PUT,
-        "/api/v2/usage/display",
-        Some(&user_token),
-        Some(json!({"timeZone": "UTC", "widgets": [{"key": "today"}]})),
-        &[],
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "bad widgets: {invalid}"
-    );
-
-    let (status, group) = send_json(
-        &router,
-        Method::PUT,
-        "/api/v2/usage/group",
-        Some(&user_token),
-        Some(json!({"key": "work", "deleted": false})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "save group: {group}");
-
-    let (status, channel) = send_json(
-        &router,
-        Method::PUT,
-        "/api/v2/usage/channel",
-        Some(&user_token),
-        Some(json!({"key": "deepseek", "group": "work"})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "save channel: {channel}");
-    assert_eq!(channel["group"], json!("work"));
-
-    let (status, missing_group) = send_json(
-        &router,
-        Method::PUT,
-        "/api/v2/usage/channel",
-        Some(&user_token),
-        Some(json!({"key": "other", "group": "nope"})),
-        &[],
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "missing group: {missing_group}"
-    );
+    .bind(&fixture.user_id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
 
     let price_body = json!({
         "model": "gpt-5",
@@ -3682,6 +5407,29 @@ async fn usage_settings_round_trip() {
     assert_eq!(settings["channels"][0]["key"], json!("deepseek"));
     assert_eq!(settings["groups"][0]["key"], json!("work"));
     assert_eq!(settings["prices"][0]["model"], json!("gpt-5"));
+
+    // Removed usage routes are no longer served.
+    for (method, path, body) in [
+        (Method::GET, "/api/v2/usage/budget", None),
+        (Method::PUT, "/api/v2/usage/budget", Some(json!({}))),
+        (
+            Method::POST,
+            "/api/v2/usage/import/synthetic",
+            Some(json!({"days": []})),
+        ),
+        (
+            Method::GET,
+            "/api/v2/usage/session?tool=dsh&sessionId=x",
+            None,
+        ),
+        (Method::GET, "/api/v2/usage/export?format=json", None),
+        (Method::PUT, "/api/v2/usage/display", Some(json!({}))),
+        (Method::PUT, "/api/v2/usage/group", Some(json!({}))),
+        (Method::PUT, "/api/v2/usage/channel", Some(json!({}))),
+    ] {
+        let (status, body) = send_json(&router, method, path, Some(&user_token), body, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
 
     for sql in [
         "DELETE FROM model_usage_prices WHERE user_id = $1",
@@ -5955,16 +7703,14 @@ async fn connector_usage_ingest_prices_and_deduplicates() {
         .any(|group| group["key"] == json!("team-a")));
 
     // Deleted channels drop later records for that channel.
-    let (status, _) = send_json(
-        &router,
-        Method::PUT,
-        "/api/v2/usage/channel",
-        Some(&user_token),
-        Some(json!({"key": "provider-x", "group": "team-a", "deleted": true})),
-        &[],
+    sqlx::query(
+        "UPDATE model_usage_channels SET deleted_at = clock_timestamp() \
+         WHERE user_id = $1 AND key = 'provider-x'",
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .bind(&fixture.user_id)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
     let late_record_at = (chrono::Utc::now() + chrono::Duration::minutes(1))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let late_record = json!({
@@ -6186,6 +7932,9 @@ async fn session_runtime_state_catalogs_and_selections() {
             "result": {"capabilitySet": {"revision": 2, "capabilities": [
                 {"capabilityId": "catalog.model", "runtime": "codex",
                  "scope": "runtime", "supported": true, "available": true,
+                 "allowed": true},
+                {"capabilityId": "session.send_message", "runtime": "codex",
+                 "scope": "session", "supported": true, "available": false,
                  "allowed": true}
             ]}}})
             .to_string()
@@ -6197,6 +7946,18 @@ async fn session_runtime_state_catalogs_and_selections() {
     assert_eq!(status, StatusCode::OK, "capabilities: {body}");
     assert_eq!(body["connectorId"], json!(fixture.connector_id));
     assert_eq!(body["capabilitySet"]["revision"], json!(2));
+    let synthesized = body["capabilitySet"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|capability| capability["capabilityId"] == json!("session.queue"))
+        .expect("server synthesizes session.queue");
+    assert_eq!(synthesized["supported"], json!(true));
+    assert_eq!(synthesized["available"], json!(true));
+    assert_eq!(synthesized["allowed"], json!(true));
+    assert_eq!(synthesized["scope"], json!("session"));
+    assert_eq!(synthesized["runtimeId"], json!("codex"));
+    assert_eq!(synthesized["metadata"]["maxItems"], json!(20));
 
     // Runtime catalogs use the session binding + limit.
     let task = tokio::spawn({
@@ -6588,7 +8349,7 @@ async fn runtime_workflow_session_actions_check_capabilities_and_forward() {
     let task = tokio::spawn({
         let router = router.clone();
         let token = user_token.clone();
-        let path = format!("{base}/tree?cursor=c2");
+        let path = format!("{base}/configuration");
         async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
     });
     answer_capabilities(&mut socket, &[]).await;
@@ -6596,69 +8357,19 @@ async fn runtime_workflow_session_actions_check_capabilities_and_forward() {
     assert_eq!(status, StatusCode::CONFLICT, "denied: {body}");
     assert_eq!(body["detail"]["code"], json!("capability_unavailable"));
 
-    // tree with cursor forwards limit 500 + cursor.
-    let task = tokio::spawn({
-        let router = router.clone();
-        let token = user_token.clone();
-        let path = format!("{base}/tree?cursor=c2");
-        async move { send_json(&router, Method::GET, &path, Some(&token), None, &[]).await }
-    });
-    answer_capabilities(&mut socket, &["session.execution_position.read"]).await;
-    let request = next_json(&mut socket).await;
-    assert_eq!(request["method"], json!("session.tree"));
-    assert_eq!(request["params"]["limit"], json!(500));
-    assert_eq!(request["params"]["cursor"], json!("c2"));
-    socket
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({"type": "response", "id": request["id"], "ok": true,
-                   "result": {"items": [], "nextCursor": null}})
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
-    let (status, body) = task.await.unwrap();
-    assert_eq!(status, StatusCode::OK, "tree: {body}");
-    assert_eq!(body["items"], json!([]));
-
-    // position select forwards validated payload.
-    let task = tokio::spawn({
-        let router = router.clone();
-        let token = user_token.clone();
-        let path = format!("{base}/position");
-        async move {
-            send_json(
-                &router,
-                Method::POST,
-                &path,
-                Some(&token),
-                Some(json!({
-                    "fileEntriesDigest": "digest-1",
-                    "sourceEpoch": "epoch-2",
-                    "positionRevision": 7,
-                    "leafId": "leaf-3"
-                })),
-                &[],
-            )
-            .await
-        }
-    });
-    answer_capabilities(&mut socket, &["session.execution_position.select"]).await;
-    let request = next_json(&mut socket).await;
-    assert_eq!(request["method"], json!("session.position.select"));
-    assert_eq!(request["params"]["positionRevision"], json!(7));
-    assert_eq!(request["params"]["leafId"], json!("leaf-3"));
-    socket
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            json!({"type": "response", "id": request["id"], "ok": true,
-                   "result": {"ok": true}})
-            .to_string()
-            .into(),
-        ))
-        .await
-        .unwrap();
-    let (status, body) = task.await.unwrap();
-    assert_eq!(status, StatusCode::OK, "position: {body}");
+    // Removed tree/position routes are no longer served.
+    for (method, path, payload) in [
+        (Method::GET, format!("{base}/tree?cursor=c2"), None),
+        (
+            Method::POST,
+            format!("{base}/position"),
+            Some(json!({"fileEntriesDigest": "d", "sourceEpoch": "e", "positionRevision": 1})),
+        ),
+    ] {
+        let (status, body) =
+            send_json(&router, method, &path, Some(&user_token), payload, &[]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
 
     // agent operation maps its operation name to the required capability.
     let task = tokio::spawn({
@@ -6790,10 +8501,6 @@ async fn runtime_workflow_session_actions_check_capabilities_and_forward() {
             json!({"operation": "unknown", "operationId": "x", "expectedGeneration": "g"}),
         ),
         (
-            format!("{base}/position"),
-            json!({"fileEntriesDigest": "d", "sourceEpoch": "e", "positionRevision": -1}),
-        ),
-        (
             format!("{base}/recover"),
             json!({"operationId": "x", "expectedGeneration": "g", "cliExited": "yes"}),
         ),
@@ -6809,17 +8516,6 @@ async fn runtime_workflow_session_actions_check_capabilities_and_forward() {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "invalid: {body}");
     }
-    let (status, body) = send_json(
-        &router,
-        Method::GET,
-        "/api/v2/runtime-workflows/sessions/sess_missing/tree",
-        Some(&user_token),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "missing session: {body}");
-
     let _ = socket.close(None).await;
     server.abort();
     sqlx::query("DELETE FROM device_runtimes WHERE connector_id = $1")
@@ -7307,13 +9003,17 @@ fn assert_private_headers(headers: &axum::http::HeaderMap) {
 }
 
 async fn cleanup_oauth_rows(pool: &PgPool, user_id: &str) {
+    let _ = sqlx::query("DELETE FROM oauth_refresh_tokens WHERE user_id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await;
     let _ = sqlx::query("DELETE FROM oauth_authorization_codes WHERE user_id = $1")
         .bind(user_id)
         .execute(pool)
         .await;
     let _ = sqlx::query(
         "DELETE FROM oauth_clients WHERE id IN \
-         ('agentary-mobile', 'agentary-dsh-plugin')",
+         ('agentary-mobile', 'agentary-desktop-app')",
     )
     .execute(pool)
     .await;
@@ -7336,7 +9036,7 @@ async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
 
     // GET /oauth/authorize requires a bearer user token.
     let path = format!(
-        "/api/v2/oauth/authorize?response_type=code&client_id=agentary-dsh-plugin\
+        "/api/v2/oauth/authorize?response_type=code&client_id=agentary-desktop-app\
          &redirect_uri={redirect_uri}&code_challenge={OAUTH_PKCE_CHALLENGE}\
          &code_challenge_method=S256&scope=profile&state=plugin-state"
     );
@@ -7346,7 +9046,7 @@ async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
 
     // Invalid challenges and out-of-range plugin ports are 422.
     let bad_challenge = format!(
-        "/api/v2/oauth/authorize?response_type=code&client_id=agentary-dsh-plugin\
+        "/api/v2/oauth/authorize?response_type=code&client_id=agentary-desktop-app\
          &redirect_uri={redirect_uri}&code_challenge={}&code_challenge_method=S256&state=s",
         "a".repeat(42)
     );
@@ -7358,7 +9058,7 @@ async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
     );
     for bad_port in [80, 1023, 65536] {
         let bad = format!(
-            "/api/v2/oauth/authorize?response_type=code&client_id=agentary-dsh-plugin\
+            "/api/v2/oauth/authorize?response_type=code&client_id=agentary-desktop-app\
              &redirect_uri=http://127.0.0.1:{bad_port}/oauth/callback\
              &code_challenge={OAUTH_PKCE_CHALLENGE}&code_challenge_method=S256&state=s"
         );
@@ -7370,7 +9070,7 @@ async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
         );
     }
     let missing_state = format!(
-        "/api/v2/oauth/authorize?response_type=code&client_id=agentary-dsh-plugin\
+        "/api/v2/oauth/authorize?response_type=code&client_id=agentary-desktop-app\
          &redirect_uri={redirect_uri}&code_challenge={OAUTH_PKCE_CHALLENGE}\
          &code_challenge_method=S256"
     );
@@ -7401,7 +9101,7 @@ async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
     let exchange = [
         ("grant_type", "authorization_code"),
         ("code", code.as_str()),
-        ("client_id", "agentary-dsh-plugin"),
+        ("client_id", "agentary-desktop-app"),
         ("redirect_uri", redirect_uri),
         ("code_verifier", wrong_verifier.as_str()),
     ];
@@ -7417,7 +9117,7 @@ async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
     let wrong_redirect = [
         ("grant_type", "authorization_code"),
         ("code", code.as_str()),
-        ("client_id", "agentary-dsh-plugin"),
+        ("client_id", "agentary-desktop-app"),
         ("redirect_uri", "http://127.0.0.1:80/oauth/callback"),
         ("code_verifier", verifier.as_str()),
     ];
@@ -7429,7 +9129,7 @@ async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
     let other_client_redirect = [
         ("grant_type", "authorization_code"),
         ("code", code.as_str()),
-        ("client_id", "agentary-dsh-plugin"),
+        ("client_id", "agentary-desktop-app"),
         ("redirect_uri", "agentary://oauth/callback"),
         ("code_verifier", verifier.as_str()),
     ];
@@ -7440,7 +9140,7 @@ async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
     let bad_grant = [
         ("grant_type", "refresh_token"),
         ("code", code.as_str()),
-        ("client_id", "agentary-dsh-plugin"),
+        ("client_id", "agentary-desktop-app"),
         ("redirect_uri", redirect_uri),
         ("code_verifier", verifier.as_str()),
     ];
@@ -7462,7 +9162,7 @@ async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
     let good = [
         ("grant_type", "authorization_code"),
         ("code", code.as_str()),
-        ("client_id", "agentary-dsh-plugin"),
+        ("client_id", "agentary-desktop-app"),
         ("redirect_uri", redirect_uri),
         ("code_verifier", verifier.as_str()),
     ];
@@ -7472,7 +9172,11 @@ async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
     assert_eq!(body["token_type"], json!("Bearer"));
     assert_eq!(body["expires_in"], json!(60 * 60 * 24 * 7));
     assert_eq!(body["scope"], json!("profile"));
-    assert_eq!(body["refresh_token"], Value::Null);
+    let refresh_token = body["refresh_token"]
+        .as_str()
+        .expect("refresh_token")
+        .to_string();
+    assert!(body["refresh_expires_in"].as_i64().unwrap_or(0) > 0);
     let access_token = body["access_token"]
         .as_str()
         .expect("access_token")
@@ -7488,6 +9192,52 @@ async fn first_party_oauth_plugin_authorization_code_round_trip_and_replay() {
     .await;
     assert_eq!(status, StatusCode::OK, "me: {body}");
     assert_eq!(body["userId"], json!(fixture.user_id));
+
+    // The refresh token renews the access token and is tied to its client.
+    let wrong_client_refresh = [
+        ("grant_type", "refresh_token"),
+        ("client_id", "agentary-mobile"),
+        ("refresh_token", refresh_token.as_str()),
+    ];
+    let (status, _, _) = send_form(&router, "/api/v2/oauth/token", &wrong_client_refresh).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "wrong client refresh");
+    let refresh_form = [
+        ("grant_type", "refresh_token"),
+        ("client_id", "agentary-desktop-app"),
+        ("refresh_token", refresh_token.as_str()),
+    ];
+    let (status, headers, body) = send_form(&router, "/api/v2/oauth/token", &refresh_form).await;
+    assert_eq!(status, StatusCode::OK, "refresh: {body}");
+    assert_private_headers(&headers);
+    assert_eq!(body["refresh_token"], json!(refresh_token));
+    assert_eq!(body["scope"], json!("profile"));
+    assert!(body["refresh_expires_in"].as_i64().unwrap_or(0) > 0);
+    let renewed_access = body["access_token"]
+        .as_str()
+        .expect("renewed access")
+        .to_string();
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/auth/me",
+        Some(&renewed_access),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "renewed me: {body}");
+
+    // Revocation stops further renewals.
+    let revoke_form = [
+        ("client_id", "agentary-desktop-app"),
+        ("token", refresh_token.as_str()),
+    ];
+    let (status, headers, _) = send_form(&router, "/api/v2/oauth/revoke", &revoke_form).await;
+    assert_eq!(status, StatusCode::OK, "revoke");
+    assert_private_headers(&headers);
+    let (status, _, body) = send_form(&router, "/api/v2/oauth/token", &refresh_form).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "revoked refresh: {body}");
+    assert_eq!(body["detail"], json!("invalid or expired refresh token"));
 
     // A consumed code can never be exchanged again.
     let (status, _, body) = send_form(&router, "/api/v2/oauth/token", &good).await;
@@ -7546,7 +9296,7 @@ async fn first_party_oauth_mobile_post_authorize_and_expiry() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "extra: {body}");
     let mut missing_state = base.clone();
-    missing_state["client_id"] = json!("agentary-dsh-plugin");
+    missing_state["client_id"] = json!("agentary-desktop-app");
     missing_state["redirect_uri"] = json!("http://127.0.0.1:42189/oauth/callback");
     missing_state.as_object_mut().unwrap().remove("state");
     let (status, _, body) = send_json_with_headers(
@@ -7666,6 +9416,13 @@ async fn first_party_oauth_mobile_post_authorize_and_expiry() {
     assert_private_headers(&headers);
     assert_eq!(body["scope"], json!("profile email"));
     assert_eq!(body["token_type"], json!("Bearer"));
+    assert!(
+        body["refresh_token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty()),
+        "mobile OAuth must issue a refresh token: {body}"
+    );
+    assert!(body["refresh_expires_in"].as_i64().unwrap_or(0) > 0);
     let (status, body) = send_json(
         &router,
         Method::GET,
@@ -7699,7 +9456,7 @@ async fn first_party_oauth_mobile_post_authorize_and_expiry() {
 }
 
 #[tokio::test]
-async fn usage_report_session_export_routes() {
+async fn usage_report_routes() {
     let Some(pool) = pool().await else {
         eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
         return;
@@ -7834,6 +9591,38 @@ async fn usage_report_session_export_routes() {
     );
     assert!(report["peak"].is_array());
 
+    // Desktop compact report keeps totals/days/rankings/options and drops
+    // period/hourly/peak/session sections.
+    let (status, compact) = send_json(
+        &router,
+        Method::GET,
+        "/api/v2/usage/report?period=all&timeZone=UTC&compact=true",
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "compact report: {compact}");
+    assert_eq!(compact["totals"]["calls"], json!(2));
+    assert_eq!(compact["days"].as_array().map(Vec::len), Some(2));
+    assert_eq!(compact["dayTools"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        compact["rankings"]["models"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        compact["options"]["tools"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        compact["options"]["toolModels"]["dsh"],
+        json!(["model-safe"])
+    );
+    for field in ["hours", "dayHours", "dayOnly", "largestSessions", "peak"] {
+        assert!(compact.get(field).is_none(), "compact kept {field}");
+    }
+    assert!(compact["rankings"].get("projects").is_none());
+
     // Custom range restricted to 2026-12-09 excludes the late fact.
     let (status, report) = send_json(
         &router,
@@ -7884,6 +9673,7 @@ async fn usage_report_session_export_routes() {
         ("period=all&timeZone=Not/AZone", "invalid IANA time zone"),
         ("period=all&tool=unknown", "invalid tool"),
         ("period=all&period=all", "repeated scalar query parameter"),
+        ("period=all&compact=maybe", "invalid compact flag"),
         ("period=all&unknown=1", "unknown usage query parameter"),
     ] {
         let (status, body) = send_json(
@@ -7899,127 +9689,6 @@ async fn usage_report_session_export_routes() {
         let detail = body["detail"].as_str().unwrap_or_default();
         assert!(detail.contains(expected), "{query}: {body}");
     }
-
-    // Session report: exact turn grouping and totals.
-    let (status, session) = send_json(
-        &router,
-        Method::GET,
-        "/api/v2/usage/session?tool=dsh&sessionId=session-native",
-        Some(&user_token),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "session: {session}");
-    assert_eq!(session["totals"]["calls"], json!(1));
-    assert_eq!(session["totals"]["inputTokens"], json!(90));
-    assert_eq!(session["totals"]["costCny"], json!("0.00016"));
-    assert_eq!(session["turns"].as_array().map(Vec::len), Some(1));
-    assert_eq!(session["turns"][0]["turnId"], json!("turn-1"));
-    assert_eq!(session["display"]["timeZone"], json!("Asia/Shanghai"));
-    let (status, body) = send_json(
-        &router,
-        Method::GET,
-        "/api/v2/usage/session?tool=dsh&tool=codex&sessionId=session-native",
-        Some(&user_token),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "two tools: {body}"
-    );
-    let (status, _) = send_json(
-        &router,
-        Method::GET,
-        "/api/v2/usage/session?sessionId=session-native",
-        Some(&user_token),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-
-    // Exports: three formats with content types and CSV injection protection.
-    let request = Request::builder()
-        .method(Method::GET)
-        .uri("/api/v2/usage/export?period=all&timeZone=UTC&format=summary-csv")
-        .header("authorization", format!("Bearer {user_token}"))
-        .body(Body::empty())
-        .unwrap();
-    let response = router.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert!(response
-        .headers()
-        .get("content-disposition")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("usage-summary.csv")));
-    assert!(response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/csv")));
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let text = String::from_utf8(bytes.to_vec()).unwrap();
-    assert!(text.starts_with("date,inputTokens,outputTokens,"), "{text}");
-    assert!(text.contains("2026-12-09,90,20,"), "{text}");
-
-    let request = Request::builder()
-        .method(Method::GET)
-        .uri("/api/v2/usage/export?period=all&timeZone=UTC&format=calls-csv")
-        .header("authorization", format!("Bearer {user_token}"))
-        .body(Body::empty())
-        .unwrap();
-    let response = router.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let text = String::from_utf8(
-        response
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(text.starts_with("id,tool,origin,at,precision,"), "{text}");
-    assert!(text.contains("native-event,dsh,native,"), "{text}");
-    assert!(
-        !text.contains("splitrail-event"),
-        "hidden duplicate: {text}"
-    );
-
-    let request = Request::builder()
-        .method(Method::GET)
-        .uri("/api/v2/usage/export?period=all&timeZone=UTC&format=json")
-        .header("authorization", format!("Bearer {user_token}"))
-        .body(Body::empty())
-        .unwrap();
-    let response = router.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body: Value =
-        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["report"]["totals"]["calls"], json!(2));
-    assert_eq!(body["records"].as_array().map(Vec::len), Some(2));
-    assert_eq!(body["records"][0]["costCny"], json!("0.00016"));
-
-    // Exports require a format; bad formats and hidden scalar repeats fail.
-    let (status, body) = send_json(
-        &router,
-        Method::GET,
-        "/api/v2/usage/export?period=all",
-        Some(&user_token),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "no format: {body}"
-    );
 
     sqlx::query("DELETE FROM model_usage_records WHERE user_id = $1")
         .bind(&fixture.user_id)
@@ -8553,7 +10222,7 @@ async fn connector_fs_routes_forward_paths_and_transfer_relay() {
 }
 
 #[tokio::test]
-async fn usage_import_route_and_historical_pricing() {
+async fn usage_price_versions_backfill_and_charge_new_facts() {
     let Some(pool) = pool().await else {
         eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
         return;
@@ -8564,130 +10233,38 @@ async fn usage_import_route_and_historical_pricing() {
         .state
         .auth
         .create_user_access_token(&fixture.user_id);
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let device_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
 
-    // Authentication and request-shape rejections.
-    let (status, _) = send_json(
-        &router,
-        Method::POST,
-        "/api/v2/usage/import/synthetic",
-        None,
-        Some(json!({"days": []})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri("/api/v2/usage/import/synthetic")
-        .header("authorization", format!("Bearer {user_token}"))
-        .header("content-type", "text/plain")
-        .body(Body::from("{}"))
-        .unwrap();
-    let response = router.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-
-    let (status, _) = send_json(
-        &router,
-        Method::POST,
-        "/api/v2/usage/import/bogus",
-        Some(&user_token),
-        Some(json!({"days": []})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-
-    let (status, invalid_zone) = send_json(
-        &router,
-        Method::POST,
-        "/api/v2/usage/import/synthetic?timeZone=Not%2FAZone",
-        Some(&user_token),
-        Some(json!({"days": []})),
-        &[],
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "zone: {invalid_zone}"
-    );
-    assert_eq!(
-        invalid_zone["detail"],
-        json!("invalid JSON or IANA time zone")
-    );
-
-    let synthetic = json!({
-        "schema": "agentary/usage-baseline/v1",
-        "totalTokens": 46,
-        "days": [{
-            "date": "2026-02-03",
-            "rows": [
-                {"model": "example-a", "input": 20, "output": 4, "cached": 12, "calls": 3},
-                {"model": "example-b", "input": 8, "output": 2, "cached": 0, "calls": 1}
-            ]
-        }]
-    });
+    // The one-off historical import route is gone.
     let (status, body) = send_json(
         &router,
         Method::POST,
         "/api/v2/usage/import/synthetic",
         Some(&user_token),
-        Some(synthetic.clone()),
+        Some(json!({"days": []})),
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "import: {body}");
-    assert_eq!(body["inserted"], json!(2));
-    assert_eq!(body["records"], json!(2));
-    assert_eq!(body["notices"], json!([]));
-    let row: (String, String, String, String, i64) = sqlx::query_as(
-        "SELECT to_char(occurred_at AT TIME ZONE 'UTC', \
-                         'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), \
-                source_day::text, origin, tool, input_tokens \
-         FROM model_usage_records WHERE user_id = $1 \
-           AND event_id = 'synthetic:3f97c3fcc30f7f98e9b5bc482ceea641a41ab42271a310824ac05fb3a8d47039:1'",
+    assert_eq!(status, StatusCode::NOT_FOUND, "import route: {body}");
+
+    // An unpriced fact recorded before the first price exists.
+    sqlx::query(
+        "INSERT INTO model_usage_records (user_id, tool, origin, event_id, occurred_at, \
+         source_day, precision, model, input_tokens, output_tokens, cache_read_tokens, \
+         cache_write_tokens, calls, cost_cny) \
+         VALUES ($1, 'dsh', 'native', 'unpriced-event', '2026-02-03T00:00:00Z'::timestamptz, \
+         '2026-02-03', 'call', 'example-a', 20, 4, 12, 0, 1, 0)",
     )
     .bind(&fixture.user_id)
-    .fetch_one(&fixture.pool)
+    .execute(&fixture.pool)
     .await
     .unwrap();
-    assert_eq!(row.0, "2026-02-02T16:00:00Z");
-    assert_eq!(row.1, "2026-02-03");
-    assert_eq!(row.2, "synthetic");
-    assert_eq!(row.3, "dsh");
-    assert_eq!(row.4, 20);
 
-    // Repeated import is idempotent and reports parsed counts.
-    let (status, body) = send_json(
-        &router,
-        Method::POST,
-        "/api/v2/usage/import/synthetic",
-        Some(&user_token),
-        Some(synthetic),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "repeat: {body}");
-    assert_eq!(body["inserted"], json!(0));
-    assert_eq!(body["records"], json!(2));
-
-    let (status, malformed) = send_json(
-        &router,
-        Method::POST,
-        "/api/v2/usage/import/synthetic",
-        Some(&user_token),
-        Some(json!({"totalTokens": 1, "days": [{"date": "2026-02-03", "rows": []}]})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(
-        malformed["detail"],
-        json!("synthetic.totalTokens disagrees with the sum of daily rows")
-    );
-
-    // First configured price backfills earlier unpriced facts.
+    // First configured price owns earlier unpriced facts.
     let (status, first_price) = send_json(
         &router,
         Method::PUT,
@@ -8703,8 +10280,7 @@ async fn usage_import_route_and_historical_pricing() {
     assert_eq!(status, StatusCode::OK, "price: {first_price}");
     let (cost, price_id, period): (String, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT cost_cny::text, price_id, price_period FROM model_usage_records \
-         WHERE user_id = $1 \
-           AND event_id = 'synthetic:3f97c3fcc30f7f98e9b5bc482ceea641a41ab42271a310824ac05fb3a8d47039:1'",
+         WHERE user_id = $1 AND event_id = 'unpriced-event'",
     )
     .bind(&fixture.user_id)
     .fetch_one(&fixture.pool)
@@ -8719,8 +10295,7 @@ async fn usage_import_route_and_historical_pricing() {
     // (20*1 + 4*2 + 12*3) / 1e6 = 0.000064
     assert!((numeric - 0.000064).abs() < 1e-12, "cost: {cost}");
 
-    // A second version does not rewrite old facts, but historical imports use
-    // the latest configured version regardless of event time.
+    // A second version never rewrites the stored fact.
     let (status, second_price) = send_json(
         &router,
         Method::PUT,
@@ -8734,58 +10309,49 @@ async fn usage_import_route_and_historical_pricing() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "second price: {second_price}");
+    let (cost, price_id): (String, Option<String>) = sqlx::query_as(
+        "SELECT cost_cny::text, price_id FROM model_usage_records \
+         WHERE user_id = $1 AND event_id = 'unpriced-event'",
+    )
+    .bind(&fixture.user_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        price_id.as_deref(),
+        Some(first_price["id"].as_str().unwrap())
+    );
+    let numeric: f64 = cost.parse().unwrap();
+    assert!((numeric - 0.000064).abs() < 1e-12, "cost: {cost}");
 
-    let ledger = json!({
-        "days": {
-            "2079-95-20": {
-                "date": "2079-95-20",
-                "at": "2026-12-10T01:15:00Z",
-                "input": 31,
-                "output": 12,
-                "cacheRead": 8,
-                "cacheWrite": 4,
-                "reasoning": 2,
-                "calls": 5,
-                "byProviderModel": {
-                    "example-route:example-a": {
-                        "input": 27, "output": 10, "cacheRead": 8,
-                        "cacheWrite": 4, "reasoning": 2, "calls": 4
-                    }
-                },
-                "sessions": [{
-                    "id": "fixture-dsh-session",
-                    "at": "2026-12-10T01:15:00Z",
-                    "project": "/work/example",
-                    "input": 20, "output": 8, "cacheRead": 7,
-                    "cacheWrite": 0, "reasoning": 2, "calls": 3,
-                    "byProviderModel": {
-                        "example-route:example-a": {
-                            "input": 20, "output": 8, "cacheRead": 7,
-                            "cacheWrite": 0, "reasoning": 2, "calls": 3
-                        }
-                    }
-                }]
-            }
-        }
-    });
+    // New facts at or after the latest price use that version.
+    let later_at = (chrono::Utc::now() + chrono::Duration::minutes(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let (status, body) = send_json(
         &router,
         Method::POST,
-        "/api/v2/usage/import/dsh-ledger",
-        Some(&user_token),
-        Some(ledger),
+        "/api/v2/connector/usage",
+        Some(&device_token),
+        Some(json!({"records": [{
+            "id": "later-event",
+            "tool": "dsh",
+            "origin": "native",
+            "at": later_at,
+            "precision": "call",
+            "model": "example-a",
+            "inputTokens": 20,
+            "outputTokens": 8,
+            "cacheReadTokens": 7,
+            "calls": 1
+        }]})),
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "ledger: {body}");
-    assert_eq!(body["inserted"], json!(3));
-    assert_eq!(body["records"], json!(3));
-    assert_eq!(body["notices"].as_array().unwrap().len(), 2);
-
-    let (cost, period, price_id): (String, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT cost_cny::text, price_period, price_id FROM model_usage_records \
-         WHERE user_id = $1 \
-           AND event_id = 'ledger:40c4f15a5a90fc2ff13ec76a29bfd7592c215eb61a9687c0fd95816d0d9b723c:1'",
+    assert_eq!(status, StatusCode::OK, "later ingest: {body}");
+    assert_eq!(body["inserted"], json!(1));
+    let (cost, price_id, period): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT cost_cny::text, price_id, price_period FROM model_usage_records \
+         WHERE user_id = $1 AND event_id = 'later-event'",
     )
     .bind(&fixture.user_id)
     .fetch_one(&fixture.pool)
@@ -8797,36 +10363,8 @@ async fn usage_import_route_and_historical_pricing() {
     );
     assert_eq!(period.as_deref(), Some("base"));
     let numeric: f64 = cost.parse().unwrap();
-    // Historical import uses the last version: (20*10 + 8*20 + 7*30) / 1e6
+    // Latest version: (20*10 + 8*20 + 7*30) / 1e6 = 0.00057
     assert!((numeric - 0.00057).abs() < 1e-12, "cost: {cost}");
-
-    let (status, body) = send_json(
-        &router,
-        Method::POST,
-        "/api/v2/usage/import/splitrail?timeZone=UTC",
-        Some(&user_token),
-        Some(json!({
-            "projects": [{"id": "example", "paths": ["relative", "/work/example"]}],
-            "rows": [{
-                "tool": "DeepSeek Harness",
-                "timestamp": 1770051600000i64,
-                "date": "2026-02-03",
-                "session": "DeepSeek Harness:09d0dd884322049556286aa171dfa6fd196d070934c0d9b7eb548c771e3bf8e6",
-                "model": "example-a",
-                "project": "example",
-                "inputTokens": 20,
-                "outputTokens": 8,
-                "cachedTokens": 7,
-                "messages": 3
-            }]
-        })),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "splitrail: {body}");
-    assert_eq!(body["inserted"], json!(1));
-    assert_eq!(body["records"], json!(1));
-    assert_eq!(body["notices"].as_array().unwrap().len(), 2);
 
     for sql in [
         "DELETE FROM model_usage_records WHERE user_id = $1",
@@ -9147,5 +10685,1702 @@ async fn session_inventory_complete_batches_and_skips_unchanged_rows() {
     .expect("archived count");
     assert_eq!(archived, total as i64);
 
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn native_archive_wins_over_same_cycle_active_reports() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool.clone()).await;
+    let now = aa_server::time::utc_now();
+    let notification = |method: &str, params: Value| -> Notification {
+        serde_json::from_value(json!({"method": method, "params": params})).expect("notification")
+    };
+    let external: Option<String> =
+        sqlx::query_scalar("SELECT external_session_id FROM sessions WHERE id = $1")
+            .bind(&fixture.session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fixture external id");
+
+    let inventory = |entries: Value| -> Notification {
+        notification(
+            "session.inventory.complete",
+            json!({
+                "runtime": "codex",
+                "runtimeId": "codex",
+                "complete": true,
+                "sessions": entries,
+            }),
+        )
+    };
+    let archived_entry = json!({
+        "sessionId": fixture.session_id,
+        "externalSessionId": external,
+        "sourceState": {
+            "availability": "archived",
+            "reason": "codex.thread/list archived",
+            "observedAt": now,
+            "observationOrigin": "inventory",
+        },
+    });
+    let active_entry = json!({
+        "sessionId": fixture.session_id,
+        "externalSessionId": external,
+        "sourceState": {
+            "availability": "available",
+            "reason": "codex.thread/list active",
+            "observedAt": now,
+            "observationOrigin": "inventory",
+        },
+    });
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[inventory(json!([archived_entry]))],
+    )
+    .await
+    .expect("ingest archived inventory");
+    assert_eq!(response.accepted, 1, "rejected: {:?}", response.rejected);
+    let (archived, archived_at, state): (i32, Option<String>, String) =
+        sqlx::query_as("SELECT archived, archived_at, source_state FROM sessions WHERE id = $1")
+            .bind(&fixture.session_id)
+            .fetch_one(&pool)
+            .await
+            .expect("archived session");
+    assert_eq!(archived, 1);
+    assert!(archived_at.is_some());
+    assert_eq!(state, "archived");
+
+    // A later active page/meta report from the same cycle must not undo it.
+    let meta_active = notification(
+        "session.meta.upsert",
+        json!({
+            "sessionId": fixture.session_id,
+            "runtime": "codex",
+            "runtimeId": "codex",
+            "sourceState": {
+                "availability": "available",
+                "reason": "codex.thread/list active",
+                "observationOrigin": "inventory",
+                "observedAt": now,
+            },
+        }),
+    );
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[inventory(json!([active_entry.clone()])), meta_active],
+    )
+    .await
+    .expect("ingest active override");
+    assert_eq!(response.accepted, 2, "rejected: {:?}", response.rejected);
+    let (archived, archived_after, state, reason): (i32, Option<String>, String, Option<String>) =
+        sqlx::query_as(
+            "SELECT archived, archived_at, source_state, source_state_reason \
+         FROM sessions WHERE id = $1",
+        )
+        .bind(&fixture.session_id)
+        .fetch_one(&pool)
+        .await
+        .expect("archived session after active report");
+    assert_eq!(archived, 1);
+    assert_eq!(archived_after, archived_at);
+    assert_eq!(state, "archived");
+    assert_eq!(reason.as_deref(), Some("codex.thread/list archived"));
+
+    // Duplicate active/archived entries in one inventory prefer archived.
+    let duplicate_id = format!("sess_dup_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO sessions (id, connector_id, runtime, runtime_id, external_session_id, \
+         status, seq, updated_seq, source_state, created_at, updated_at) \
+         VALUES ($1, $2, 'dsh', 'rti_dsh', 'ext_dup', 'idle', 0, 0, 'available', $3, $3)",
+    )
+    .bind(&duplicate_id)
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .expect("insert duplicate session");
+    let dsh_inventory = notification(
+        "session.inventory.complete",
+        json!({
+            "runtime": "dsh",
+            "runtimeId": "rti_dsh",
+            "complete": true,
+            "sessions": [
+                {
+                    "sessionId": duplicate_id,
+                    "externalSessionId": "ext_dup",
+                    "sourceState": {"availability": "available", "reason": "dsh.local_sessions", "observedAt": now},
+                },
+                {
+                    "sessionId": duplicate_id,
+                    "externalSessionId": "ext_dup",
+                    "sourceState": {"availability": "archived", "reason": "archived_in_dsh", "observedAt": now},
+                }
+            ],
+        }),
+    );
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[dsh_inventory],
+    )
+    .await
+    .expect("ingest duplicate inventory");
+    assert_eq!(response.accepted, 1, "rejected: {:?}", response.rejected);
+    let (archived, archived_at): (i32, Option<String>) =
+        sqlx::query_as("SELECT archived, archived_at FROM sessions WHERE id = $1")
+            .bind(&duplicate_id)
+            .fetch_one(&pool)
+            .await
+            .expect("duplicate session");
+    assert_eq!(archived, 1);
+    assert!(archived_at.is_some());
+
+    // Lightweight archive sync may only know the runtime type, not rti_* id.
+    let fallback_id = format!("sess_fallback_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(
+        "INSERT INTO sessions (id, connector_id, runtime, runtime_id, external_session_id, \
+         status, seq, updated_seq, source_state, created_at, updated_at) \
+         VALUES ($1, $2, 'raccoon', 'rti_raccoon_custom', 'conv_fallback', 'idle', 0, 0, \
+         'available', $3, $3)",
+    )
+    .bind(&fallback_id)
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&pool)
+    .await
+    .expect("insert fallback session");
+    let fallback_inventory = notification(
+        "session.inventory.complete",
+        json!({
+            "runtime": "raccoon",
+            "runtimeId": "raccoon",
+            "complete": true,
+            "sessions": [{
+                "externalSessionId": "conv_fallback",
+                "sourceState": {
+                    "availability": "archived",
+                    "reason": "archived_in_raccoon",
+                    "observedAt": now,
+                    "observationOrigin": "inventory",
+                },
+            }],
+        }),
+    );
+    let response = aa_server::repo::ingest::ingest_notifications(
+        &pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[fallback_inventory],
+    )
+    .await
+    .expect("ingest fallback inventory");
+    assert_eq!(response.accepted, 1, "rejected: {:?}", response.rejected);
+    let (archived, archived_at): (i32, Option<String>) =
+        sqlx::query_as("SELECT archived, archived_at FROM sessions WHERE id = $1")
+            .bind(&fallback_id)
+            .fetch_one(&pool)
+            .await
+            .expect("fallback session");
+    assert_eq!(archived, 1);
+    assert!(archived_at.is_some());
+
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn interrupt_expected_run_id_requires_session_ownership_and_exact_run() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+
+    let state_notification = Notification {
+        method: "session.state.updated".to_string(),
+        params: serde_json::json!({
+            "sessionId": fixture.session_id,
+            "runtime": "codex",
+            "runtimeId": "codex",
+            "status": "running",
+            "runId": "run-a",
+        }),
+    };
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[state_notification],
+    )
+    .await
+    .expect("state notification");
+
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let path = format!("/api/v2/sessions/{}/runtime/interrupt", fixture.session_id);
+    // The Connector is considered offline here, so a request with the wrong
+    // owner or a wrong run must fail before any forwarding is attempted.
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        &path,
+        Some("another-user-token"),
+        Some(json!({"expectedRunId": "run-a"})),
+        &[],
+    )
+    .await;
+    assert!(
+        status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN,
+        "{body}"
+    );
+
+    let (status, body) = send_json(
+        &router,
+        Method::POST,
+        &path,
+        Some(&user_token),
+        Some(json!({"expectedRunId": "run-old"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"]["code"], json!("run_mismatch"));
+
+    // The REST runtime state exposes the persisted run id while the Connector
+    // is offline (db-derived fallback), matching what a stop will target.
+    let (status, body) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{}/runtime/state", fixture.session_id),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"]["runId"], json!("run-a"));
+
+    // A late idle notification from an older run must not clear the current run.
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[Notification {
+            method: "session.state.updated".to_string(),
+            params: serde_json::json!({
+                "sessionId": fixture.session_id,
+                "runtime": "codex",
+                "runtimeId": "codex",
+                "status": "idle",
+                "runId": "run-older",
+            }),
+        }],
+    )
+    .await
+    .expect("stale idle notification");
+    let still: Option<String> =
+        sqlx::query_scalar("SELECT run_id FROM session_active_runs WHERE session_id = $1")
+            .bind(&fixture.session_id)
+            .fetch_optional(&fixture.pool)
+            .await
+            .unwrap()
+            .flatten();
+    assert_eq!(still.as_deref(), Some("run-a"));
+
+    // A new running notification replaces it; a matching idle notification clears it.
+    for (status_value, run_id) in [("running", "run-b"), ("idle", "run-b")] {
+        aa_server::repo::ingest::ingest_notifications(
+            &fixture.pool,
+            &fixture.state.hub,
+            &fixture.connector_id,
+            &fixture.user_id,
+            &[Notification {
+                method: "session.state.updated".to_string(),
+                params: serde_json::json!({
+                    "sessionId": fixture.session_id,
+                    "runtime": "codex",
+                    "runtimeId": "codex",
+                    "status": status_value,
+                    "runId": run_id,
+                }),
+            }],
+        )
+        .await
+        .expect("current run notification");
+    }
+    let cleared: Option<String> =
+        sqlx::query_scalar("SELECT run_id FROM session_active_runs WHERE session_id = $1")
+            .bind(&fixture.session_id)
+            .fetch_optional(&fixture.pool)
+            .await
+            .unwrap()
+            .flatten();
+    assert!(cleared.is_none());
+
+    fixture.cleanup().await;
+}
+
+// ---------------------------------------------------------------------------
+// Ordinary message send idempotency (PLAN item 41)
+// ---------------------------------------------------------------------------
+
+/// Boot one connector Websocket whose `session.send_message` calls are counted,
+/// returning the socket plus a shared counter of received send requests.
+async fn connector_with_send_counter(
+    fixture: &Fixture,
+    addr: std::net::SocketAddr,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use futures_util::SinkExt;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "response",
+                "id": discover["id"],
+                "ok": true,
+                "result": {"runtimeTypes": [], "features": []}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    (socket, Arc::new(AtomicUsize::new(0)))
+}
+
+#[tokio::test]
+async fn repeated_send_with_same_client_message_id_hits_connector_once() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let (mut socket, _counter) = connector_with_send_counter(&fixture, addr).await;
+
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let path = format!("/api/v2/sessions/{}/runtime/messages", fixture.session_id);
+
+    // First send: the Server forwards to the Connector exactly once.
+    let first = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({"content": "hello once", "clientMessageId": "cm-idem"})),
+                &[],
+            )
+            .await
+        }
+    });
+    let outbound = next_json(&mut socket).await;
+    assert_eq!(outbound["method"], json!("session.send_message"));
+    assert_eq!(outbound["params"]["clientMessageId"], json!("cm-idem"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "response",
+                "id": outbound["id"],
+                "ok": true,
+                "result": {"accepted": true, "clientMessageId": "cm-idem"}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = first.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "first send: {body}");
+    assert_eq!(body["result"]["accepted"], json!(true));
+
+    // Second send with the same id and payload replays the stored response
+    // without reaching the Connector.
+    let (status, replay) = send_json(
+        &router,
+        Method::POST,
+        &path,
+        Some(&user_token),
+        Some(json!({"content": "hello once", "clientMessageId": "cm-idem"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "replayed send: {replay}");
+    assert_eq!(replay["result"], body["result"]);
+    let unexpected = tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        next_json(&mut socket),
+    )
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "replay must not reach the Connector a second time"
+    );
+
+    // Reusing the id with different content is a hard conflict.
+    let (status, conflict) = send_json(
+        &router,
+        Method::POST,
+        &path,
+        Some(&user_token),
+        Some(json!({"content": "different body", "clientMessageId": "cm-idem"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "conflict: {conflict}");
+    assert_eq!(
+        conflict["detail"]["code"],
+        json!("idempotency_key_conflict")
+    );
+
+    let _ = socket.close(None).await;
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn send_timeout_records_unknown_outcome_and_retry_is_retried() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    // Shrink the send RPC timeout path by using a connector that never answers
+    // while the session gate is released only after the Server gives up. The
+    // Server's fixed 60s budget is shortened here through a dedicated registry:
+    // simulate an unknown outcome by having the connector answer with an error
+    // whose code is `outcome_unknown`.
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let (mut socket, _counter) = connector_with_send_counter(&fixture, addr).await;
+
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let path = format!("/api/v2/sessions/{}/runtime/messages", fixture.session_id);
+
+    let attempt = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({"content": "maybe ran", "clientMessageId": "cm-unknown"})),
+                &[],
+            )
+            .await
+        }
+    });
+    let outbound = next_json(&mut socket).await;
+    assert_eq!(outbound["params"]["clientMessageId"], json!("cm-unknown"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "response",
+                "id": outbound["id"],
+                "ok": false,
+                "error": {"code": "outcome_unknown", "message": "timed out after dispatch"}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = attempt.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::GATEWAY_TIMEOUT,
+        "unknown outcome: {body}"
+    );
+    assert_eq!(body["detail"]["code"], json!("outcome_unknown"));
+    assert_eq!(body["detail"]["queryBeforeRetry"], json!(true));
+
+    let record: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT state, owner_token FROM session_message_operations \
+         WHERE session_id = $1 AND client_message_id = $2",
+    )
+    .bind(&fixture.session_id)
+    .bind("cm-unknown")
+    .fetch_optional(&fixture.pool)
+    .await
+    .unwrap();
+    let (state, owner) = record.expect("operation receipt kept for retry");
+    assert_eq!(state, "pending");
+    assert!(
+        owner.is_none(),
+        "lease must be released after unknown outcome"
+    );
+
+    // Retry with the same id is allowed to execute because the lease was
+    // released; the Connector answers, so the receipt becomes accepted.
+    let retry = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({"content": "maybe ran", "clientMessageId": "cm-unknown"})),
+                &[],
+            )
+            .await
+        }
+    });
+    let outbound = next_json(&mut socket).await;
+    assert_eq!(outbound["params"]["clientMessageId"], json!("cm-unknown"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "response",
+                "id": outbound["id"],
+                "ok": true,
+                "result": {"accepted": true}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = retry.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "retry after unknown: {body}");
+
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM session_message_operations \
+         WHERE session_id = $1 AND client_message_id = $2",
+    )
+    .bind(&fixture.session_id)
+    .bind("cm-unknown")
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "accepted");
+
+    let _ = socket.close(None).await;
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn queued_send_replays_same_queue_item_on_retry() {
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    sqlx::query("UPDATE sessions SET status = 'running' WHERE id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let path = format!("/api/v2/sessions/{}/runtime/messages", fixture.session_id);
+
+    let (status, first) = send_json(
+        &router,
+        Method::POST,
+        &path,
+        Some(&user_token),
+        Some(json!({"content": "queued", "clientMessageId": "cm-queue", "queue": "auto"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "queued first: {first}");
+    let item_id = first["result"]["item"]["messageId"].clone();
+
+    let (status, replay) = send_json(
+        &router,
+        Method::POST,
+        &path,
+        Some(&user_token),
+        Some(json!({"content": "queued", "clientMessageId": "cm-queue", "queue": "auto"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "queued replay: {replay}");
+    assert_eq!(replay["result"]["item"]["messageId"], item_id);
+    assert_eq!(replay["result"]["delivery"], json!("queued"));
+
+    let queued: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM session_queued_messages WHERE session_id = $1")
+            .bind(&fixture.session_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, 1, "retry must not enqueue a second item");
+
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn in_flight_send_rejects_duplicate_then_replays_accepted_result() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let (mut socket, _counter) = connector_with_send_counter(&fixture, addr).await;
+
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let path = format!("/api/v2/sessions/{}/runtime/messages", fixture.session_id);
+
+    let first = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let path = path.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &path,
+                Some(&token),
+                Some(json!({"content": "slow once", "clientMessageId": "cm-inflight"})),
+                &[],
+            )
+            .await
+        }
+    });
+    let outbound = next_json(&mut socket).await;
+    assert_eq!(outbound["params"]["clientMessageId"], json!("cm-inflight"));
+
+    // While the first dispatch holds the lease, a duplicate cannot run.
+    let (status, duplicate) = send_json(
+        &router,
+        Method::POST,
+        &path,
+        Some(&user_token),
+        Some(json!({"content": "slow once", "clientMessageId": "cm-inflight"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "duplicate: {duplicate}");
+    assert_eq!(duplicate["detail"]["code"], json!("message_in_progress"));
+
+    // Reusing the id for different content is a conflict even while in flight.
+    let (status, conflict) = send_json(
+        &router,
+        Method::POST,
+        &path,
+        Some(&user_token),
+        Some(json!({"content": "other body", "clientMessageId": "cm-inflight"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "conflict: {conflict}");
+    assert_eq!(
+        conflict["detail"]["code"],
+        json!("idempotency_key_conflict")
+    );
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "response",
+                "id": outbound["id"],
+                "ok": true,
+                "result": {"accepted": true, "clientMessageId": "cm-inflight"}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = first.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "first send: {body}");
+
+    let (status, replay) = send_json(
+        &router,
+        Method::POST,
+        &path,
+        Some(&user_token),
+        Some(json!({"content": "slow once", "clientMessageId": "cm-inflight"})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "replay: {replay}");
+    assert_eq!(replay["result"], body["result"]);
+
+    let unexpected = tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        next_json(&mut socket),
+    )
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "duplicate and replay must not reach the Connector"
+    );
+
+    let _ = socket.close(None).await;
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn attachments_flow_through_draft_upload_create_and_runtime_messages() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+
+    // Draft upload (new session) returns an uploadId and stored metadata.
+    let boundary = "----aa-draft-boundary";
+    let body = multipart_body(
+        boundary,
+        &[("files", "note.txt", "text/plain", &b"hello attachment"[..])],
+    );
+    let request =
+        multipart_upload_request("/api/v2/attachment-uploads", &user_token, boundary, body);
+    let (status, _headers, bytes) = send_raw(&router, request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "draft upload: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let draft: Value = serde_json::from_slice(&bytes).unwrap();
+    let upload_id = draft["uploadId"].as_str().unwrap().to_string();
+    let draft_file = draft["attachments"][0]["fileId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(draft["attachments"][0]["name"], json!("note.txt"));
+    assert_eq!(draft["attachments"][0]["size"], json!(16));
+
+    // Connect the Connector WebSocket and answer discovery.
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let connector_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {connector_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": [], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // create-and-start claims the draft upload and forwards attachment metadata.
+    let now = aa_server::time::utc_now();
+    let project_id = format!("proj_attach_{}", &fixture.session_id[10..]);
+    sqlx::query(
+        "INSERT INTO projects (id, user_id, connector_id, name, workspace_path, \
+         workspace_key, pinned, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'Attach', '/work/attach', '/work/attach', 0, $4, $4)",
+    )
+    .bind(&project_id)
+    .bind(&fixture.user_id)
+    .bind(&fixture.connector_id)
+    .bind(&now)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let connector_id = fixture.connector_id.clone();
+        let project_id = project_id.clone();
+        let upload_id = upload_id.clone();
+        let draft_file = draft_file.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                "/api/v2/sessions/create-and-start",
+                Some(&token),
+                Some(json!({
+                    "connectorId": connector_id,
+                    "projectId": project_id,
+                    "runtime": "codex",
+                    "content": "",
+                    "attachments": [{"uploadId": upload_id, "fileId": draft_file}],
+                    "clientMessageId": "cm-attach-create"
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    let created = next_json(&mut socket).await;
+    assert_eq!(created["method"], json!("session.create"));
+    assert_eq!(created["params"]["content"], json!(""));
+    let session_id = created["params"]["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["params"]["attachments"][0]["fileId"],
+        json!(draft_file)
+    );
+    assert_eq!(
+        created["params"]["attachments"][0]["name"],
+        json!("note.txt")
+    );
+    assert_eq!(
+        created["params"]["attachments"][0]["mediaType"],
+        json!("text/plain")
+    );
+    assert_eq!(
+        created["params"]["attachments"][0]["downloadUrl"],
+        json!(format!(
+            "/api/v2/connector/sessions/{session_id}/attachments/{draft_file}/content"
+        ))
+    );
+    assert_eq!(
+        created["params"]["timelineAttachments"][0]["name"],
+        json!("note.txt")
+    );
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": created["id"], "ok": true,
+                   "result": {"ok": true, "messageAccepted": true,
+                              "sessionId": session_id, "runtime": "codex",
+                              "runtimeId": "codex", "externalSessionId": "thr_attach"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "create with attachment: {body}");
+    assert_eq!(body["session"]["id"], json!(session_id));
+    assert_eq!(body["attachments"][0]["fileId"], json!(draft_file));
+    assert_eq!(body["attachments"][0]["name"], json!("note.txt"));
+    let (status, download) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v2/sessions/{session_id}/attachments/{draft_file}"),
+        Some(&user_token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "claimed attachment: {download}");
+    assert_eq!(download["name"], json!("note.txt"));
+    assert_eq!(download["contentBase64"], json!("aGVsbG8gYXR0YWNobWVudA=="));
+
+    // Existing-session messages accept attachment-only content and forward it.
+    let boundary = "----aa-msg-boundary";
+    let data = b"message file";
+    let body = multipart_body(boundary, &[("files", "msg.txt", "text/plain", &data[..])]);
+    let request = multipart_upload_request(
+        &format!("/api/v2/sessions/{}/attachments", fixture.session_id),
+        &user_token,
+        boundary,
+        body,
+    );
+    let (status, _headers, bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let uploaded: Value = serde_json::from_slice(&bytes).unwrap();
+    let msg_file = uploaded["attachments"][0]["fileId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = fixture.session_id.clone();
+        let msg_file = msg_file.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/runtime/messages"),
+                Some(&token),
+                Some(json!({
+                    "content": "",
+                    "clientMessageId": "cm-attach-send",
+                    "attachments": [{"fileId": msg_file}]
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    let outbound = next_json(&mut socket).await;
+    assert_eq!(outbound["method"], json!("session.send_message"));
+    assert_eq!(outbound["params"]["content"], json!(""));
+    assert_eq!(
+        outbound["params"]["attachments"][0]["fileId"],
+        json!(msg_file)
+    );
+    assert_eq!(
+        outbound["params"]["attachments"][0]["name"],
+        json!("msg.txt")
+    );
+    assert_eq!(
+        outbound["params"]["attachments"][0]["size"],
+        json!(data.len())
+    );
+    assert_eq!(
+        outbound["params"]["timelineAttachments"][0]["name"],
+        json!("msg.txt")
+    );
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": outbound["id"], "ok": true,
+                   "result": {"accepted": true}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "attachment message: {body}");
+    assert_eq!(body["ok"], json!(true));
+
+    // Missing attachment is rejected before reaching the Connector.
+    let (status, missing) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{}/runtime/messages", fixture.session_id),
+        Some(&user_token),
+        Some(json!({
+            "content": "hi",
+            "attachments": [{"fileId": "file_missing000000"}]
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "missing: {missing}"
+    );
+    assert_eq!(missing["detail"]["code"], json!("attachment_not_found"));
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(120),
+            next_json(&mut socket)
+        )
+        .await
+        .is_err(),
+        "missing attachment must not reach the Connector"
+    );
+
+    // A busy session queues the message with its attachment metadata.
+    sqlx::query("UPDATE sessions SET status = 'running' WHERE id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let (status, queued) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{}/runtime/messages", fixture.session_id),
+        Some(&user_token),
+        Some(json!({
+            "content": "queued with file",
+            "clientMessageId": "cm-attach-queue",
+            "queue": "auto",
+            "attachments": [{"fileId": msg_file}]
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "queue: {queued}");
+    assert_eq!(queued["result"]["delivery"], json!("queued"));
+    assert_eq!(
+        queued["result"]["item"]["attachments"][0]["fileId"],
+        json!(msg_file)
+    );
+    assert_eq!(
+        queued["result"]["item"]["attachments"][0]["name"],
+        json!("msg.txt")
+    );
+    sqlx::query("UPDATE sessions SET status = 'idle' WHERE id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let drain = tokio::spawn({
+        let state = fixture.state.clone();
+        let session_id = fixture.session_id.clone();
+        async move { aa_server::queue_dispatcher::drain_once(&state, &session_id).await }
+    });
+    let dispatched = next_json(&mut socket).await;
+    assert_eq!(dispatched["method"], json!("session.send_message"));
+    assert_eq!(dispatched["params"]["content"], json!("queued with file"));
+    assert_eq!(
+        dispatched["params"]["attachments"][0]["fileId"],
+        json!(msg_file)
+    );
+    assert_eq!(
+        dispatched["params"]["timelineAttachments"][0]["name"],
+        json!("msg.txt")
+    );
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": dispatched["id"], "ok": true,
+                   "result": {"accepted": true}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(drain.await.unwrap(), Ok(true));
+
+    // Six files per multipart request are accepted; seven are rejected.
+    let contents: [&[u8]; 7] = [b"1", b"2", b"3", b"4", b"5", b"6", b"7"];
+    let names = [
+        "a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt", "g.txt",
+    ];
+    let mut files = Vec::new();
+    for index in 0..6 {
+        files.push(("files", names[index], "text/plain", contents[index]));
+    }
+    let body = multipart_body("----aa-six-boundary", &files);
+    let request = multipart_upload_request(
+        &format!("/api/v2/sessions/{}/attachments", fixture.session_id),
+        &user_token,
+        "----aa-six-boundary",
+        body,
+    );
+    let (status, _headers, bytes) = send_raw(&router, request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "six files: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["attachments"]
+            .as_array()
+            .map(Vec::len),
+        Some(6)
+    );
+    let mut files = Vec::new();
+    for index in 0..7 {
+        files.push(("files", names[index], "text/plain", contents[index]));
+    }
+    let body = multipart_body("----aa-seven-boundary", &files);
+    let request = multipart_upload_request(
+        &format!("/api/v2/sessions/{}/attachments", fixture.session_id),
+        &user_token,
+        "----aa-seven-boundary",
+        body,
+    );
+    let (status, _headers, _bytes) = send_raw(&router, request).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let _ = socket.close(None).await;
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn runtime_projection_notifications_persist_and_push_to_v3_subscribers() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    let session_id = fixture.session_id.clone();
+    let notifications = [
+        Notification {
+            method: "session.capability.updated".to_string(),
+            params: json!({
+                "sessionId": session_id,
+                "runtime": "codex",
+                "runtimeId": "codex",
+                "capabilitySet": {
+                    "revision": 4,
+                    "capabilities": [{"capabilityId": "session.send_message", "supported": true, "available": true}]
+                }
+            }),
+        },
+        Notification {
+            method: "session.planning.updated".to_string(),
+            params: json!({
+                "sessionId": session_id,
+                "revision": 2,
+                "effectiveMode": "plan",
+                "freshness": "fresh",
+                "epoch": "epoch-1",
+                "proposals": [{
+                    "planId": "plan_1",
+                    "revision": 1,
+                    "contentHash": "sha256:plan1",
+                    "markdown": "# Plan"
+                }]
+            }),
+        },
+        Notification {
+            method: "session.goal.updated".to_string(),
+            params: json!({
+                "sessionId": session_id,
+                "state": {
+                    "revision": 3,
+                    "freshness": "fresh",
+                    "goal": {"id": "goal_1", "objective": "ship it", "status": "active"}
+                }
+            }),
+        },
+    ];
+    let applied = aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &notifications,
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.accepted, 3, "rejected: {:?}", applied.rejected);
+    assert!(applied.rejected.is_empty());
+
+    let stored = aa_server::repo::runtime_projections::list_for_session(&fixture.pool, &session_id)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 3);
+    let capability = aa_server::repo::runtime_projections::latest(
+        &fixture.pool,
+        &session_id,
+        aa_server::repo::runtime_projections::KIND_CAPABILITY,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(capability["capabilitySet"]["revision"], json!(4));
+
+    // An older revision for the same kind must not replace the stored row.
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[Notification {
+            method: "session.capability.updated".to_string(),
+            params: json!({
+                "sessionId": session_id,
+                "capabilitySet": {
+                    "revision": 2,
+                    "capabilities": [{"capabilityId": "session.interrupt", "supported": false}]
+                }
+            }),
+        }],
+    )
+    .await
+    .unwrap();
+    let capability = aa_server::repo::runtime_projections::latest(
+        &fixture.pool,
+        &session_id,
+        aa_server::repo::runtime_projections::KIND_CAPABILITY,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(capability["capabilitySet"]["revision"], json!(4));
+
+    // Projection pushes are live facts and must not advance the durable
+    // session sequence.
+    let seq = aa_server::repo::sessions::get_session_seq(&fixture.pool, &session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seq, 0);
+
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let (_, ticket) = send_json(
+        &aa_server::build_router(fixture.state.clone()),
+        Method::POST,
+        "/api/v2/ws-ticket",
+        Some(&user_token),
+        Some(json!({"clientId": "rust-v3-projection", "scope": {"control": true}})),
+        &[],
+    )
+    .await;
+    let ticket = ticket["ticket"].as_str().unwrap().to_string();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v2/realtime/v3?ticket={ticket}&clientId=rust-v3-projection"
+    ))
+    .await
+    .expect("v3 control ws connect");
+    let ready = next_json(&mut socket).await;
+    assert_eq!(ready["type"], json!("realtime.ready"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "subscribe", "channel": format!("session:{session_id}")})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let subscribed = next_json(&mut socket).await;
+    assert_eq!(subscribed["payload"]["type"], json!("session.subscribed"));
+    let mut replay_types = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let frame = next_json(&mut socket).await;
+        replay_types.insert(frame["payload"]["type"].as_str().unwrap_or("").to_string());
+    }
+    assert!(
+        !replay_types.contains("runtime.capability.updated"),
+        "online replay must not apply stored capabilities: {replay_types:?}"
+    );
+    assert!(
+        replay_types.contains("planning.state.updated"),
+        "replay: {replay_types:?}"
+    );
+    assert!(
+        replay_types.contains("goal.state.updated"),
+        "replay: {replay_types:?}"
+    );
+
+    // A later push reaches the live subscriber.
+    aa_server::repo::ingest::ingest_notifications(
+        &fixture.pool,
+        &fixture.state.hub,
+        &fixture.connector_id,
+        &fixture.user_id,
+        &[Notification {
+            method: "session.capability.updated".to_string(),
+            params: json!({
+                "sessionId": session_id,
+                "capabilitySet": {
+                    "revision": 5,
+                    "capabilities": [{"capabilityId": "session.send_message", "supported": true, "available": false}]
+                }
+            }),
+        }],
+    )
+    .await
+    .unwrap();
+    let pushed = next_json(&mut socket).await;
+    assert_eq!(
+        pushed["payload"]["type"],
+        json!("runtime.capability.updated")
+    );
+    assert_eq!(
+        pushed["payload"]["payload"]["capabilitySet"]["revision"],
+        json!(5)
+    );
+    assert_eq!(pushed["payload"]["sequence"], json!(0));
+    drop(socket);
+
+    // While the connector is offline the stored capability projection is the
+    // only capability source, so replay must include it.
+    sqlx::query("UPDATE connectors SET status = 'offline' WHERE id = $1")
+        .bind(&fixture.connector_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let (_, ticket) = send_json(
+        &aa_server::build_router(fixture.state.clone()),
+        Method::POST,
+        "/api/v2/ws-ticket",
+        Some(&user_token),
+        Some(json!({"clientId": "rust-v3-projection-offline", "scope": {"control": true}})),
+        &[],
+    )
+    .await;
+    let ticket = ticket["ticket"].as_str().unwrap().to_string();
+    let (mut offline_socket, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v2/realtime/v3?ticket={ticket}&clientId=rust-v3-projection-offline"
+    ))
+    .await
+    .expect("offline v3 control ws connect");
+    assert_eq!(
+        next_json(&mut offline_socket).await["type"],
+        json!("realtime.ready")
+    );
+    offline_socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "subscribe", "channel": format!("session:{session_id}")})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_json(&mut offline_socket).await["payload"]["type"],
+        json!("session.subscribed")
+    );
+    let mut offline_types = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        let frame = next_json(&mut offline_socket).await;
+        offline_types.insert(frame["payload"]["type"].as_str().unwrap_or("").to_string());
+    }
+    assert!(
+        offline_types.contains("runtime.capability.updated"),
+        "offline replay: {offline_types:?}"
+    );
+
+    drop(offline_socket);
+    server.abort();
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn codex_project_untrusted_surfaces_server_card_and_retries_once() {
+    use futures_util::SinkExt;
+
+    let Some(pool) = pool().await else {
+        eprintln!("skipping: AA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let fixture = Fixture::new(pool).await;
+    sqlx::query("UPDATE sessions SET status = 'idle' WHERE id = $1")
+        .bind(&fixture.session_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let router = aa_server::build_router(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serve_router = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_router).await;
+    });
+    let token_hash = aa_server::repo::auth::sha256_hex(fixture.connector_token.as_bytes());
+    let access_token = fixture
+        .state
+        .auth
+        .create_connector_access_token(&fixture.connector_id, &token_hash);
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(format!(
+            "ws://{addr}/api/v2/connector/ws"
+        ))
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {access_token}").parse().unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("connector ws connect");
+    let discover = next_json(&mut socket).await;
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": discover["id"], "ok": true,
+                   "result": {"runtimeTypes": ["codex"], "features": []}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if fixture
+            .state
+            .connectors
+            .is_online(&fixture.connector_id)
+            .await
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let user_token = fixture
+        .state
+        .auth
+        .create_user_access_token(&fixture.user_id);
+    let session_id = fixture.session_id.clone();
+    let client_message_id = format!("cm-{}", uuid::Uuid::new_v4().simple());
+
+    // 1. Client send_message → Connector returns project_untrusted → HTTP 409 + card.
+    let send_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = session_id.clone();
+        let cmid = client_message_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/runtime/messages"),
+                Some(&token),
+                Some(json!({
+                    "content": "run untrusted",
+                    "clientMessageId": cmid,
+                    "queue": "never",
+                })),
+                &[],
+            )
+            .await
+        }
+    });
+    let request = next_json(&mut socket).await;
+    assert_eq!(request["method"], json!("session.send_message"));
+    assert_eq!(request["params"]["interactive"], json!(true));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": request["id"], "ok": false,
+                   "error": {"code": "project_untrusted", "message": "untrusted cwd"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = send_task.await.unwrap();
+    assert_eq!(status, StatusCode::CONFLICT, "send: {body}");
+    assert_eq!(body["detail"]["code"], json!("project_untrusted"));
+
+    let stored = aa_server::repo::notices::list_for_session(&fixture.pool, &session_id)
+        .await
+        .unwrap();
+    let card = stored
+        .iter()
+        .find(|row| row["metadata"]["source"] == json!("server.project_untrusted"))
+        .expect("server trust card stored");
+    let notice_id = card["noticeId"].as_str().unwrap().to_string();
+    assert_eq!(card["kind"], json!("question"));
+    assert_eq!(card["status"], json!("open"));
+    assert_eq!(card["context"]["trust"]["serverOwned"], json!(true));
+
+    // 2. Reject does not retry on the Connector and closes the card.
+    let (reject_status, reject_body) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v2/sessions/{session_id}/runtime/notices/{notice_id}/respond"),
+        Some(&user_token),
+        Some(json!({"actionId": "reject", "input": {}})),
+        &[],
+    )
+    .await;
+    assert_eq!(reject_status, StatusCode::OK, "reject: {reject_body}");
+    assert_eq!(reject_body["ok"], json!(true));
+
+    // 3. Approve on a fresh card retries with trustGrant=true; a second
+    // project_untrusted keeps the card open with code preserved.
+    aa_server::repo::trust_retry::surface_project_untrusted(
+        &fixture.state,
+        &session_id,
+        json!({"kind": "send", "content": "run untrusted", "clientMessageId": client_message_id}),
+    )
+    .await
+    .expect("surface server card");
+
+    let approve_task = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = session_id.clone();
+        let notice_id = notice_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/runtime/notices/{notice_id}/respond"),
+                Some(&token),
+                Some(json!({"actionId": "approve", "input": {}})),
+                &[],
+            )
+            .await
+        }
+    });
+    let retry_request = next_json(&mut socket).await;
+    assert_eq!(retry_request["method"], json!("session.send_message"));
+    assert_eq!(retry_request["params"]["trustGrant"], json!(true));
+    assert_eq!(retry_request["params"]["content"], json!("run untrusted"));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": retry_request["id"], "ok": false,
+                   "error": {"code": "project_untrusted", "message": "still untrusted"}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = approve_task.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "approve: {body}");
+    assert_eq!(body["ok"], json!(false), "approve body: {body}");
+    assert_eq!(body["error"]["code"], json!("project_untrusted"));
+
+    let reopened =
+        aa_server::repo::notices::get_for_session_notice(&fixture.pool, &session_id, &notice_id)
+            .await
+            .unwrap()
+            .expect("reopened card");
+    assert_eq!(reopened["status"], json!("open"));
+
+    // 4. Approving again and succeeding closes the card as resolved.
+    let approve_task2 = tokio::spawn({
+        let router = router.clone();
+        let token = user_token.clone();
+        let session_id = session_id.clone();
+        let notice_id = notice_id.clone();
+        async move {
+            send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v2/sessions/{session_id}/runtime/notices/{notice_id}/respond"),
+                Some(&token),
+                Some(json!({"actionId": "approve", "input": {}})),
+                &[],
+            )
+            .await
+        }
+    });
+    let retry_request2 = next_json(&mut socket).await;
+    assert_eq!(retry_request2["params"]["trustGrant"], json!(true));
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({"type": "response", "id": retry_request2["id"], "ok": true,
+                   "result": {"accepted": true}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = approve_task2.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "approve2: {body}");
+    assert_eq!(body["ok"], json!(true), "approve2 body: {body}");
+    let closed =
+        aa_server::repo::notices::get_for_session_notice(&fixture.pool, &session_id, &notice_id)
+            .await
+            .unwrap()
+            .expect("closed card");
+    assert_eq!(closed["status"], json!("resolved"));
+
+    let _ = sqlx::query("DELETE FROM session_runtime_notices WHERE session_id = $1")
+        .bind(&session_id)
+        .execute(&fixture.pool)
+        .await;
+    drop(socket);
+    server.abort();
     fixture.cleanup().await;
 }

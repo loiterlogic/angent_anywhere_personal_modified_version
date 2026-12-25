@@ -16,11 +16,37 @@ pub enum HubEvent {
         seq: i64,
         item_ids: Vec<String>,
     },
+    /// A non-durable RuntimeLive notice changed. Subscribers answer by reading
+    /// the notice projection; this never advances a session sequence.
+    RuntimeNoticeChanged {
+        user_id: String,
+        session_id: String,
+        notice_id: String,
+    },
+    /// The Server-owned message queue changed. Subscribers answer by reading
+    /// the whole queue projection; this is live state and does not advance the
+    /// durable session sequence.
+    SessionQueueChanged { user_id: String, session_id: String },
+    /// A live Connector projection (capabilities, catalog, planning, goal)
+    /// was persisted. Subscribers read the stored payload and push its typed
+    /// event without advancing the durable session sequence.
+    RuntimeProjectionChanged {
+        user_id: String,
+        session_id: String,
+        kind: String,
+    },
+    /// Live context usage (`session.usage.updated`) was persisted for a
+    /// session. Subscribers read the stored snapshot and push
+    /// `runtime.usage.updated`; no durable session sequence advances.
+    RuntimeUsageChanged { user_id: String, session_id: String },
 }
 
 #[derive(Debug)]
 pub struct Hub {
     sender: broadcast::Sender<HubEvent>,
+    /// Bumped on every published hint. Shared snapshot caches compare this to
+    /// avoid serving a snapshot built before a commit they have not seen.
+    epoch: AtomicU64,
     pub lagged_total: AtomicU64,
     pub emitted_total: AtomicU64,
     pub ws_connections: AtomicU64,
@@ -32,6 +58,7 @@ impl Hub {
         let (sender, _) = broadcast::channel(capacity.max(16));
         Arc::new(Self {
             sender,
+            epoch: AtomicU64::new(0),
             lagged_total: AtomicU64::new(0),
             emitted_total: AtomicU64::new(0),
             ws_connections: AtomicU64::new(0),
@@ -40,8 +67,13 @@ impl Hub {
     }
 
     pub fn publish(&self, event: HubEvent) {
+        self.epoch.fetch_add(1, Ordering::Release);
         self.emitted_total.fetch_add(1, Ordering::Relaxed);
         let _ = self.sender.send(event);
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {

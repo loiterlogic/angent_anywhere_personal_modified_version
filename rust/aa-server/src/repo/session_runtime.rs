@@ -54,6 +54,12 @@ pub async fn state_from_session(
             .bind(&session.id)
             .fetch_optional(pool)
             .await?;
+    let run_id: Option<String> =
+        sqlx::query_scalar("SELECT run_id FROM session_active_runs WHERE session_id = $1")
+            .bind(&session.id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
     let now = crate::time::utc_now();
     let (created_at, updated_at) = row.unwrap_or((now.clone(), now));
     Ok(json!({
@@ -63,6 +69,7 @@ pub async fn state_from_session(
         "runtimeType": session.runtime_type.clone().unwrap_or_else(|| session.runtime.clone()),
         "externalSessionId": session.external_session_id,
         "status": session.status,
+        "runId": run_id,
         "selections": {},
         "statusReason": Value::Null,
         "error": Value::Null,
@@ -125,6 +132,7 @@ fn state_from_rpc(session: &SessionView, raw: &Value) -> Result<Value, ApiError>
             .and_then(Value::as_str)
             .or(session.external_session_id.as_deref()),
         "status": status,
+        "runId": map.get("runId").and_then(Value::as_str),
         "selections": selections,
         "statusReason": map.get("statusReason").cloned().unwrap_or(Value::Null),
         "error": map.get("error").filter(|value| value.is_object()).cloned().unwrap_or(Value::Null),
@@ -159,6 +167,15 @@ pub async fn read_live(
         .await?
         .ok_or_else(|| ApiError::not_found("session not found"))?;
     if state.connectors.is_online(&session.connector_id).await {
+        // An active runtime bound to this session must be running before
+        // `session.state` can answer; a restarted Connector has no records
+        // for imported sessions until the runtime is (re)started.
+        if ensure_session_runtime_running(state, user_id, &session)
+            .await
+            .is_err()
+        {
+            return state_from_session(&state.pool, &session).await;
+        }
         let params = Value::Object(session_scope(&session));
         if let Ok(result) = state
             .connectors
@@ -183,14 +200,88 @@ pub async fn read_live(
                         .await?
                         .unwrap_or(session.updated_seq);
                 let mut view = view;
+                let stored_run: Option<String> = sqlx::query_scalar(
+                    "SELECT run_id FROM session_active_runs WHERE session_id = $1",
+                )
+                .bind(&session.id)
+                .fetch_optional(&state.pool)
+                .await?
+                .flatten();
                 if let Some(map) = view.as_object_mut() {
                     map.insert("updatedSeq".into(), json!(session.updated_seq));
+                    if map
+                        .get("runId")
+                        .map(|value| value.is_null())
+                        .unwrap_or(true)
+                    {
+                        map.insert("runId".into(), json!(stored_run));
+                    }
                 }
                 return Ok(view);
             }
         }
     }
     state_from_session(&state.pool, &session).await
+}
+
+/// Reconcile persisted `sessions.status` for sessions that look busy: ask the
+/// Connector for the live `session.state` and write back a terminal status
+/// when the runtime no longer reports an active one. A Connector turn can
+/// finish while its `session.state.updated` / `session.turnEnded`
+/// notifications never reach the Server (network drop, Connector restart),
+/// leaving the dashboard stuck on "running" until someone opens the session.
+pub async fn reconcile_active_statuses(
+    state: &AppState,
+    user_id: &str,
+    sessions: &mut [SessionView],
+) {
+    for session in sessions.iter_mut() {
+        if !matches!(
+            session.status.as_str(),
+            "running" | "waiting" | "pending" | "waiting_approval" | "stopping"
+        ) {
+            continue;
+        }
+        if !state.connectors.is_online(&session.connector_id).await {
+            continue;
+        }
+        let params = Value::Object(session_scope(session));
+        let Ok(result) = state
+            .connectors
+            .send_request(
+                &session.connector_id,
+                "session.state",
+                params,
+                RUNTIME_TIMEOUT,
+            )
+            .await
+        else {
+            continue;
+        };
+        let Some(live) = result.get("state").filter(|value| value.is_object()) else {
+            continue;
+        };
+        let status = live.get("status").and_then(Value::as_str).unwrap_or("idle");
+        if is_active_status(status) {
+            continue;
+        }
+        if update_session_status(state, session, status).await.is_ok() {
+            session.status = status.to_string();
+            state.publish(crate::hub::HubEvent::SessionCommitted {
+                user_id: user_id.to_string(),
+                session_id: session.id.clone(),
+                seq: session.updated_seq,
+                item_ids: Vec::new(),
+            });
+        }
+    }
+}
+
+fn is_active_status(status: &str) -> bool {
+    matches!(
+        status,
+        "running" | "waiting" | "pending" | "waiting_approval" | "stopping"
+    )
 }
 
 /// `GET /api/v2/sessions/{id}/runtime/state`
@@ -244,7 +335,7 @@ pub async fn capabilities(
         )
         .await
         .map_err(capability_error)?;
-    let capability_set = result
+    let mut capability_set = result
         .get("capabilitySet")
         .filter(|value| value.is_object())
         .cloned()
@@ -255,11 +346,76 @@ pub async fn capabilities(
                 "connector did not return a capability set",
             )
         })?;
+    synthesize_session_capabilities(
+        &session.runtime,
+        &session.runtime_id,
+        &session.connector_id,
+        &session.id,
+        session.archived,
+        &mut capability_set,
+    );
     Ok(json!({
         "connectorId": session.connector_id,
         "capabilitySet": capability_set,
         "serverTime": crate::time::utc_now(),
     }))
+}
+
+/// The Server owns the message queue, so `session.queue` is derived from the
+/// runtime's `session.send_message` capability instead of being reported by
+/// the Connector. See `docs/api/session-message-queue.md`.
+pub(crate) fn synthesize_session_capabilities(
+    runtime: &str,
+    runtime_id: &str,
+    connector_id: &str,
+    session_id: &str,
+    archived: bool,
+    capability_set: &mut Value,
+) {
+    let Some(object) = capability_set.as_object_mut() else {
+        return;
+    };
+    let capabilities = object.entry("capabilities").or_insert_with(|| json!([]));
+    if !capabilities.is_array() {
+        *capabilities = json!([]);
+    }
+    let send_supported = capabilities.as_array().is_some_and(|items| {
+        items.iter().any(|capability| {
+            capability.get("capabilityId").and_then(Value::as_str) == Some("session.send_message")
+                && capability.get("supported").and_then(Value::as_bool) == Some(true)
+        })
+    });
+    let available = send_supported && !archived;
+    let unavailable_reason = if !send_supported {
+        Some("runtime_unsupported")
+    } else if archived {
+        Some("session_archived")
+    } else {
+        None
+    };
+    let list = capabilities
+        .as_array_mut()
+        .expect("capabilities is an array");
+    list.retain(|capability| {
+        capability.get("capabilityId").and_then(Value::as_str) != Some("session.queue")
+    });
+    let mut queue = json!({
+        "capabilityId": "session.queue",
+        "version": "1",
+        "scope": "session",
+        "runtime": runtime,
+        "runtimeId": runtime_id,
+        "connectorId": connector_id,
+        "sessionId": session_id,
+        "supported": send_supported,
+        "available": available,
+        "allowed": true,
+        "metadata": {"maxItems": crate::repo::queue::MAX_ITEMS},
+    });
+    if let Some(reason) = unavailable_reason {
+        queue["unavailableReason"] = json!(reason);
+    }
+    list.push(queue);
 }
 
 fn capability_error(error: crate::repo::connector_rpc::ConnectorRpcError) -> ApiError {
@@ -535,4 +691,76 @@ pub async fn update_selections(
         "connectorResult": result,
         "serverTime": crate::time::utc_now(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capability_set(capabilities: Value) -> Value {
+        json!({"revision": 3, "capabilities": capabilities})
+    }
+
+    fn queue_capability(set: &Value) -> &Value {
+        set["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|capability| capability["capabilityId"] == json!("session.queue"))
+            .expect("session.queue capability")
+    }
+
+    #[test]
+    fn queue_capability_is_synthesized_from_send_support() {
+        let mut set = capability_set(json!([
+            {"capabilityId": "session.send_message", "supported": true, "available": false, "allowed": true}
+        ]));
+        synthesize_session_capabilities("codex", "codex", "conn_1", "sess_1", false, &mut set);
+        let queue = queue_capability(&set);
+        assert_eq!(queue["supported"], json!(true));
+        assert_eq!(queue["available"], json!(true));
+        assert_eq!(queue["allowed"], json!(true));
+        assert_eq!(queue["scope"], json!("session"));
+        assert_eq!(queue["metadata"]["maxItems"], json!(20));
+        assert!(queue.get("unavailableReason").is_none());
+        assert_eq!(set["revision"], json!(3));
+    }
+
+    #[test]
+    fn queue_capability_is_unavailable_when_archived_or_unsupported() {
+        let mut archived = capability_set(json!([
+            {"capabilityId": "session.send_message", "supported": true, "available": false, "allowed": true}
+        ]));
+        synthesize_session_capabilities("codex", "codex", "conn_1", "sess_1", true, &mut archived);
+        let queue = queue_capability(&archived);
+        assert_eq!(queue["supported"], json!(true));
+        assert_eq!(queue["available"], json!(false));
+        assert_eq!(queue["unavailableReason"], json!("session_archived"));
+
+        let mut unsupported = capability_set(json!([
+            {"capabilityId": "session.send_message", "supported": false, "available": true, "allowed": true}
+        ]));
+        synthesize_session_capabilities("dsh", "dsh", "conn_1", "sess_2", false, &mut unsupported);
+        let queue = queue_capability(&unsupported);
+        assert_eq!(queue["supported"], json!(false));
+        assert_eq!(queue["available"], json!(false));
+        assert_eq!(queue["unavailableReason"], json!("runtime_unsupported"));
+    }
+
+    #[test]
+    fn queue_capability_replaces_any_connector_reported_entry() {
+        let mut set = capability_set(json!([
+            {"capabilityId": "session.send_message", "supported": true, "available": true, "allowed": true},
+            {"capabilityId": "session.queue", "supported": false, "available": false, "allowed": false}
+        ]));
+        synthesize_session_capabilities("codex", "codex", "conn_1", "sess_1", false, &mut set);
+        let entries: Vec<&Value> = set["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|capability| capability["capabilityId"] == json!("session.queue"))
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["available"], json!(true));
+    }
 }

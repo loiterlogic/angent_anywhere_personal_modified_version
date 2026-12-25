@@ -1,8 +1,8 @@
-//! Embedded plugin/mobile login and OAuth consent page.
+//! Embedded desktop/mobile login and OAuth consent page.
 //!
 //! The single-file page is shared between the Python and Rust servers. It
 //! handles bootstrap registration, email/password login and first-party OAuth
-//! approval (`#/plugin-oauth`, `#/mobile-oauth`); there is no web console.
+//! approval (`#/desktop-oauth`, `#/mobile-oauth`); there is no web console.
 
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -26,8 +26,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn login_page_supports_plugin_and_mobile_oauth() {
-        assert!(LOGIN_HTML.contains("plugin-oauth"));
+    fn login_page_supports_desktop_and_mobile_oauth() {
+        assert!(LOGIN_HTML.contains("desktop-oauth"));
         assert!(LOGIN_HTML.contains("mobile-oauth"));
         assert!(LOGIN_HTML.contains("/oauth/authorize"));
         assert!(LOGIN_HTML.contains("/auth/password-salt"));
@@ -60,7 +60,9 @@ mod tests {
             let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
                 .await
                 .unwrap();
-            assert!(std::str::from_utf8(&body).unwrap().contains("plugin-oauth"));
+            assert!(std::str::from_utf8(&body)
+                .unwrap()
+                .contains("desktop-oauth"));
         }
     }
 }

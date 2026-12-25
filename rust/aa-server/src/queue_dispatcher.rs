@@ -7,12 +7,20 @@
 //! The row-level `queued -> sending` transition remains the final guard.
 
 use crate::state::AppState;
+use futures_util::FutureExt;
 use sqlx::{Connection, PgConnection};
+use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
+use tokio::task::JoinSet;
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const STALE_SEND_SECONDS: i64 = 120;
-const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Matches the dedicated `session_send_pool` so waiting dispatch tasks do not
+/// queue on connection acquisition behind a slow session.
+const MAX_CONCURRENT_DISPATCH: usize = 4;
+// Queue dispatch is an interactive session write and shares its Server RPC
+// budget with the direct send path.
+const DISPATCH_TIMEOUT: Duration = crate::repo::sessions::SESSION_WRITE_RPC_TIMEOUT;
 const QUEUE_LEADER_LOCK_ID: i64 = 0x4141_5155_4555_4501;
 
 /// Spawn the leader loop. Returns the join handle for tests.
@@ -21,13 +29,16 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
         let mut interval = tokio::time::interval(SWEEP_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut leader: Option<PgConnection> = None;
+        let mut pending: VecDeque<String> = VecDeque::new();
+        let mut in_flight: HashSet<String> = HashSet::new();
+        let mut tasks: JoinSet<(String, Result<bool, String>)> = JoinSet::new();
         loop {
             if leader.is_none() {
                 match acquire_leadership(&state).await {
                     Ok(Some(connection)) => {
                         tracing::info!("queue dispatcher acquired PostgreSQL leadership lock");
                         leader = Some(connection);
-                        sweep(&state).await;
+                        refresh_pending(&state, &mut pending, &in_flight).await;
                         interval.reset();
                     }
                     Ok(None) => {
@@ -42,8 +53,45 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
                     }
                 }
             }
+            if leader.is_some() {
+                while in_flight.len() < MAX_CONCURRENT_DISPATCH {
+                    let Some(session_id) = pending.pop_front() else {
+                        break;
+                    };
+                    if !in_flight.insert(session_id.clone()) {
+                        continue;
+                    }
+                    let task_state = state.clone();
+                    tasks.spawn(async move {
+                        let result =
+                            std::panic::AssertUnwindSafe(drain_once(&task_state, &session_id))
+                                .catch_unwind()
+                                .await
+                                .unwrap_or_else(|_| Err("queue dispatch panicked".to_string()));
+                        (session_id, result)
+                    });
+                }
+            }
             tokio::select! {
-                _ = state.queue_wake.notified() => {}
+                joined = tasks.join_next(), if !tasks.is_empty() => {
+                    match joined {
+                        Some(Ok((session_id, result))) => {
+                            in_flight.remove(&session_id);
+                            if let Err(error) = result {
+                                tracing::debug!(%session_id, %error, "queue drain failed");
+                            }
+                        }
+                        Some(Err(error)) => {
+                            tracing::warn!(%error, "queue dispatch task failed");
+                        }
+                        None => {}
+                    }
+                }
+                _ = state.queue_wake.notified() => {
+                    if leader.is_some() {
+                        refresh_pending(&state, &mut pending, &in_flight).await;
+                    }
+                }
                 _ = interval.tick() => {
                     // The advisory lock lives on this connection. Verify it is
                     // still alive before using leadership after an idle period.
@@ -61,10 +109,8 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
                         leader = None;
                         continue;
                     }
+                    refresh_pending(&state, &mut pending, &in_flight).await;
                 }
-            }
-            if leader.is_some() {
-                sweep(&state).await;
             }
         }
     })
@@ -83,7 +129,11 @@ async fn acquire_leadership(state: &AppState) -> Result<Option<PgConnection>, sq
     }
 }
 
-async fn sweep(state: &AppState) {
+async fn refresh_pending(
+    state: &AppState,
+    pending: &mut VecDeque<String>,
+    in_flight: &HashSet<String>,
+) {
     if let Ok(failed) = crate::repo::queue::fail_stale_sends(&state.pool, STALE_SEND_SECONDS).await
     {
         for session_id in failed {
@@ -98,14 +148,36 @@ async fn sweep(state: &AppState) {
         }
     };
     for session_id in sessions {
-        if let Err(error) = drain_once(state, &session_id).await {
-            tracing::debug!(%session_id, %error, "queue drain failed");
+        if !in_flight.contains(&session_id) && !pending.contains(&session_id) {
+            pending.push_back(session_id);
         }
     }
 }
 
 /// One dispatch attempt for a session: send the head when the session is idle.
 pub async fn drain_once(state: &AppState, session_id: &str) -> Result<bool, String> {
+    let Some(send_lock) =
+        crate::repo::queue::SessionSendLock::try_acquire(&state.session_send_pool, session_id)
+            .await
+            .map_err(|error| error.to_string())?
+    else {
+        // Another sender owns this session. Retry shortly instead of waiting
+        // for the periodic recovery sweep.
+        let wake = state.queue_wake.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            wake.notify_one();
+        });
+        return Ok(false);
+    };
+    let outcome = drain_once_locked(state, session_id).await;
+    if let Err(error) = send_lock.release().await {
+        tracing::warn!(%error, "queue dispatcher failed to release session gate");
+    }
+    outcome
+}
+
+async fn drain_once_locked(state: &AppState, session_id: &str) -> Result<bool, String> {
     let Some(head) = crate::repo::queue::head(&state.pool, session_id)
         .await
         .map_err(|error| error.to_string())?
@@ -118,6 +190,7 @@ pub async fn drain_once(state: &AppState, session_id: &str) -> Result<bool, Stri
         .ok_or_else(|| "session not found".to_string())?;
     if session.archived {
         let _ = crate::repo::queue::clear_queue_unowned(&state.pool, session_id).await;
+        publish_queue(state, session_id).await;
         return Ok(false);
     }
     if head.status != "queued" {
@@ -189,6 +262,37 @@ pub async fn drain_once(state: &AppState, session_id: &str) -> Result<bool, Stri
     if let Some(external) = session.external_session_id.as_deref() {
         params.insert("externalSessionId".into(), serde_json::json!(external));
     }
+    let stored_attachments: Vec<serde_json::Value> =
+        serde_json::from_str(&head.attachments_json).unwrap_or_default();
+    if !stored_attachments.is_empty() {
+        let file_ids = crate::repo::attachments::file_ids_from_payloads(&stored_attachments);
+        let records = match crate::repo::attachments::resolve(state, session_id, &file_ids).await {
+            Ok(records) => records,
+            Err(error) => {
+                let _ = crate::repo::queue::fail_item(
+                    &state.pool,
+                    session_id,
+                    &head.message_id,
+                    Some(&owner),
+                    "attachment_not_found",
+                    &error.to_string(),
+                )
+                .await;
+                publish_queue(state, session_id).await;
+                return Ok(false);
+            }
+        };
+        params.insert(
+            "attachments".into(),
+            serde_json::json!(crate::repo::attachments::connector_payloads(
+                session_id, &records
+            )),
+        );
+        params.insert(
+            "timelineAttachments".into(),
+            serde_json::json!(crate::repo::attachments::timeline_payloads(&records)),
+        );
+    }
     let result = state
         .connectors
         .send_request(
@@ -227,6 +331,35 @@ pub async fn drain_once(state: &AppState, session_id: &str) -> Result<bool, Stri
             publish_queue(state, session_id).await;
             Ok(false)
         }
+        Err(crate::repo::connector_rpc::ConnectorRpcError::Remote { code, message })
+            if code == "project_untrusted" =>
+        {
+            let _ = crate::repo::queue::fail_item(
+                &state.pool,
+                session_id,
+                &head.message_id,
+                Some(&owner),
+                "project_untrusted",
+                &message,
+            )
+            .await;
+            if let Err(error) = crate::repo::trust_retry::surface_project_untrusted(
+                state,
+                session_id,
+                serde_json::json!({
+                    "kind": "send",
+                    "content": head.content,
+                    "clientMessageId": head.client_message_id,
+                    "cwd": session.cwd.as_deref(),
+                }),
+            )
+            .await
+            {
+                tracing::warn!(%error, %session_id, "failed to persist project_untrusted card");
+            }
+            publish_queue(state, session_id).await;
+            Ok(false)
+        }
         Err(error) => {
             let _ = crate::repo::queue::fail_item(
                 &state.pool,
@@ -243,7 +376,7 @@ pub async fn drain_once(state: &AppState, session_id: &str) -> Result<bool, Stri
     }
 }
 
-/// Wake Dashboard/session subscribers so clients can fetch the new queue.
+/// Wake session subscribers so clients can fetch the updated queue projection.
 async fn publish_queue(state: &AppState, session_id: &str) {
     let Ok(Some(session)) =
         crate::repo::sessions::get_session_unscoped(&state.pool, session_id).await
@@ -257,6 +390,12 @@ async fn publish_queue(state: &AppState, session_id: &str) {
     else {
         return;
     };
+    state.publish(crate::hub::HubEvent::SessionQueueChanged {
+        user_id: user_id.clone(),
+        session_id: session_id.to_string(),
+    });
+    // Keep the existing dashboard/session commit hint for the dispatcher's
+    // status update while the queue projection travels on its own event.
     state.publish(crate::hub::HubEvent::SessionCommitted {
         user_id,
         session_id: session_id.to_string(),

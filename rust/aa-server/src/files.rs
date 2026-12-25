@@ -219,6 +219,57 @@ impl FileStore {
             Err(error) => Err(FileError::Io(error.to_string())),
         }
     }
+
+    /// Every session directory currently on disk (including draft upload
+    /// namespaces `upload_*`). Unreadable entries are skipped.
+    pub async fn list_session_dirs(&self) -> Vec<String> {
+        let mut sessions = Vec::new();
+        let Ok(mut entries) = tokio::fs::read_dir(&self.root).await else {
+            return sessions;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if !entry
+                .file_type()
+                .await
+                .map(|kind| kind.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                sessions.push(name.to_string());
+            }
+        }
+        sessions.sort();
+        sessions
+    }
+
+    /// File IDs (`file_*` blobs with a metadata sidecar) stored for one session.
+    pub async fn list_session_files(&self, session_id: &str) -> Vec<String> {
+        let Ok(dir) = self.session_dir(session_id) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            return ids;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(file_id) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if !file_id.starts_with("file_") || file_id.contains('.') {
+                continue;
+            }
+            let blob = dir.join(format!("{file_id}.bin"));
+            if tokio::fs::metadata(&blob).await.is_ok() {
+                ids.push(file_id.to_string());
+            }
+        }
+        ids.sort();
+        ids
+    }
 }
 
 /// A complete metadata object with the same keys Python writes.

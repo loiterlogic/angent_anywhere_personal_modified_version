@@ -394,6 +394,21 @@ async fn require_connector_owner(
         .ok_or_else(|| ApiError::not_found("connector not found"))
 }
 
+/// All runtime instances visible to one user in a single query. Used by the
+/// dashboard snapshot so it does not issue one runtime query per connector.
+pub async fn list_runtimes_for_user(pool: &PgPool, user_id: &str) -> Result<Vec<Value>, ApiError> {
+    let rows = sqlx::query(&format!(
+        "{} WHERE c.user_id = $1 AND c.revoked = 0 AND (drt.present = 1 OR \
+         dr.config_json IS NOT NULL OR dr.runtime_id <> dr.runtime_type) \
+         ORDER BY c.updated_at DESC, c.created_at DESC, c.id, dr.name_key, dr.runtime_id",
+        runtime_instance_query()
+    ))
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.iter().map(runtime_instance_from_row).collect())
+}
+
 pub async fn list_runtimes(
     pool: &PgPool,
     user_id: &str,

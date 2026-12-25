@@ -1,7 +1,7 @@
 //! First-party OAuth authorization-code flow (PKCE S256).
 //!
 //! Mirrors `server/agent_server/api/oauth.py` for the two public first-party
-//! clients (`agentary-mobile`, `agentary-dsh-plugin`):
+//! clients (`agentary-mobile`, `agentary-desktop-app`):
 //!
 //! - `GET  /api/v2/oauth/authorize`
 //! - `POST /api/v2/oauth/authorize` (JSON, `{redirectUrl, serverTime}`)
@@ -57,6 +57,16 @@ pub struct TokenForm {
     redirect_uri: Option<String>,
     #[serde(default)]
     code_verifier: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RevokeForm {
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,7 +182,7 @@ fn validate_authorization(request: &AuthorizeRequest) -> Result<FirstPartyOAuthC
             "a valid S256 code challenge is required",
         ));
     }
-    if client.client_id == "agentary-dsh-plugin" {
+    if client.client_id == "agentary-desktop-app" {
         let state_is_valid = request
             .state
             .as_deref()
@@ -384,19 +394,32 @@ async fn token_inner(state: &AppState, form: TokenForm) -> Result<Response, ApiE
             .filter(|text| !text.is_empty())
             .ok_or_else(|| ApiError::unprocessable(format!("{name} is required")))
     };
-    let grant_type = required(form.grant_type, "grant_type")?;
-    let code = required(form.code, "code")?;
-    let client_id = required(form.client_id, "client_id")?;
-    let redirect_uri = required(form.redirect_uri, "redirect_uri")?;
-    let code_verifier = required(form.code_verifier, "code_verifier")?;
-
-    if grant_type != "authorization_code" {
-        return Err(ApiError::unprocessable(
-            "grant_type must be authorization_code",
-        ));
-    }
+    let grant_type = required(form.grant_type.clone(), "grant_type")?;
+    let client_id = required(form.client_id.clone(), "client_id")?;
     let client = first_party_oauth_client(&client_id)
         .ok_or_else(|| ApiError::not_found("oauth client not found"))?;
+    match grant_type.as_str() {
+        "authorization_code" => authorization_code_grant(state, &client, form).await,
+        "refresh_token" => refresh_token_grant(state, &client, form).await,
+        _ => Err(ApiError::unprocessable(
+            "grant_type must be authorization_code or refresh_token",
+        )),
+    }
+}
+
+async fn authorization_code_grant(
+    state: &AppState,
+    client: &FirstPartyOAuthClient,
+    form: TokenForm,
+) -> Result<Response, ApiError> {
+    let required = |value: Option<String>, name: &str| {
+        value
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| ApiError::unprocessable(format!("{name} is required")))
+    };
+    let code = required(form.code, "code")?;
+    let redirect_uri = required(form.redirect_uri, "redirect_uri")?;
+    let code_verifier = required(form.code_verifier, "code_verifier")?;
     if !client.allows_redirect(&redirect_uri) {
         return Err(ApiError::bad_request("redirect uri is not allowed"));
     }
@@ -406,7 +429,7 @@ async fn token_inner(state: &AppState, form: TokenForm) -> Result<Response, ApiE
     let (user, scope) = consume_oauth_authorization_code(
         &state.pool,
         &code,
-        &client_id,
+        client.client_id,
         &redirect_uri,
         &code_verifier,
     )
@@ -425,13 +448,80 @@ async fn token_inner(state: &AppState, form: TokenForm) -> Result<Response, ApiE
             json!("account disabled"),
         ));
     }
+    let refresh = crate::repo::oauth_tokens::issue_refresh_token(
+        &state.pool,
+        &user.id,
+        client.client_id,
+        &scope,
+    )
+    .await?;
     Ok(private_json(json!({
         "access_token": state.auth.create_user_access_token(&user.id),
         "token_type": "Bearer",
         "expires_in": crate::auth::DEFAULT_USER_TOKEN_TTL_SECONDS,
         "scope": scope,
-        "refresh_token": null,
+        "refresh_token": refresh.token,
+        "refresh_expires_in": refresh.expires_in,
     })))
+}
+
+async fn refresh_token_grant(
+    state: &AppState,
+    client: &FirstPartyOAuthClient,
+    form: TokenForm,
+) -> Result<Response, ApiError> {
+    let refresh_token = form
+        .refresh_token
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::unprocessable("refresh_token is required"))?;
+    let record = crate::repo::oauth_tokens::verify_refresh_token(
+        &state.pool,
+        &refresh_token,
+        client.client_id,
+    )
+    .await?
+    .ok_or_else(|| ApiError::bad_request("invalid or expired refresh token"))?;
+    let user = crate::repo::auth::user_by_id(&state.pool, &record.user_id)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("user no longer exists"))?;
+    if user.disabled {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            json!("account disabled"),
+        ));
+    }
+    Ok(private_json(json!({
+        "access_token": state.auth.create_user_access_token(&user.id),
+        "token_type": "Bearer",
+        "expires_in": crate::auth::DEFAULT_USER_TOKEN_TTL_SECONDS,
+        "scope": record.scope,
+        "refresh_token": refresh_token,
+        "refresh_expires_in": record.remaining_seconds,
+    })))
+}
+
+/// `POST /api/v2/oauth/revoke` — revoke one refresh token (RFC 7009 shape).
+pub async fn revoke(State(state): State<AppState>, Form(form): Form<RevokeForm>) -> Response {
+    match revoke_inner(&state, form).await {
+        Ok(()) => with_private_headers(StatusCode::OK.into_response()),
+        Err(error) => private_error(error),
+    }
+}
+
+async fn revoke_inner(state: &AppState, form: RevokeForm) -> Result<(), ApiError> {
+    let token = form
+        .token
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::unprocessable("token is required"))?;
+    let client_id = form
+        .client_id
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::unprocessable("client_id is required"))?;
+    let client = first_party_oauth_client(&client_id)
+        .ok_or_else(|| ApiError::not_found("oauth client not found"))?;
+    let _ = crate::repo::oauth_tokens::revoke_refresh_token(&state.pool, &token, client.client_id)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -535,7 +625,7 @@ mod tests {
         );
         request.code_challenge_method = "S256".to_string();
 
-        request.client_id = "agentary-dsh-plugin".to_string();
+        request.client_id = "agentary-desktop-app".to_string();
         request.redirect_uri = "http://127.0.0.1:42189/oauth/callback".to_string();
         assert!(validate_authorization(&request).is_ok());
         request.state = None;

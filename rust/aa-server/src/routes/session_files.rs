@@ -21,7 +21,7 @@ use std::path::Path as IoPath;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-pub const MAX_UPLOAD_FILES_PER_REQUEST: usize = 5;
+pub const MAX_UPLOAD_FILES_PER_REQUEST: usize = 6;
 pub const MAX_UPLOAD_FILE_BYTES: u64 = 25 * 1024 * 1024;
 pub const FILE_OPEN_EXPIRES_IN: i64 = 300;
 pub const CACHE_CONTROL_IMMUTABLE: &str = "private, max-age=31536000, immutable";
@@ -373,7 +373,7 @@ fn uploaded_attachment_view(session_id: &str, saved: &Value) -> Value {
     Value::Object(view)
 }
 
-/// `POST /api/v2/sessions/{session_id}/attachments` — multipart upload of 1–5
+/// `POST /api/v2/sessions/{session_id}/attachments` — multipart upload of 1–6
 /// files (25 MiB each); streams each field straight to disk while hashing.
 pub async fn upload_attachment(
     State(state): State<AppState>,
@@ -482,6 +482,155 @@ pub async fn upload_attachment(
         return Err(ApiError::unprocessable("no files were uploaded"));
     }
     Ok(Json(json!({
+        "attachments": attachments,
+        "serverTime": crate::time::utc_now(),
+    })))
+}
+
+/// `POST /api/v2/attachment-uploads` — multipart upload of 1–6 files for a
+/// session that does not exist yet. Returns an `uploadId`; create-and-start
+/// claims `{uploadId, fileId}` references into the new session store.
+pub async fn upload_draft_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    if let Err(error) = crate::repo::attachments::prune_expired_uploads(&state).await {
+        tracing::warn!(%error, "failed to prune expired attachment drafts");
+    }
+    let upload_id = crate::repo::accounts::random_hex(16);
+    let namespace = format!("upload_{upload_id}");
+    let mut attachments: Vec<Value> = Vec::new();
+    let mut rows: Vec<(String, String, String, u64, String)> = Vec::new();
+    let mut seen_files: usize = 0;
+    let cleanup = |state: &AppState, namespace: &str| {
+        let state = state.clone();
+        let namespace = namespace.to_string();
+        async move {
+            let _ = state.files.delete_session(&namespace).await;
+        }
+    };
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| ApiError::bad_request("invalid multipart body"))?
+    {
+        if field.name() != Some("files") {
+            continue;
+        }
+        seen_files += 1;
+        if seen_files > MAX_UPLOAD_FILES_PER_REQUEST {
+            cleanup(&state, &namespace).await;
+            return Err(ApiError::unprocessable(format!(
+                "at most {MAX_UPLOAD_FILES_PER_REQUEST} files per request"
+            )));
+        }
+        let name = field
+            .file_name()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("attachment")
+            .to_string();
+        let media_type = field
+            .content_type()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| guess_media_type(&name));
+        let file_id = files::new_file_id();
+        let metadata = crate::repo::attachments::draft_metadata(
+            &file_id,
+            &namespace,
+            &name,
+            &media_type,
+            &user_id,
+        );
+        let mut writer = state
+            .files
+            .start_stream(&namespace, &file_id, Some(MAX_UPLOAD_FILE_BYTES))
+            .await
+            .map_err(file_error)?;
+        loop {
+            let chunk = match field.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => {
+                    writer.abort().await;
+                    cleanup(&state, &namespace).await;
+                    return Err(ApiError::bad_request("invalid multipart body"));
+                }
+            };
+            if let Err(error) = writer.push(&chunk).await {
+                writer.abort().await;
+                cleanup(&state, &namespace).await;
+                return match error {
+                    FileError::TooLarge(limit) => Err(ApiError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        json!(format!("file '{name}' exceeds {limit} bytes")),
+                    )),
+                    other => Err(file_error(other)),
+                };
+            }
+        }
+        let saved = match writer.finish(metadata).await {
+            Ok(saved) => saved,
+            Err(FileError::Empty) => {
+                cleanup(&state, &namespace).await;
+                return Err(ApiError::unprocessable(format!("file '{name}' is empty")));
+            }
+            Err(other) => {
+                cleanup(&state, &namespace).await;
+                return Err(file_error(other));
+            }
+        };
+        let file_id = saved
+            .get("fileId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let saved_name = saved
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(&name)
+            .to_string();
+        let saved_media = saved
+            .get("mediaType")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let size = saved.get("size").and_then(Value::as_u64).unwrap_or(0);
+        let sha256 = saved
+            .get("sha256")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        rows.push((
+            file_id.clone(),
+            saved_name.clone(),
+            saved_media.clone(),
+            size,
+            sha256.clone(),
+        ));
+        attachments.push(json!({
+            "uploadId": upload_id,
+            "fileId": file_id,
+            "name": saved_name,
+            "mediaType": saved_media,
+            "size": size,
+            "sha256": sha256,
+        }));
+    }
+    if attachments.is_empty() {
+        cleanup(&state, &namespace).await;
+        return Err(ApiError::unprocessable("no files were uploaded"));
+    }
+    if let Err(error) =
+        crate::repo::attachments::insert_upload_rows(&state.pool, &upload_id, &user_id, &rows).await
+    {
+        cleanup(&state, &namespace).await;
+        return Err(error);
+    }
+    Ok(Json(json!({
+        "uploadId": upload_id,
         "attachments": attachments,
         "serverTime": crate::time::utc_now(),
     })))

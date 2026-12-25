@@ -4,16 +4,10 @@ use crate::error::ApiError;
 use crate::repo::workflows;
 use crate::routes::require_user;
 use crate::state::AppState;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use serde::Deserialize;
-use serde_json::{json, Value};
-
-#[derive(Debug, Deserialize)]
-pub struct TreeQuery {
-    pub cursor: Option<String>,
-}
+use serde_json::Value;
 
 pub async fn get_configuration(
     State(state): State<AppState>,
@@ -48,45 +42,6 @@ pub async fn update_configuration(
             &user_id,
             &session_id,
             "session.configuration.update",
-            None,
-            values,
-        )
-        .await?,
-    ))
-}
-
-pub async fn session_tree(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Query(query): Query<TreeQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let user_id = require_user(&state, &headers).await?;
-    let mut values = serde_json::Map::new();
-    values.insert("limit".into(), json!(500));
-    if let Some(cursor) = query.cursor.filter(|value| !value.is_empty()) {
-        values.insert("cursor".into(), json!(cursor));
-    }
-    Ok(Json(
-        workflows::session_action(&state, &user_id, &session_id, "session.tree", None, values)
-            .await?,
-    ))
-}
-
-pub async fn select_position(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(session_id): Path<String>,
-    Json(payload): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let user_id = require_user(&state, &headers).await?;
-    let values = workflows::validate_position(&payload)?;
-    Ok(Json(
-        workflows::session_action(
-            &state,
-            &user_id,
-            &session_id,
-            "session.position.select",
             None,
             values,
         )

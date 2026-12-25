@@ -7,6 +7,7 @@ use crate::fs_transfers::FsTransferManager;
 use crate::hub::{Hub, HubEvent};
 use crate::migrations::SchemaStatus;
 use crate::repo::connector_rpc::ConnectorRegistry;
+use crate::repo::dashboard::DashboardSnapshotCache;
 use crate::setup_token::SetupToken;
 use crate::tickets::TicketManager;
 use sqlx::PgPool;
@@ -120,6 +121,74 @@ impl ReadyCache {
     }
 }
 
+/// 用量报表进程内缓存，只在服务端内存里保留短期结果，避免每次切换周期都重算。
+pub const USAGE_REPORT_CACHE_TTL: Duration = Duration::from_secs(60);
+const USAGE_REPORT_CACHE_ENTRIES: usize = 32;
+
+struct UsageReportCacheEntry {
+    value: Arc<serde_json::Value>,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+pub struct UsageReportCache {
+    entries: Mutex<HashMap<String, UsageReportCacheEntry>>,
+}
+
+impl UsageReportCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &str, now: Instant) -> Option<Arc<serde_json::Value>> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match entries.get(key) {
+            Some(entry) if entry.expires_at > now => Some(entry.value.clone()),
+            Some(_) => {
+                entries.remove(key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub fn insert(&self, key: String, value: Arc<serde_json::Value>, now: Instant) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.retain(|_, entry| entry.expires_at > now);
+        if entries.len() >= USAGE_REPORT_CACHE_ENTRIES && !entries.contains_key(&key) {
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(key, _)| key.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(
+            key,
+            UsageReportCacheEntry {
+                value,
+                expires_at: now + USAGE_REPORT_CACHE_TTL,
+            },
+        );
+    }
+
+    pub fn invalidate_user(&self, user_id: &str) {
+        let prefix = format!("{user_id}\u{1f}");
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.retain(|key, _| !key.starts_with(&prefix));
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
@@ -131,6 +200,12 @@ pub struct AppState {
     pub connector_auth_cache: Arc<ConnectorAuthCache>,
     /// `/health/ready` schema 状态缓存（5 秒）。
     pub ready_cache: Arc<ReadyCache>,
+    /// 用量报表短期缓存（60 秒，所有用量写入路径立即失效）。
+    pub usage_report_cache: Arc<UsageReportCache>,
+    /// Dashboard first-snapshot single-flight cache shared by same-account sockets.
+    pub dashboard_snapshot_cache: Arc<DashboardSnapshotCache>,
+    /// Committed timeline deltas shared by connections for the same session.
+    pub session_delta_cache: Arc<crate::repo::session_delta_cache::SessionDeltaCache>,
     pub setup_token: Arc<SetupToken>,
     pub version: &'static str,
     /// Process start instant, reported by `/admin/service`.
@@ -143,6 +218,9 @@ pub struct AppState {
     pub fs_transfers: Arc<FsTransferManager>,
     /// Wakes the queue dispatcher immediately after enqueue/idle events.
     pub queue_wake: Arc<Notify>,
+    /// Dedicated connections for session send gates so a blocked sender never
+    /// consumes a primary pool connection needed by unrelated queries.
+    pub session_send_pool: sqlx::PgPool,
 }
 
 impl AppState {
@@ -154,6 +232,10 @@ impl AppState {
         let connectors = Arc::new(ConnectorRegistry::new(config.heartbeat_timeout));
         let files = Arc::new(FileStore::new(config.files_local_root.clone()));
         let fs_transfers = Arc::new(FsTransferManager::new());
+        let session_send_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_lazy_with((*pool.connect_options()).clone());
         Self {
             pool,
             config: Arc::new(config),
@@ -163,6 +245,11 @@ impl AppState {
             connectors,
             connector_auth_cache: Arc::new(ConnectorAuthCache::new()),
             ready_cache: Arc::new(ReadyCache::new()),
+            usage_report_cache: Arc::new(UsageReportCache::new()),
+            dashboard_snapshot_cache: Arc::new(DashboardSnapshotCache::new()),
+            session_delta_cache: Arc::new(
+                crate::repo::session_delta_cache::SessionDeltaCache::new(),
+            ),
             setup_token: Arc::new(SetupToken::from_env()),
             version: env!("CARGO_PKG_VERSION"),
             started_at: chrono::Utc::now(),
@@ -170,6 +257,7 @@ impl AppState {
             files,
             fs_transfers,
             queue_wake: Arc::new(Notify::new()),
+            session_send_pool,
         }
     }
 

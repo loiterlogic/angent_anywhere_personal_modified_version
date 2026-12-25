@@ -1,8 +1,8 @@
-//! Model usage account settings (`/api/v2/usage/*`).
+//! Model usage account settings (`/api/v2/usage/settings`, `/usage/price`).
 //!
-//! Display, groups, channels and price versions are stored per user. Report
-//! aggregation, imports and connector usage ingestion are not part of this
-//! slice; the read/write settings routes are.
+//! Display, groups, channels and price versions are stored per user and read
+//! back by the settings route. Reports remain their main consumer; the
+//! one-off display/group/channel editors were removed.
 
 use crate::error::ApiError;
 use serde_json::{json, Value};
@@ -44,67 +44,6 @@ fn validate_key(value: &str, label: &str) -> Result<(), ApiError> {
         return Err(ApiError::unprocessable(format!(
             "{label} must not contain control characters"
         )));
-    }
-    Ok(())
-}
-
-fn validate_display(display: &Value) -> Result<(), ApiError> {
-    let object = display
-        .as_object()
-        .ok_or_else(|| ApiError::unprocessable("display must be an object"))?;
-    let allowed = [
-        "timeZone",
-        "sidebarLayout",
-        "widgets",
-        "composer",
-        "turnCost",
-        "reminders",
-    ];
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(ApiError::unprocessable("display contains unknown fields"));
-    }
-    let zone = object
-        .get("timeZone")
-        .and_then(Value::as_str)
-        .unwrap_or(DEFAULT_TIME_ZONE);
-    if zone.is_empty() || zone.chars().count() > 100 {
-        return Err(ApiError::unprocessable("invalid IANA time zone"));
-    }
-    if let Some(layout) = object.get("sidebarLayout").and_then(Value::as_str) {
-        if !matches!(
-            layout,
-            "icons" | "combined" | "simple" | "standard" | "compact"
-        ) {
-            return Err(ApiError::unprocessable("invalid sidebarLayout"));
-        }
-    }
-    if let Some(widgets) = object.get("widgets").and_then(Value::as_array) {
-        let keys: std::collections::BTreeSet<&str> = widgets
-            .iter()
-            .filter_map(|widget| widget.get("key").and_then(Value::as_str))
-            .collect();
-        if widgets.len() != 3 || keys != ["models", "peak", "today"].into_iter().collect() {
-            return Err(ApiError::unprocessable(
-                "widgets must list today, models and peak once each",
-            ));
-        }
-    }
-    if let Some(reminders) = object.get("reminders").and_then(Value::as_object) {
-        if let Some(minutes) = reminders.get("minutesBefore").and_then(Value::as_i64) {
-            if !(1..=120).contains(&minutes) {
-                return Err(ApiError::unprocessable(
-                    "minutesBefore must be between 1 and 120",
-                ));
-            }
-        }
-        if let Some(position) = reminders.get("position").and_then(Value::as_str) {
-            if !matches!(
-                position,
-                "top-right" | "top-left" | "bottom-right" | "bottom-left" | "top-center"
-            ) {
-                return Err(ApiError::unprocessable("invalid reminder position"));
-            }
-        }
     }
     Ok(())
 }
@@ -229,133 +168,6 @@ pub async fn settings(pool: &PgPool, user_id: &str) -> Result<Value, ApiError> {
         "channels": channels(pool, user_id).await?,
         "groups": groups(pool, user_id).await?,
     }))
-}
-
-pub async fn save_display(pool: &PgPool, user_id: &str, display: Value) -> Result<Value, ApiError> {
-    validate_display(&display)?;
-    let mut tx = pool.begin().await?;
-    lock_account(&mut tx, user_id).await?;
-    sqlx::query(
-        "INSERT INTO model_usage_display (user_id, settings) VALUES ($1, $2) \
-         ON CONFLICT (user_id) DO UPDATE SET settings = EXCLUDED.settings",
-    )
-    .bind(user_id)
-    .bind(&display)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(display)
-}
-
-pub async fn save_group(pool: &PgPool, user_id: &str, group: &Value) -> Result<Value, ApiError> {
-    let key = group
-        .get("key")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::unprocessable("key is required"))?;
-    validate_key(key, "key")?;
-    let deleted = group
-        .get("deleted")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut tx = pool.begin().await?;
-    lock_account(&mut tx, user_id).await?;
-    if deleted {
-        sqlx::query(
-            "INSERT INTO model_usage_groups (user_id, key, deleted_at) \
-             VALUES ($1, $2, clock_timestamp()) \
-             ON CONFLICT (user_id, key) DO UPDATE SET deleted_at = \
-             COALESCE(model_usage_groups.deleted_at, EXCLUDED.deleted_at)",
-        )
-        .bind(user_id)
-        .bind(key)
-        .execute(&mut *tx)
-        .await?;
-    } else {
-        sqlx::query(
-            "INSERT INTO model_usage_groups (user_id, key, deleted_at) VALUES ($1, $2, NULL) \
-             ON CONFLICT (user_id, key) DO UPDATE SET deleted_at = NULL",
-        )
-        .bind(user_id)
-        .bind(key)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(json!({"key": key, "deleted": deleted}))
-}
-
-pub async fn save_channel(
-    pool: &PgPool,
-    user_id: &str,
-    channel: &Value,
-) -> Result<Value, ApiError> {
-    let key = channel
-        .get("key")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::unprocessable("key is required"))?;
-    validate_key(key, "key")?;
-    if let Some(group) = channel.get("group").and_then(Value::as_str) {
-        validate_key(group, "group")?;
-    }
-    let deleted = channel
-        .get("deleted")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let group = channel.get("group").and_then(Value::as_str);
-    let mut tx = pool.begin().await?;
-    lock_account(&mut tx, user_id).await?;
-    if !deleted {
-        if let Some(group_key) = group {
-            let available: Option<String> = sqlx::query_scalar(
-                "SELECT key FROM model_usage_groups \
-                 WHERE user_id = $1 AND key = $2 AND deleted_at IS NULL",
-            )
-            .bind(user_id)
-            .bind(group_key)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if available.is_none() {
-                return Err(ApiError::coded(
-                    axum::http::StatusCode::CONFLICT,
-                    "usage_group_unavailable",
-                    "channel group is missing or deleted",
-                ));
-            }
-        }
-        sqlx::query(
-            "INSERT INTO model_usage_channels (user_id, key, group_key, deleted_at) \
-             VALUES ($1, $2, $3, NULL) \
-             ON CONFLICT (user_id, key) DO UPDATE SET \
-             group_key = EXCLUDED.group_key, deleted_at = NULL",
-        )
-        .bind(user_id)
-        .bind(key)
-        .bind(group)
-        .execute(&mut *tx)
-        .await?;
-    } else {
-        sqlx::query(
-            "INSERT INTO model_usage_channels (user_id, key, group_key, deleted_at) \
-             VALUES ($1, $2, $3, clock_timestamp()) \
-             ON CONFLICT (user_id, key) DO UPDATE SET \
-             group_key = model_usage_channels.group_key, deleted_at = \
-             COALESCE(model_usage_channels.deleted_at, EXCLUDED.deleted_at)",
-        )
-        .bind(user_id)
-        .bind(key)
-        .bind(group)
-        .execute(&mut *tx)
-        .await?;
-    }
-    let stored_group: Option<String> = sqlx::query_scalar(
-        "SELECT group_key FROM model_usage_channels WHERE user_id = $1 AND key = $2",
-    )
-    .bind(user_id)
-    .bind(key)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(json!({"key": key, "group": stored_group, "deleted": deleted}))
 }
 
 pub async fn save_price(pool: &PgPool, user_id: &str, price: &Value) -> Result<Value, ApiError> {

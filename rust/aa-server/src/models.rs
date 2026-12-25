@@ -142,20 +142,13 @@ pub struct AuthMeResponse {
     pub display_name: String,
     pub role: String,
     pub disabled: bool,
-    pub avatar: Option<String>,
     pub server_time: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthConfigResponse {
-    pub email_verification_required: bool,
     pub needs_bootstrap: bool,
-    pub registration_open: bool,
-    pub oauth_registration_open: bool,
-    pub oauth_enabled: bool,
-    pub oauth_provider_label: Option<String>,
-    pub password_reset_enabled: bool,
     pub setup_token_expires_at: Option<String>,
     pub server_time: String,
 }

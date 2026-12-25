@@ -690,14 +690,51 @@ pub async fn create_and_start(
             "裸 /plan 只设置客户端创建意图，请填写规划任务后再创建会话。",
         ));
     }
-    let attachments = map.get("attachments").and_then(Value::as_array);
-    if attachments.is_some_and(|list| list.len() > 10) {
+    let attachments = map
+        .get("attachments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if attachments.len() > 10 {
         return Err(invalid("attachments must contain at most 10 items"));
     }
-    if attachments.is_some_and(|list| !list.is_empty()) {
-        return Err(invalid(
-            "session attachments are not supported by the Rust server yet",
-        ));
+    let mut attachment_fingerprint = Vec::new();
+    for attachment in &attachments {
+        let object = attachment
+            .as_object()
+            .ok_or_else(|| invalid("attachment must be an object"))?;
+        if let (Some(upload_id), Some(file_id)) = (
+            object
+                .get("uploadId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty()),
+            object
+                .get("fileId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty()),
+        ) {
+            crate::repo::attachments::validate_upload_ref(&state.pool, user_id, upload_id, file_id)
+                .await?;
+            attachment_fingerprint.push(json!({
+                "uploadId": upload_id,
+                "fileId": file_id,
+            }));
+        } else if object
+            .get("contentBase64")
+            .and_then(Value::as_str)
+            .is_some()
+        {
+            attachment_fingerprint.push(json!({
+                "name": object.get("name").cloned().unwrap_or(Value::Null),
+                "mediaType": object.get("mediaType").cloned().unwrap_or(Value::Null),
+                "size": object.get("size").cloned().unwrap_or(Value::Null),
+                "sha256": object.get("sha256").cloned().unwrap_or(Value::Null),
+            }));
+        } else {
+            return Err(invalid(
+                "attachment must contain uploadId and fileId, or contentBase64",
+            ));
+        }
     }
     if let Some(options) = map.get("runtimeOptions").and_then(Value::as_object) {
         if options.len() > 16 {
@@ -802,7 +839,7 @@ pub async fn create_and_start(
         "selections": selections,
         "goalIntent": goal_intent.as_ref().map(|id| json!({"mode": "goal", "operationId": id})),
         "planningIntent": planning_intent.as_ref().map(|id| json!({"mode": "plan", "operationId": id})),
-        "attachments": [],
+        "attachments": attachment_fingerprint,
         "clientMessageId": client_message_id,
     });
     let _ = normalized("");
@@ -879,6 +916,22 @@ pub async fn create_and_start(
         Some(&cwd),
     )
     .await?;
+    let persisted_attachments =
+        match persist_create_attachments(state, user_id, &session_id, &attachments).await {
+            Ok(records) => records,
+            Err(error) => {
+                let _ = state.files.delete_session(&session_id).await;
+                let _ = sqlx::query(
+                    "DELETE FROM sessions WHERE id = $1 AND origin = 'platform' \
+                     AND external_session_id IS NULL AND seq = 0 \
+                     AND NOT EXISTS (SELECT 1 FROM timeline_items WHERE session_id = $1)",
+                )
+                .bind(&session_id)
+                .execute(&state.pool)
+                .await;
+                return Err(error);
+            }
+        };
     if let Some(operation_id) = &goal_intent {
         save_creation_session(
             &state.pool,
@@ -934,6 +987,22 @@ pub async fn create_and_start(
     if let Some(client) = &client_message_id {
         params.insert("clientMessageId".into(), json!(client));
     }
+    params.insert("interactive".into(), json!(true));
+    if !persisted_attachments.is_empty() {
+        params.insert(
+            "attachments".into(),
+            json!(crate::repo::attachments::connector_payloads(
+                &session_id,
+                &persisted_attachments
+            )),
+        );
+        params.insert(
+            "timelineAttachments".into(),
+            json!(crate::repo::attachments::timeline_payloads(
+                &persisted_attachments
+            )),
+        );
+    }
     let params_value = Value::Object(params.clone());
     mark_started(
         &state.pool,
@@ -973,6 +1042,34 @@ pub async fn create_and_start(
         }
         Err(crate::repo::connector_rpc::ConnectorRpcError::Remote { code, message }) => {
             clear_active_run(&state.pool, &session_id).await;
+            if code == "project_untrusted" {
+                let retry_payload = json!({
+                    "kind": "create",
+                    "content": content,
+                    "clientMessageId": client_message_id,
+                    "title": map.get("title").cloned().unwrap_or(Value::Null),
+                    "cwd": cwd,
+                });
+                if let Err(error) = crate::repo::trust_retry::surface_project_untrusted(
+                    state,
+                    &session_id,
+                    retry_payload,
+                )
+                .await
+                {
+                    tracing::warn!(%error, %session_id, "failed to persist project_untrusted card");
+                }
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "code": "project_untrusted",
+                        "message": message,
+                        "sessionId": session_id,
+                        "platformSessionCreated": true,
+                        "retryable": true,
+                    }),
+                ));
+            }
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 json!({
@@ -1065,6 +1162,9 @@ pub async fn create_and_start(
         } else {
             false
         };
+        if discarded {
+            let _ = state.files.delete_session(&session_id).await;
+        }
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             json!({
@@ -1140,8 +1240,44 @@ pub async fn create_and_start(
     Ok(json!({
         "session": session,
         "connectorResult": result,
-        "attachments": [],
+        "attachments": crate::repo::attachments::timeline_payloads(&persisted_attachments),
     }))
+}
+
+async fn persist_create_attachments(
+    state: &AppState,
+    user_id: &str,
+    session_id: &str,
+    attachments: &[Value],
+) -> Result<Vec<crate::repo::attachments::AttachmentRecord>, ApiError> {
+    let mut records = Vec::with_capacity(attachments.len());
+    for attachment in attachments {
+        let object = attachment
+            .as_object()
+            .ok_or_else(|| invalid("attachment must be an object"))?;
+        if let (Some(upload_id), Some(file_id)) = (
+            object
+                .get("uploadId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty()),
+            object
+                .get("fileId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty()),
+        ) {
+            records.push(
+                crate::repo::attachments::claim_upload(
+                    state, user_id, session_id, upload_id, file_id,
+                )
+                .await?,
+            );
+        } else {
+            records.push(
+                crate::repo::attachments::persist_inline(state, session_id, attachment).await?,
+            );
+        }
+    }
+    Ok(records)
 }
 
 // Keep `Row` imported for query helpers above.

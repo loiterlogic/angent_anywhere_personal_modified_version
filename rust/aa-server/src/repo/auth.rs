@@ -12,7 +12,6 @@ pub struct UserRow {
     pub email: Option<String>,
     pub email_verified_at: Option<String>,
     pub display_name: String,
-    pub avatar: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -26,7 +25,6 @@ impl UserRow {
             display_name: self.display_name.clone(),
             role: self.role.clone(),
             disabled: self.disabled,
-            avatar: self.avatar.clone(),
             server_time,
         }
     }
@@ -41,13 +39,12 @@ pub fn user_row_from_pg(row: &sqlx::postgres::PgRow) -> UserRow {
         email: row.get("email"),
         email_verified_at: row.get("email_verified_at"),
         display_name: row.get("display_name"),
-        avatar: row.get("avatar"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
 }
 
-const USER_COLUMNS: &str = "id, password_hash, role, disabled, email, email_verified_at, display_name, avatar, created_at, updated_at";
+const USER_COLUMNS: &str = "id, password_hash, role, disabled, email, email_verified_at, display_name, created_at, updated_at";
 
 pub fn normalize_email(email: &str) -> Result<String, String> {
     let normalized = email.trim().to_lowercase();
@@ -123,13 +120,6 @@ pub async fn user_by_id(pool: &PgPool, user_id: &str) -> Result<Option<UserRow>,
 pub async fn count_users(pool: &PgPool) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar("SELECT count(*) FROM users")
         .fetch_one(pool)
-        .await
-}
-
-pub async fn instance_setting(pool: &PgPool, key: &str) -> Result<Option<String>, sqlx::Error> {
-    sqlx::query_scalar("SELECT value FROM instance_settings WHERE key = $1")
-        .bind(key)
-        .fetch_optional(pool)
         .await
 }
 

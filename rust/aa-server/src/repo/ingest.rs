@@ -18,6 +18,12 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const PROTOCOL_MAX_REVISION: i64 = 9_007_199_254_740_991;
+/// Largest single `timeline.sync` snapshot the Server applies in one
+/// transaction. A multi-megabyte complete sync (thousands of thinking/tool
+/// items) can outlast the Connector's delivery timeout; rejecting it as
+/// non-retryable makes the Connector drop it instead of retrying the same
+/// payload forever. Connectors that split complete syncs stay well below it.
+const MAX_TIMELINE_SYNC_ITEMS: usize = 4_000;
 
 #[derive(Debug, Clone)]
 pub struct SessionChange {
@@ -145,6 +151,7 @@ pub async fn ingest_notifications_with_wake(
     let mut timeline_groups: BTreeMap<String, Vec<PreparedTimeline>> = BTreeMap::new();
     let mut immediate_changes: Vec<SessionChange> = Vec::new();
     let mut notice_changes: Vec<crate::repo::notices::NoticeChange> = Vec::new();
+    let mut usage_changes: Vec<String> = Vec::new();
     let mut queue_wake_needed = false;
 
     for (index, notification) in notifications.iter().enumerate() {
@@ -297,7 +304,12 @@ pub async fn ingest_notifications_with_wake(
                 )
                 .await
                 {
-                    Ok(_) => accepted += 1,
+                    Ok(change) => {
+                        if let Some(change) = change {
+                            usage_changes.push(change.session_id);
+                        }
+                        accepted += 1;
+                    }
                     Err(error) => rejected.push(rejection(
                         index,
                         &notification.method,
@@ -428,6 +440,13 @@ pub async fn ingest_notifications_with_wake(
         });
     }
 
+    for session_id in usage_changes {
+        hub.publish(HubEvent::RuntimeUsageChanged {
+            user_id: user_id.to_string(),
+            session_id,
+        });
+    }
+
     if queue_wake_needed {
         if let Some(wake) = queue_wake {
             wake.notify_one();
@@ -534,6 +553,19 @@ async fn prepare_timeline_notification(
                     false,
                 )
             })?;
+        if raw_items.len() > MAX_TIMELINE_SYNC_ITEMS {
+            return Err(rejection(
+                index,
+                method,
+                "timeline_sync_too_large",
+                &format!(
+                    "timeline.sync carries {} items; split it into batches of at most {}",
+                    raw_items.len(),
+                    MAX_TIMELINE_SYNC_ITEMS
+                ),
+                false,
+            ));
+        }
         raw_items
             .iter()
             .map(parse_item)

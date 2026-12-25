@@ -10,8 +10,45 @@ use crate::error::ApiError;
 use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 
+/// Serializes send eligibility checks and RPC dispatch for one session across
+/// all aa-server instances. A transaction-scoped advisory lock is held on a
+/// dedicated connection; `release` or dropping the future rolls it back.
+pub struct SessionSendLock {
+    transaction: Transaction<'static, Postgres>,
+}
+
+impl SessionSendLock {
+    pub async fn try_acquire(pool: &PgPool, session_id: &str) -> Result<Option<Self>, ApiError> {
+        let mut transaction = pool.begin().await?;
+        let lock_id = session_send_lock_id(session_id);
+        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+            .bind(lock_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+        if !acquired {
+            transaction.rollback().await?;
+            return Ok(None);
+        }
+        Ok(Some(Self { transaction }))
+    }
+
+    pub async fn release(self) -> Result<(), ApiError> {
+        self.transaction.rollback().await?;
+        Ok(())
+    }
+}
+
+fn session_send_lock_id(session_id: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"aa.session.send:");
+    digest.update(session_id.as_bytes());
+    let digest = digest.finalize();
+    i64::from_be_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"))
+}
+
 const POSITION_STEP: i64 = 1024;
-const MAX_ITEMS: i64 = 20;
+pub const MAX_ITEMS: i64 = 20;
 
 pub fn is_busy_status(status: &str) -> bool {
     matches!(
@@ -427,7 +464,7 @@ pub async fn update_item(
     session_id: &str,
     message_id: &str,
     content: Option<&str>,
-    attachment_ids: Option<&[String]>,
+    attachments: Option<&[Value]>,
 ) -> Result<Value, ApiError> {
     owned_session(pool, user_id, session_id).await?;
     let mut tx = pool.begin().await?;
@@ -444,16 +481,12 @@ pub async fn update_item(
         .execute(&mut *tx)
         .await?;
     }
-    if let Some(ids) = attachment_ids {
-        let list: Vec<Value> = ids
-            .iter()
-            .map(|id| json!({"fileId": id, "name": id, "mediaType": "", "size": null}))
-            .collect();
+    if let Some(attachments) = attachments {
         sqlx::query(
             "UPDATE session_queued_messages SET attachments_json = $2, updated_at = $3 WHERE id = $1",
         )
         .bind(message_id)
-        .bind(serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string()))
+        .bind(serde_json::to_string(attachments).unwrap_or_else(|_| "[]".to_string()))
         .bind(&now)
         .execute(&mut *tx)
         .await?;
@@ -474,6 +507,7 @@ pub async fn enqueue(
     client_message_id: &str,
     content: &str,
     head: bool,
+    attachments: &[Value],
 ) -> Result<(Value, Value, bool), ApiError> {
     let mut tx = pool.begin().await?;
     lock_queue(&mut tx, session_id).await?;
@@ -520,16 +554,18 @@ pub async fn enqueue(
     };
     let now = crate::time::utc_now();
     let message_id = format!("qmsg_{}", crate::repo::accounts::random_hex(16));
+    let attachments_json = serde_json::to_string(attachments).unwrap_or_else(|_| "[]".to_string());
     sqlx::query(
         "INSERT INTO session_queued_messages (id, session_id, created_by, client_message_id, \
          content, attachments_json, status, position, interrupt_requested, resume_requested, \
-         created_at, updated_at) VALUES ($1, $2, $3, $4, $5, '[]', 'queued', $6, $7, $7, $8, $8)",
+         created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'queued', $7, $8, $8, $9, $9)",
     )
     .bind(&message_id)
     .bind(session_id)
     .bind(user_id)
     .bind(client_message_id)
     .bind(content)
+    .bind(&attachments_json)
     .bind(position)
     .bind(head)
     .bind(&now)
@@ -552,7 +588,7 @@ pub async fn enqueue(
         "sessionId": session_id,
         "clientMessageId": client_message_id,
         "content": content,
-        "attachments": [],
+        "attachments": attachments,
         "status": "queued",
         "position": position_in_snapshot,
         "interruptRequested": head,
@@ -584,6 +620,7 @@ pub struct QueueHead {
     pub session_id: String,
     pub client_message_id: String,
     pub content: String,
+    pub attachments_json: String,
     pub status: String,
     pub created_by: String,
     pub interrupt_requested: bool,
@@ -603,8 +640,8 @@ pub async fn list_sessions_with_queue(pool: &PgPool, limit: i64) -> Result<Vec<S
 
 pub async fn head(pool: &PgPool, session_id: &str) -> Result<Option<QueueHead>, ApiError> {
     let row = sqlx::query(
-        "SELECT id, session_id, client_message_id, content, status, created_by, \
-         interrupt_requested, resume_requested FROM session_queued_messages \
+        "SELECT id, session_id, client_message_id, content, attachments_json, status, \
+         created_by, interrupt_requested, resume_requested FROM session_queued_messages \
          WHERE session_id = $1 ORDER BY position ASC, created_at ASC LIMIT 1",
     )
     .bind(session_id)
@@ -615,6 +652,7 @@ pub async fn head(pool: &PgPool, session_id: &str) -> Result<Option<QueueHead>, 
         session_id: row.get("session_id"),
         client_message_id: row.get("client_message_id"),
         content: row.get("content"),
+        attachments_json: row.get("attachments_json"),
         status: row.get("status"),
         created_by: row.get("created_by"),
         interrupt_requested: row.get("interrupt_requested"),

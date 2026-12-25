@@ -9,6 +9,12 @@ use base64::Engine;
 use serde_json::{json, Value};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use std::time::Duration;
+
+/// Budget for interactive session writes (send / steer / interrupt). The
+/// Android client's read timeout and the Connector's runtime acknowledgement
+/// budget are intentionally larger / smaller around this value.
+pub const SESSION_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 const SORT_AT_EXPR: &str = "COALESCE(GREATEST(NULLIF(s.latest_item_time, ''), NULLIF(s.last_activity_at, '')), s.sort_at, s.created_at)";
 
@@ -180,25 +186,6 @@ pub async fn list_sessions_page(
         has_more,
         next_cursor,
     ))
-}
-
-pub async fn list_session_inventory(
-    pool: &PgPool,
-    user_id: &str,
-) -> Result<Vec<SessionView>, sqlx::Error> {
-    let mut builder: QueryBuilder<Postgres> = QueryBuilder::new(session_select_prefix());
-    builder.push(" WHERE c.revoked = 0 AND c.user_id = ");
-    builder.push_bind(user_id.to_string());
-    builder.push(" AND s.kind <> 'subagent'");
-    builder.push(format!(
-        " ORDER BY s.pinned DESC, {SORT_AT_EXPR} DESC, COALESCE(s.latest_item_order_seq, -1) DESC, \
-         s.updated_seq DESC, s.id DESC"
-    ));
-    let rows: Vec<SessionRow> = builder
-        .build_query_as::<SessionRow>()
-        .fetch_all(pool)
-        .await?;
-    Ok(rows.iter().map(session_from_row).collect())
 }
 
 pub async fn list_sessions_by_ids(
@@ -686,6 +673,7 @@ fn session_conflict(message: impl Into<String>) -> ApiError {
 }
 
 /// Forward one runtime command after the ownership, archive and online checks.
+#[allow(clippy::too_many_arguments)]
 async fn session_rpc(
     state: &crate::state::AppState,
     user_id: &str,
@@ -694,12 +682,19 @@ async fn session_rpc(
     content: Option<&str>,
     client_message_id: Option<&str>,
     require_running: bool,
+    expected_run_id: Option<&str>,
+    attachments: &[crate::repo::attachments::AttachmentRecord],
 ) -> Result<Value, ApiError> {
     let session = get_session(&state.pool, user_id, session_id)
         .await?
         .ok_or_else(|| ApiError::not_found("session not found"))?;
     if session.archived {
         return Err(session_conflict("session is archived"));
+    }
+    if method == "session.interrupt" {
+        if let Some(expected) = expected_run_id {
+            reject_stale_run(state, &session.id, expected).await?;
+        }
     }
     if !state.connectors.is_online(&session.connector_id).await {
         return Err(session_conflict("connector is offline"));
@@ -708,32 +703,101 @@ async fn session_rpc(
         return Err(session_conflict("session is not running"));
     }
     let mut params = runtime_params(&session, content, client_message_id);
+    params["interactive"] = json!(true);
+    if let Some(expected) = expected_run_id {
+        if let Some(object) = params.as_object_mut() {
+            object.insert("expectedRunId".to_string(), json!(expected));
+        }
+    }
     if let Some(object) = params.as_object_mut() {
-        // The Connector protocol accepts optional attachments; this slice has
-        // no attachment store yet, so the list is explicitly empty.
-        if content.is_some() {
+        if !attachments.is_empty() {
+            object.insert(
+                "attachments".to_string(),
+                json!(crate::repo::attachments::connector_payloads(
+                    &session.id,
+                    attachments
+                )),
+            );
+            object.insert(
+                "timelineAttachments".to_string(),
+                json!(crate::repo::attachments::timeline_payloads(attachments)),
+            );
+        } else if content.is_some() {
             object.insert("attachments".to_string(), json!([]));
             object.insert("timelineAttachments".to_string(), json!([]));
         }
     }
-    let result = state
+    let send_outcome = state
         .connectors
         .send_request(
             &session.connector_id,
             method,
             params.clone(),
-            std::time::Duration::from_secs(30),
+            SESSION_WRITE_RPC_TIMEOUT,
         )
-        .await
+        .await;
+    if let Err(crate::repo::connector_rpc::ConnectorRpcError::Remote { code, .. }) = &send_outcome {
+        if code == "project_untrusted" {
+            let retry_content = content.unwrap_or("").to_string();
+            if let Err(error) = crate::repo::trust_retry::surface_project_untrusted(
+                state,
+                session_id,
+                json!({"kind": "send", "content": retry_content, "clientMessageId": client_message_id, "cwd": session.cwd.as_deref()}),
+            )
+            .await
+            {
+                tracing::warn!(%error, %session_id, "failed to persist project_untrusted card");
+            }
+        }
+    }
+    let result = send_outcome
         .map_err(|error| match error {
             crate::repo::connector_rpc::ConnectorRpcError::Offline => {
                 session_conflict("connector is offline")
             }
-            crate::repo::connector_rpc::ConnectorRpcError::Timeout => ApiError::coded(
+            crate::repo::connector_rpc::ConnectorRpcError::Timeout => ApiError::new(
                 axum::http::StatusCode::GATEWAY_TIMEOUT,
-                "connector_timeout",
-                "connector RPC timed out",
+                json!({
+                    "code": "connector_timeout",
+                    "message": "connector RPC timed out",
+                    "queryBeforeRetry": true,
+                }),
             ),
+            crate::repo::connector_rpc::ConnectorRpcError::Remote { code, message }
+                if code == "idempotency_key_conflict" =>
+            {
+                ApiError::coded(
+                    axum::http::StatusCode::CONFLICT,
+                    "idempotency_key_conflict",
+                    &message,
+                )
+            }
+            crate::repo::connector_rpc::ConnectorRpcError::Remote { code, message }
+                if code == "outcome_unknown" =>
+            {
+                ApiError::new(
+                    axum::http::StatusCode::GATEWAY_TIMEOUT,
+                    json!({
+                        "code": "outcome_unknown",
+                        "message": message,
+                        "queryBeforeRetry": true,
+                    }),
+                )
+            }
+            crate::repo::connector_rpc::ConnectorRpcError::Remote { code, message }
+                if code == "project_untrusted" =>
+            {
+                ApiError::new(
+                    axum::http::StatusCode::CONFLICT,
+                    json!({
+                        "code": "project_untrusted",
+                        "message": message,
+                        "sessionId": session_id,
+                        "cwd": session.cwd,
+                        "retry": {"kind": "send", "content": content, "clientMessageId": client_message_id, "cwd": session.cwd},
+                    }),
+                )
+            }
             other => ApiError::coded(
                 axum::http::StatusCode::BAD_GATEWAY,
                 "runtime_operation_failed",
@@ -755,9 +819,12 @@ pub async fn send_runtime_message(
     session_id: &str,
     content: &str,
     client_message_id: Option<&str>,
+    attachments: &[crate::repo::attachments::AttachmentRecord],
 ) -> Result<Value, ApiError> {
-    if content.is_empty() {
-        return Err(ApiError::unprocessable("content must not be empty"));
+    if content.is_empty() && attachments.is_empty() {
+        return Err(ApiError::unprocessable(
+            "content or attachments is required",
+        ));
     }
     session_rpc(
         state,
@@ -767,6 +834,8 @@ pub async fn send_runtime_message(
         Some(content),
         client_message_id,
         false,
+        None,
+        attachments,
     )
     .await
 }
@@ -777,9 +846,12 @@ pub async fn steer_runtime_session(
     session_id: &str,
     content: &str,
     client_message_id: Option<&str>,
+    attachments: &[crate::repo::attachments::AttachmentRecord],
 ) -> Result<Value, ApiError> {
-    if content.is_empty() {
-        return Err(ApiError::unprocessable("content must not be empty"));
+    if content.is_empty() && attachments.is_empty() {
+        return Err(ApiError::unprocessable(
+            "content or attachments is required",
+        ));
     }
     session_rpc(
         state,
@@ -789,6 +861,8 @@ pub async fn steer_runtime_session(
         Some(content),
         client_message_id,
         true,
+        None,
+        attachments,
     )
     .await
 }
@@ -797,6 +871,7 @@ pub async fn interrupt_runtime_session(
     state: &crate::state::AppState,
     user_id: &str,
     session_id: &str,
+    expected_run_id: Option<&str>,
 ) -> Result<Value, ApiError> {
     session_rpc(
         state,
@@ -806,8 +881,38 @@ pub async fn interrupt_runtime_session(
         None,
         None,
         false,
+        expected_run_id,
+        &[],
     )
     .await
+}
+
+/// Rejects a stop aimed at a run that is no longer current. Called only after
+/// the caller has proven session ownership.
+async fn reject_stale_run(
+    state: &crate::state::AppState,
+    session_id: &str,
+    expected_run_id: &str,
+) -> Result<(), ApiError> {
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT run_id FROM session_active_runs WHERE session_id = $1")
+            .bind(session_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .flatten();
+    // A missing stored id (older Connector notification) is delegated to the
+    // Connector's own target check rather than guessed here.
+    if let Some(stored) = stored {
+        if stored != expected_run_id {
+            return Err(ApiError::coded(
+                axum::http::StatusCode::CONFLICT,
+                "run_mismatch",
+                "the targeted run is no longer active",
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -904,6 +1009,17 @@ pub async fn forward_session_rpc(
         .ok_or_else(|| ApiError::not_found("session not found"))?;
     if !state.connectors.is_online(&session.connector_id).await {
         return Err(session_conflict("connector is offline"));
+    }
+    // A restarted Connector has no in-memory record for imported sessions
+    // until the bound runtime instance runs again (`runtime.start` kicks the
+    // Claude transcript sync loop). Without this, `session.notices` /
+    // `session.sync` / `interaction.respond` fail with `session_not_found`.
+    if matches!(
+        method,
+        "session.notices" | "session.sync" | "session.state" | "interaction.respond"
+    ) {
+        crate::repo::session_runtime::ensure_session_runtime_running(state, user_id, &session)
+            .await?;
     }
     let mut params = serde_json::Map::new();
     params.insert("sessionId".to_string(), json!(session.id));

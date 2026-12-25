@@ -16,6 +16,10 @@ pub fn epoch_seconds() -> i64 {
     Utc::now().timestamp()
 }
 
+pub fn epoch_millis() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
 /// Format a specific instant the same way as [`utc_now`].
 pub fn format_utc(value: DateTime<Utc>) -> String {
     if value.timestamp_subsec_micros() == 0 {

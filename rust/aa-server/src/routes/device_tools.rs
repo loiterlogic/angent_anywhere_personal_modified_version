@@ -326,6 +326,44 @@ pub async fn apps_launch(
         "appId": app_id,
         "launched": true,
         "alreadyRunning": result.get("alreadyRunning").and_then(Value::as_bool) == Some(true),
+        "proxy": result.get("proxy").cloned().unwrap_or(Value::Null),
+        "serverTime": crate::time::utc_now(),
+    })))
+}
+
+/// Stop a whitelisted desktop app on the work device (POST, empty body).
+/// `stopped` is true when the app's processes are gone after the call;
+/// `wasRunning` is false when nothing needed stopping.
+pub async fn apps_stop(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((connector_id, app_id)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    let user_id = require_user(&state, &headers).await?;
+    owned_online_connector(&state, &user_id, &connector_id).await?;
+    let result = apps_rpc(&state, &connector_id, "apps.stop", json!({"appId": app_id}))
+        .await
+        .map_err(|error| {
+            let message = error
+                .detail
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if message.starts_with("invalid input: app not managed") {
+                ApiError::coded(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "app_not_managed",
+                    "app is not managed by the device",
+                )
+            } else {
+                error
+            }
+        })?;
+    Ok(Json(json!({
+        "connectorId": connector_id,
+        "appId": app_id,
+        "wasRunning": result.get("wasRunning").and_then(Value::as_bool) == Some(true),
+        "stopped": result.get("stopped").and_then(Value::as_bool) == Some(true),
         "serverTime": crate::time::utc_now(),
     })))
 }

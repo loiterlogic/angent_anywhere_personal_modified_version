@@ -26,6 +26,7 @@ jsonschema = { version = "0.18", default-features = false, features = ["draft202
 chrono-tz = { version = "0.10.4", features = ["serde"] }
 rust_decimal = { version = "1.43.0", features = ["serde"] }
 image.workspace = true
+tower-http = { version = "0.6", default-features = false, features = ["compression-gzip"] }
 
 [dev-dependencies]
 tokio-tungstenite.workspace = true

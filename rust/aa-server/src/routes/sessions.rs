@@ -1024,11 +1024,30 @@ pub async fn runtime_usage(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _user_id = require_user(&state, &headers).await?;
-    let usage = crate::repo::notices::usage_for_session(&state.pool, &session_id).await?;
+    let user_id = require_user(&state, &headers).await?;
+    // Ownership check: other users' sessions are indistinguishable from
+    // missing ones; an owned session with no reported usage returns null.
+    crate::repo::sessions::get_session(&state.pool, &user_id, &session_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session not found"))?;
+    // Stable shape (docs/api/session-run-targets.md, `aa_contract::display`):
+    // `usage` is the snapshot itself (`contextTokens` / `contextWindow` /
+    // `model` at the top of `usage`) or null when nothing was reported yet.
+    let stored = crate::repo::notices::usage_for_session(&state.pool, &session_id).await?;
+    let usage = stored
+        .as_ref()
+        .and_then(|payload| payload.get("usage"))
+        .filter(|value| value.is_object())
+        .cloned();
+    let updated_at = stored
+        .as_ref()
+        .and_then(|payload| payload.get("updatedAt"))
+        .cloned()
+        .unwrap_or(Value::Null);
     Ok(Json(json!({
         "sessionId": session_id,
         "usage": usage,
+        "updatedAt": updated_at,
         "serverTime": crate::time::utc_now(),
     })))
 }
@@ -1040,13 +1059,23 @@ pub async fn runtime_notice_respond(
     Json(payload): Json<InteractionRespondRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
+    let input_data = payload.input.clone().unwrap_or_else(|| json!({}));
+    if let Some(response) = crate::repo::trust_retry::handle_server_trust_respond(
+        &state,
+        &user_id,
+        &session_id,
+        &notice_id,
+        &payload.action_id,
+        &input_data,
+    )
+    .await?
+    {
+        return Ok(Json(response));
+    }
     let mut extra = serde_json::Map::new();
     extra.insert("noticeId".to_string(), json!(notice_id));
     extra.insert("actionId".to_string(), json!(payload.action_id));
-    extra.insert(
-        "inputData".to_string(),
-        payload.input.unwrap_or_else(|| json!({})),
-    );
+    extra.insert("inputData".to_string(), input_data);
     let result = match crate::repo::sessions::forward_session_rpc(
         &state,
         &user_id,
@@ -1113,6 +1142,40 @@ pub async fn sync_session(
         std::time::Duration::from_secs(60),
     )
     .await?;
+    // Claude transcripts are the source of truth for a Claude session's
+    // existence: when the Connector reports the full local transcript list
+    // and this session's external id is missing from it, the source is gone.
+    if session.runtime == "claude" {
+        if let (Some(external), Some(ids)) = (
+            session.external_session_id.as_deref(),
+            result.get("transcripts").and_then(Value::as_array),
+        ) {
+            if !ids.iter().any(|id| id.as_str() == Some(external)) {
+                if let Ok(seq) = sqlx::query_scalar::<_, i64>(
+                    "UPDATE sessions SET source_state = 'missing', \
+                     source_state_reason = 'claude.transcript missing', \
+                     source_state_at = $2, source_observation_origin = 'session.sync', \
+                     archived = CASE WHEN archived = 0 AND kind <> 'subagent' THEN 1 ELSE archived END, \
+                     archived_at = COALESCE(archived_at, $2), updated_at = $2 WHERE id = $1 \
+                     RETURNING updated_seq",
+                )
+                .bind(&session_id)
+                .bind(crate::time::utc_now())
+                .fetch_optional(&state.pool)
+                .await
+                {
+                    if let Some(seq) = seq {
+                        state.publish(crate::hub::HubEvent::SessionCommitted {
+                            user_id: user_id.clone(),
+                            session_id: session_id.clone(),
+                            seq,
+                            item_ids: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
     Ok(Json(json!({"ok": true, "result": result, "error": null})))
 }
 

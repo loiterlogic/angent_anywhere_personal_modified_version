@@ -1,4 +1,4 @@
-//! `/api/v2/usage/{report,session,export}`.
+//! `/api/v2/usage/report`.
 //!
 //! Mirrors the Python query validation in `api/model_usage_reports.py`
 //! (bounded raw query, repeated scalar rejection, strict field whitelist).
@@ -8,23 +8,22 @@ use crate::repo::usage_report::{self, ReportQuery};
 use crate::routes::require_user;
 use crate::state::AppState;
 use axum::extract::{RawQuery, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::HeaderMap;
 use axum::Json;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
 
 const REPEATABLE: [&str; 5] = ["tool", "model", "project", "channel", "group"];
 const MAX_QUERY_BYTES: usize = 32 * 1024;
 const MAX_QUERY_FIELDS: usize = 128;
 const MAX_FILTER_VALUES: usize = 32;
 const PERIODS: [&str; 6] = ["today", "7d", "30d", "90d", "all", "custom"];
-const FORMATS: [&str; 3] = ["summary-csv", "calls-csv", "json"];
 
 const REPORT_FIELDS: [&str; 9] = [
     "period", "fromDate", "toDate", "timeZone", "tool", "model", "project", "channel", "group",
 ];
-const SESSION_FIELDS: [&str; 2] = ["tool", "sessionId"];
 
 fn unprocessable(message: &str) -> ApiError {
     ApiError::unprocessable(message)
@@ -153,13 +152,8 @@ fn validate_value(key: &str, value: &str) -> Result<(), ApiError> {
                 return Err(unprocessable("invalid usage report period"));
             }
         }
-        "format" => {
-            if !FORMATS.contains(&value) {
-                return Err(unprocessable("invalid export format"));
-            }
-        }
-        "sessionId" if !valid_text(value, 256) => {
-            return Err(unprocessable("invalid sessionId"));
+        "compact" if !matches!(value, "true" | "false" | "1" | "0") => {
+            return Err(unprocessable("invalid compact flag"));
         }
         _ => {}
     }
@@ -171,12 +165,9 @@ fn parse_calendar_date(value: &str) -> Result<chrono::NaiveDate, ApiError> {
         .map_err(|_| unprocessable("invalid calendar date"))
 }
 
-/// Build and validate the report/export query, mirroring `_ReportQuery` and
+/// Build and validate the report query, mirroring `_ReportQuery` and
 /// `repository_args`.
-fn report_query_from(
-    pairs: &[(String, String)],
-    export: bool,
-) -> Result<(ReportQuery, Option<String>), ApiError> {
+fn report_query_from(pairs: &[(String, String)]) -> Result<ReportQuery, ApiError> {
     let mut period = "7d".to_string();
     let mut from_text: Option<String> = None;
     let mut to_text: Option<String> = None;
@@ -186,15 +177,16 @@ fn report_query_from(
     let mut projects: Vec<String> = Vec::new();
     let mut channels: Vec<String> = Vec::new();
     let mut groups: Vec<String> = Vec::new();
-    let mut format: Option<String> = None;
+    let mut compact = false;
     for (key, value) in pairs {
-        let allowed = REPORT_FIELDS.contains(&key.as_str()) || (export && key == "format");
+        let allowed = REPORT_FIELDS.contains(&key.as_str()) || key == "compact";
         if !allowed {
             return Err(unprocessable("unknown usage query parameter"));
         }
         validate_value(key, value)?;
         match key.as_str() {
             "period" => period = value.clone(),
+            "compact" => compact = matches!(value.as_str(), "true" | "1"),
             "fromDate" => from_text = Some(value.clone()),
             "toDate" => to_text = Some(value.clone()),
             "timeZone" => time_zone = Some(value.clone()),
@@ -218,12 +210,9 @@ fn report_query_from(
                     channels.push(value.clone());
                 }
             }
-            "group" => {
-                if !groups.contains(value) {
-                    groups.push(value.clone());
-                }
+            "group" if !groups.contains(value) => {
+                groups.push(value.clone());
             }
-            "format" => format = Some(value.clone()),
             _ => {}
         }
     }
@@ -231,9 +220,6 @@ fn report_query_from(
         if pairs.iter().filter(|(name, _)| name == key).count() > MAX_FILTER_VALUES {
             return Err(unprocessable("too many filter values"));
         }
-    }
-    if export && format.is_none() {
-        return Err(unprocessable("format is required"));
     }
     if period != "custom" && (from_text.is_some() || to_text.is_some()) {
         return Err(unprocessable("fromDate and toDate require period=custom"));
@@ -246,223 +232,62 @@ fn report_query_from(
         Some(text) => Some(parse_calendar_date(text)?),
         None => None,
     };
-    Ok((
-        ReportQuery {
-            period,
-            from_date,
-            to_date,
-            time_zone,
-            tools,
-            models,
-            projects,
-            channels,
-            groups,
-        },
-        format,
-    ))
+    Ok(ReportQuery {
+        period,
+        from_date,
+        to_date,
+        time_zone,
+        tools,
+        models,
+        projects,
+        channels,
+        groups,
+        compact,
+    })
 }
 
 pub async fn usage_report(
     State(state): State<AppState>,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<Arc<Value>>, ApiError> {
     let pairs = bounded_pairs(raw.as_deref())?;
     let user_id = require_user(&state, &headers).await?;
-    let (query, _) = report_query_from(&pairs, false)?;
-    Ok(Json(
-        usage_report::report(&state.pool, &user_id, &query).await?,
-    ))
-}
-
-pub async fn usage_session(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(raw): RawQuery,
-) -> Result<Json<Value>, ApiError> {
-    let pairs = bounded_pairs(raw.as_deref())?;
-    let user_id = require_user(&state, &headers).await?;
-    for (key, _) in &pairs {
-        if !SESSION_FIELDS.contains(&key.as_str()) {
-            return Err(unprocessable("unknown usage query parameter"));
-        }
+    let query = report_query_from(&pairs)?;
+    let key = report_cache_key(&user_id, &query);
+    let now = Instant::now();
+    if let Some(cached) = state.usage_report_cache.get(&key, now) {
+        return Ok(Json(cached));
     }
-    // FastAPI validates scalar query fields from their last occurrence.
-    let tool = scalar_last(&pairs, "tool");
-    let session_id = scalar_last(&pairs, "sessionId");
-    let Some(tool) = tool else {
-        return Err(unprocessable("tool is required"));
-    };
-    validate_value("tool", tool)?;
-    let Some(session_id) = session_id else {
-        return Err(unprocessable("sessionId is required"));
-    };
-    validate_value("sessionId", session_id)?;
-    if pairs.iter().filter(|(key, _)| key == "tool").count() != 1 {
-        return Err(unprocessable("session requires exactly one tool"));
+    let report = Arc::new(usage_report::report(&state.pool, &user_id, &query).await?);
+    state.usage_report_cache.insert(key, report.clone(), now);
+    Ok(Json(report))
+}
+
+fn report_cache_key(user_id: &str, query: &ReportQuery) -> String {
+    fn filters(values: &[String]) -> String {
+        let mut sorted: Vec<&str> = values.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted.join("\u{1e}")
     }
-    Ok(Json(
-        usage_report::session(&state.pool, &user_id, tool, session_id).await?,
-    ))
-}
-
-fn csv_protect(value: &str) -> String {
-    let stripped = value.trim_start();
-    let stripped = stripped.trim_start_matches('\u{feff}');
-    let stripped = stripped.trim_start();
-    let first = value.chars().next();
-    let dangerous = matches!(first, Some('\t') | Some('\r') | Some('\n'))
-        || stripped.starts_with([
-            '=', '+', '-', '@', '\u{ff1d}', '\u{ff0b}', '\u{ff0d}', '\u{ff20}',
-        ]);
-    if dangerous {
-        format!("'{value}")
-    } else {
-        value.to_string()
-    }
-}
-
-fn csv_cell(text: &str) -> String {
-    if text.contains([',', '"', '\r', '\n']) {
-        format!("\"{}\"", text.replace('"', "\"\""))
-    } else {
-        text.to_string()
-    }
-}
-
-fn csv_value(value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => csv_cell(&csv_protect(text)),
-        Some(other) => csv_cell(&other.to_string()),
-    }
-}
-
-fn csv_row(fields: &[&str], row: &Value) -> String {
-    let mut line = fields
-        .iter()
-        .map(|field| csv_value(row.get(*field)))
-        .collect::<Vec<_>>()
-        .join(",");
-    line.push_str("\r\n");
-    line
-}
-
-const SUMMARY_FIELDS: [&str; 14] = [
-    "date",
-    "inputTokens",
-    "outputTokens",
-    "cacheReadTokens",
-    "cacheWriteTokens",
-    "reasoningTokens",
-    "replies",
-    "calls",
-    "toolCalls",
-    "fileReads",
-    "fileEdits",
-    "shellCommands",
-    "tokens",
-    "costCny",
-];
-
-const EXPORT_FIELDS: [&str; 25] = [
-    "id",
-    "tool",
-    "origin",
-    "at",
-    "precision",
-    "model",
-    "project",
-    "sessionId",
-    "turnId",
-    "channel",
-    "group",
-    "inputTokens",
-    "outputTokens",
-    "cacheReadTokens",
-    "cacheWriteTokens",
-    "reasoningTokens",
-    "replies",
-    "calls",
-    "toolCalls",
-    "fileReads",
-    "fileEdits",
-    "shellCommands",
-    "priceId",
-    "pricePeriod",
-    "costCny",
-];
-
-fn download(content_type: &str, filename: &str, body: Vec<u8>) -> Response {
-    let mut response = (StatusCode::OK, body).into_response();
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_str(content_type).unwrap_or(HeaderValue::from_static("text/plain")),
-    );
-    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-        headers.insert(header::CONTENT_DISPOSITION, value);
-    }
-    response
-}
-
-pub async fn usage_export(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    RawQuery(raw): RawQuery,
-) -> Result<Response, ApiError> {
-    let pairs = bounded_pairs(raw.as_deref())?;
-    let user_id = require_user(&state, &headers).await?;
-    let (query, format) = report_query_from(&pairs, true)?;
-    let format = format.unwrap_or_default();
-    match format.as_str() {
-        "summary-csv" => {
-            let report = usage_report::report(&state.pool, &user_id, &query).await?;
-            let mut output = String::new();
-            output.push_str(&SUMMARY_FIELDS.join(","));
-            output.push_str("\r\n");
-            if let Some(days) = report.get("days").and_then(Value::as_array) {
-                for day in days {
-                    output.push_str(&csv_row(&SUMMARY_FIELDS, day));
-                }
-            }
-            Ok(download(
-                "text/csv; charset=utf-8",
-                "usage-summary.csv",
-                output.into_bytes(),
-            ))
-        }
-        "json" => {
-            let (report, records) =
-                usage_report::export_facts(&state.pool, &user_id, &query, true).await?;
-            let report = report.unwrap_or(Value::Null);
-            let body = serde_json::to_vec(&json!({"report": report, "records": records}))
-                .unwrap_or_else(|_| b"{}".to_vec());
-            Ok(download("application/json", "usage.json", body))
-        }
-        _ => {
-            let (_, records) =
-                usage_report::export_facts(&state.pool, &user_id, &query, false).await?;
-            let mut output = String::new();
-            let mut header_line = EXPORT_FIELDS.join(",");
-            header_line.push_str("\r\n");
-            output.push_str(&header_line);
-            for record in &records {
-                output.push_str(&csv_row(&EXPORT_FIELDS, record));
-            }
-            Ok(download(
-                "text/csv; charset=utf-8",
-                "usage-calls.csv",
-                output.into_bytes(),
-            ))
-        }
-    }
-}
-
-fn scalar_last<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    pairs
-        .iter()
-        .rev()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value.as_str())
+    format!(
+        "{user_id}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        query.period,
+        query
+            .from_date
+            .map(|date| date.to_string())
+            .unwrap_or_default(),
+        query
+            .to_date
+            .map(|date| date.to_string())
+            .unwrap_or_default(),
+        query.time_zone.as_deref().unwrap_or(""),
+        filters(&query.tools),
+        filters(&query.models),
+        filters(&query.projects),
+        filters(&query.channels),
+        filters(&query.groups),
+        query.compact,
+    )
 }

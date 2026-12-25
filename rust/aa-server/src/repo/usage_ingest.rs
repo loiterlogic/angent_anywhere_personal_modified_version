@@ -19,9 +19,7 @@ use std::str::FromStr;
 const MAX_RECORDS: usize = 250;
 const MAX_COUNT: i64 = 1_000_000_000_000_000;
 const SOURCE_TIME_ZONE: &str = "Asia/Shanghai";
-const TOOLS: [&str; 5] = ["codex", "antigravity", "dsh", "raccoon", "trae"];
-/// Trae CN charges credits at a fixed public rate: 1 credit = ¥0.025.
-const TRAE_CNY_PER_CREDIT: Decimal = Decimal::from_parts(25, 0, 0, false, 3);
+const TOOLS: [&str; 4] = ["codex", "antigravity", "dsh", "claude"];
 const ORIGINS: [&str; 4] = ["native", "ledger", "splitrail", "synthetic"];
 const PRECISIONS: [&str; 3] = ["call", "bucket", "day"];
 const COUNTS: [(&str, &str); 11] = [
@@ -81,8 +79,6 @@ pub struct UsageRecord {
     pub channel: Option<String>,
     pub group_key: Option<String>,
     pub counts: [Option<i64>; 11],
-    /// Trae's per-message credit consumption.
-    pub credits: Option<Decimal>,
 }
 
 fn optional_key(
@@ -107,7 +103,7 @@ fn parse_record(raw: &Value) -> Result<UsageRecord, ApiError> {
     let map = raw
         .as_object()
         .ok_or_else(|| validation_error("record", "each record must be an object"))?;
-    const ALLOWED: [&str; 24] = [
+    const ALLOWED: [&str; 23] = [
         "id",
         "tool",
         "origin",
@@ -130,7 +126,6 @@ fn parse_record(raw: &Value) -> Result<UsageRecord, ApiError> {
         "fileReads",
         "fileEdits",
         "shellCommands",
-        "credits",
         "effort",
     ];
     if map.keys().any(|key| !ALLOWED.contains(&key.as_str())) {
@@ -191,30 +186,7 @@ fn parse_record(raw: &Value) -> Result<UsageRecord, ApiError> {
             any = true;
         }
     }
-    let credits = match map.get("credits").filter(|value| !value.is_null()) {
-        Some(Value::String(text)) => Some(
-            Decimal::from_str(text)
-                .map_err(|_| validation_error("credits", "credits must be a decimal"))?,
-        ),
-        Some(Value::Number(number)) => Some(
-            Decimal::from_f64(number.as_f64().unwrap_or(f64::NAN))
-                .ok_or_else(|| validation_error("credits", "credits must be a decimal"))?,
-        ),
-        Some(_) => return Err(validation_error("credits", "credits must be a decimal")),
-        None => None,
-    };
-    if let Some(value) = credits {
-        if value.is_sign_negative() || value > Decimal::from(1_000_000_000_i64) {
-            return Err(validation_error("credits", "credits is out of range"));
-        }
-        if tool != "trae" {
-            return Err(validation_error(
-                "credits",
-                "only trae records may carry credits",
-            ));
-        }
-    }
-    if !any && credits.is_none() {
+    if !any {
         return Err(validation_error("record", "at least one count is required"));
     }
     Ok(UsageRecord {
@@ -230,7 +202,6 @@ fn parse_record(raw: &Value) -> Result<UsageRecord, ApiError> {
         channel,
         group_key,
         counts,
-        credits,
     })
 }
 
@@ -273,7 +244,6 @@ pub fn usage_session_key(tool: &str, session_id: &str, origin: &str) -> String {
             "codex" => "Codex CLI:",
             "antigravity" => "Antigravity CLI:",
             "dsh" => "DeepSeek Harness:",
-            "raccoon" => "商汤小浣熊:",
             _ => "",
         };
         if let Some(digest) = session_id.strip_prefix(prefix) {
@@ -431,58 +401,27 @@ fn price_for(versions: &[Value], at: DateTime<Utc>) -> Option<&Value> {
     versions.get(index)
 }
 
-enum IngestOwner<'a> {
-    Connector(&'a str),
-    User(&'a str),
-}
-
 /// Ingest one batch of native usage records for a connector's owner.
 pub async fn ingest(
     pool: &PgPool,
     connector_id: &str,
     records: &[UsageRecord],
 ) -> Result<i64, ApiError> {
-    ingest_internal(pool, IngestOwner::Connector(connector_id), records, false).await
-}
-
-/// Ingest user-attributed facts from the historical import route.
-pub async fn ingest_for_user(
-    pool: &PgPool,
-    user_id: &str,
-    records: &[UsageRecord],
-    historical: bool,
-) -> Result<i64, ApiError> {
-    ingest_internal(pool, IngestOwner::User(user_id), records, historical).await
-}
-
-async fn ingest_internal(
-    pool: &PgPool,
-    owner: IngestOwner<'_>,
-    records: &[UsageRecord],
-    historical: bool,
-) -> Result<i64, ApiError> {
     if records.is_empty() {
         return Ok(0);
     }
     let mut tx = pool.begin().await?;
-    let user_id: String = match owner {
-        IngestOwner::Connector(connector_id) => {
-            let owner: Option<String> = sqlx::query_scalar(
-                "SELECT user_id FROM connectors WHERE id = $1 AND revoked = 0 LIMIT 1",
-            )
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT user_id FROM connectors WHERE id = $1 AND revoked = 0 LIMIT 1")
             .bind(connector_id)
             .fetch_optional(&mut *tx)
             .await?;
-            let Some(user_id) = owner else {
-                return Err(ApiError::coded(
-                    axum::http::StatusCode::UNAUTHORIZED,
-                    "connector_unauthorized",
-                    "device no longer paired",
-                ));
-            };
-            user_id
-        }
-        IngestOwner::User(user_id) => user_id.to_string(),
+    let Some(user_id) = owner else {
+        return Err(ApiError::coded(
+            axum::http::StatusCode::UNAUTHORIZED,
+            "connector_unauthorized",
+            "device no longer paired",
+        ));
     };
     let disabled: Option<i32> =
         sqlx::query_scalar("SELECT disabled FROM users WHERE id = $1 FOR UPDATE")
@@ -592,37 +531,24 @@ async fn ingest_internal(
                 new_groups.push(key.clone());
             }
         }
-        let (cost, price_id, period) = if record.tool == "trae" {
-            match record.credits {
-                Some(credits) => (credits * TRAE_CNY_PER_CREDIT, None, None),
-                None => (Decimal::ZERO, None, None),
-            }
-        } else {
+        let (cost, price_id, period) =
             match record.model.as_ref().and_then(|model| history.get(model)) {
-                Some(versions) => {
-                    let matched = if historical {
-                        versions.last()
-                    } else {
-                        price_for(versions, record.at)
-                    };
-                    match matched {
-                        Some(version) => {
-                            let (cost, period) = record_charge(record, version);
-                            (
-                                cost,
-                                version
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_string),
-                                Some(period),
-                            )
-                        }
-                        None => (Decimal::ZERO, None, None),
+                Some(versions) => match price_for(versions, record.at) {
+                    Some(version) => {
+                        let (cost, period) = record_charge(record, version);
+                        (
+                            cost,
+                            version
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            Some(period),
+                        )
                     }
-                }
+                    None => (Decimal::ZERO, None, None),
+                },
                 None => (Decimal::ZERO, None, None),
-            }
-        };
+            };
         let session_key = record
             .session_id
             .as_ref()
@@ -703,42 +629,32 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn trae_payload() -> Value {
+    fn claude_payload() -> Value {
         json!({"records": [{
-            "id": "trae-1",
-            "tool": "trae",
+            "id": "claude-1",
+            "tool": "claude",
             "origin": "native",
             "at": "2026-12-19T15:00:00Z",
             "precision": "call",
-            "calls": 1,
-            "replies": 1,
-            "credits": "20.02"
+            "model": "claude-sonnet-5",
+            "inputTokens": 10,
+            "outputTokens": 5,
+            "calls": 1
         }]})
     }
 
     #[test]
-    fn trae_credits_are_accepted_only_for_trae() {
-        let records = parse_ingest(&trae_payload()).unwrap();
-        assert_eq!(
-            records[0].credits,
-            Some(Decimal::from_str("20.02").unwrap())
-        );
+    fn claude_records_are_accepted_and_trae_raccoon_are_not() {
+        let records = parse_ingest(&claude_payload()).unwrap();
+        assert_eq!(records[0].tool, "claude");
+        assert_eq!(records[0].counts[0], Some(10));
 
-        let mut other_tool = trae_payload();
-        other_tool["records"][0]["tool"] = json!("codex");
-        assert!(parse_ingest(&other_tool).is_err());
+        let mut trae = claude_payload();
+        trae["records"][0]["tool"] = json!("trae");
+        assert!(parse_ingest(&trae).is_err());
 
-        let mut negative = trae_payload();
-        negative["records"][0]["credits"] = json!("-1");
-        assert!(parse_ingest(&negative).is_err());
-    }
-
-    #[test]
-    fn trae_credits_convert_at_the_public_rate() {
-        let credits = Decimal::from_str("20").unwrap();
-        assert_eq!(
-            credits * TRAE_CNY_PER_CREDIT,
-            Decimal::from_str("0.5").unwrap()
-        );
+        let mut raccoon = claude_payload();
+        raccoon["records"][0]["tool"] = json!("raccoon");
+        assert!(parse_ingest(&raccoon).is_err());
     }
 }

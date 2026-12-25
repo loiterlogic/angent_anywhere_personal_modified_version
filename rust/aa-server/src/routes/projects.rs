@@ -95,10 +95,10 @@ pub async fn delete(
     Path(project_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
-    projects::delete_project(&state.pool, &user_id, &project_id).await?;
+    let detached = projects::delete_project(&state.pool, &user_id, &project_id).await?;
     Ok(Json(json!({
         "projectId": project_id,
-        "detachedSessions": 0,
+        "detachedSessions": detached,
         "serverTime": crate::time::utc_now(),
     })))
 }

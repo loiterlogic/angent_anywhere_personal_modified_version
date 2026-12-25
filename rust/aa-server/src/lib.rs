@@ -25,10 +25,29 @@ pub mod thumbnails;
 pub mod tickets;
 pub mod time;
 
+use axum::http::{header, Extensions, HeaderMap, StatusCode, Version};
 use axum::routing::{get, post};
 use axum::Router;
 use state::AppState;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate};
 use tower_http::compression::CompressionLayer;
+
+/// Compress JSON API responses (the session snapshot and timeline pages are
+/// hundreds of KB of text on a phone connection). WebSocket upgrades, file
+/// downloads and HTML are left alone: compressing a 101 response would break
+/// the upgrade, and binary downloads are already compressed.
+fn compressible_json(
+    status: StatusCode,
+    _version: Version,
+    headers: &HeaderMap,
+    _extensions: &Extensions,
+) -> bool {
+    status != StatusCode::SWITCHING_PROTOCOLS
+        && headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/json"))
+}
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
@@ -43,7 +62,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v2/usage/settings", get(routes::usage::settings))
         .route(
             "/api/v2/usage/report",
-            get(routes::usage_reports::usage_report).layer(CompressionLayer::new()),
+            get(routes::usage_reports::usage_report),
         )
         .route(
             "/api/v2/usage/price",
@@ -411,6 +430,9 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v2/connectors/{connector_id}/runtime-types/discover",
             post(routes::runtime_types::discover_runtime_types),
+        )
+        .layer(
+            CompressionLayer::new().compress_when(DefaultPredicate::new().and(compressible_json)),
         )
         .with_state(state)
 }

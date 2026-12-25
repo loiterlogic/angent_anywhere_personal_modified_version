@@ -10,6 +10,13 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::Value;
 
+fn publish_queue_changed(state: &AppState, user_id: &str, session_id: &str) {
+    state.publish(crate::hub::HubEvent::SessionQueueChanged {
+        user_id: user_id.to_string(),
+        session_id: session_id.to_string(),
+    });
+}
+
 pub async fn read(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -28,6 +35,7 @@ pub async fn clear(
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
     let snapshot = queue::clear_queue(&state.pool, &user_id, &session_id).await?;
+    publish_queue_changed(&state, &user_id, &session_id);
     state.wake_queue();
     Ok(Json(snapshot))
 }
@@ -39,6 +47,7 @@ pub async fn resume(
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
     let snapshot = queue::resume_queue(&state.pool, &user_id, &session_id).await?;
+    publish_queue_changed(&state, &user_id, &session_id);
     state.wake_queue();
     Ok(Json(snapshot))
 }
@@ -63,6 +72,7 @@ pub async fn reorder(
     }
     let snapshot =
         queue::reorder_queue(&state.pool, &user_id, &session_id, &payload.message_ids).await?;
+    publish_queue_changed(&state, &user_id, &session_id);
     Ok(Json(snapshot))
 }
 
@@ -73,6 +83,7 @@ pub async fn delete_item(
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
     let snapshot = queue::delete_item(&state.pool, &user_id, &session_id, &message_id).await?;
+    publish_queue_changed(&state, &user_id, &session_id);
     Ok(Json(snapshot))
 }
 
@@ -83,6 +94,7 @@ pub async fn retry_item(
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
     let snapshot = queue::retry_item(&state.pool, &user_id, &session_id, &message_id).await?;
+    publish_queue_changed(&state, &user_id, &session_id);
     state.wake_queue();
     Ok(Json(snapshot))
 }
@@ -94,6 +106,7 @@ pub async fn send_now(
 ) -> Result<Json<Value>, ApiError> {
     let user_id = require_user(&state, &headers).await?;
     let snapshot = queue::send_item_now(&state.pool, &user_id, &session_id, &message_id).await?;
+    publish_queue_changed(&state, &user_id, &session_id);
     state.wake_queue();
     Ok(Json(snapshot))
 }
@@ -124,17 +137,23 @@ pub async fn update_item(
             "at least one queue item field is required",
         ));
     }
-    let ids: Option<Vec<String>> = payload
-        .attachments
-        .map(|items| items.into_iter().map(|item| item.file_id).collect());
+    let attachments: Option<Vec<Value>> = match payload.attachments {
+        Some(items) => {
+            let ids: Vec<String> = items.into_iter().map(|item| item.file_id).collect();
+            let records = crate::repo::attachments::resolve(&state, &session_id, &ids).await?;
+            Some(crate::repo::attachments::timeline_payloads(&records))
+        }
+        None => None,
+    };
     let snapshot = queue::update_item(
         &state.pool,
         &user_id,
         &session_id,
         &message_id,
         payload.content.as_deref(),
-        ids.as_deref(),
+        attachments.as_deref(),
     )
     .await?;
+    publish_queue_changed(&state, &user_id, &session_id);
     Ok(Json(snapshot))
 }

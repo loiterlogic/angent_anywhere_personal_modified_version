@@ -1,4 +1,4 @@
-//! Model usage report, per-session and export reads.
+//! Model usage report reads.
 //!
 //! Ports Python `infra/repositories/model_usage_report.py`,
 //! `core/model_usage_report.py` and `services/usage_report.py` (admin side).
@@ -16,10 +16,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 
 const DEFAULT_TIME_ZONE: &str = "Asia/Shanghai";
-const MAX_EXPORT_FACTS: usize = 100_000;
 const MAX_CUSTOM_DAYS: i64 = 366;
 
-pub const TOOLS: [&str; 5] = ["codex", "antigravity", "dsh", "raccoon", "trae"];
+pub const TOOLS: [&str; 4] = ["codex", "antigravity", "dsh", "claude"];
 pub const COUNT_COLUMNS: [(&str, &str); 11] = [
     ("inputTokens", "input_tokens"),
     ("outputTokens", "output_tokens"),
@@ -52,6 +51,8 @@ pub struct ReportQuery {
     pub projects: Vec<String>,
     pub channels: Vec<String>,
     pub groups: Vec<String>,
+    /// 桌面端只需要 KPI、趋势、榜单与筛选项，跳过时段/项目/最大会话/峰谷等字段。
+    pub compact: bool,
 }
 
 struct Selection {
@@ -362,6 +363,8 @@ async fn build_report(
     selection: &Selection,
     now: DateTime<Utc>,
 ) -> Result<Value, ApiError> {
+    let compact = query.compact;
+    let include_day_hours = !compact || query.period == "today";
     let sql = format!(
         "{COVERED_CTE} \
          SELECT report_day::text AS report_day, weekday, hour, model, tool, project, \
@@ -371,14 +374,34 @@ async fn build_report(
          GROUP BY GROUPING SETS ((), (report_day), (weekday, hour), (report_day, hour), \
            (model), (tool), (project), (report_day, tool), (tool, model))"
     );
-    let rows = bind_report(
+    let main_rows = bind_report(
         sqlx::query(&sql),
         user_id,
         selection,
         selected_filters(query),
     )
-    .fetch_all(pool)
-    .await?;
+    .fetch_all(pool);
+    let largest_future = async {
+        if compact {
+            Ok::<Vec<Value>, ApiError>(Vec::new())
+        } else {
+            largest_sessions(pool, user_id, selection, query).await
+        }
+    };
+    let options_future = report_options(pool, user_id);
+    let peak_future = async {
+        if compact {
+            Ok::<Vec<Value>, ApiError>(Vec::new())
+        } else {
+            peak_statuses(pool, user_id, now).await
+        }
+    };
+    let (rows, largest, options, peak) =
+        tokio::join!(main_rows, largest_future, options_future, peak_future);
+    let rows = rows?;
+    let largest = largest?;
+    let options = options?;
+    let peak = peak?;
 
     let mut totals_row: Option<PgRow> = None;
     let mut day_rows: Vec<PgRow> = Vec::new();
@@ -492,15 +515,22 @@ async fn build_report(
         day_tools.push(Value::Object(map));
     }
 
-    let rankings = json!({
-        "models": rank_usage(model_rows, "model")?,
-        "modelTools": rank_model_tools(tool_model_rows)?,
-        "tools": rank_usage(tool_rows, "tool")?,
-        "projects": rank_usage(project_rows, "project")?,
-    });
-    let largest = largest_sessions(pool, user_id, selection, query).await?;
-    let options = report_options(pool, user_id).await?;
-    let peak = peak_statuses(pool, user_id, now).await?;
+    let mut rankings = Map::new();
+    rankings.insert(
+        "models".to_string(),
+        json!(rank_usage(model_rows, "model")?),
+    );
+    rankings.insert(
+        "modelTools".to_string(),
+        json!(rank_model_tools(tool_model_rows)?),
+    );
+    rankings.insert("tools".to_string(), json!(rank_usage(tool_rows, "tool")?));
+    if !compact {
+        rankings.insert(
+            "projects".to_string(),
+            json!(rank_usage(project_rows, "project")?),
+        );
+    }
 
     let from_date = match selection.from {
         Some(date) => Some(date.format("%Y-%m-%d").to_string()),
@@ -519,23 +549,37 @@ async fn build_report(
             .map(str::to_string),
     };
 
-    Ok(json!({
-        "timeZone": selection.tz_name,
-        "fromDate": from_date,
-        "toDate": to_date,
-        "totals": Value::Object(totals_map),
-        "averageCostCny": average_cost(&total_cost, calls),
-        "cacheHitRate": cache_hit_rate(cache_hits, cache_input),
-        "days": days,
-        "dayTools": day_tools,
-        "hours": hours,
-        "dayHours": day_hours,
-        "dayOnly": day_only,
-        "rankings": rankings,
-        "largestSessions": largest,
-        "options": options,
-        "peak": peak,
-    }))
+    let mut report = Map::new();
+    report.insert("timeZone".to_string(), json!(selection.tz_name));
+    report.insert("fromDate".to_string(), json!(from_date));
+    report.insert("toDate".to_string(), json!(to_date));
+    report.insert("totals".to_string(), Value::Object(totals_map));
+    report.insert(
+        "averageCostCny".to_string(),
+        json!(average_cost(&total_cost, calls)),
+    );
+    report.insert(
+        "cacheHitRate".to_string(),
+        json!(cache_hit_rate(cache_hits, cache_input)),
+    );
+    report.insert("days".to_string(), json!(days));
+    report.insert("dayTools".to_string(), json!(day_tools));
+    if !compact {
+        report.insert("hours".to_string(), json!(hours));
+    }
+    if include_day_hours {
+        report.insert("dayHours".to_string(), json!(day_hours));
+        report.insert("dayOnly".to_string(), json!(day_only));
+    }
+    report.insert("rankings".to_string(), Value::Object(rankings));
+    if !compact {
+        report.insert("largestSessions".to_string(), json!(largest));
+    }
+    report.insert("options".to_string(), options);
+    if !compact {
+        report.insert("peak".to_string(), json!(peak));
+    }
+    Ok(Value::Object(report))
 }
 
 fn rank_usage(rows: Vec<PgRow>, dimension: &str) -> Result<Vec<Value>, ApiError> {
@@ -697,27 +741,15 @@ async fn largest_sessions(
 }
 
 async fn report_options(pool: &PgPool, user_id: &str) -> Result<Value, ApiError> {
+    // 一次扫描同时取各维度的去重值、模型 token 总量与 Agent×模型排序数据。
     let rows = sqlx::query(
-        "SELECT 'tools' AS kind, tool AS key, false AS deleted FROM model_usage_records \
-           WHERE user_id = $1 AND tool IS NOT NULL GROUP BY tool \
-         UNION ALL \
-         SELECT 'models', model, false FROM model_usage_records \
-           WHERE user_id = $1 AND model IS NOT NULL GROUP BY model \
-         UNION ALL \
-         SELECT 'projects', project, false FROM model_usage_records \
-           WHERE user_id = $1 AND project IS NOT NULL GROUP BY project \
-         UNION ALL \
-         SELECT 'channels', channel, false FROM model_usage_records \
-           WHERE user_id = $1 AND channel IS NOT NULL GROUP BY channel \
-         UNION ALL \
-         SELECT 'groups', group_key, false FROM model_usage_records \
-           WHERE user_id = $1 AND group_key IS NOT NULL GROUP BY group_key \
-         UNION ALL \
-         SELECT 'channels', key, deleted_at IS NOT NULL FROM model_usage_channels \
-           WHERE user_id = $1 \
-         UNION ALL \
-         SELECT 'groups', key, deleted_at IS NOT NULL FROM model_usage_groups \
-           WHERE user_id = $1",
+        "SELECT tool, model, project, channel, group_key, \
+           GROUPING(tool, model, project, channel, group_key)::int AS mask, \
+           COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) \
+             + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0)::bigint AS tokens \
+         FROM model_usage_records \
+         WHERE user_id = $1 \
+         GROUP BY GROUPING SETS ((tool), (model), (project), (channel), (group_key), (tool, model))",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -726,7 +758,51 @@ async fn report_options(pool: &PgPool, user_id: &str) -> Result<Value, ApiError>
     for kind in ["tools", "models", "projects", "channels", "groups"] {
         options.insert(kind.to_string(), BTreeMap::new());
     }
+    let mut model_tokens: HashMap<String, i64> = HashMap::new();
+    let mut tool_models: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
     for row in rows {
+        let mask: i32 = row.try_get("mask")?;
+        let tokens: i64 = row.try_get("tokens")?;
+        let column = match mask {
+            15 => Some(("tools", "tool")),
+            23 => Some(("models", "model")),
+            27 => Some(("projects", "project")),
+            29 => Some(("channels", "channel")),
+            30 => Some(("groups", "group_key")),
+            _ => None,
+        };
+        if let Some((kind, field)) = column {
+            let key: Option<String> = row.try_get(field)?;
+            if let Some(key) = key {
+                if kind == "models" {
+                    model_tokens.insert(key.clone(), tokens);
+                }
+                options
+                    .get_mut(kind)
+                    .expect("option kind initialized")
+                    .insert(key, false);
+            }
+            continue;
+        }
+        if mask == 7 {
+            let tool: Option<String> = row.try_get("tool")?;
+            let model: Option<String> = row.try_get("model")?;
+            if let (Some(tool), Some(model)) = (tool, model) {
+                tool_models.entry(tool).or_default().push((tokens, model));
+            }
+        }
+    }
+    let meta_rows = sqlx::query(
+        "SELECT 'channels' AS kind, key, deleted_at IS NOT NULL AS deleted \
+           FROM model_usage_channels WHERE user_id = $1 \
+         UNION ALL \
+         SELECT 'groups', key, deleted_at IS NOT NULL \
+           FROM model_usage_groups WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    for row in meta_rows {
         let kind: String = row.try_get("kind")?;
         let key: String = row.try_get("key")?;
         let deleted: bool = row.try_get("deleted")?;
@@ -744,23 +820,6 @@ async fn report_options(pool: &PgPool, user_id: &str) -> Result<Value, ApiError>
             })
             .unwrap_or_default()
     };
-    let model_token_rows = sqlx::query(
-        "SELECT model, \
-           COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) \
-             + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0)::bigint AS tokens \
-         FROM model_usage_records \
-         WHERE user_id = $1 AND model IS NOT NULL \
-         GROUP BY model",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    let mut model_tokens: HashMap<String, i64> = HashMap::new();
-    for row in model_token_rows {
-        let model: String = row.try_get("model")?;
-        let tokens: i64 = row.try_get("tokens")?;
-        model_tokens.insert(model, tokens);
-    }
     let mut model_entries: Vec<(String, bool)> = options
         .get("models")
         .map(|values| {
@@ -779,22 +838,10 @@ async fn report_options(pool: &PgPool, user_id: &str) -> Result<Value, ApiError>
         .iter()
         .map(|(key, deleted)| json!({"key": key, "deleted": deleted}))
         .collect();
-    let tool_model_rows = sqlx::query(
-        "SELECT tool, model, \
-           COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) \
-             + COALESCE(cache_read_tokens, 0) + COALESCE(cache_write_tokens, 0)), 0)::bigint AS tokens \
-         FROM model_usage_records \
-         WHERE user_id = $1 AND tool IS NOT NULL AND model IS NOT NULL \
-         GROUP BY tool, model ORDER BY tool, tokens DESC, model",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-    let mut tool_models: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for row in tool_model_rows {
-        let tool: String = row.try_get("tool")?;
-        let model: String = row.try_get("model")?;
-        tool_models.entry(tool).or_default().push(model);
+    let mut tool_models_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (tool, mut entries) in tool_models {
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        tool_models_out.insert(tool, entries.into_iter().map(|(_, model)| model).collect());
     }
     Ok(json!({
         "tools": build("tools"),
@@ -802,7 +849,7 @@ async fn report_options(pool: &PgPool, user_id: &str) -> Result<Value, ApiError>
         "projects": build("projects"),
         "channels": build("channels"),
         "groups": build("groups"),
-        "toolModels": tool_models,
+        "toolModels": tool_models_out,
     }))
 }
 
@@ -931,201 +978,4 @@ async fn peak_statuses(
         }));
     }
     Ok(result)
-}
-
-// ---------------------------------------------------------------------------
-// Session
-// ---------------------------------------------------------------------------
-
-fn alias_session_key(tool: &str, session_id: &str) -> String {
-    let prefix = match tool {
-        "codex" => "Codex CLI:",
-        "antigravity" => "Antigravity CLI:",
-        "dsh" => "DeepSeek Harness:",
-        "raccoon" => "商汤小浣熊:",
-        _ => "",
-    };
-    if let Some(digest) = session_id.strip_prefix(prefix) {
-        if digest.len() == 64
-            && digest
-                .chars()
-                .all(|character| character.is_ascii_hexdigit())
-        {
-            return digest.to_ascii_lowercase();
-        }
-    }
-    crate::repo::auth::sha256_hex(session_id.as_bytes())
-}
-
-pub async fn session(
-    pool: &PgPool,
-    user_id: &str,
-    tool: &str,
-    session_id: &str,
-) -> Result<Value, ApiError> {
-    let native_key = crate::repo::auth::sha256_hex(session_id.as_bytes());
-    let alias_key = alias_session_key(tool, session_id);
-    let key = if native_key != alias_key {
-        let exists: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM model_usage_records WHERE user_id = $1 AND tool = $2 \
-             AND origin <> 'synthetic' AND session_key = $3 LIMIT 1",
-        )
-        .bind(user_id)
-        .bind(tool)
-        .bind(&native_key)
-        .fetch_optional(pool)
-        .await?;
-        if exists.is_some() {
-            native_key
-        } else {
-            alias_key
-        }
-    } else {
-        native_key
-    };
-    let display = stored_display(pool, user_id).await?;
-    let sql = format!(
-        "{COVERED_CTE_SESSION} \
-         SELECT turn_id, GROUPING(turn_id)::bigint AS is_total, {METRIC_SELECT} \
-         FROM selected \
-         GROUP BY GROUPING SETS ((), (turn_id)) \
-         ORDER BY MIN(occurred_at), turn_id"
-    );
-    let rows = sqlx::query(&sql)
-        .bind(user_id)
-        .bind(tool)
-        .bind(&key)
-        .fetch_all(pool)
-        .await?;
-    let mut totals_map = Map::new();
-    let mut cache_hit: Option<f64> = None;
-    let mut turns = Vec::new();
-    for row in &rows {
-        let is_total: i64 = row.try_get("is_total")?;
-        let (mut map, _, _) = metrics_from_row(row)?;
-        if is_total == 1 {
-            let hits: Option<i64> = row.try_get("cache_hits")?;
-            let input: Option<i64> = row.try_get("cache_input")?;
-            cache_hit = cache_hit_rate(hits, input);
-            totals_map = map;
-        } else {
-            let turn_id: Option<String> = row.try_get("turn_id")?;
-            if let Some(turn_id) = turn_id {
-                map.insert("turnId".to_string(), json!(turn_id));
-                turns.push(Value::Object(map));
-            }
-        }
-    }
-    Ok(json!({
-        "display": display,
-        "totals": Value::Object(totals_map),
-        "cacheHitRate": cache_hit,
-        "turns": turns,
-    }))
-}
-
-const COVERED_CTE_SESSION: &str = "\
-WITH covered AS ( \
-  SELECT tool, session_key, source_day FROM model_usage_records \
-  WHERE user_id = $1 AND session_key IS NOT NULL AND origin IN ('native', 'ledger') \
-  GROUP BY tool, session_key, source_day \
-), selected AS ( \
-  SELECT r.* FROM model_usage_records r \
-  WHERE r.user_id = $1 AND r.tool = $2 AND r.origin <> 'synthetic' AND r.session_key = $3 \
-    AND (r.session_key IS NULL OR r.origin NOT IN ('ledger', 'splitrail') \
-      OR NOT EXISTS (SELECT 1 FROM covered c \
-        WHERE c.tool = r.tool AND c.session_key = r.session_key AND c.source_day = r.source_day)) \
-)";
-
-// ---------------------------------------------------------------------------
-// Export facts
-// ---------------------------------------------------------------------------
-
-fn normalize_db_timestamp(text: &str) -> String {
-    if let Ok(naive) = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f") {
-        return crate::time::format_utc(Utc.from_utc_datetime(&naive));
-    }
-    text.to_string()
-}
-
-pub async fn export_facts(
-    pool: &PgPool,
-    user_id: &str,
-    query: &ReportQuery,
-    include_report: bool,
-) -> Result<(Option<Value>, Vec<Value>), ApiError> {
-    let now = Utc::now();
-    let selection = prepare(pool, user_id, query, now).await?;
-    let report = if include_report {
-        Some(build_report(pool, user_id, query, &selection, now).await?)
-    } else {
-        None
-    };
-    let sql = format!(
-        "{COVERED_CTE} \
-         SELECT event_id, tool, origin, \
-           to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US') AS occurred_at, \
-           precision, model, project, session_id, turn_id, channel, group_key, price_id, \
-           price_period, cost_cny::text AS cost_cny, input_tokens, output_tokens, \
-           cache_read_tokens, cache_write_tokens, reasoning_tokens, replies, calls, tool_calls, \
-           file_reads, file_edits, shell_commands \
-         FROM selected \
-         ORDER BY occurred_at, tool, origin, event_id \
-         LIMIT {}",
-        MAX_EXPORT_FACTS + 1
-    );
-    let rows = bind_report(
-        sqlx::query(&sql),
-        user_id,
-        &selection,
-        selected_filters(query),
-    )
-    .fetch_all(pool)
-    .await?;
-    if rows.len() > MAX_EXPORT_FACTS {
-        return Err(ApiError::unprocessable(format!(
-            "export exceeds {MAX_EXPORT_FACTS} facts; narrow the filters"
-        )));
-    }
-    let mut records = Vec::new();
-    for row in &rows {
-        let event_id: String = row.try_get("event_id")?;
-        let tool: String = row.try_get("tool")?;
-        let origin: String = row.try_get("origin")?;
-        let at_text: String = row.try_get("occurred_at")?;
-        let precision: String = row.try_get("precision")?;
-        let model: Option<String> = row.try_get("model")?;
-        let project: Option<String> = row.try_get("project")?;
-        let session_id: Option<String> = row.try_get("session_id")?;
-        let turn_id: Option<String> = row.try_get("turn_id")?;
-        let channel: Option<String> = row.try_get("channel")?;
-        let group_key: Option<String> = row.try_get("group_key")?;
-        let price_id: Option<String> = row.try_get("price_id")?;
-        let price_period: Option<String> = row.try_get("price_period")?;
-        let cost_text: Option<String> = row.try_get("cost_cny")?;
-        let mut map = Map::new();
-        map.insert("id".to_string(), json!(event_id));
-        map.insert("tool".to_string(), json!(tool));
-        map.insert("origin".to_string(), json!(origin));
-        map.insert("at".to_string(), json!(normalize_db_timestamp(&at_text)));
-        map.insert("precision".to_string(), json!(precision));
-        map.insert("model".to_string(), json!(model));
-        map.insert("project".to_string(), json!(project));
-        map.insert("sessionId".to_string(), json!(session_id));
-        map.insert("turnId".to_string(), json!(turn_id));
-        map.insert("channel".to_string(), json!(channel));
-        map.insert("group".to_string(), json!(group_key));
-        for (field, column) in COUNT_COLUMNS.iter() {
-            let value: Option<i64> = row.try_get::<Option<i64>, _>(*column)?;
-            map.insert((*field).to_string(), json!(value));
-        }
-        map.insert("priceId".to_string(), json!(price_id));
-        map.insert("pricePeriod".to_string(), json!(price_period));
-        map.insert(
-            "costCny".to_string(),
-            json!(money_text(cost_text.as_deref().unwrap_or("0"))),
-        );
-        records.push(Value::Object(map));
-    }
-    Ok((report, records))
 }

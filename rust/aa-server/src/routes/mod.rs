@@ -4,12 +4,12 @@ use crate::state::AppState;
 use axum::http::HeaderMap;
 
 pub mod auth;
-pub mod budget;
 pub mod connector;
 pub mod connector_files;
 pub mod connector_ws;
 pub mod connectors;
 pub mod device_tools;
+pub mod gateway;
 pub mod goals;
 pub mod health;
 pub mod oauth_flows;

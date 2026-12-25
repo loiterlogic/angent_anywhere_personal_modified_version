@@ -2,9 +2,9 @@
 //!
 //! Mirrors Python `RuntimeWorkflowService.session_action`: read the session's
 //! live `session.capabilities`, require the mapped capability, then forward the
-//! session RPC (`session.configuration.get/update`, `session.tree`,
-//! `session.position.select`, `session.close`, `session.agent.operate`,
-//! `session.recover`) with the runtime instance identity. Workspace
+//! session RPC (`session.configuration.get/update`, `session.close`,
+//! `session.agent.operate`, `session.recover`) with the runtime instance
+//! identity. Workspace
 //! preparation/creation workflows are not migrated yet.
 
 use crate::error::ApiError;
@@ -157,8 +157,6 @@ pub async fn session_action(
     ensure_runtime_exists(state, user_id, &session).await?;
     let capabilities = live_capabilities(state, &session).await?;
     let fallback_required = match method {
-        "session.tree" => Some("session.execution_position.read"),
-        "session.position.select" => Some("session.execution_position.select"),
         "session.close" => Some("session.close"),
         "session.configuration.get" => Some("session.configuration.read"),
         "session.configuration.update" => Some("session.configuration.update"),
@@ -290,39 +288,6 @@ pub fn validate_configuration_update(payload: &Value) -> Result<Map<String, Valu
             return Err(ApiError::unprocessable(
                 "configuration values must be strings or booleans",
             ));
-        }
-    }
-    Ok(map.clone())
-}
-
-/// Validate `session.position.select`.
-pub fn validate_position(payload: &Value) -> Result<Map<String, Value>, ApiError> {
-    let map = payload
-        .as_object()
-        .ok_or_else(|| ApiError::unprocessable("payload must be an object"))?;
-    unknown_fields(
-        map,
-        &[
-            "fileEntriesDigest",
-            "sourceEpoch",
-            "positionRevision",
-            "leafId",
-        ],
-    )?;
-    generation(map.get("fileEntriesDigest"), "fileEntriesDigest")?;
-    generation(map.get("sourceEpoch"), "sourceEpoch")?;
-    if map
-        .get("positionRevision")
-        .and_then(Value::as_i64)
-        .is_none_or(|value| !(0..=9_007_199_254_740_991).contains(&value))
-    {
-        return Err(ApiError::unprocessable(
-            "positionRevision must be a non-negative integer",
-        ));
-    }
-    if let Some(leaf) = map.get("leafId") {
-        if !leaf.is_null() && leaf.as_str().is_none() {
-            return Err(ApiError::unprocessable("leafId must be a string"));
         }
     }
     Ok(map.clone())

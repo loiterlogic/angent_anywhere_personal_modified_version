@@ -5,7 +5,7 @@
 //! first-party clients:
 //!
 //! - `agentary-mobile` (`agentary://oauth/callback`)
-//! - `agentary-dsh-plugin` (`http://127.0.0.1:<port>/oauth/callback`)
+//! - `agentary-desktop-app` (`http://127.0.0.1:<port>/oauth/callback`)
 //!
 //! `agentary-desktop` was removed from the product.
 
@@ -15,9 +15,9 @@ use base64::Engine;
 use sqlx::{PgPool, Row};
 
 const AUTHORIZATION_CODE_TTL_MINUTES: i64 = 5;
-const DSH_PLUGIN_CLIENT_ID: &str = "agentary-dsh-plugin";
+const DESKTOP_CLIENT_ID: &str = "agentary-desktop-app";
 const MOBILE_REDIRECT_URI: &str = "agentary://oauth/callback";
-const DSH_PLUGIN_REDIRECT_URI: &str = "http://127.0.0.1:{port}/oauth/callback";
+const DESKTOP_REDIRECT_URI: &str = "http://127.0.0.1:{port}/oauth/callback";
 
 #[derive(Debug, Clone)]
 pub struct FirstPartyOAuthClient {
@@ -29,7 +29,7 @@ pub struct FirstPartyOAuthClient {
 impl FirstPartyOAuthClient {
     /// Same redirect boundary as Python `FirstPartyOAuthClient.allows_redirect`.
     pub fn allows_redirect(&self, uri: &str) -> bool {
-        if self.client_id != DSH_PLUGIN_CLIENT_ID {
+        if self.client_id != DESKTOP_CLIENT_ID {
             return uri == self.redirect_uri;
         }
         // Native loopback ports are allocated by the OS. Keep the host, path
@@ -63,11 +63,11 @@ pub fn mobile_oauth_client() -> FirstPartyOAuthClient {
     }
 }
 
-pub fn dsh_plugin_oauth_client() -> FirstPartyOAuthClient {
+pub fn desktop_oauth_client() -> FirstPartyOAuthClient {
     FirstPartyOAuthClient {
-        client_id: DSH_PLUGIN_CLIENT_ID,
-        name: "Agentary DSH Plugin",
-        redirect_uri: DSH_PLUGIN_REDIRECT_URI,
+        client_id: DESKTOP_CLIENT_ID,
+        name: "Agentary Desktop",
+        redirect_uri: DESKTOP_REDIRECT_URI,
     }
 }
 
@@ -76,7 +76,7 @@ pub fn dsh_plugin_oauth_client() -> FirstPartyOAuthClient {
 pub fn first_party_oauth_client(client_id: &str) -> Option<FirstPartyOAuthClient> {
     match client_id {
         "agentary-mobile" => Some(mobile_oauth_client()),
-        DSH_PLUGIN_CLIENT_ID => Some(dsh_plugin_oauth_client()),
+        DESKTOP_CLIENT_ID => Some(desktop_oauth_client()),
         _ => None,
     }
 }
@@ -320,7 +320,8 @@ mod tests {
     #[test]
     fn client_registry_keeps_only_two_first_party_clients() {
         assert!(first_party_oauth_client("agentary-mobile").is_some());
-        assert!(first_party_oauth_client("agentary-dsh-plugin").is_some());
+        assert!(first_party_oauth_client("agentary-desktop-app").is_some());
+        assert!(first_party_oauth_client("agentary-dsh-plugin").is_none());
         assert!(first_party_oauth_client("agentary-desktop").is_none());
         assert!(first_party_oauth_client("unknown").is_none());
     }
@@ -337,7 +338,7 @@ mod tests {
 
     #[test]
     fn plugin_redirect_has_exact_loopback_boundary() {
-        let client = dsh_plugin_oauth_client();
+        let client = desktop_oauth_client();
         assert!(client.allows_redirect("http://127.0.0.1:1024/oauth/callback"));
         assert!(client.allows_redirect("http://127.0.0.1:42189/oauth/callback"));
         assert!(client.allows_redirect("http://127.0.0.1:65535/oauth/callback"));
