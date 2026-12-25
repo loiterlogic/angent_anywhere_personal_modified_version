@@ -4,8 +4,7 @@
 //! `session.turnEnded` / `notice.upsert`, so Claude, Codex and (later) ACP
 //! drivers share one mapping.
 
-use super::claude::tool_content;
-use super::driver::{DriverEvent, DriverItem, NoticeKind, PlanStep, UsageSnapshot};
+use super::driver::{DriverEvent, DriverItem, NoticeKind, UsageSnapshot};
 use super::RuntimeFailure;
 use crate::ingest::IngestReporter;
 use serde_json::{json, Value};
@@ -172,8 +171,13 @@ impl DriverHost {
     fn item_params(&mut self, item: DriverItem) -> Value {
         let entry = self.items.get(&item.id);
         let revision = entry.map(|existing| existing.revision + 1).unwrap_or(1);
+        // Updating an existing item in place keeps its timeline position: a
+        // plan / tool update must not jump to the end of the timeline.
+        let existing_order = entry.map(|existing| existing.item.order_seq);
         let mut item = item;
-        if item.order_seq == 0 {
+        if let Some(order_seq) = existing_order.filter(|value| *value > 0) {
+            item.order_seq = order_seq;
+        } else if item.order_seq == 0 {
             self.order_seq += 1;
             item.order_seq = self.order_seq;
         } else if item.order_seq > self.order_seq {
@@ -250,6 +254,27 @@ impl DriverHost {
                     out.push(json!({"method": "session.state.updated", "params": self.state_params(&status)}));
                 }
             }
+            DriverEvent::UserMessage {
+                item,
+                text,
+                client_message_id,
+            } => {
+                let content = json!({
+                    "kind": "markdown",
+                    "format": "markdown",
+                    "text": text,
+                    "provider": self.runtime,
+                });
+                let mut entry = driver_item(item, "message", "done", content);
+                entry.role = Some("user".into());
+                // Echo the client's send id on the persisted row so mobile
+                // clients can retire their optimistic local row.
+                entry.client_message_id = client_message_id;
+                out.push(json!({
+                    "method": "timeline.itemUpsert",
+                    "params": self.item_params(entry),
+                }));
+            }
             DriverEvent::TextDelta { item, text } => {
                 self.push_delta(item, text, StreamKind::Text, &mut out);
             }
@@ -269,8 +294,18 @@ impl DriverHost {
                 kind,
                 input,
             } => {
-                let mut content = tool_content(&name, &input, "running", None, None, None);
-                content["toolKind"] = json!(kind);
+                let mut content = aa_contract::display::tool_content(
+                    &name,
+                    &kind,
+                    None,
+                    "running",
+                    &input,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &self.runtime,
+                );
                 content["callId"] = json!(call_id);
                 out.push(json!({
                     "method": "timeline.itemUpsert",
@@ -286,7 +321,7 @@ impl DriverHost {
                 input,
             } => {
                 let existing = self.items.get(&item).map(|entry| entry.item.clone());
-                let (name, existing_input) = existing
+                let (name, existing_input, existing_kind) = existing
                     .map(|driver_item| {
                         (
                             driver_item.content["name"]
@@ -294,9 +329,13 @@ impl DriverHost {
                                 .unwrap_or("tool")
                                 .to_string(),
                             driver_item.content["input"].clone(),
+                            driver_item.content["toolKind"]
+                                .as_str()
+                                .unwrap_or("tool")
+                                .to_string(),
                         )
                     })
-                    .unwrap_or_else(|| ("tool".to_string(), json!({})));
+                    .unwrap_or_else(|| ("tool".to_string(), json!({}), "tool".to_string()));
                 // A streamed input completion replaces the empty placeholder
                 // input; an output update keeps the input we already have.
                 let input = input.unwrap_or(existing_input);
@@ -305,42 +344,69 @@ impl DriverHost {
                 } else {
                     None
                 };
-                let mut content = tool_content(
+                let mut content = aa_contract::display::tool_content(
                     &name,
-                    &input,
+                    &existing_kind,
+                    None,
                     &status,
+                    &input,
                     output.as_deref(),
                     error.as_deref(),
+                    exit_code,
                     None,
+                    &self.runtime,
                 );
                 content["callId"] = json!(call_id);
-                if let Some(code) = exit_code {
-                    content["exitCode"] = json!(code);
+                // Keep fields that the update path did not carry but an earlier
+                // event (or a provider-specific start) put on the same item.
+                if let Some(previous) = self.items.get(&item) {
+                    for key in ["diff", "changes", "server", "command"] {
+                        if content.get(key).is_none() {
+                            if let Some(value) = previous.item.content.get(key) {
+                                content[key] = value.clone();
+                            }
+                        }
+                    }
                 }
                 out.push(json!({
                     "method": "timeline.itemUpsert",
                     "params": self.item_params(driver_item(item, "tool", &status, content)),
                 }));
             }
-            DriverEvent::Plan { steps } => {
-                let id = super::driver::item_id(&self.external_id, "plan", &plan_key(&steps));
-                let content = json!({
-                    "kind": "plan",
-                    "steps": steps.iter().map(|step| json!({
-                        "id": step.id, "title": step.title, "status": step.status
-                    })).collect::<Vec<_>>(),
-                });
+            DriverEvent::Plan { plan_id, steps } => {
+                // One plan item per session, updated in place: the id only
+                // depends on the session and the stable planId, never on the
+                // step list, so a status change never inserts a second card.
+                let id = aa_contract::display::plan_item_id(&self.external_id, &plan_id);
+                let steps: Vec<aa_contract::display::PlanStep> = steps
+                    .into_iter()
+                    .map(|step| {
+                        aa_contract::display::PlanStep::new(step.id, step.title, &step.status)
+                    })
+                    .collect();
+                let content = aa_contract::display::plan_content(&plan_id, &steps);
+                let status = if steps.is_empty() {
+                    "cancelled"
+                } else {
+                    "done"
+                };
                 out.push(json!({
                     "method": "timeline.itemUpsert",
-                    "params": self.item_params(driver_item(id, "plan", "done", content)),
+                    "params": self.item_params(driver_item(id, "system", status, content)),
                 }));
             }
             DriverEvent::Notice { kind, payload } => {
-                if kind == NoticeKind::Approval {
-                    if let Some(request_id) = payload["context"]["approvalSource"]["requestId"]
+                if matches!(
+                    kind,
+                    NoticeKind::Approval | NoticeKind::Question | NoticeKind::Form
+                ) {
+                    // Approvals carry the agent request id under approvaSource;
+                    // ACP questions/forms put it in context.requestId.
+                    let request_id = payload["context"]["approvalSource"]["requestId"]
                         .as_str()
-                        .map(str::to_string)
-                    {
+                        .or_else(|| payload["context"]["requestId"].as_str())
+                        .map(str::to_string);
+                    if let Some(request_id) = request_id {
                         let notice_id = payload["noticeId"].as_str().unwrap_or("").to_string();
                         self.register_notice(&notice_id, &request_id);
                     }
@@ -349,7 +415,7 @@ impl DriverHost {
                 notice["sessionId"] = json!(self.session_id);
                 notice["runtime"] = json!(self.runtime);
                 notice["runtimeId"] = json!(self.runtime_id);
-                notice["kind"] = json!(kind.as_str());
+                aa_contract::display::stamp_notice_kind(&mut notice, kind);
                 out.push(json!({"method": "notice.upsert", "params": notice}));
             }
             DriverEvent::NoticeUpdate { mut payload } => {
@@ -370,6 +436,7 @@ impl DriverHost {
                 usage,
                 model,
                 error,
+                client_message_id,
             } => {
                 let mut flushed = Vec::new();
                 self.flush_streams(&mut flushed);
@@ -390,7 +457,13 @@ impl DriverHost {
                 );
                 out.push(json!({
                     "method": "session.turnEnded",
-                    "params": self.turn_end_params(&outcome, None, error.as_ref(), usage.as_ref(), model.as_deref()),
+                    "params": self.turn_end_params(
+                        &outcome,
+                        client_message_id.as_deref(),
+                        error.as_ref(),
+                        usage.as_ref(),
+                        model.as_deref(),
+                    ),
                 }));
             }
             DriverEvent::Usage { snapshot } => {
@@ -558,15 +631,8 @@ fn driver_item(id: String, item_type: &str, status: &str, content: Value) -> Dri
         revision: 1,
         created_at: None,
         updated_at: None,
+        client_message_id: None,
     }
-}
-
-fn plan_key(steps: &[PlanStep]) -> String {
-    steps
-        .iter()
-        .map(|step| format!("{}:{}", step.id, step.status))
-        .collect::<Vec<_>>()
-        .join("|")
 }
 
 /// Free function so background loops that only hold the reporter + runtime
@@ -615,6 +681,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn user_message_echo_and_turn_end_carry_client_message_id() {
+        let mut host = host();
+        let upserts = host
+            .on_event(DriverEvent::UserMessage {
+                item: "user_item".into(),
+                text: "你好".into(),
+                client_message_id: Some("opt_123".into()),
+            })
+            .await;
+        assert_eq!(upserts.len(), 1);
+        assert_eq!(upserts[0]["method"], json!("timeline.itemUpsert"));
+        let item = &upserts[0]["params"]["item"];
+        assert_eq!(item["role"], json!("user"));
+        assert_eq!(item["source"]["clientMessageId"], json!("opt_123"));
+
+        let turn = host
+            .on_event(DriverEvent::TurnEnd {
+                outcome: "completed".into(),
+                usage: None,
+                model: None,
+                error: None,
+                client_message_id: Some("opt_123".into()),
+            })
+            .await;
+        let ended = turn
+            .iter()
+            .find(|notification| notification["method"] == json!("session.turnEnded"))
+            .expect("turn ended");
+        assert_eq!(
+            ended["params"]["sourceEventId"],
+            json!("sess_1:opt_123:turnEnd")
+        );
+    }
+
+    #[tokio::test]
     async fn text_delta_and_final_message_share_item_id_and_revision_grows() {
         let mut host = host();
         let mut out = Vec::new();
@@ -640,6 +741,7 @@ mod tests {
                 usage: None,
                 model: None,
                 error: None,
+                client_message_id: None,
             })
             .await,
         );
@@ -680,7 +782,10 @@ mod tests {
         assert_eq!(item["id"], json!("tool_item"));
         assert_eq!(item["type"], json!("tool"));
         assert_eq!(item["status"], json!("running"));
-        assert_eq!(item["content"]["kind"], json!("tool"));
+        assert_eq!(item["content"]["kind"], json!("command"));
+        assert_eq!(item["content"]["category"], json!("command"));
+        assert_eq!(item["content"]["toolKind"], json!("command"));
+        assert_eq!(item["content"]["command"], json!("echo hi"));
         assert_eq!(item["content"]["name"], json!("Bash"));
         assert_eq!(item["content"]["input"]["command"], json!("echo hi"));
         let update = host
@@ -762,6 +867,7 @@ mod tests {
                 }),
                 model: Some("claude-sonnet-5-6".into()),
                 error: Some(RuntimeFailure::new("usage_limit", "limit")),
+                client_message_id: None,
             })
             .await;
         let methods: Vec<&str> = out
@@ -780,6 +886,162 @@ mod tests {
         assert_eq!(out[1]["params"]["runId"], json!("run-1"));
         assert_eq!(out[2]["params"]["error"]["code"], json!("usage_limit"));
         assert_eq!(out[2]["params"]["usage"]["contextTokens"], json!(60));
+    }
+
+    #[tokio::test]
+    async fn plan_updates_in_place_with_stable_id_and_order() {
+        let mut host = host();
+        let first = host
+            .on_event(DriverEvent::Plan {
+                plan_id: "plan".into(),
+                steps: vec![
+                    aa_contract::display::PlanStep::new("s1", "Read", "in_progress"),
+                    aa_contract::display::PlanStep::new("s2", "Write", "pending"),
+                ],
+            })
+            .await;
+        let second = host
+            .on_event(DriverEvent::Plan {
+                plan_id: "plan".into(),
+                steps: vec![
+                    aa_contract::display::PlanStep::new("s1", "Read", "completed"),
+                    aa_contract::display::PlanStep::new("s2", "Write", "in_progress"),
+                ],
+            })
+            .await;
+        let a = &first[0]["params"]["item"];
+        let b = &second[0]["params"]["item"];
+        assert_eq!(
+            a["id"], b["id"],
+            "plan item id must be stable across status changes"
+        );
+        assert_eq!(a["type"], json!("system"));
+        assert_eq!(a["content"]["kind"], json!("plan"));
+        assert_eq!(a["content"]["planId"], json!("plan"));
+        assert_eq!(a["orderSeq"], b["orderSeq"]);
+        assert_eq!(b["revision"], json!(2));
+        assert_eq!(b["content"]["steps"][0]["status"], json!("completed"));
+        assert_eq!(b["content"]["steps"][1]["status"], json!("in_progress"));
+        assert_eq!(host.items.len(), 1, "no duplicate plan rows");
+    }
+
+    #[tokio::test]
+    async fn tool_update_preserves_derived_fields_and_provider_kind() {
+        let mut host = host();
+        host.on_event(DriverEvent::ToolStart {
+            item: "edit_item".into(),
+            call_id: "call_1".into(),
+            name: "edit_file".into(),
+            kind: "edit".into(),
+            input: json!({"file_path": "/tmp/a.rs", "old_string": "a", "new_string": "b"}),
+        })
+        .await;
+        let update = host
+            .on_event(DriverEvent::ToolUpdate {
+                item: "edit_item".into(),
+                call_id: "call_1".into(),
+                status: "completed".into(),
+                output: Some("ok".into()),
+                exit_code: None,
+                input: None,
+            })
+            .await;
+        let item = &update[0]["params"]["item"];
+        assert_eq!(item["content"]["kind"], json!("file_change"));
+        assert_eq!(item["content"]["toolKind"], json!("edit"));
+        assert_eq!(item["content"]["changes"][0]["path"], json!("/tmp/a.rs"));
+        assert_eq!(item["content"]["output"], json!("ok"));
+    }
+
+    #[tokio::test]
+    async fn quota_notice_stamps_usage_limit_kind() {
+        let mut host = host();
+        let out = host
+            .on_event(DriverEvent::Notice {
+                kind: NoticeKind::Quota,
+                payload: json!({
+                    "noticeId": "notice_claude_usage_limit_x",
+                    "type": "notification",
+                    "status": "open",
+                    "context": {"kind": "usage_limit", "resetsAt": "2027-01-01T00:00:00.000Z"},
+                }),
+            })
+            .await;
+        assert_eq!(out[0]["params"]["kind"], json!("usage_limit"));
+        assert_eq!(out[0]["params"]["context"]["kind"], json!("usage_limit"));
+    }
+
+    #[test]
+    fn three_runtime_tool_content_uses_shared_envelope() {
+        // Claude command tool
+        let claude = aa_contract::display::tool_content(
+            "Bash",
+            "command",
+            None,
+            "done",
+            &json!({"command": "ls -la"}),
+            Some("total 0"),
+            None,
+            Some(0),
+            Some("ls -la"),
+            "claude",
+        );
+        assert_eq!(claude["kind"], "command");
+        assert_eq!(claude["toolKind"], "command");
+        assert_eq!(claude["command"], "ls -la");
+        assert_eq!(claude["output"], "total 0");
+        assert_eq!(claude["exitCode"], 0);
+        // Antigravity ACP `execute` tool: provider kind in toolKind, category command
+        let agy = aa_contract::display::tool_content(
+            "run_command",
+            "execute",
+            None,
+            "running",
+            &json!({"command": ["bash", "-lc", "echo hi"], "cwd": "/tmp"}),
+            None,
+            None,
+            None,
+            None,
+            "antigravity-acp",
+        );
+        assert_eq!(agy["kind"], "command");
+        assert_eq!(agy["category"], "command");
+        assert_eq!(agy["toolKind"], "execute");
+        assert_eq!(agy["command"], "bash -lc echo hi");
+        assert_eq!(agy["target"], "bash -lc echo hi");
+        // ACP `edit` tool derives file changes with a unified diff.
+        let edit = aa_contract::display::tool_content(
+            "Edit",
+            "edit",
+            None,
+            "done",
+            &json!({"file_path": "src/a.rs", "old_string": "a", "new_string": "b"}),
+            None,
+            None,
+            None,
+            None,
+            "antigravity-acp",
+        );
+        assert_eq!(edit["kind"], "file_change");
+        assert_eq!(edit["toolKind"], "edit");
+        assert_eq!(edit["changes"][0]["path"], "src/a.rs");
+        assert!(edit["changes"][0]["diff"].as_str().unwrap().contains("+b"));
+        // ACP `read` stays a generic tool (toolKind=read, category=tool).
+        let read = aa_contract::display::tool_content(
+            "Read",
+            "read",
+            None,
+            "done",
+            &json!({"file_path": "src/a.rs"}),
+            None,
+            None,
+            None,
+            None,
+            "antigravity-acp",
+        );
+        assert_eq!(read["kind"], "tool");
+        assert_eq!(read["toolKind"], "read");
+        assert_eq!(read["target"], "src/a.rs");
     }
 
     #[test]

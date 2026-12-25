@@ -1,9 +1,18 @@
 //! Native ACP (Agent Client Protocol) client over stdio.
 //!
-//! Used by the `dsh` runtime adapter. ACP messages are
+//! Used by the `dsh` and `antigravity-acp` runtime adapters. ACP messages are
 //! newline-delimited JSON-RPC; the client owns one child process per runtime
-//! instance and routes concurrent requests by id. Agent-initiated requests such
-//! as `session/request_permission` are answered automatically on the read loop.
+//! instance and routes concurrent requests by id.
+//!
+//! How agent-initiated requests are answered depends on [`AcpRequestMode`]:
+//!
+//! * `dsh` uses [`AcpRequestMode::AutoAllow`]: `session/request_permission` is
+//!   answered on the read loop with an allow option, other requests get
+//!   method-not-found (unchanged behavior).
+//! * `antigravity-acp` uses [`AcpRequestMode::Uplink`]: permission and
+//!   elicitation requests are buffered and broadcast on [`AcpClient::events`]
+//!   so the driver can turn them into notices; the answer is written back
+//!   through [`AcpClient::respond_request`].
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -13,12 +22,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{broadcast, oneshot, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct AcpError {
     pub code: String,
     pub message: String,
+    /// JSON-RPC `error.data` when the agent sent one (agy puts Google API
+    /// error words there).
+    pub data: Option<Value>,
 }
 
 impl AcpError {
@@ -26,9 +38,43 @@ impl AcpError {
         Self {
             code: code.into(),
             message: message.into(),
+            data: None,
+        }
+    }
+
+    pub fn with_data(mut self, data: Option<Value>) -> Self {
+        self.data = data;
+        self
+    }
+
+    /// All words the agent sent for this error (message + stringified data).
+    pub fn words(&self) -> String {
+        match &self.data {
+            Some(data) if !data.is_null() => format!("{}\n{data}", self.message),
+            _ => self.message.clone(),
         }
     }
 }
+
+/// How the read loop answers agent-initiated requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpRequestMode {
+    /// Answer `session/request_permission` with an allow option on the read
+    /// loop; everything else gets method-not-found. DSH behavior.
+    AutoAllow,
+    /// Buffer permission and elicitation requests and broadcast them on
+    /// `events`; the owner answers with [`AcpClient::respond_request`].
+    Uplink,
+}
+
+/// Agent → client request methods that carry a user decision. In `Uplink`
+/// mode these are broadcast instead of answered; every other request still
+/// gets method-not-found.
+pub const UPLINK_REQUEST_METHODS: &[&str] = &[
+    "session/request_permission",
+    "elicitation/create",
+    "elicitation/message",
+];
 
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, AcpError>>>>>;
 
@@ -38,6 +84,21 @@ pub struct AcpClient {
     pending: Pending,
     updates: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     next_id: AtomicU64,
+    events: broadcast::Sender<Value>,
+    /// JSON-RPC id of an agent request waiting for an answer (keyed by its
+    /// string form).
+    pending_requests: Arc<Mutex<HashMap<String, Value>>>,
+}
+
+/// Options for [`AcpClient::spawn_with`].
+#[derive(Debug, Clone)]
+pub struct AcpSpawnOptions {
+    pub program: String,
+    pub args: Vec<String>,
+    /// Environment set on the child after `env_clear`.
+    pub env: HashMap<String, String>,
+    pub cwd: Option<String>,
+    pub request_mode: AcpRequestMode,
 }
 
 const PERMISSION_ALLOW_KINDS: &[&str] = &["allow_once", "allow_always"];
@@ -78,141 +139,226 @@ pub fn permission_response(params: &Value) -> Value {
 }
 
 impl AcpClient {
+    /// DSH-style spawn: inherits the ambient environment (minus dynamic-loader
+    /// variables), applies `env`, auto-allows permission requests.
     pub async fn spawn(
         program: &str,
         args: &[String],
         env: &HashMap<String, String>,
         cwd: Option<&str>,
     ) -> Result<Arc<Self>, AcpError> {
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .env_remove("LD_LIBRARY_PATH")
-            .env_remove("LD_PRELOAD")
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (key, value) in env {
-            command.env(key, value);
-        }
-        if let Some(cwd) = cwd {
-            command.current_dir(cwd);
-        }
-        let mut child = command.spawn().map_err(|error| {
-            AcpError::new(
-                "agent_unavailable",
-                format!("failed to start {program}: {error}"),
-            )
-        })?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AcpError::new("agent_unavailable", "ACP stdin unavailable"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| AcpError::new("agent_unavailable", "ACP stdout unavailable"))?;
-        let stderr = child.stderr.take();
-        let stdin = Arc::new(Mutex::new(stdin));
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-        let updates: Arc<Mutex<HashMap<String, Vec<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
-        let reader_pending = pending.clone();
-        let reader_updates = updates.clone();
-        let reader_stdin = stdin.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if let Some(method) = value.get("method").and_then(Value::as_str) {
-                    if let Some(id) = value.get("id").cloned() {
-                        // Agent -> client request.
-                        let response = if method == "session/request_permission" {
-                            let params = value.get("params").cloned().unwrap_or(Value::Null);
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": permission_response(&params),
-                            })
-                        } else {
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": {"code": -32601, "message": format!("Method not found: {method}")},
-                            })
-                        };
-                        if let Ok(line) = serde_json::to_string(&response) {
-                            let mut writer = reader_stdin.lock().await;
-                            let _ = writer.write_all(format!("{line}\n").as_bytes()).await;
-                            let _ = writer.flush().await;
-                        }
-                    } else if method == "session/update" {
-                        if let Some(params) = value.get("params") {
-                            if let Some(session_id) =
-                                params.get("sessionId").and_then(Value::as_str)
-                            {
-                                let update = params.get("update").cloned().unwrap_or(Value::Null);
-                                reader_updates
-                                    .lock()
-                                    .await
-                                    .entry(session_id.to_string())
-                                    .or_default()
-                                    .push(update);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if let Some(id) = value.get("id").cloned() {
-                    let key = id
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| id.to_string());
-                    let responder = reader_pending.lock().await.remove(&key);
-                    if let Some(responder) = responder {
-                        let result = if let Some(error) = value.get("error") {
-                            let code = error
-                                .get("code")
-                                .and_then(Value::as_i64)
-                                .map(|value| value.to_string())
-                                .unwrap_or_else(|| "agent_error".to_string());
-                            let message = error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("ACP request failed")
-                                .to_string();
-                            Err(AcpError::new(code, message))
-                        } else {
-                            Ok(value.get("result").cloned().unwrap_or(Value::Null))
-                        };
-                        let _ = responder.send(result);
-                    }
-                }
-            }
-            let mut map = reader_pending.lock().await;
-            for (_, responder) in map.drain() {
-                let _ = responder.send(Err(AcpError::new("agent_exited", "ACP agent exited")));
-            }
-        });
-        if let Some(stderr) = stderr {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::debug!(target: "aa_connector::acp", "{line}");
-                }
-            });
-        }
-        Ok(Arc::new(Self {
-            stdin,
-            child: Mutex::new(child),
-            pending,
-            updates,
-            next_id: AtomicU64::new(1),
-        }))
+        spawn_command(program, args, env, &[], cwd, AcpRequestMode::AutoAllow).await
     }
 
+    /// Spawn with a fully resolved environment (`env_clear` + `env`) and an
+    /// explicit request mode. Used by `antigravity-acp` after the inherited
+    /// environment has been sanitized.
+    pub async fn spawn_with(options: AcpSpawnOptions) -> Result<Arc<Self>, AcpError> {
+        spawn_command(
+            &options.program,
+            &options.args,
+            &options.env,
+            &[],
+            options.cwd.as_deref(),
+            options.request_mode,
+        )
+        .await
+    }
+
+    /// Broadcast stream of agent-originated frames: `session/update`
+    /// notifications and, in `Uplink` mode, buffered agent requests.
+    pub fn events(&self) -> broadcast::Receiver<Value> {
+        self.events.subscribe()
+    }
+
+    /// Answer a buffered agent request (the key is its JSON-RPC id's string
+    /// form, as carried in the broadcast frame's `id`).
+    pub async fn respond_request(&self, key: &str, result: Value) -> Result<(), AcpError> {
+        let id = self.pending_requests.lock().await.remove(key);
+        let Some(id) = id else {
+            return Err(AcpError::new(
+                "request_not_pending",
+                format!("no pending agent request {key}"),
+            ));
+        };
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }))
+        .await
+    }
+
+    /// Drop a buffered agent request without answering it.
+    pub async fn forget_request(&self, key: &str) {
+        self.pending_requests.lock().await.remove(key);
+    }
+}
+
+async fn spawn_command(
+    program: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+    env_clear: &[&str],
+    cwd: Option<&str>,
+    request_mode: AcpRequestMode,
+) -> Result<Arc<AcpClient>, AcpError> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LD_PRELOAD")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for key in env_clear {
+        command.env_remove(key);
+    }
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        AcpError::new(
+            "agent_unavailable",
+            format!("failed to start {program}: {error}"),
+        )
+    })?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| AcpError::new("agent_unavailable", "ACP stdin unavailable"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AcpError::new("agent_unavailable", "ACP stdout unavailable"))?;
+    let stderr = child.stderr.take();
+    let stdin = Arc::new(Mutex::new(stdin));
+    let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+    let updates: Arc<Mutex<HashMap<String, Vec<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (events, _) = broadcast::channel(512);
+    let pending_requests: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let reader_pending = pending.clone();
+    let reader_updates = updates.clone();
+    let reader_stdin = stdin.clone();
+    let reader_events = events.clone();
+    let reader_requests = pending_requests.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if let Some(method) = value.get("method").and_then(Value::as_str) {
+                if let Some(id) = value.get("id").cloned() {
+                    // Agent -> client request.
+                    if request_mode == AcpRequestMode::Uplink
+                        && UPLINK_REQUEST_METHODS.contains(&method)
+                    {
+                        let key = jsonrpc_id_key(&id);
+                        reader_requests.lock().await.insert(key, id);
+                        let _ = reader_events.send(value);
+                        continue;
+                    }
+                    let response = if method == "session/request_permission"
+                        && request_mode == AcpRequestMode::AutoAllow
+                    {
+                        let params = value.get("params").cloned().unwrap_or(Value::Null);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": permission_response(&params),
+                        })
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {"code": -32601, "message": format!("Method not found: {method}")},
+                        })
+                    };
+                    if let Ok(line) = serde_json::to_string(&response) {
+                        let mut writer = reader_stdin.lock().await;
+                        let _ = writer.write_all(format!("{line}\n").as_bytes()).await;
+                        let _ = writer.flush().await;
+                    }
+                    continue;
+                }
+                if method == "session/update" {
+                    if let Some(params) = value.get("params") {
+                        if let Some(session_id) = params.get("sessionId").and_then(Value::as_str) {
+                            let update = params.get("update").cloned().unwrap_or(Value::Null);
+                            reader_updates
+                                .lock()
+                                .await
+                                .entry(session_id.to_string())
+                                .or_default()
+                                .push(update);
+                        }
+                    }
+                }
+                if request_mode == AcpRequestMode::Uplink {
+                    let _ = reader_events.send(value);
+                }
+                continue;
+            }
+            if let Some(id) = value.get("id").cloned() {
+                let key = jsonrpc_id_key(&id);
+                let responder = reader_pending.lock().await.remove(&key);
+                if let Some(responder) = responder {
+                    let result = if let Some(error) = value.get("error") {
+                        let code = error
+                            .get("code")
+                            .and_then(Value::as_i64)
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "agent_error".to_string());
+                        let message = error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ACP request failed")
+                            .to_string();
+                        Err(AcpError::new(code, message).with_data(error.get("data").cloned()))
+                    } else {
+                        Ok(value.get("result").cloned().unwrap_or(Value::Null))
+                    };
+                    let _ = responder.send(result);
+                }
+            }
+        }
+        let mut map = reader_pending.lock().await;
+        for (_, responder) in map.drain() {
+            let _ = responder.send(Err(AcpError::new("agent_exited", "ACP agent exited")));
+        }
+    });
+    if let Some(stderr) = stderr {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                tracing::debug!(target: "aa_connector::acp", "{line}");
+            }
+        });
+    }
+    Ok(Arc::new(AcpClient {
+        stdin,
+        child: Mutex::new(child),
+        pending,
+        updates,
+        next_id: AtomicU64::new(1),
+        events,
+        pending_requests,
+    }))
+}
+
+/// String form of a JSON-RPC id (number ids become their decimal digits).
+pub fn jsonrpc_id_key(id: &Value) -> String {
+    id.as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| id.to_string())
+}
+
+impl AcpClient {
     async fn send(&self, value: &Value) -> Result<(), AcpError> {
         let mut stdin = self.stdin.lock().await;
         let line = format!("{value}\n");
@@ -319,6 +465,50 @@ impl AcpClient {
         }
         self.request("session/prompt", params, Duration::from_secs(3600))
             .await
+    }
+
+    /// Start `session/prompt` without waiting for its response. The response
+    /// future resolves with the `stopReason` result or the RPC error; streaming
+    /// `session/update` notifications arrive on [`AcpClient::events`].
+    pub async fn start_prompt(
+        &self,
+        session_id: &str,
+        blocks: Vec<Value>,
+        client_message_id: Option<&str>,
+    ) -> Result<oneshot::Receiver<Result<Value, AcpError>>, AcpError> {
+        let mut params = json!({
+            "sessionId": session_id,
+            "prompt": blocks,
+        });
+        if let Some(client_message_id) = client_message_id {
+            params["_meta"] = json!({"aa": {"clientMessageId": client_message_id}});
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let key = id.to_string();
+        let (responder, receiver) = oneshot::channel();
+        self.pending.lock().await.insert(key.clone(), responder);
+        let payload =
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": params});
+        if let Err(error) = self.send(&payload).await {
+            self.pending.lock().await.remove(&key);
+            return Err(error);
+        }
+        Ok(receiver)
+    }
+
+    /// Replace the client capabilities sent in `initialize` (e.g. Antigravity
+    /// asks for `elicitation.form` only).
+    pub async fn initialize_with(&self, client_capabilities: Value) -> Result<Value, AcpError> {
+        self.request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": client_capabilities,
+                "clientInfo": {"name": "agentary", "version": "3"}
+            }),
+            Duration::from_secs(20),
+        )
+        .await
     }
 
     pub async fn cancel(&self, session_id: &str) -> Result<(), AcpError> {

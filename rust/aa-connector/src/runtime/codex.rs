@@ -7,17 +7,25 @@
 //! `turn/interrupt` and the server-request responses for approvals and
 //! `request_user_input`.
 
+use super::codex_frame;
 use super::codex_ipc::{CodexIpc, IpcEvent};
 use super::RuntimeFailure;
+use super::{codex_approval, codex_config, codex_delta, codex_trust};
 use crate::ingest::IngestReporter;
+use aa_contract::codex::{
+    TrustDecision, DEFAULT_MAX_FRAME_BYTES, OVERSIZED_FRAME_PREVIEW_CHARS, PROJECT_UNTRUSTED_CODE,
+    TRUST_QUESTION_TIMEOUT_SECS,
+};
 use base64::Engine;
+use codex_config::CodexConfiguredModel;
+use codex_frame::{classify_frame_prefix, BoundedLineReader, FrameOriginKind, FrameRead};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -232,9 +240,7 @@ fn raw_type(raw: &Value) -> String {
         .or_else(|| raw.get("kind"))
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    if value == "plan" {
-        "systemMessage".to_string()
-    } else if value.is_empty() {
+    if value.is_empty() {
         "unknown".to_string()
     } else {
         value.to_string()
@@ -247,6 +253,7 @@ fn role_from_values(raw_type: &str, role: Option<&str>) -> Option<String> {
     }
     match raw_type {
         "reasoning"
+        | "plan"
         | "systemMessage"
         | "runtimeMessage"
         | "turnStart"
@@ -281,7 +288,7 @@ fn raw_role(raw: &Value, raw_type: &str) -> Option<String> {
 fn item_type_for(raw_type: &str) -> &'static str {
     match raw_type {
         "agentMessage" | "userMessage" | "steeringUserMessage" | "message" => "message",
-        "reasoning" | "systemMessage" | "runtimeMessage" | "error" | "unknown" => "system",
+        "reasoning" | "plan" | "systemMessage" | "runtimeMessage" | "error" | "unknown" => "system",
         "contextCompaction" | "automaticApprovalReview" => "marker",
         "commandExecution"
         | "mcpToolCall"
@@ -320,7 +327,7 @@ fn status_for(raw_status: Option<&str>) -> &'static str {
 fn uses_turn_position(raw_type: &str) -> bool {
     !matches!(
         raw_type,
-        "contextCompaction" | "runtimeMessage" | "turnEnd" | "turnStart"
+        "contextCompaction" | "runtimeMessage" | "turnEnd" | "turnStart" | "plan"
     )
 }
 
@@ -482,6 +489,108 @@ fn normalized_file_changes(value: &Value) -> Value {
     }
 }
 
+/// Normalize Codex `thread/tokenUsage/updated` params into a usage snapshot.
+/// Tolerates camelCase and snake_case keys; `last.totalTokens` is the context
+/// occupancy after the last request (orca `readCodexContextUsage`).
+pub fn codex_token_usage_snapshot(params: &Value) -> Option<aa_contract::display::UsageSnapshot> {
+    let token_usage = params
+        .get("tokenUsage")
+        .or_else(|| params.get("token_usage"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let last = token_usage
+        .get("last")
+        .or_else(|| token_usage.get("last_usage"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let number = |value: &Value, keys: &[&str]| -> u64 {
+        keys.iter()
+            .find_map(|key| value.get(*key).and_then(Value::as_u64))
+            .unwrap_or(0)
+    };
+    let context_tokens = number(&last, &["totalTokens", "total_tokens"]);
+    if context_tokens == 0 {
+        return None;
+    }
+    let window = token_usage
+        .get("modelContextWindow")
+        .or_else(|| token_usage.get("model_context_window"))
+        .or_else(|| params.get("modelContextWindow"))
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0);
+    Some(aa_contract::display::UsageSnapshot {
+        input_tokens: number(&last, &["inputTokens", "input_tokens"]),
+        cache_creation_input_tokens: number(
+            &last,
+            &["cacheCreationInputTokens", "cache_creation_input_tokens"],
+        ),
+        cache_read_input_tokens: number(
+            &last,
+            &[
+                "cachedInputTokens",
+                "cacheReadInputTokens",
+                "cache_read_input_tokens",
+            ],
+        ),
+        output_tokens: number(&last, &["outputTokens", "output_tokens"]),
+        context_tokens,
+        context_window: window,
+        model: None,
+    })
+}
+
+/// Parse a Codex plan document (`item/plan/delta` text) into steps: markdown
+/// checkboxes (`- [x] …`, `- [ ] …`) or plain non-empty lines (`pending`).
+fn plan_steps_from_text(text: &str) -> Vec<aa_contract::display::PlanStep> {
+    let mut steps = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (status, title) = if let Some(rest) = trimmed.strip_prefix("- [") {
+            match rest.split_once(']') {
+                Some((mark, title)) => (
+                    if mark.trim().eq_ignore_ascii_case("x") {
+                        "completed"
+                    } else {
+                        "pending"
+                    },
+                    title.trim(),
+                ),
+                None => ("pending", trimmed),
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("* [") {
+            match rest.split_once(']') {
+                Some((mark, title)) => (
+                    if mark.trim().eq_ignore_ascii_case("x") {
+                        "completed"
+                    } else {
+                        "pending"
+                    },
+                    title.trim(),
+                ),
+                None => ("pending", trimmed),
+            }
+        } else {
+            let stripped = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .unwrap_or(trimmed);
+            ("pending", stripped.trim())
+        };
+        if title.is_empty() {
+            continue;
+        }
+        steps.push(aa_contract::display::PlanStep::new(
+            format!("step-{}", steps.len() + 1),
+            title,
+            status,
+        ));
+    }
+    steps
+}
+
 fn item_content(raw: &Value, raw_type: &str, item_type: &str, status: &str) -> Value {
     let text = if matches!(raw_type, "userMessage" | "steeringUserMessage") {
         user_message_text(raw, raw_type)
@@ -511,6 +620,16 @@ fn item_content(raw: &Value, raw_type: &str, item_type: &str, status: &str) -> V
             } else {
                 json!({"kind": "reasoning"})
             }
+        }
+        "plan" => {
+            // Codex `plan` items carry either a structured step list
+            // (`plan: [{step, status}]`) or free text (`item/plan/delta`).
+            let steps = if raw.get("plan").is_some() {
+                aa_contract::display::parse_plan_steps(&json!({"steps": raw.get("plan")}))
+            } else {
+                plan_steps_from_text(&text.clone().unwrap_or_default())
+            };
+            aa_contract::display::plan_content(aa_contract::display::DEFAULT_PLAN_ID, &steps)
         }
         "systemMessage" | "runtimeMessage" | "turnStart" | "turnEnd" | "error" => {
             let mut content = Map::new();
@@ -753,11 +872,23 @@ fn item_content(raw: &Value, raw_type: &str, item_type: &str, status: &str) -> V
 
 type PendingRequests = HashMap<String, oneshot::Sender<Result<Value, RuntimeFailure>>>;
 
+/// Events from the app-server stdout reader: parsed JSON-RPC messages plus
+/// oversized-frame records that survived frame-size protection.
+enum AppServerEvent {
+    Message(Value),
+    OversizedFrame {
+        observed_bytes: usize,
+        method: Option<String>,
+        origin_kind: FrameOriginKind,
+        preview: String,
+    },
+}
+
 struct AppServerClient {
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
     child: Mutex<Child>,
     pending: Arc<Mutex<PendingRequests>>,
-    next_id: std::sync::atomic::AtomicU64,
+    next_id: AtomicU64,
     stopping: AtomicBool,
 }
 
@@ -767,7 +898,13 @@ impl AppServerClient {
         home: &Path,
         env: &Value,
         cwd: Option<&str>,
-    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Value>), RuntimeFailure> {
+        max_frame_bytes: usize,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<AppServerEvent>), RuntimeFailure> {
+        let max_frame_bytes = if max_frame_bytes == 0 {
+            DEFAULT_MAX_FRAME_BYTES
+        } else {
+            max_frame_bytes
+        };
         let mut command = Command::new(program);
         command
             .arg("app-server")
@@ -802,48 +939,131 @@ impl AppServerClient {
             .take()
             .ok_or_else(|| RuntimeFailure::new("runtime_unavailable", "Codex stdout 不可用"))?;
         let stderr = child.stderr.take();
+        let stdin_shared = Arc::new(Mutex::new(stdin));
+        let writer_for_errors = stdin_shared.clone();
         let pending: Arc<Mutex<PendingRequests>> = Arc::new(Mutex::new(HashMap::new()));
         let (sender, receiver) = mpsc::unbounded_channel();
         let reader_pending = pending.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                    continue;
+            let mut reader = BoundedLineReader::new(stdout, max_frame_bytes);
+            loop {
+                let frame = match reader.next_frame().await {
+                    Ok(FrameRead::Eof) | Err(_) => break,
+                    Ok(frame) => frame,
                 };
-                let id = value.get("id").cloned();
-                let has_method = value.get("method").is_some();
-                if let Some(id) = id {
-                    if has_method {
-                        let _ = sender.send(value);
-                        continue;
-                    }
-                    let key = id
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| id.to_string());
-                    let responder = reader_pending.lock().await.remove(&key);
-                    if let Some(responder) = responder {
-                        let result = if let Some(error) = value.get("error") {
-                            let code = error
-                                .get("code")
-                                .and_then(Value::as_i64)
-                                .map(|value| value.to_string())
-                                .unwrap_or_else(|| "codex_error".to_string());
-                            let message = error
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("Codex 请求失败")
-                                .to_string();
-                            Err(RuntimeFailure::new(format!("codex_{code}"), message))
-                        } else {
-                            Ok(value.get("result").cloned().unwrap_or(Value::Null))
+                match frame {
+                    FrameRead::Eof => break,
+                    FrameRead::Line(line) => {
+                        let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+                            continue;
                         };
-                        let _ = responder.send(result);
+                        let id = value.get("id").cloned();
+                        let has_method = value.get("method").is_some();
+                        if let Some(id) = id {
+                            if has_method {
+                                let _ = sender.send(AppServerEvent::Message(value));
+                                continue;
+                            }
+                            let key = id
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| id.to_string());
+                            let responder = reader_pending.lock().await.remove(&key);
+                            if let Some(responder) = responder {
+                                let result = if let Some(error) = value.get("error") {
+                                    let code = error
+                                        .get("code")
+                                        .and_then(Value::as_i64)
+                                        .map(|value| value.to_string())
+                                        .unwrap_or_else(|| "codex_error".to_string());
+                                    let message = error
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Codex 请求失败")
+                                        .to_string();
+                                    Err(RuntimeFailure::new(format!("codex_{code}"), message))
+                                } else {
+                                    Ok(value.get("result").cloned().unwrap_or(Value::Null))
+                                };
+                                let _ = responder.send(result);
+                            }
+                            continue;
+                        }
+                        let _ = sender.send(AppServerEvent::Message(value));
                     }
-                    continue;
+                    FrameRead::Oversized {
+                        observed_bytes,
+                        prefix,
+                    } => {
+                        let origin = classify_frame_prefix(&prefix);
+                        let preview_text = String::from_utf8_lossy(&prefix)
+                            .chars()
+                            .take(OVERSIZED_FRAME_PREVIEW_CHARS)
+                            .collect::<String>();
+                        match origin.kind {
+                            FrameOriginKind::Response => {
+                                // Fail only the waiter that owns this id; the
+                                // app-server connection and other requests live on.
+                                if let Some(id) = &origin.id {
+                                    let key = id
+                                        .as_str()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| id.to_string());
+                                    if let Some(responder) =
+                                        reader_pending.lock().await.remove(&key)
+                                    {
+                                        let _ = responder.send(Err(RuntimeFailure::new(
+                                            aa_contract::codex::FRAME_TOO_LARGE_CODE,
+                                            format!(
+                                                "Codex 响应超过单帧 {max_frame_bytes} 字节上限（实际 {observed_bytes} 字节），已截断丢弃并保留连接"
+                                            ),
+                                        )));
+                                        continue;
+                                    }
+                                }
+                                let _ = sender.send(AppServerEvent::OversizedFrame {
+                                    observed_bytes,
+                                    method: origin.method,
+                                    origin_kind: origin.kind,
+                                    preview: preview_text,
+                                });
+                            }
+                            FrameOriginKind::ServerRequest => {
+                                if let Some(id) = &origin.id {
+                                    let mut stdin = writer_for_errors.lock().await;
+                                    let payload = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32600,
+                                            "message": aa_contract::codex::FRAME_TOO_LARGE_CODE,
+                                        }
+                                    })
+                                    .to_string()
+                                        + "\n";
+                                    let _ = stdin.write_all(payload.as_bytes()).await;
+                                    let _ = stdin.flush().await;
+                                }
+                                let _ = sender.send(AppServerEvent::OversizedFrame {
+                                    observed_bytes,
+                                    method: origin.method,
+                                    origin_kind: origin.kind,
+                                    preview: preview_text,
+                                });
+                            }
+                            FrameOriginKind::Notification | FrameOriginKind::Unknown => {
+                                // Do NOT tear down the connection: emit a
+                                // frame_too_large notice and keep processing.
+                                let _ = sender.send(AppServerEvent::OversizedFrame {
+                                    observed_bytes,
+                                    method: origin.method,
+                                    origin_kind: origin.kind,
+                                    preview: preview_text,
+                                });
+                            }
+                        }
+                    }
                 }
-                let _ = sender.send(value);
             }
             let mut map = reader_pending.lock().await;
             for (_, responder) in map.drain() {
@@ -863,10 +1083,10 @@ impl AppServerClient {
         }
         Ok((
             Arc::new(Self {
-                stdin: Mutex::new(stdin),
+                stdin: stdin_shared,
                 child: Mutex::new(child),
                 pending,
-                next_id: std::sync::atomic::AtomicU64::new(1),
+                next_id: AtomicU64::new(1),
                 stopping: AtomicBool::new(false),
             }),
             receiver,
@@ -1027,6 +1247,16 @@ struct CodexSession {
     history_marker: Option<String>,
     /// currently projected live items keyed by "{itemId}:{rawType}"
     live_items: HashMap<String, CodexItem>,
+    /// Last live context usage snapshot (`thread/tokenUsage/updated`).
+    usage: Option<aa_contract::display::UsageSnapshot>,
+    /// Selection scopes accepted while a turn was active; they apply on the
+    /// next turn and surface in `metadata.pendingSelectionScopes`.
+    pending_selections: HashSet<String>,
+    /// Last emitted plan content hash + revision (in-place plan updates).
+    plan_hash: Option<String>,
+    plan_revision: i64,
+    /// Open `usage_limit` notice for this session (account rate limits).
+    quota_notice: Option<Value>,
 }
 
 impl CodexSession {
@@ -1073,6 +1303,16 @@ struct RuntimeState {
     /// threads whose IPC follow is being discovered in the background
     follow_inflight: Mutex<HashSet<String>>,
     stopping: AtomicBool,
+    /// Merged delta accumulator keyed by (threadId, turnId, itemId).
+    delta_merger: Mutex<codex_delta::DeltaMerger>,
+    delta_flush_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Pending trust preflight questions keyed by noticeId.
+    trust_questions: Mutex<HashMap<String, PendingTrustQuestion>>,
+    trust_question_seq: AtomicU64,
+    /// Max accepted app-server NDJSON line bytes.
+    max_frame_bytes: usize,
+    /// Max wait for a trust question before giving up.
+    trust_question_timeout: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -1088,6 +1328,17 @@ fn normalize_attachment_match_text(text: &str) -> String {
         .map(str::trim_end)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A pending project-trust question. The original `session.create` or
+/// `session.send_message` coroutine awaits on `receiver` and resumes
+/// `thread/start` + `turn/start` itself once the user confirms trust (so a
+/// slow Server RPC never orphans a thread or replays a message on timeout).
+struct PendingTrustQuestion {
+    canonical_cwd: PathBuf,
+    session_id: String,
+    sender: oneshot::Sender<TrustDecision>,
+    timeout_task: tokio::task::AbortHandle,
 }
 
 pub struct CodexRuntime {
@@ -1227,8 +1478,20 @@ impl CodexRuntime {
             .get("environment")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        let max_frame_bytes = config
+            .get("maxFrameBytes")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|v| *v >= 1024)
+            .unwrap_or(DEFAULT_MAX_FRAME_BYTES);
+        let trust_question_timeout = config
+            .get("trustQuestionTimeoutMs")
+            .and_then(Value::as_u64)
+            .filter(|ms| *ms >= 50)
+            .map(Duration::from_millis)
+            .unwrap_or(Duration::from_secs(TRUST_QUESTION_TIMEOUT_SECS));
         let (client, mut events) =
-            AppServerClient::spawn(&program, &home, &environment, cwd).await?;
+            AppServerClient::spawn(&program, &home, &environment, cwd, max_frame_bytes).await?;
         let request = |method: &'static str, params: Value| {
             let client = client.clone();
             async move { client.request(method, params, INITIALIZE_TIMEOUT).await }
@@ -1259,6 +1522,12 @@ impl CodexRuntime {
             loaded_threads: Mutex::new(HashSet::new()),
             follow_inflight: Mutex::new(HashSet::new()),
             stopping: AtomicBool::new(false),
+            delta_merger: Mutex::new(codex_delta::DeltaMerger::default()),
+            delta_flush_task: Mutex::new(None),
+            trust_questions: Mutex::new(HashMap::new()),
+            trust_question_seq: AtomicU64::new(1),
+            max_frame_bytes,
+            trust_question_timeout,
         });
         if let Ok(models) = client
             .request(
@@ -1282,6 +1551,10 @@ impl CodexRuntime {
                 if let Some(task) = previous.ipc_task.lock().await.take() {
                     task.abort();
                 }
+                if let Some(task) = previous.delta_flush_task.lock().await.take() {
+                    task.abort();
+                }
+                previous.trust_questions.lock().await.clear();
                 if let Some(ipc) = previous.ipc.write().await.take() {
                     ipc.stop().await;
                 }
@@ -1290,7 +1563,10 @@ impl CodexRuntime {
             *state = Some(runtime.clone());
         }
 
-        // Event loop: notifications + server-initiated requests.
+        // Event loop: notifications + server-initiated requests. Oversized
+        // frames arrive as synthetic `AppServerEvent::OversizedFrame` records
+        // and are turned into `frame_too_large` notices without touching the
+        // connection state.
         let this = self.clone();
         let event_runtime = runtime.clone();
         tokio::spawn(async move {
@@ -1298,9 +1574,28 @@ impl CodexRuntime {
                 if event_runtime.stopping.load(Ordering::SeqCst) {
                     break;
                 }
-                this.clone()
-                    .handle_event(event_runtime.clone(), event)
-                    .await;
+                match event {
+                    AppServerEvent::Message(value) => {
+                        this.clone()
+                            .handle_event(event_runtime.clone(), value)
+                            .await;
+                    }
+                    AppServerEvent::OversizedFrame {
+                        observed_bytes,
+                        method,
+                        origin_kind,
+                        preview,
+                    } => {
+                        this.handle_oversized_frame(
+                            &event_runtime,
+                            observed_bytes,
+                            method.as_deref(),
+                            origin_kind,
+                            &preview,
+                        )
+                        .await;
+                    }
+                }
             }
         });
 
@@ -1336,6 +1631,10 @@ impl CodexRuntime {
         let previous = self.state.write().await.take();
         if let Some(previous) = previous {
             previous.stopping.store(true, Ordering::SeqCst);
+            if let Some(task) = previous.delta_flush_task.lock().await.take() {
+                task.abort();
+            }
+            previous.trust_questions.lock().await.clear();
             if let Some(task) = previous.inventory_task.lock().await.take() {
                 task.abort();
             }
@@ -1372,6 +1671,18 @@ impl CodexRuntime {
 
     async fn state_ref(&self) -> Option<Arc<RuntimeState>> {
         self.state.read().await.clone()
+    }
+
+    /// Sync accessor for `AgentDriver::usage_snapshot`.
+    pub fn usage_snapshot_sync(
+        &self,
+        session_id: &str,
+    ) -> Option<aa_contract::display::UsageSnapshot> {
+        let state = self.state.try_read().ok()?.clone()?;
+        let sessions = state.sessions.try_lock().ok()?;
+        sessions
+            .get(session_id)
+            .and_then(|session| session.usage.clone())
     }
 
     pub async fn running(&self) -> bool {
@@ -1590,17 +1901,46 @@ fn model_selection_ids(model_id: &str, effort: Option<&str>) -> (String, Option<
     (base, effort)
 }
 
-fn model_catalog_payload(models: &[Value], runtime_id: &str, revision: u64) -> Value {
+fn model_catalog_payload(
+    models: &[Value],
+    runtime_id: &str,
+    revision: u64,
+    configured: &CodexConfiguredModel,
+) -> Value {
+    let configured_model_id = configured
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let mut items = Vec::new();
+    let mut matched_configured = false;
     for model in models {
         let Some(model_id) = first_string(model, &["id", "model", "modelId"]) else {
             continue;
         };
-        let is_default = model.get("isDefault").and_then(Value::as_bool) == Some(true);
-        let default_effort = model
-            .get("defaultReasoningEffort")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let is_configured = configured_model_id == Some(model_id.as_str());
+        if is_configured {
+            matched_configured = true;
+        }
+        // When config.toml specifies a model, that configured model is the
+        // default (`default: true`); other models never claim default.
+        let is_default = if configured_model_id.is_some() {
+            is_configured
+        } else {
+            model.get("isDefault").and_then(Value::as_bool) == Some(true)
+        };
+        let default_effort = if is_configured {
+            configured
+                .reasoning_effort
+                .as_deref()
+                .or_else(|| model.get("defaultReasoningEffort").and_then(Value::as_str))
+                .map(str::to_string)
+        } else {
+            model
+                .get("defaultReasoningEffort")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
         let mut reasoning = Vec::new();
         for effort in model
             .get("supportedReasoningEfforts")
@@ -1634,15 +1974,38 @@ fn model_catalog_payload(models: &[Value], runtime_id: &str, revision: u64) -> V
             "metadata": {
                 "source": "codex.model/list",
                 "enabled": true,
+                "configured": is_configured,
                 "model": model,
             },
         }));
+    }
+    if let Some(model_id) = configured_model_id.filter(|_| !matched_configured) {
+        let (base_selection, _) = model_selection_ids(model_id, None);
+        items.insert(
+            0,
+            json!({
+                "id": model_id,
+                "selectionId": base_selection,
+                "displayName": model_id,
+                "description": "Configured in Codex config.toml",
+                "default": true,
+                "reasoningItems": [],
+                "metadata": {
+                    "source": "codex.config.toml",
+                    "enabled": true,
+                    "configured": true,
+                },
+            }),
+        );
     }
     json!({
         "runtime": RUNTIME_CODEX,
         "runtimeId": runtime_id,
         "revision": revision,
         "models": items,
+        "defaultModel": configured_model_id.map(|m| json!(m)).unwrap_or(Value::Null),
+        "profile": configured.profile.clone().map(|p| json!(p)).unwrap_or(Value::Null),
+        "featureFlags": configured.feature_flags,
     })
 }
 
@@ -1833,10 +2196,15 @@ fn items_from_turns(external: &str, turns: &[Value]) -> Vec<CodexItem> {
         let positioned = position_turn_items(external, turn_id, &raw_items, global_index);
         for (id, _index, derived, raw) in positioned {
             let raw_type = raw_type(&raw);
-            if matches!(raw_type.as_str(), "turnStart" | "turnEnd") {
+            if matches!(
+                raw_type.as_str(),
+                "turnStart" | "turnEnd" | "contextCompaction"
+            ) {
+                // Compaction is surfaced as the shared `compact` notice card;
+                // history replay must not add a second marker row for it.
                 continue;
             }
-            let item = build_item(
+            let mut item = build_item(
                 external,
                 &raw,
                 &raw_type,
@@ -1845,6 +2213,14 @@ fn items_from_turns(external: &str, turns: &[Value]) -> Vec<CodexItem> {
                 Some(&id),
                 "thread/read",
             );
+            if raw_type == "plan" {
+                // Same stable id as the live plan item so history replay
+                // updates the plan card in place instead of adding a second one.
+                item.id = aa_contract::display::plan_item_id(
+                    external,
+                    aa_contract::display::DEFAULT_PLAN_ID,
+                );
+            }
             result.push(item);
         }
         global_index += raw_items.len();
@@ -2378,6 +2754,297 @@ impl CodexRuntime {
             .and_then(|entry| entry.history_marker.clone())
     }
 
+    /// Publish the single per-session plan item (stable id) in place.
+    async fn publish_plan(&self, session_id: &str, external: &str, params: &Value) {
+        let steps_value = params
+            .get("plan")
+            .or_else(|| params.get("steps"))
+            .or_else(|| params.get("entries"))
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let steps = aa_contract::display::parse_plan_steps(&json!({"steps": steps_value}));
+        let content =
+            aa_contract::display::plan_content(aa_contract::display::DEFAULT_PLAN_ID, &steps);
+        let status = if steps.is_empty() {
+            "cancelled"
+        } else {
+            "done"
+        };
+        let id =
+            aa_contract::display::plan_item_id(external, aa_contract::display::DEFAULT_PLAN_ID);
+        let hash = content_hash(&json!({
+            "type": "system",
+            "status": status,
+            "role": "assistant",
+            "content": content,
+        }));
+        if let Some(runtime) = self.state_ref().await {
+            let mut sessions = runtime.sessions.lock().await;
+            if let Some(session) = sessions.get_mut(session_id) {
+                if session.plan_hash.as_deref() == Some(hash.as_str()) {
+                    return;
+                }
+                session.plan_hash = Some(hash.clone());
+                session.plan_revision += 1;
+            }
+        }
+        let item = json!({
+            "id": id,
+            "sessionId": session_id,
+            "type": "system",
+            "status": status,
+            "role": "assistant",
+            "content": content,
+            "source": {"runtime": RUNTIME_CODEX, "event": "turn/plan/updated", "sessionId": external},
+            "orderSeq": 0,
+            "contentHash": hash,
+        });
+        self.notify(
+            "timeline.itemUpsert",
+            payload_with_item(
+                "timeline.itemUpsert",
+                session_id,
+                external,
+                &self.runtime_id().await,
+                item,
+            ),
+        )
+        .await;
+    }
+
+    /// Normalize `thread/tokenUsage/updated` into a `session.usage.updated`
+    /// snapshot (`last.totalTokens` = current context occupancy).
+    async fn publish_token_usage(&self, session_id: &str, external: &str, params: &Value) {
+        let Some(mut snapshot) = codex_token_usage_snapshot(params) else {
+            return;
+        };
+        let mut model = snapshot
+            .model
+            .clone()
+            .or_else(|| first_string(params, &["model", "modelId"]));
+        if model.is_none() {
+            if let Some(runtime) = self.state_ref().await {
+                let sessions = runtime.sessions.lock().await;
+                model = sessions
+                    .get(session_id)
+                    .and_then(|session| session.selections.get("model").cloned());
+            }
+        }
+        snapshot.model = model.clone();
+        if let Some(runtime) = self.state_ref().await {
+            let mut sessions = runtime.sessions.lock().await;
+            if let Some(session) = sessions.get_mut(session_id) {
+                if session.usage.as_ref() == Some(&snapshot) {
+                    return;
+                }
+                session.usage = Some(snapshot.clone());
+            }
+        }
+        let mut usage_params = json!({
+            "sessionId": session_id,
+            "runtime": RUNTIME_CODEX,
+            "runtimeId": self.runtime_id().await,
+            "externalSessionId": external,
+            "usage": snapshot.to_json(),
+        });
+        if let Some(model) = model {
+            usage_params["model"] = json!(model);
+        }
+        self.notify("session.usage.updated", usage_params).await;
+    }
+
+    /// Observe account-wide rate limits (`account/rateLimits/updated`). Only a
+    /// reached limit surfaces a `usage_limit` notice; recovery closes it.
+    async fn observe_rate_limits(self: &Arc<Self>, runtime: &RuntimeState, params: &Value) {
+        let limits = params
+            .get("rateLimits")
+            .or_else(|| params.get("rate_limits"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        if !limits.is_object() {
+            return;
+        }
+        if let Some(limit_id) = limits.get("limitId").and_then(Value::as_str) {
+            if limit_id != "codex" {
+                return;
+            }
+        }
+        let reached = limits
+            .get("rateLimitReachedType")
+            .map(|value| !value.is_null())
+            .unwrap_or(false)
+            || ["primary", "secondary"].iter().any(|key| {
+                limits
+                    .pointer(&format!("/{key}/usedPercent"))
+                    .and_then(Value::as_f64)
+                    .is_some_and(|percent| percent >= 100.0)
+            });
+        let resets_at = ["primary", "secondary"]
+            .iter()
+            .filter_map(|key| {
+                let window = limits.get(*key)?;
+                let used = window
+                    .get("usedPercent")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                if used < 100.0 {
+                    return None;
+                }
+                let raw = window.get("resetsAt").and_then(Value::as_i64)?;
+                let millis = if raw > 100_000_000_000 {
+                    raw
+                } else {
+                    raw * 1000
+                };
+                millis_iso(Some(millis))
+            })
+            .max();
+        let session = {
+            let sessions = runtime.sessions.lock().await;
+            sessions
+                .values()
+                .filter(|session| !session.external_session_id.is_empty())
+                .max_by_key(|session| session.activity_at.clone())
+                .map(|session| {
+                    (
+                        session.session_id.clone(),
+                        session.external_session_id.clone(),
+                    )
+                })
+        };
+        let Some((session_id, external)) = session else {
+            return;
+        };
+        let notice_id = format!("notice_codex_quota_{}", &sha256_hex(&external)[..16]);
+        if reached {
+            let message = format!(
+                "Codex 账号用量已达上限（{}%）",
+                limits
+                    .pointer("/primary/usedPercent")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(100.0)
+            );
+            let already = {
+                let sessions = runtime.sessions.lock().await;
+                sessions
+                    .get(&session_id)
+                    .and_then(|session| session.quota_notice.clone())
+                    .filter(|previous| {
+                        previous.get("status").and_then(Value::as_str) == Some("open")
+                            && previous.pointer("/context/resetsAt").cloned()
+                                == resets_at.clone().map(Value::String)
+                    })
+                    .is_some()
+            };
+            if already {
+                return;
+            }
+            let mut context = json!({
+                "kind": "usage_limit",
+                "message": message,
+                "scope": RUNTIME_CODEX,
+            });
+            if let Some(resets_at) = &resets_at {
+                context["resetsAt"] = json!(resets_at);
+            }
+            if let Some(plan_type) = limits.get("planType").cloned() {
+                context["planType"] = plan_type;
+            }
+            let mut notice = json!({
+                "noticeId": notice_id,
+                "sessionId": session_id,
+                "runtime": RUNTIME_CODEX,
+                "runtimeId": self.runtime_id().await,
+                "type": "notification",
+                "kind": "usage_limit",
+                "title": "Codex 用量已达上限",
+                "message": message,
+                "severity": "error",
+                "status": "open",
+                "interactionType": Value::Null,
+                "responseRequired": false,
+                "actions": [],
+                "context": context,
+                "metadata": {"source": "codex.account/rateLimits/updated"},
+            });
+            aa_contract::display::stamp_notice_kind(
+                &mut notice,
+                aa_contract::display::NoticeKind::Quota,
+            );
+            {
+                let mut sessions = runtime.sessions.lock().await;
+                if let Some(session) = sessions.get_mut(&session_id) {
+                    session.quota_notice = Some(notice.clone());
+                }
+            }
+            self.notify("notice.upsert", notice).await;
+        } else {
+            let previous = {
+                let sessions = runtime.sessions.lock().await;
+                sessions
+                    .get(&session_id)
+                    .and_then(|session| session.quota_notice.clone())
+            };
+            let Some(mut previous) = previous else {
+                return;
+            };
+            if previous.get("status").and_then(Value::as_str) != Some("open") {
+                return;
+            }
+            previous["status"] = json!("resolved");
+            previous["responseRequired"] = json!(false);
+            if let Some(map) = previous.as_object_mut() {
+                map.insert("actions".into(), json!([]));
+            }
+            {
+                let mut sessions = runtime.sessions.lock().await;
+                if let Some(session) = sessions.get_mut(&session_id) {
+                    session.quota_notice = None;
+                }
+            }
+            self.notify("notice.upsert", previous).await;
+        }
+    }
+
+    /// Compact notice shared by `item/*` contextCompaction and `thread/compacted`.
+    async fn publish_compact_notice(
+        &self,
+        runtime: &RuntimeState,
+        session_id: &str,
+        external: &str,
+        state: &str,
+    ) {
+        let notice_id = format!("notice_compact_codex_{}", &sha256_hex(external)[..16]);
+        let message = match state {
+            "started" => "Codex 正在压缩上下文",
+            "failed" => "上下文压缩失败",
+            _ => "对话已压缩",
+        };
+        let mut notice = json!({
+            "noticeId": notice_id,
+            "sessionId": session_id,
+            "runtime": RUNTIME_CODEX,
+            "runtimeId": self.runtime_id().await,
+            "type": "notification",
+            "kind": "compact",
+            "title": "上下文压缩",
+            "message": message,
+            "severity": if state == "failed" { "warning" } else { "info" },
+            "status": "open",
+            "interactionType": Value::Null,
+            "responseRequired": false,
+            "actions": [],
+            "context": {"kind": "compact", "state": state},
+            "metadata": {"source": "codex.thread/compacted"},
+        });
+        aa_contract::display::stamp_notice_kind(
+            &mut notice,
+            aa_contract::display::NoticeKind::Compact,
+        );
+        let _ = runtime;
+        self.notify("notice.upsert", notice).await;
+    }
+
     async fn set_session_state(
         &self,
         session_id: &str,
@@ -2657,6 +3324,15 @@ impl CodexRuntime {
                     .to_string();
                 if let Some((session_id, _)) = self.session_for_external(&runtime, &thread_id).await
                 {
+                    // Flush any debounce-pending merged deltas BEFORE the
+                    // final turn projection so nothing is lost or reordered.
+                    {
+                        let task = runtime.delta_flush_task.lock().await.take();
+                        if let Some(task) = task {
+                            task.abort();
+                        }
+                    }
+                    self.flush_deltas_for_thread(&runtime, &thread_id).await;
                     self.handle_turn_completed(&runtime, &session_id, &thread_id, &turn_id, &turn)
                         .await;
                 }
@@ -2735,10 +3411,33 @@ impl CodexRuntime {
                             }),
                         )
                         .await;
+                        self.publish_compact_notice(&runtime, &session_id, &thread_id, "completed")
+                            .await;
                     }
                 }
             }
-            "turn/plan/updated" => {}
+            "turn/plan/updated" => {
+                let Some(thread_id) = params_thread_id(&params) else {
+                    return;
+                };
+                if let Some((session_id, _)) = self.session_for_external(&runtime, &thread_id).await
+                {
+                    self.publish_plan(&session_id, &thread_id, &params).await;
+                }
+            }
+            "thread/tokenUsage/updated" => {
+                let Some(thread_id) = params_thread_id(&params) else {
+                    return;
+                };
+                if let Some((session_id, _)) = self.session_for_external(&runtime, &thread_id).await
+                {
+                    self.publish_token_usage(&session_id, &thread_id, &params)
+                        .await;
+                }
+            }
+            "account/rateLimits/updated" => {
+                self.observe_rate_limits(&runtime, &params).await;
+            }
             _ => {}
         }
     }
@@ -2828,7 +3527,13 @@ fn approval_title(method: &str) -> &'static str {
     }
 }
 
-fn approval_notice(session_id: &str, method: &str, params: &Value, request_id: &Value) -> Value {
+fn approval_notice_with_live(
+    session_id: &str,
+    method: &str,
+    params: &Value,
+    request_id: &Value,
+    live_item_lookup: &dyn Fn(&str) -> Option<Value>,
+) -> Value {
     let thread_id = params_thread_id(params).unwrap_or_default();
     let turn_id = params_turn_id(params);
     let item_id = first_string(params, &["itemId", "item_id"]);
@@ -2884,11 +3589,37 @@ fn approval_notice(session_id: &str, method: &str, params: &Value, request_id: &
             context[key] = json!(value);
         }
     }
+    // P3 display fields: command args (tokenizer + parsedCmd actions),
+    // fileChange diff summary sourced from request params or the cached
+    // `item/started` fileChange item.
+    for (key, value) in
+        codex_approval::approval_display_fields(params, live_item_lookup).into_iter()
+    {
+        if let Some(obj) = context.as_object_mut() {
+            obj.insert(key, value);
+        }
+    }
+    if context.get("toolInput").is_none() {
+        let mut tool_input = Map::new();
+        if let Some(cmd) = context.get("command").cloned() {
+            tool_input.insert("command".into(), cmd);
+        }
+        if let Some(args) = context.get("args").cloned() {
+            tool_input.insert("args".into(), args);
+        }
+        if let Some(changes) = context.get("changes").cloned() {
+            tool_input.insert("changes".into(), changes);
+        }
+        if !tool_input.is_empty() {
+            context["toolInput"] = Value::Object(tool_input);
+        }
+    }
     let mut notice = json!({
         "noticeId": approval_notice_id(&approval_id),
         "sessionId": session_id,
         "runtime": RUNTIME_CODEX,
         "type": "interaction",
+        "kind": "approval",
         "title": approval_title(method),
         "severity": "warning",
         "status": "open",
@@ -3062,6 +3793,7 @@ fn input_notice(
         "sessionId": session_id,
         "runtime": RUNTIME_CODEX,
         "type": "interaction",
+        "kind": "question",
         "title": "Codex needs your input",
         "severity": "info",
         "status": "open",
@@ -3262,7 +3994,39 @@ impl CodexRuntime {
             "item/commandExecution/requestApproval"
             | "item/fileChange/requestApproval"
             | "item/permissions/requestApproval" => {
-                let notice = approval_notice(&session_id, method, &params, &request_id);
+                let sessions = runtime.sessions.lock().await;
+                let cached_items = sessions
+                    .get(&session_id)
+                    .map(|entry| entry.live_items.clone())
+                    .unwrap_or_default();
+                drop(sessions);
+                let lookup = |item_id: &str| -> Option<Value> {
+                    cached_items
+                        .get(&format!("native:{item_id}"))
+                        .map(|codex_item| {
+                            let mut raw = json!({"id": item_id, "type": "fileChange"});
+                            raw["patch"] = codex_item.content.get("patch").cloned().unwrap_or(json!(""));
+                            raw["path"] = codex_item.content.get("path").cloned().unwrap_or(json!(""));
+                            raw["changes"] = codex_item.content.get("changes").cloned().unwrap_or(json!([]));
+                            raw["content"] = codex_item.content.clone();
+                            raw
+                        })
+                        .or_else(|| {
+                            cached_items
+                                .iter()
+                                .find(|(k, _)| k.starts_with(&format!("{item_id}:")))
+                                .map(|(_, ci)| {
+                                    json!({
+                                        "type": "fileChange",
+                                        "patch": ci.content.get("patch").cloned().unwrap_or(json!("")),
+                                        "path": ci.content.get("path").cloned().unwrap_or(json!("")),
+                                        "changes": ci.content.get("changes").cloned().unwrap_or(json!([])),
+                                    })
+                                })
+                        })
+                };
+                let notice =
+                    approval_notice_with_live(&session_id, method, &params, &request_id, &lookup);
                 let notice_id = notice
                     .get("noticeId")
                     .and_then(Value::as_str)
@@ -3355,21 +4119,67 @@ impl CodexRuntime {
         if matches!(raw.as_str(), "turnStart" | "turnEnd") {
             return;
         }
-        let live_key = format!(
-            "{}:{}",
-            item.get("id").and_then(Value::as_str).unwrap_or(""),
-            raw
-        );
+        let native_item_id = codex_delta::read_item_id(&item).unwrap_or_else(|| {
+            format!(
+                "anon_{}_{}",
+                turn_id,
+                turn_lane(&raw, raw_role(&item, &raw).as_deref()).as_str()
+            )
+        });
+        let mut raw_item = item.clone();
+        raw_item["type"] = json!(raw.as_str());
+        let live_key = format!("{native_item_id}:{raw}");
+        // Preserve text already accumulated from deltas when item/started
+        // arrives with an empty placeholder, or when item/completed lags.
+        if let Some(already) = runtime
+            .delta_merger
+            .lock()
+            .await
+            .emitted_text(external, &native_item_id)
+            .map(str::to_string)
+        {
+            if matches!(raw.as_str(), "agentMessage" | "reasoning" | "systemMessage") {
+                let current = raw_item.get("text").and_then(Value::as_str).unwrap_or("");
+                if current.is_empty() || (current.len() < already.len() && !completed) {
+                    raw_item["text"] = json!(already);
+                }
+            }
+        }
         let Some(item) = self
-            .project_live_item(runtime, external, turn_id, &item, completed)
+            .project_live_item(runtime, external, turn_id, &raw_item, completed)
             .await
         else {
             return;
         };
+        if raw == "contextCompaction" {
+            // One `compact` notice card (stable noticeId) for start and finish,
+            // the same surface Claude and Agy use. Live compaction therefore
+            // does not also add a timeline marker item (history replay keeps
+            // the `contextCompaction` marker for older turns).
+            let compact_state = if item.status == "running" {
+                "started"
+            } else if item.status == "failed" {
+                "failed"
+            } else {
+                "completed"
+            };
+            self.publish_compact_notice(runtime, session_id, external, compact_state)
+                .await;
+            return;
+        }
         {
             let mut sessions = runtime.sessions.lock().await;
             if let Some(session) = sessions.get_mut(session_id) {
-                session.live_items.insert(live_key, item.clone());
+                session.live_items.insert(live_key.clone(), item.clone());
+                // Keep native id indexed for fileChange approval lookups.
+                session
+                    .live_items
+                    .entry(format!("native:{native_item_id}"))
+                    .or_insert_with(|| {
+                        let mut clone = item.clone();
+                        clone.raw_type = format!("raw::{native_item_id}");
+                        clone
+                    });
             }
         }
         let mut payload = item.to_value(session_id);
@@ -3400,6 +4210,28 @@ impl CodexRuntime {
     ) -> Option<CodexItem> {
         let raw = raw_type(item);
         let role = raw_role(item, &raw);
+        if raw == "plan" {
+            let status = status_for(item.get("status").and_then(Value::as_str));
+            let content = item_content(item, "plan", "system", status);
+            return Some(CodexItem {
+                id: aa_contract::display::plan_item_id(
+                    external,
+                    aa_contract::display::DEFAULT_PLAN_ID,
+                ),
+                raw_type: "plan".to_string(),
+                platform_type: "system",
+                status,
+                role: Some("assistant".to_string()),
+                content,
+                source: json!({
+                    "runtime": "codex",
+                    "event": "item/plan/delta",
+                    "itemType": "plan",
+                    "sessionId": external,
+                }),
+                order_seq: 0,
+            });
+        }
         let mut built = if uses_turn_position(&raw) {
             let live_key = item
                 .get("id")
@@ -3496,93 +4328,110 @@ impl CodexRuntime {
 
     async fn handle_delta(
         self: Arc<Self>,
-        runtime: &RuntimeState,
+        runtime: &Arc<RuntimeState>,
         session_id: &str,
         external: &str,
         turn_id: &str,
         method: &str,
         params: &Value,
     ) {
-        let Some(item_id) = first_string(params, &["itemId", "item_id"])
-            .or_else(|| nested_string(params, &["item", "id"]))
-        else {
-            return;
-        };
-        let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
-        let raw = match method {
-            "item/agentMessage/delta" => "agentMessage",
-            "item/reasoning/textDelta"
-            | "item/reasoning/summaryTextDelta"
-            | "item/reasoning/summaryPartAdded" => "reasoning",
-            "item/commandExecution/outputDelta" => "commandExecution",
-            "item/fileChange/outputDelta" | "item/fileChange/patchUpdated" => "fileChange",
-            "item/plan/delta" => "systemMessage",
-            _ => return,
-        };
-        let session = {
+        let _ = (session_id, turn_id);
+        let base_item = {
             let sessions = runtime.sessions.lock().await;
-            sessions.get(session_id).cloned()
-        };
-        let Some(session) = session else { return };
-        let Some(turn) = session.turns.get(turn_id).cloned() else {
-            return;
-        };
-        let mut item = session
-            .live_items
-            .iter()
-            .find(|(key, _)| key.starts_with(&format!("{item_id}:")))
-            .map(|(_, item)| item.to_value(session_id))
-            .map(|mut value| {
-                if let Some(map) = value.as_object_mut() {
-                    map.remove("source");
-                    map.remove("contentHash");
-                    map.remove("orderSeq");
-                }
-                value
-                    .get("content")
-                    .cloned()
-                    .map(|content| json!({"id": item_id, "type": raw, "content": content}))
-                    .unwrap_or_else(|| json!({"id": item_id, "type": raw, "status": "inProgress"}))
-            })
-            .unwrap_or_else(|| json!({"id": item_id, "type": raw, "status": "inProgress"}));
-        if delta.is_empty() && !method.ends_with("summaryPartAdded") {
-            return;
-        }
-        match raw {
-            "agentMessage" | "reasoning" | "systemMessage" => {
-                let existing = text_from_value(&item).unwrap_or_default();
-                item["text"] = json!(format!("{existing}{delta}"));
-                item["status"] = json!("inProgress");
+            let mut found = sessions.get(session_id).cloned();
+            if found.is_none() {
+                found = sessions
+                    .values()
+                    .find(|entry| entry.external_session_id == external)
+                    .cloned();
             }
-            "commandExecution" => {
-                let existing = item
-                    .get("aggregatedOutput")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                item["aggregatedOutput"] = json!(format!("{existing}{delta}"));
-                item["status"] = json!("inProgress");
-            }
-            "fileChange" => {
-                let existing = item
-                    .get("patch")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let patch = if method.ends_with("patchUpdated") {
-                    delta.to_string()
+            let item_id = codex_delta::read_item_id(params);
+            let base = match (&found, item_id.as_deref()) {
+                (Some(sess), Some(id)) => sess
+                    .live_items
+                    .get(&format!("native:{id}"))
+                    .map(|item| {
+                        let mut raw = json!({"id": id, "type": codex_delta::DeltaKind::from_method(method).map(|k| k.raw_type()).unwrap_or("agentMessage")});
+                        if let Some(text) = text_from_value(&item.content) {
+                            raw["text"] = json!(text);
+                        }
+                        if let Some(patch) = item.content.get("patch").and_then(Value::as_str) {
+                            raw["patch"] = json!(patch);
+                        }
+                        if let Some(output) = item.content.get("output").and_then(Value::as_str) {
+                            raw["aggregatedOutput"] = json!(output);
+                        }
+                        raw
+                    }),
+                _ => None,
+            };
+            base
+        };
+        let pushed_ok = {
+            let mut merger = runtime.delta_merger.lock().await;
+            merger.push(method, params, base_item).is_some()
+        };
+        if pushed_ok {
+            let needs_spawn = runtime.delta_flush_task.lock().await.is_none();
+            if needs_spawn {
+                let this = self.clone();
+                let rt = runtime.clone();
+                let external_owned = external.to_string();
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                    *rt.delta_flush_task.lock().await = None;
+                    this.flush_deltas_for_thread(&rt, &external_owned).await;
+                });
+                let mut slot = runtime.delta_flush_task.lock().await;
+                if slot.is_none() {
+                    *slot = Some(handle.abort_handle());
                 } else {
-                    format!("{existing}{delta}")
-                };
-                item["patch"] = json!(patch);
-                item["status"] = json!("inProgress");
+                    handle.abort();
+                }
             }
-            _ => {}
         }
+    }
+
+    async fn flush_deltas_for_thread(&self, runtime: &Arc<RuntimeState>, external: &str) {
+        let merged_list = {
+            let mut merger = runtime.delta_merger.lock().await;
+            merger.flush_thread(external)
+        };
+        let Some((session_id, _)) = self.session_for_external(runtime, external).await else {
+            return;
+        };
+        for merged in merged_list {
+            runtime.delta_merger.lock().await.record_emitted(
+                external,
+                &merged.key.item_id,
+                &merged.merged_text,
+            );
+            self.publish_merged_delta(runtime, &session_id, external, &merged)
+                .await;
+        }
+    }
+
+    async fn publish_merged_delta(
+        &self,
+        runtime: &Arc<RuntimeState>,
+        session_id: &str,
+        external: &str,
+        merged: &codex_delta::MergedDelta,
+    ) {
+        let turn_id = merged.key.turn_id.as_str();
         if let Some(built) = self
-            .project_live_item(runtime, external, turn_id, &item, false)
+            .project_live_item(runtime, external, turn_id, &merged.raw_item, false)
             .await
         {
+            {
+                let mut sessions = runtime.sessions.lock().await;
+                if let Some(session) = sessions.get_mut(session_id) {
+                    let raw = built.raw_type.clone();
+                    session
+                        .live_items
+                        .insert(format!("{}:{}", merged.key.item_id, raw), built.clone());
+                }
+            }
             let mut payload = built.to_value(session_id);
             if let Some(map) = payload.as_object_mut() {
                 map.insert("orderSeq".into(), json!(0));
@@ -3599,7 +4448,6 @@ impl CodexRuntime {
             )
             .await;
         }
-        let _ = turn;
     }
 
     async fn handle_turn_completed(
@@ -3669,6 +4517,447 @@ impl CodexRuntime {
 // session operations
 // ---------------------------------------------------------------------------
 
+impl CodexRuntime {
+    /// Whether this RPC caller can interactively answer a question card.
+    /// Server marks background queue dispatches with `interactive: false`
+    /// (or `headless: true` / `trustInteraction: false`).
+    fn trust_interactive(params: &Value) -> bool {
+        if params.get("interactive").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        if params.get("headless").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+        if params.get("trustInteraction").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        // One-shot retry requests from Server after an interactive grant
+        // already ran (or a caller that just wants hard failure):
+        // `trustPrompt: "never"`.
+        if params.get("trustPrompt").and_then(Value::as_str) == Some("never") {
+            return false;
+        }
+        true
+    }
+
+    pub fn project_untrusted_error(cwd: &str, detail: &str) -> RuntimeFailure {
+        RuntimeFailure::new(
+            PROJECT_UNTRUSTED_CODE,
+            format!("项目目录尚未被信任：{cwd}（{detail}）。请先确认信任该目录后重试。"),
+        )
+    }
+
+    async fn ensure_project_trusted(
+        self: &Arc<Self>,
+        runtime: &Arc<RuntimeState>,
+        cwd: &str,
+        session_id: &str,
+        params: &Value,
+    ) -> Result<(), RuntimeFailure> {
+        let cwd_path = Path::new(cwd);
+        if params.get("trustGrant").and_then(Value::as_bool) == Some(true) {
+            codex_trust::grant_project_trust(&runtime.home, cwd_path)?;
+        }
+        if codex_trust::project_trust_state(&runtime.home, cwd_path)
+            == codex_trust::ProjectTrustState::Trusted
+        {
+            return Ok(());
+        }
+        if !Self::trust_interactive(params) {
+            return Err(Self::project_untrusted_error(
+                cwd,
+                "当前调用来源不支持交互确认信任",
+            ));
+        }
+
+        // Serialize concurrent requests for the same directory: if a trust
+        // question is already open for this canonical cwd + session, await it
+        // instead of opening a duplicate card.
+        let canonical = codex_trust::canonical_project_path(cwd_path);
+        let existing_notice_id = {
+            let questions = runtime.trust_questions.lock().await;
+            questions
+                .iter()
+                .find(|(_, q)| {
+                    q.canonical_cwd == canonical
+                        && (q.session_id == session_id || session_id.is_empty())
+                })
+                .map(|(id, _)| id.clone())
+        };
+
+        let (notice_id, receiver) = if let Some(existing_id) = existing_notice_id {
+            // Reuse an in-flight card for the same session via a broadcast-less
+            // short poll loop (existing entries resolve within 40s).
+            let _ = existing_id;
+            return self
+                .await_existing_trust(runtime, &canonical, cwd, params)
+                .await;
+        } else {
+            let seq = runtime.trust_question_seq.fetch_add(1, Ordering::Relaxed);
+            let notice_id = format!(
+                "notice_question_codex_trust_{}",
+                &sha256_hex(&format!("{session_id}:{cwd}:{seq}"))[..20]
+            );
+            let (tx, rx) = oneshot::channel();
+            let notice = codex_trust::trust_question_notice(
+                session_id,
+                &self.runtime_id().await,
+                &canonical,
+                cwd,
+                &notice_id,
+            );
+            runtime.notices.lock().await.insert(
+                notice_id.clone(),
+                CodexNotice {
+                    notice: notice.clone(),
+                    request_id: None,
+                    method: "codex/projectTrust".to_string(),
+                    thread_id: String::new(),
+                    kind: "question".to_string(),
+                    permissions: None,
+                    input_params: None,
+                    option_labels: HashMap::new(),
+                    ipc: false,
+                },
+            );
+
+            let this = Arc::clone(self);
+            let rt = Arc::clone(runtime);
+            let trust_wait = runtime.trust_question_timeout;
+            let timeout_notice_id = notice_id.clone();
+            let timeout_handle = tokio::spawn(async move {
+                tokio::time::sleep(trust_wait).await;
+                this.close_trust_question(
+                    &rt,
+                    &timeout_notice_id,
+                    TrustDecision::Cancel,
+                    "timeout",
+                )
+                .await;
+            });
+            runtime.trust_questions.lock().await.insert(
+                notice_id.clone(),
+                PendingTrustQuestion {
+                    canonical_cwd: canonical.clone(),
+                    session_id: session_id.to_string(),
+                    sender: tx,
+                    timeout_task: timeout_handle.abort_handle(),
+                },
+            );
+            self.notify("notice.upsert", notice).await;
+            self.set_trust_waiting_state(runtime, session_id, true)
+                .await;
+            (notice_id, rx)
+        };
+
+        let decision = match tokio::time::timeout(
+            runtime.trust_question_timeout + Duration::from_secs(5),
+            receiver,
+        )
+        .await
+        {
+            Ok(Ok(decision)) => decision,
+            _ => TrustDecision::Cancel,
+        };
+        self.close_trust_question(runtime, &notice_id, decision, "completed")
+            .await;
+
+        match decision {
+            TrustDecision::Trust => {
+                codex_trust::grant_project_trust(&runtime.home, &canonical)?;
+                if codex_trust::project_trust_state(&runtime.home, cwd_path)
+                    == codex_trust::ProjectTrustState::Trusted
+                {
+                    self.set_trust_waiting_state(runtime, session_id, false)
+                        .await;
+                    Ok(())
+                } else {
+                    Err(Self::project_untrusted_error(
+                        cwd,
+                        "信任配置已写入但校验仍未通过",
+                    ))
+                }
+            }
+            TrustDecision::Reject => Err(Self::project_untrusted_error(cwd, "用户拒绝信任该目录")),
+            TrustDecision::Cancel => {
+                Err(Self::project_untrusted_error(cwd, "信任确认已取消或超时"))
+            }
+        }
+    }
+
+    async fn await_existing_trust(
+        &self,
+        runtime: &Arc<RuntimeState>,
+        canonical: &Path,
+        cwd: &str,
+        params: &Value,
+    ) -> Result<(), RuntimeFailure> {
+        let deadline = tokio::time::Instant::now() + runtime.trust_question_timeout;
+        loop {
+            if codex_trust::project_trust_state(&runtime.home, Path::new(cwd))
+                == codex_trust::ProjectTrustState::Trusted
+            {
+                return Ok(());
+            }
+            let still_open = runtime
+                .trust_questions
+                .lock()
+                .await
+                .values()
+                .any(|q| q.canonical_cwd == canonical);
+            if !still_open || tokio::time::Instant::now() >= deadline {
+                return Err(Self::project_untrusted_error(
+                    cwd,
+                    if params.get("interactive").and_then(Value::as_bool) == Some(false) {
+                        "无交互来源"
+                    } else {
+                        "并行信任确认已取消或超时"
+                    },
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn set_trust_waiting_state(
+        &self,
+        runtime: &Arc<RuntimeState>,
+        session_id: &str,
+        waiting: bool,
+    ) {
+        let external = {
+            let sessions = runtime.sessions.lock().await;
+            sessions
+                .get(session_id)
+                .map(|s| s.external_session_id.clone())
+                .unwrap_or_default()
+        };
+        let status = if waiting { "waiting_approval" } else { "idle" };
+        if !external.is_empty() {
+            self.set_session_state(session_id, &external, status, None)
+                .await;
+        } else {
+            self.notify(
+                "session.state.updated",
+                json!({
+                    "sessionId": session_id,
+                    "runtime": RUNTIME_CODEX,
+                    "runtimeId": self.runtime_id().await,
+                    "status": status,
+                }),
+            )
+            .await;
+        }
+    }
+
+    /// Resolve or close a trust question notice, unblock the waiting coroutine,
+    /// and publish the closed notice state. Idempotent.
+    async fn close_trust_question(
+        &self,
+        runtime: &Arc<RuntimeState>,
+        notice_id: &str,
+        decision: TrustDecision,
+        reason: &str,
+    ) {
+        let pending = runtime.trust_questions.lock().await.remove(notice_id);
+        if let Some(pending) = pending {
+            pending.timeout_task.abort();
+            let _ = pending.sender.send(decision);
+        }
+        let entry = runtime.notices.lock().await.remove(notice_id);
+        if let Some(entry) = entry {
+            let status = match decision {
+                TrustDecision::Trust => "resolved",
+                TrustDecision::Reject => "cancelled",
+                TrustDecision::Cancel => {
+                    if reason == "completed" {
+                        "resolved"
+                    } else {
+                        "cancelled"
+                    }
+                }
+            };
+            self.publish_notice_state(&entry.notice, status, reason)
+                .await;
+        }
+    }
+
+    async fn respond_trust_question(
+        &self,
+        runtime: &Arc<RuntimeState>,
+        notice_id: &str,
+        action_id: &str,
+        input_data: &Value,
+    ) -> Result<Value, RuntimeFailure> {
+        let decision = codex_trust::trust_decision_from_response(action_id, input_data);
+        let canonical = runtime
+            .trust_questions
+            .lock()
+            .await
+            .get(notice_id)
+            .map(|q| q.canonical_cwd.clone());
+        let session_id = runtime
+            .notices
+            .lock()
+            .await
+            .get(notice_id)
+            .and_then(|n| n.notice.get("sessionId").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+
+        // Write trust before waking the waiting coroutine so its retry of
+        // thread/start sees `trust_level = "trusted"` immediately.
+        if decision == TrustDecision::Trust {
+            if let Some(canon) = &canonical {
+                codex_trust::grant_project_trust(&runtime.home, canon)?;
+            }
+        }
+        self.close_trust_question(
+            runtime,
+            notice_id,
+            decision,
+            if decision == TrustDecision::Trust {
+                "granted"
+            } else {
+                "rejected"
+            },
+        )
+        .await;
+
+        Ok(json!({
+            "ok": true,
+            "result": {
+                "resolved": true,
+                "noticeId": notice_id,
+                "sessionId": session_id,
+                "decision": match decision {
+                    TrustDecision::Trust => "trusted",
+                    _ => "rejected",
+                },
+            },
+            "runtime": RUNTIME_CODEX,
+            "runtimeId": self.runtime_id().await,
+        }))
+    }
+
+    async fn handle_oversized_frame(
+        &self,
+        runtime: &Arc<RuntimeState>,
+        observed_bytes: usize,
+        method: Option<&str>,
+        origin_kind: FrameOriginKind,
+        preview: &str,
+    ) {
+        let runtime_id = self.runtime_id().await;
+        let kind_str = match origin_kind {
+            FrameOriginKind::Response => "response",
+            FrameOriginKind::ServerRequest => "server_request",
+            FrameOriginKind::Notification => "notification",
+            FrameOriginKind::Unknown => "message",
+        };
+        tracing::warn!(
+            target: "aa_connector::codex",
+            observed_bytes,
+            max_bytes = runtime.max_frame_bytes,
+            method = method.unwrap_or(""),
+            kind = kind_str,
+            "codex app-server frame exceeded size limit; truncated and continuing"
+        );
+        let now = crate::time::utc_now();
+        let dedupe_key = format!(
+            "{observed_bytes}:{method_name}:{bucket}",
+            method_name = method.unwrap_or("unknown"),
+            bucket = now.as_str().get(..16).unwrap_or(now.as_str())
+        );
+        let notice = json!({
+            "noticeId": format!("notice_codex_frame_{}", &sha256_hex(&dedupe_key)[..20]),
+            "runtime": RUNTIME_CODEX,
+            "runtimeId": runtime_id,
+            "type": "notification",
+            "kind": aa_contract::codex::FRAME_TOO_LARGE_CODE,
+            "title": "Codex 单帧超出大小上限（已截断，连接保持）",
+            "message": format!(
+                "Codex {} 帧超过 {} 字节上限（{} 字节），已截断展示并继续后续事件。",
+                method.unwrap_or(kind_str),
+                runtime.max_frame_bytes,
+                observed_bytes
+            ),
+            "severity": "warning",
+            "status": "open",
+            "interactionType": Value::Null,
+            "responseRequired": false,
+            "actions": [],
+            "context": {
+                "kind": aa_contract::codex::FRAME_TOO_LARGE_CODE,
+                "code": aa_contract::codex::FRAME_TOO_LARGE_CODE,
+                "method": method,
+                "frameKind": kind_str,
+                "observedBytes": observed_bytes,
+                "maxBytes": runtime.max_frame_bytes,
+                "truncated": true,
+                "preview": preview,
+            },
+            "metadata": {"source": "codex.app-server.frame_guard"},
+        });
+        // Try to attribute the oversized frame to a recently active session
+        // (or emit unbound session notice with an active sessionId so Server
+        // persists it rather than inventing an orphan session).
+        let candidate_session: Option<(String, String)> = {
+            let sessions = runtime.sessions.lock().await;
+            sessions
+                .values()
+                .filter(|s| !s.external_session_id.is_empty())
+                .max_by_key(|s| s.activity_at.clone())
+                .map(|s| (s.session_id.clone(), s.external_session_id.clone()))
+        };
+        if let Some((session_id, external)) = candidate_session {
+            let mut bound = notice;
+            bound["sessionId"] = json!(session_id);
+            bound["externalSessionId"] = json!(external);
+            self.notify("notice.upsert", bound).await;
+        }
+        // If a thread_id is recoverable from the prefix JSON, surface a
+        // truncated session item on that thread so users see where output cut.
+        if let Some(thread_id) = preview.find("\"threadId\":\"").and_then(|start| {
+            let rest = &preview[start + "\"threadId\":\"".len()..];
+            rest.find('"').map(|end| &rest[..end])
+        }) {
+            if let Some((session_id, _)) = self.session_for_external(runtime, thread_id).await {
+                let item = CodexItem {
+                    id: format!("codex_truncated_{}", &sha256_hex(&dedupe_key)[..16]),
+                    raw_type: "error".to_string(),
+                    platform_type: "system",
+                    status: "done",
+                    role: Some("system".to_string()),
+                    content: json!({
+                        "kind": "error",
+                        "text": format!("… [frame_too_large: 超大输出帧已截断，保留 {} 字节预览]
+                    {}", preview.len(), preview),
+                        "code": aa_contract::codex::FRAME_TOO_LARGE_CODE,
+                    }),
+                    source: json!({"runtime": "codex", "event": "frame_too_large"}),
+                    order_seq: 0,
+                };
+                let mut payload = item.to_value(&session_id);
+                if let Some(map) = payload.as_object_mut() {
+                    map.insert("orderSeq".into(), json!(0));
+                }
+                self.notify(
+                    "timeline.itemUpsert",
+                    payload_with_item(
+                        "timeline.itemUpsert",
+                        &session_id,
+                        thread_id,
+                        &runtime_id,
+                        payload,
+                    ),
+                )
+                .await;
+            }
+        }
+    }
+}
+
 fn turn_start_input(content: &str) -> Value {
     if content.is_empty() {
         json!([])
@@ -3730,6 +5019,14 @@ impl CodexRuntime {
         let runtime_id = self.runtime_id().await;
         let session = runtime.sessions.lock().await.get(session_id).cloned();
         let active = session.as_ref().is_some_and(CodexSession::is_active);
+        let pending_scopes: Vec<String> = session
+            .as_ref()
+            .map(|session| {
+                let mut scopes: Vec<String> = session.pending_selections.iter().cloned().collect();
+                scopes.sort();
+                scopes
+            })
+            .unwrap_or_default();
         let (status, selections, error) = match &session {
             Some(session) => (
                 if active {
@@ -3761,7 +5058,7 @@ impl CodexRuntime {
             "error": error,
             "metadata": {
                 "source": "codex.runtime",
-                "pendingSelectionScopes": [],
+                "pendingSelectionScopes": pending_scopes,
                 "hasActiveTurn": active,
             },
         })
@@ -3783,8 +5080,9 @@ impl CodexRuntime {
         let runtime = self.check_started().await?;
         let runtime_id = self.runtime_id().await;
         let models = runtime.catalog.read().await.clone();
+        let configured = codex_config::load_codex_config(&runtime.home);
         Ok(json!({
-            "catalog": model_catalog_payload(&models, &runtime_id, model_catalog_revision()),
+            "catalog": model_catalog_payload(&models, &runtime_id, model_catalog_revision(), &configured),
             "runtime": RUNTIME_CODEX,
             "runtimeId": runtime_id,
         }))
@@ -3959,6 +5257,8 @@ impl CodexRuntime {
                 }
             }
         }
+        self.ensure_project_trusted(&runtime, &cwd, &session_id, params)
+            .await?;
         let started = runtime
             .client
             .request("thread/start", start_params, Duration::from_secs(60))
@@ -4075,7 +5375,8 @@ impl CodexRuntime {
     async fn resolve_model_selection(&self, selection: &str) -> Option<(String, Option<String>)> {
         let runtime = self.state_ref().await?;
         let models = runtime.catalog.read().await.clone();
-        let catalog = model_catalog_payload(&models, "", model_catalog_revision());
+        let configured = codex_config::load_codex_config(&runtime.home);
+        let catalog = model_catalog_payload(&models, "", model_catalog_revision(), &configured);
         for model in catalog.get("models").and_then(Value::as_array)? {
             let model_id = model.get("id").and_then(Value::as_str)?.to_string();
             if model.get("selectionId").and_then(Value::as_str) == Some(selection) {
@@ -4234,15 +5535,29 @@ impl CodexRuntime {
             "input": codex_input(content, input_extra),
             "clientUserMessageId": client_message_id,
         });
-        let effective_selections: HashMap<String, String> = selections
-            .map(|map| {
-                map.iter()
-                    .filter_map(|(key, value)| {
-                        value.as_str().map(|value| (key.clone(), value.to_string()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Selections confirmed through `session.selections.update` live on the
+        // session record; the Server's message send carries none, so a change
+        // queued during a running turn takes effect on this next turn.
+        let mut effective_selections: HashMap<String, String> = {
+            let sessions = runtime.sessions.lock().await;
+            sessions
+                .get(session_id)
+                .map(|entry| entry.selections.clone())
+                .unwrap_or_default()
+        };
+        if let Some(map) = selections {
+            for (key, value) in map {
+                if let Some(value) = value.as_str() {
+                    effective_selections.insert(key.clone(), value.to_string());
+                }
+            }
+        }
+        {
+            let mut sessions = runtime.sessions.lock().await;
+            if let Some(entry) = sessions.get_mut(session_id) {
+                entry.pending_selections.clear();
+            }
+        }
         if let Some(model_selection) = effective_selections.get("model") {
             if let Some((model, effort)) = self.resolve_model_selection(model_selection).await {
                 payload["model"] = json!(model);
@@ -4499,6 +5814,20 @@ impl CodexRuntime {
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let target_cwd = record
+            .cwd
+            .clone()
+            .or_else(|| {
+                params
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        if !target_cwd.is_empty() {
+            self.ensure_project_trusted(&runtime, &target_cwd, &record_id, params)
+                .await?;
+        }
         let selections = params.get("selections").and_then(Value::as_object).cloned();
         self.remember_timeline_attachments(params, &external, &content, &client_message_id)
             .await;
@@ -4784,6 +6113,18 @@ impl CodexRuntime {
             .lock()
             .await
             .retain(|_, notice| notice.thread_id != record.external_session_id);
+        let pending_keys: Vec<String> = runtime
+            .trust_questions
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, q)| q.session_id == session_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in pending_keys {
+            self.close_trust_question(&runtime, &key, TrustDecision::Reject, "session_closed")
+                .await;
+        }
         Ok(json!({
             "ok": true,
             "closed": true,
@@ -4941,12 +6282,19 @@ impl CodexRuntime {
                 }
             }
         }
+        let active_turn = record.active_turn_id.is_some();
         {
             let mut sessions = runtime.sessions.lock().await;
             if let Some(entry) = sessions.get_mut(&record_id) {
                 for (key, value) in &selections {
                     if let Some(value) = value.as_str() {
                         entry.selections.insert(key.clone(), value.to_string());
+                        if active_turn && !applied {
+                            // Codex only accepts thread settings between turns;
+                            // remember the scope so the UI can label it as
+                            // applying on the next turn (and start_turn applies it).
+                            entry.pending_selections.insert(key.clone());
+                        }
                     }
                 }
             }
@@ -4959,6 +6307,10 @@ impl CodexRuntime {
             "result": {
                 "updated": true,
                 "applied": applied,
+                "pendingSelectionScopes": state
+                    .pointer("/metadata/pendingSelectionScopes")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])),
                 "sessionId": record_id,
                 "externalSessionId": record.external_session_id,
                 "selections": selections,
@@ -5234,6 +6586,16 @@ impl CodexRuntime {
             .get("inputData")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        let is_trust_question = runtime
+            .trust_questions
+            .lock()
+            .await
+            .contains_key(&notice_id);
+        if is_trust_question {
+            return self
+                .respond_trust_question(&runtime, &notice_id, &action_id, &input_data)
+                .await;
+        }
         let entry = runtime.notices.lock().await.get(&notice_id).cloned();
         let Some(entry) = entry else {
             return Ok(json!({
@@ -6317,7 +7679,13 @@ impl CodexRuntime {
                 "item/commandExecution/requestApproval"
                 | "item/fileChange/requestApproval"
                 | "item/permissions/requestApproval" => {
-                    let mut notice = approval_notice(session_id, method, &params, &request_id);
+                    let mut notice = approval_notice_with_live(
+                        session_id,
+                        method,
+                        &params,
+                        &request_id,
+                        &|_| None,
+                    );
                     if let Some(context) = notice.get_mut("context").and_then(Value::as_object_mut)
                     {
                         context.insert("transport".into(), json!("ipc"));
@@ -6770,6 +8138,49 @@ impl CodexRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_usage_snapshot_accepts_camel_and_snake_shapes() {
+        let camel = json!({
+            "tokenUsage": {
+                "last": {"totalTokens": 45200, "inputTokens": 40000, "cachedInputTokens": 5000, "outputTokens": 200},
+                "total": {"totalTokens": 120000},
+                "modelContextWindow": 200000
+            }
+        });
+        let snapshot = codex_token_usage_snapshot(&camel).unwrap();
+        assert_eq!(snapshot.context_tokens, 45200);
+        assert_eq!(snapshot.context_window, Some(200000));
+        assert_eq!(snapshot.input_tokens, 40000);
+        assert_eq!(snapshot.output_tokens, 200);
+        let snake = json!({
+            "token_usage": {
+                "last": {"total_tokens": 1200, "input_tokens": 1000},
+                "model_context_window": 128000
+            }
+        });
+        let snapshot = codex_token_usage_snapshot(&snake).unwrap();
+        assert_eq!(snapshot.context_tokens, 1200);
+        assert_eq!(snapshot.context_window, Some(128000));
+        assert!(
+            codex_token_usage_snapshot(&json!({"tokenUsage": {"last": {"totalTokens": 0}}}))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn plan_document_text_parses_checkboxes_and_plain_lines() {
+        let steps =
+            plan_steps_from_text("- [x] Read code\n- [ ] Write fix\n* [X] Ship\n- plain step\n\n");
+        let statuses: Vec<&str> = steps.iter().map(|step| step.status.as_str()).collect();
+        assert_eq!(
+            statuses,
+            vec!["completed", "pending", "completed", "pending"]
+        );
+        assert_eq!(steps[0].title, "Read code");
+        assert_eq!(steps[3].title, "plain step");
+        assert!(plan_steps_from_text("").is_empty());
+    }
 
     #[test]
     fn session_ids_match_legacy_codex_namespace() {

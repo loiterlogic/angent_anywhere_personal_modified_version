@@ -117,6 +117,12 @@ pub fn launch_args(spec: &LaunchSpec) -> Vec<String> {
         args.push("--permission-mode".into());
         args.push(mode.trim().to_string());
     }
+    // Without this flag the CLI refuses a live `set_permission_mode` to
+    // `bypassPermissions` (`bypass_not_launched`), so a session started in a
+    // prompting mode could never be switched to bypass from the App. The flag
+    // only *permits* picking bypass; the active mode still comes from
+    // `--permission-mode`, so it is safe to always pass.
+    args.push("--allow-dangerously-skip-permissions".into());
     if let Some(settings) = &spec.settings_path {
         args.push("--settings".into());
         args.push(settings.to_string_lossy().to_string());
@@ -269,8 +275,13 @@ impl ApprovalPolicy {
 }
 
 /// Harness-injected user messages that must never become timeline rows
-/// (orca `isClaudeInjectedUserMessage`).
+/// (orca `isClaudeInjectedUserMessage`). Peer-inbox frames are the exception:
+/// the CLI marks them `isMeta`, but they carry a real user message typed in
+/// the App (see [`is_peer_user_message`]).
 pub fn is_injected_user_message(frame: &Value) -> bool {
+    if is_peer_user_message(frame) {
+        return false;
+    }
     frame.get("type").and_then(Value::as_str) == Some("user")
         && (frame.get("isMeta").and_then(Value::as_bool) == Some(true)
             || frame.get("isSynthetic").and_then(Value::as_bool) == Some(true)
@@ -280,6 +291,130 @@ pub fn is_injected_user_message(frame: &Value) -> bool {
                 .and_then(|origin| origin.get("kind"))
                 .and_then(Value::as_str)
                 == Some("task-notification"))
+}
+
+/// Whether a transcript user row was delivered through a Claude CLI peer
+/// inbox (the desktop CLI's `--messaging-socket-path` socket). Such rows are
+/// marked `isMeta` and carry the CLI's "Another Claude session sent a
+/// message" wrapper, but they are the user's own App messages, not injected
+/// context: they must become normal user rows after unwrapping.
+pub fn is_peer_user_message(frame: &Value) -> bool {
+    frame.get("type").and_then(Value::as_str) == Some("user")
+        && frame
+            .get("origin")
+            .and_then(|origin| origin.get("kind"))
+            .and_then(Value::as_str)
+            == Some("peer")
+}
+
+/// Extract the user's own text from a peer-delivered user row.
+pub fn peer_message_text(frame: &Value) -> Option<String> {
+    let content = frame.get("message").and_then(|msg| msg.get("content"))?;
+    let raw = match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| {
+                (block.get("type").and_then(Value::as_str) == Some("text"))
+                    .then(|| block.get("text").and_then(Value::as_str))
+                    .flatten()
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    unwrap_peer_message(&raw)
+}
+
+/// Peer-inbox frames the CLI wraps with its "Another Claude session sent a
+/// message" envelope. The Connector sends user turns through the desktop
+/// CLI's inbox so the desktop and the phone share one transcript branch; the
+/// envelope is CLI-added boilerplate, not what the user typed, so the text
+/// the user sees is extracted back out for both live and history rows.
+///
+/// The connector also wraps the text in the CLI's `<cross-session-message
+/// from-mode="...">` form so the recipient's permission-mode parity check
+/// passes (a bypassPermissions desktop session holds messages whose sender
+/// asserts no mode class). `from-mode` is derived from the recipient's own
+/// mode, so the delivered text carries `from-mode=bypass` when the desktop
+/// session bypasses permissions.
+pub fn unwrap_peer_message(text: &str) -> Option<String> {
+    let (header, _) = text.split_once('\n')?;
+    let header = header.trim();
+    let is_peer_header = header.starts_with("Another Claude session sent a message")
+        || header.starts_with("A peer session sent a message while you were working");
+    if !is_peer_header {
+        return None;
+    }
+    let rest = text.split_once('\n')?.1;
+    if let Some(inner) = cross_session_inner(rest.trim()) {
+        return Some(inner.to_string()).filter(|body| !body.is_empty());
+    }
+    // No wrapper: the CLI appends its boilerplate paragraph after a blank
+    // line. Cut at the known suffix rather than the first blank line so a
+    // multi-paragraph user message survives intact.
+    let body = cut_peer_suffix(rest).trim();
+    if body.is_empty() {
+        None
+    } else {
+        Some(body.to_string())
+    }
+}
+
+const PEER_SUFFIX_MARKERS: &[&str] = &[
+    "\n\nThis came from another Claude session",
+    "\n\nIMPORTANT: This is NOT from your user",
+    "\n\nThat \"other Claude session\"",
+    "\n\nThis is from another Claude session",
+    "\n\nThis was written by another person",
+];
+
+fn cut_peer_suffix(rest: &str) -> &str {
+    let mut cut = rest.len();
+    for marker in PEER_SUFFIX_MARKERS {
+        if let Some(index) = rest.find(marker) {
+            cut = cut.min(index);
+        }
+    }
+    if cut == rest.len() {
+        // Unknown suffix wording: fall back to the first blank line.
+        rest.split("\n\n").next().unwrap_or(rest)
+    } else {
+        &rest[..cut]
+    }
+}
+
+/// Inner text of a `<cross-session-message ...>` wrapper, if `body` is one.
+fn cross_session_inner(body: &str) -> Option<&str> {
+    let rest = body.strip_prefix("<cross-session-message")?;
+    let close = rest.find("</cross-session-message>")?;
+    let newline = rest.find('\n')?;
+    if newline >= close {
+        return None;
+    }
+    Some(rest[newline + 1..close].trim())
+}
+
+/// Wrap text in the CLI's `<cross-session-message from-mode="...">` envelope.
+/// `mode_class` is `"bypass"` or `"prompting"` (the CLI's own vocabulary);
+/// the wrapper is what the recipient reads for permission-mode parity.
+pub fn cross_session_message(mode_class: &str, text: &str) -> String {
+    let mode = if mode_class == "bypass" {
+        "bypass"
+    } else {
+        "prompting"
+    };
+    format!("<cross-session-message from-mode=\"{mode}\">\n{text}\n</cross-session-message>")
+}
+
+/// Map a Claude CLI `--permission-mode` value to the peer parity class:
+/// `bypassPermissions` bypasses prompts, everything else prompts.
+pub fn permission_mode_class(permission_mode: &str) -> &'static str {
+    if permission_mode.trim() == "bypassPermissions" {
+        "bypass"
+    } else {
+        "prompting"
+    }
 }
 
 /// A tool result that reports failure (`is_error` or an `*_error` content type).
@@ -427,6 +562,7 @@ pub enum ControlSubtype {
     Initialize,
     SetModel,
     SetPermissionMode,
+    ApplyFlagSettings,
     Interrupt,
     GetContextUsage,
 }
@@ -437,6 +573,7 @@ impl ControlSubtype {
             Self::Initialize => "initialize",
             Self::SetModel => "set_model",
             Self::SetPermissionMode => "set_permission_mode",
+            Self::ApplyFlagSettings => "apply_flag_settings",
             Self::Interrupt => "interrupt",
             Self::GetContextUsage => "get_context_usage",
         }
@@ -447,6 +584,70 @@ impl ControlSubtype {
 /// error response so the CLI never blocks waiting for an answer.
 pub fn known_cli_request(subtype: &str) -> bool {
     matches!(subtype, "can_use_tool" | "hook_callback" | "mcp_message")
+}
+
+/// Permission modes the Claude runtime offers in `runtime.permissionCatalog`,
+/// in picker order. `auto` is the Connector-local "allow everything" policy
+/// (see `ApprovalPolicy`); the rest map 1:1 onto the CLI `--permission-mode`.
+pub const PERMISSION_MODES: &[(&str, &str, &str, bool)] = &[
+    (
+        "default",
+        "Ask permissions",
+        "Use Claude Code's default prompts for risky tools.",
+        true,
+    ),
+    (
+        "acceptEdits",
+        "Accept edits",
+        "Automatically accept file edits; still ask for other risky tools.",
+        false,
+    ),
+    (
+        "plan",
+        "Plan mode",
+        "Allow planning without executing writes or commands.",
+        false,
+    ),
+    (
+        "auto",
+        "Auto mode",
+        "Use Claude Code's automatic classifier for risky actions.",
+        false,
+    ),
+    (
+        "bypassPermissions",
+        "Bypass permissions",
+        "Skip permission prompts and allow unrestricted tool use.",
+        false,
+    ),
+];
+
+/// Stable selection id for one Claude permission mode. Same `sha256` +
+/// URL-safe base64 prefix as the protocol-wide `protocol_selection_id`, so an
+/// id minted before the catalog existed still decodes here.
+pub fn permission_selection_id(mode: &str) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let raw = format!(
+        "1:claude:permission:{{\"permission_mode\":{}}}",
+        serde_json::to_string(mode).unwrap_or_else(|_| "\"\"".to_string())
+    );
+    let digest = Sha256::digest(raw.as_bytes());
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+    format!("sel_permission_{}", &encoded[..24])
+}
+
+/// Resolve a `permission` selection back to its Claude mode. Accepts a bare
+/// mode name (what the Connector itself stores) and the opaque selection id.
+pub fn resolve_permission_selection(selection: &str) -> Option<&'static str> {
+    let trimmed = selection.trim();
+    if let Some(mode) = normalize_permission_mode(trimmed) {
+        return Some(mode);
+    }
+    PERMISSION_MODES
+        .iter()
+        .find(|(mode, ..)| permission_selection_id(mode) == trimmed)
+        .map(|(mode, ..)| *mode)
 }
 
 /// Permission mode strings accepted by `--permission-mode` / `set_permission_mode`.
@@ -519,6 +720,26 @@ mod tests {
         let position = |flag: &str| args.iter().position(|arg| arg == flag).unwrap();
         assert_eq!(args[position("--input-format") + 1], "stream-json");
         assert_eq!(args[position("--output-format") + 1], "stream-json");
+        // A live pick can only switch to bypassPermissions when the CLI was
+        // launched with this flag (CLI error_code `bypass_not_launched`).
+        assert!(args.contains(&"--allow-dangerously-skip-permissions".to_string()));
+        assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
+    }
+
+    #[test]
+    fn permission_selection_ids_round_trip_and_match_legacy_ids() {
+        for (mode, ..) in PERMISSION_MODES {
+            let id = permission_selection_id(mode);
+            assert_eq!(resolve_permission_selection(&id), Some(*mode));
+            assert_eq!(resolve_permission_selection(mode), Some(*mode));
+        }
+        // Ids minted by the pre-3.0 adapter used the same hash recipe.
+        assert_eq!(
+            permission_selection_id("bypassPermissions"),
+            "sel_permission_aOJMIEr1oKW6ZNWqYy6WYMzG"
+        );
+        assert_eq!(resolve_permission_selection("sel_permission_unknown"), None);
+        assert_eq!(resolve_permission_selection("bogus"), None);
     }
 
     #[test]
@@ -627,6 +848,79 @@ mod tests {
             &json!({"type": "user", "message": {"role": "user"}})
         ));
         assert!(!is_injected_user_message(&json!({"type": "assistant"})));
+    }
+
+    #[test]
+    fn peer_messages_are_not_injected_and_unwrap_to_user_text() {
+        let peer = json!({
+            "type": "user",
+            "isMeta": true,
+            "origin": {"kind": "peer", "from": "unknown"},
+            "message": {"role": "user", "content": "Another Claude session sent a message:\n这是 App 发的消息\nline2\n\nThis came from another Claude session — not typed"}
+        });
+        assert!(!is_injected_user_message(&peer));
+        assert!(is_peer_user_message(&peer));
+        assert_eq!(
+            peer_message_text(&peer).as_deref(),
+            Some("这是 App 发的消息\nline2")
+        );
+        let busy = json!({
+            "type": "user",
+            "isMeta": true,
+            "origin": {"kind": "peer"},
+            "message": {"role": "user", "content": "A peer session sent a message while you were working:\nhello\n\nsuffix"}
+        });
+        assert_eq!(peer_message_text(&busy).as_deref(), Some("hello"));
+        let not_peer = json!({
+            "type": "user",
+            "isMeta": true,
+            "message": {"role": "user", "content": "another Claude session sent a message:\nx"}
+        });
+        assert!(is_injected_user_message(&not_peer));
+        assert_eq!(peer_message_text(&not_peer), None);
+        // A peer row without the CLI envelope (older builds) is not shown
+        // as a stripped message — the raw text is skipped rather than
+        // emitting CLI boilerplate.
+        let bare = json!({
+            "type": "user",
+            "origin": {"kind": "peer"},
+            "message": {"role": "user", "content": "plain"}
+        });
+        assert_eq!(peer_message_text(&bare), None);
+    }
+
+    #[test]
+    fn connector_wrapped_peer_message_unwraps_to_the_typed_text() {
+        let wrapped = cross_session_message("bypass", "第一段\n\n第二段");
+        assert_eq!(
+            wrapped,
+            "<cross-session-message from-mode=\"bypass\">\n第一段\n\n第二段\n</cross-session-message>"
+        );
+        let content = format!(
+            "Another Claude session sent a message:\n{wrapped}\n\nThis came from another Claude session — not typed by your user"
+        );
+        let frame = json!({
+            "type": "user",
+            "isMeta": true,
+            "origin": {"kind": "peer"},
+            "message": {"role": "user", "content": content}
+        });
+        assert_eq!(
+            peer_message_text(&frame).as_deref(),
+            Some("第一段\n\n第二段")
+        );
+        assert!(!is_injected_user_message(&frame));
+        // Without the cross-session wrapper the whole message survives,
+        // including its own blank line.
+        let plain = "Another Claude session sent a message:\n第一段\n\n第二段\n\nThis came from another Claude session — not typed by your user";
+        assert_eq!(
+            unwrap_peer_message(plain).as_deref(),
+            Some("第一段\n\n第二段")
+        );
+        assert_eq!(
+            cross_session_message("default", "x"),
+            "<cross-session-message from-mode=\"prompting\">\nx\n</cross-session-message>"
+        );
     }
 
     #[test]

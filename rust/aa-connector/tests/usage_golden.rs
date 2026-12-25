@@ -14,14 +14,13 @@ fn fixture_dir() -> PathBuf {
 }
 
 #[test]
-fn dsh_and_raccoon_projection_matches_python_golden_records() {
+fn dsh_codex_and_antigravity_projection_matches_golden_records() {
     let dir = fixture_dir();
     let golden: Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("usage-golden.json")).unwrap())
             .unwrap();
     for (tool, fixture, key) in [
         ("dsh", "usage-dsh-golden.jsonl", "dsh"),
-        ("raccoon", "usage-raccoon-golden.jsonl", "raccoon"),
         ("codex", "usage-codex-golden.jsonl", "codex"),
     ] {
         let records = scan::parse_file_records(tool, &dir.join(fixture)).unwrap();

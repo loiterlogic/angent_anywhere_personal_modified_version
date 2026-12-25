@@ -89,7 +89,7 @@ impl super::driver::AgentDriver for CodexDriver {
                     streaming: true,
                     mid_turn_options: true,
                     interrupt: true,
-                    context_usage: false,
+                    context_usage: true,
                 },
                 model: None,
             })
@@ -125,7 +125,7 @@ impl super::driver::AgentDriver for CodexDriver {
                 selections.insert("reasoning".into(), json!(effort));
             }
             if let Some(mode) = &sel.permission_mode {
-                selections.insert("permissionMode".into(), json!(mode));
+                selections.insert("permission".into(), json!(mode));
             }
             self.runtime
                 .session_selections_update(&self.params(json!({"selections": selections})))
@@ -194,7 +194,7 @@ impl super::driver::AgentDriver for CodexDriver {
     }
 
     fn usage_snapshot(&self) -> Option<UsageSnapshot> {
-        None
+        self.runtime.usage_snapshot_sync(&self.session_id)
     }
 
     fn subscribe(&self) -> DriverEventRx {

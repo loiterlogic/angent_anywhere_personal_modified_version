@@ -5,8 +5,7 @@
 //!
 //! * `dsh` speaks ACP over stdio directly;
 //! * `claude` drives the installed Claude Code CLI in headless stream-json mode;
-//! * `antigravity-desktop` drives the running Antigravity desktop through its
-//!   official sidecar bridge (`antigravity_desktop`);
+//! * `antigravity-acp` drives the installed `agy acp` server (`antigravity_acp`);
 //! * `codex` exposes discovery/config and lifecycle, with its session
 //!   operations delegated to the installed native app-server when present.
 //!
@@ -14,18 +13,22 @@
 //! and existing clients do not need a compatibility branch.
 
 pub mod acp;
-pub mod antigravity_desktop;
+pub mod antigravity_acp;
 pub mod attachments;
 pub mod claude;
 pub mod claude_protocol;
 pub mod claude_translate;
 pub mod codex;
+pub mod codex_approval;
+pub mod codex_config;
+pub mod codex_delta;
 pub mod codex_driver;
+pub mod codex_frame;
 pub mod codex_ipc;
+pub mod codex_trust;
 pub mod driver;
 pub mod driver_host;
 pub mod dsh;
-pub mod http;
 
 use crate::ingest::IngestReporter;
 use crate::local;
@@ -36,7 +39,7 @@ use driver::AgentDriver;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -93,7 +96,8 @@ struct Instance {
     acp: Option<Arc<AcpClient>>,
     dsh: Option<Arc<dsh::DshState>>,
     codex: Option<Arc<codex::CodexRuntime>>,
-    desktop: Option<Arc<antigravity_desktop::DesktopBridge>>,
+    /// `antigravity-acp` sync state (transcript scan loop).
+    antigravity: Option<Arc<antigravity_acp::AgySyncState>>,
     claude: Option<Arc<claude::ClaudeSyncState>>,
     sessions: HashMap<String, SessionRecord>,
 }
@@ -124,7 +128,7 @@ impl Instance {
             acp: None,
             dsh: None,
             codex: None,
-            desktop: None,
+            antigravity: None,
             claude: None,
             sessions: HashMap::new(),
         }
@@ -149,7 +153,7 @@ const OPERATION_PENDING_TTL_SECONDS: i64 = 60;
 const ARCHIVE_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 /// Sidecar file remembering configured runtime identities for archive sync.
 const ARCHIVE_SYNC_TARGETS_FILE: &str = "runtime-archive-targets.json";
-const ARCHIVE_SYNC_RUNTIMES: &[&str] = &["codex", "dsh", "antigravity-desktop"];
+const ARCHIVE_SYNC_RUNTIMES: &[&str] = &["codex", "dsh"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -171,6 +175,15 @@ pub struct RuntimeManager {
     archive_sync_wake: Arc<Notify>,
     /// Claude driver sessions keyed by `(runtime_id, session_id)`.
     claude_sessions: Mutex<HashMap<(String, String), Arc<ClaudeSession>>>,
+    /// Antigravity ACP driver sessions keyed by `(runtime_id, session_id)`.
+    antigravity_sessions: Mutex<HashMap<(String, String), Arc<AntigravitySession>>>,
+}
+
+/// One live `antigravity-acp` session connection, shared between the RPC
+/// handlers and the background event pump.
+struct AntigravitySession {
+    driver: Arc<antigravity_acp::AgyAcpDriver>,
+    host: Arc<Mutex<driver_host::DriverHost>>,
 }
 /// Capabilities the native adapter actually implements. Preparation/creation
 /// workflows, session recovery and telemetry are not implemented here, so they
@@ -179,6 +192,22 @@ pub struct RuntimeManager {
 const RUNTIME_CAPABILITIES: &[&str] = &[
     "runtime.attachment",
     "catalog.model",
+    "session.configuration.read",
+    "session.configuration.update",
+    "session.send_message",
+    "session.interrupt",
+    "session.close",
+    "session.steer",
+];
+
+/// Claude's native adapter also publishes a static permission catalog, so the
+/// App can switch modes (incl. `bypassPermissions`) for new and running
+/// sessions. The ACP-style runtimes answer `runtime.permissionCatalog` with an
+/// empty list and must keep it out of their capability set.
+const CLAUDE_RUNTIME_CAPABILITIES: &[&str] = &[
+    "runtime.attachment",
+    "catalog.model",
+    "catalog.permission",
     "session.configuration.read",
     "session.configuration.update",
     "session.send_message",
@@ -331,7 +360,6 @@ fn archive_sync_reason(runtime: &str) -> &'static str {
     match runtime {
         "codex" => "codex.thread/list archived",
         "dsh" => "archived_in_dsh",
-        "antigravity-desktop" => "archived_in_antigravity",
         _ => "archived_in_native",
     }
 }
@@ -377,20 +405,6 @@ fn scan_archive_target(target: &ArchiveSyncTarget) -> Result<BTreeSet<String>, S
             codex::local_archived_thread_ids(&home)
                 .ok_or_else(|| format!("no readable Codex state database under {}", home.display()))
         }
-        "antigravity-desktop" => {
-            let app_data = target
-                .config
-                .get("appData")
-                .and_then(Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(antigravity_desktop::app_data_dir);
-            Ok(
-                antigravity_desktop::read_archived_conversation_ids(&app_data)
-                    .into_iter()
-                    .collect(),
-            )
-        }
         other => Err(format!("unsupported archive sync runtime: {other}")),
     }
 }
@@ -403,12 +417,25 @@ fn config_schema(runtime_type: &str) -> Value {
             1,
             json!(["cliPath", "model", "permissionMode"]),
         ),
-        "antigravity-desktop" => (json!({}), json!({}), 1, json!([])),
+        "antigravity-acp" => (
+            antigravity_acp::config_fields(),
+            antigravity_acp::config_defaults(),
+            1,
+            json!([
+                "agyPath",
+                "geminiDir",
+                "authMode",
+                "permissionMode",
+                "extraArgs",
+                "environment"
+            ]),
+        ),
         "codex" => (
             json!({
                 "useSystemCodex": {"type": "boolean"},
                 "codexExecutablePath": {"type": "string", "maxLength": 4096},
                 "codexHome": {"type": "string", "maxLength": 4096},
+                "maxFrameBytes": {"type": "integer", "minimum": 1024},
                 "ipcEnabled": {"type": "boolean"},
                 "ipcDeeplinkHandoff": {"type": "boolean"},
                 "environment": {"type": "object"}
@@ -556,24 +583,52 @@ fn descriptor(runtime_type: &str) -> Value {
                 "maxInstances": 1
             })
         }
-        "antigravity-desktop" => {
-            let available = antigravity_desktop::sidecar_reachable();
+        "antigravity-acp" => {
+            let probe = antigravity_acp::cached_probe(&json!({}));
+            let available = probe.ready();
+            let binary = antigravity_acp::resolve_cli(&json!({}));
             json!({
-                "runtimeType": "antigravity-desktop",
-                "displayName": "Antigravity",
-                "description": "Drive the running Google Antigravity desktop through its official Agentary bridge plugin. Never launches Antigravity.",
+                "runtimeType": "antigravity-acp",
+                "displayName": antigravity_acp::DISPLAY_NAME,
+                "description": "Drive the installed Google Antigravity CLI over its official `agy acp` stdio server.",
                 "available": available,
-                "reason": if available { Value::Null } else { json!("Antigravity 桌面未运行，或 Agentary Bridge 插件未启用") },
-                "implementationType": "local-http-bridge",
+                "reason": probe.reason,
+                "recommended": false,
+                "implementationType": "acp-stdio",
                 "configSchema": {
                     "revision": 1,
-                    "schema": config_schema("antigravity-desktop")["schema"],
-                    "uiSchema": config_schema("antigravity-desktop")["uiSchema"],
-                    "defaults": config_schema("antigravity-desktop")["defaults"],
+                    "schema": config_schema("antigravity-acp")["schema"],
+                    "uiSchema": config_schema("antigravity-acp")["uiSchema"],
+                    "defaults": config_schema("antigravity-acp")["defaults"],
                     "metadata": {}
                 },
-                "capabilities": {"workspacePreparation": false, "asyncCreation": false, "attachments": false},
-                "metadata": {"bridge": "antigravity-bridge", "protocol": "agentapi-http", "launchesDesktop": false},
+                "capabilities": {
+                    "workspacePreparation": false,
+                    "asyncCreation": false,
+                    "modelCatalog": true,
+                    "permissionCatalog": false,
+                    "sessionDiscovery": true,
+                    "sessionSnapshot": true,
+                    "sessionState": true,
+                    "sessionNotices": true,
+                    "createAndStartSession": true,
+                    "startTurn": true,
+                    "steerTurn": false,
+                    "interruptTurn": true,
+                    "commands": false,
+                    "interactions": true,
+                    "attachments": true,
+                    "ipc": false
+                },
+                "metadata": {
+                    "protocolVersion": "1",
+                    "localInstallation": true,
+                    "nativeHistory": true,
+                    "agyVersion": probe.version,
+                    "runtimeBinary": binary.map(|path| json!({"path": path.display().to_string()})),
+                    "configured": true
+                },
+                "maturity": "experimental",
                 "instancePolicy": "multiple",
                 "maxInstances": null
             })
@@ -594,7 +649,7 @@ fn descriptor(runtime_type: &str) -> Value {
                     "defaults": config_schema("claude")["defaults"],
                     "metadata": {}
                 },
-                "capabilities": {"workspacePreparation": false, "asyncCreation": false, "attachments": false},
+                "capabilities": {"workspacePreparation": false, "asyncCreation": false, "attachments": false, "permissionCatalog": true},
                 "metadata": {
                     "localInstallation": true,
                     "nativeHistory": false,
@@ -650,7 +705,12 @@ fn capability_set(runtime_type: &str, runtime_id: &str, session_id: Option<&str>
     } else {
         "runtime"
     };
-    let capabilities: Vec<Value> = RUNTIME_CAPABILITIES
+    let runtime_capabilities: &[&str] = if runtime_type == claude::RUNTIME_TYPE {
+        CLAUDE_RUNTIME_CAPABILITIES
+    } else {
+        RUNTIME_CAPABILITIES
+    };
+    let capabilities: Vec<Value> = runtime_capabilities
         .iter()
         .filter(|id| {
             session_id.is_some()
@@ -738,6 +798,7 @@ impl RuntimeManager {
             archive_sync_targets: RwLock::new(HashMap::new()),
             archive_sync_wake: Arc::new(Notify::new()),
             claude_sessions: Mutex::new(HashMap::new()),
+            antigravity_sessions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -818,6 +879,13 @@ impl RuntimeManager {
         match self.state_dir.read().await.clone() {
             Some(directory) => directory.join("dsh-session-map.json"),
             None => expand_home(dsh::DEFAULT_SESSION_MAP_PATH),
+        }
+    }
+
+    async fn claude_seen_path(&self) -> PathBuf {
+        match self.state_dir.read().await.clone() {
+            Some(directory) => directory.join("claude-seen-sessions.json"),
+            None => expand_home("~/.agentary/desktop/connector/claude-seen-sessions.json"),
         }
     }
 
@@ -956,17 +1024,23 @@ impl RuntimeManager {
             session.driver.close().await;
         }
         self.claude_sessions.lock().await.clear();
+        let agy_sessions: Vec<Arc<AntigravitySession>> = self
+            .antigravity_sessions
+            .lock()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        for session in agy_sessions {
+            session.driver.close().await;
+        }
+        self.antigravity_sessions.lock().await.clear();
         let instances: Vec<Arc<Mutex<Instance>>> =
             self.instances.lock().await.values().cloned().collect();
         for instance in instances {
-            let (dsh_state, codex_runtime, client, bridge) = {
+            let (dsh_state, codex_runtime, client) = {
                 let mut guard = instance.lock().await;
-                (
-                    guard.dsh.take(),
-                    guard.codex.take(),
-                    guard.acp.take(),
-                    guard.desktop.take(),
-                )
+                (guard.dsh.take(), guard.codex.take(), guard.acp.take())
             };
             if let Some(dsh_state) = dsh_state {
                 dsh_state.stop().await;
@@ -977,9 +1051,6 @@ impl RuntimeManager {
             if let Some(client) = client {
                 client.shutdown().await;
             }
-            if let Some(bridge) = bridge {
-                bridge.stop().await;
-            }
         }
     }
 
@@ -988,11 +1059,20 @@ impl RuntimeManager {
     }
 
     pub async fn discover(&self) -> Value {
+        // Refresh the antigravity-acp readiness probe with the default config
+        // so `runtime.discover` reports `available` + `reason` truthfully. The
+        // probe only spawns a process when the binary is actually present.
+        let agy_config = json!({});
+        if !antigravity_acp::cached_probe(&agy_config).ready()
+            && antigravity_acp::resolve_cli(&agy_config).is_some()
+        {
+            let _ = antigravity_acp::probe(&agy_config).await;
+        }
         json!({
             "runtimeTypes": [
                 descriptor("codex"),
                 descriptor("dsh"),
-                descriptor("antigravity-desktop"),
+                descriptor("antigravity-acp"),
                 descriptor("claude"),
             ],
             "features": []
@@ -1151,7 +1231,7 @@ impl RuntimeManager {
                 .await;
             return Ok(json!({"ok": true, "runtime": runtime_type, "runtimeId": runtime_id}));
         }
-        if let Some(result) = self.dispatch_desktop(method, params).await {
+        if let Some(result) = self.dispatch_antigravity(method, params).await {
             return result;
         }
         if let Some(result) = self.dispatch_codex(method, params).await {
@@ -1454,7 +1534,16 @@ impl RuntimeManager {
             "session.close" => self.claude_session_close(params).await,
             "session.notices" => self.claude_session_notices(params).await,
             "interaction.respond" => self.claude_interaction_respond(params).await,
-            "session.sync" => self.claude_session_sync(params).await,
+            "session.sync" => match self.claude_session_sync(params).await {
+                Ok(mut result) => {
+                    if let Some(map) = result.as_object_mut() {
+                        let transcripts = self.claude_transcript_ids(&runtime_id).await;
+                        map.insert("transcripts".into(), json!(transcripts));
+                    }
+                    Ok(result)
+                }
+                Err(error) => Err(error),
+            },
             other => Err(RuntimeFailure::new(
                 "unsupported_method",
                 format!("native connector does not implement {other}"),
@@ -1493,11 +1582,9 @@ impl RuntimeManager {
         };
         if !already_syncing {
             let namespace = format!("{connector_id}:claude:{runtime_id}:{}", home.display());
-            let state = Arc::new(claude::ClaudeSyncState::new(
-                namespace,
-                runtime_id.to_string(),
-                home,
-            ));
+            let mut state = claude::ClaudeSyncState::new(namespace, runtime_id.to_string(), home);
+            state.seen_path = Some(self.claude_seen_path().await);
+            let state = Arc::new(state);
             instance.lock().await.claude = Some(state.clone());
             let reporter = self.reporter.clone();
             tokio::spawn(async move {
@@ -1551,6 +1638,17 @@ impl RuntimeManager {
         })?;
         let driver =
             claude::ClaudeDriver::new(external_id.to_string(), program, PathBuf::from(cwd));
+        // An existing transcript (imported/hydrated session) must be resumed,
+        // not re-created with the same `--session-id`.
+        let existing_home = {
+            let guard = instance.lock().await;
+            guard.claude.as_ref().map(|state| state.home.clone())
+        };
+        if let Some(home) = existing_home {
+            if claude::find_transcript(&home, external_id).is_some() {
+                driver.mark_existing_session();
+            }
+        }
         let reporter = self.reporter().await;
         let host = Arc::new(Mutex::new(driver_host::DriverHost::new(
             reporter,
@@ -1810,6 +1908,106 @@ impl RuntimeManager {
         }))
     }
 
+    /// Build a `SessionRecord` for a Claude conversation the Connector only
+    /// knows from its on-disk transcript (inventory rows, transcripts created
+    /// by the desktop CLI). Without it, `session.state`, `session.send_message`
+    /// and `session.selections.update` answer `session_not_found` for every
+    /// imported session after a Connector restart.
+    async fn hydrate_claude_record(
+        &self,
+        runtime_id: &str,
+        session_id: &str,
+        external_id: &str,
+        params: &Value,
+    ) -> Result<(), RuntimeFailure> {
+        let instance = self.instance("claude", runtime_id).await;
+        {
+            let guard = instance.lock().await;
+            if guard.sessions.contains_key(session_id) {
+                return Ok(());
+            }
+        }
+        let state_home = {
+            let guard = instance.lock().await;
+            guard.claude.clone().map(|state| state.home.clone())
+        };
+        let Some(home) = state_home else {
+            return Err(RuntimeFailure::new(
+                "runtime_unavailable",
+                "Claude 运行时尚未启动，无法恢复会话。",
+            ));
+        };
+        let ext = external_id.to_string();
+        let transcript = tokio::task::spawn_blocking(move || claude::find_transcript(&home, &ext))
+            .await
+            .ok()
+            .flatten();
+        let Some(path) = transcript else {
+            return Err(RuntimeFailure::new(
+                "session_not_found",
+                format!("unknown session {session_id}"),
+            ));
+        };
+        let meta_path = path.clone();
+        let meta = tokio::task::spawn_blocking(move || claude::read_transcript_meta(&meta_path))
+            .await
+            .ok()
+            .flatten();
+        let cwd = meta
+            .as_ref()
+            .and_then(|m| m.cwd.clone())
+            .or_else(|| {
+                params
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                // Claude encodes the cwd into the project directory name
+                // (`-home-chen-foo`), which is still better than $HOME for a
+                // worktree conversation: the CLI resumes with the right cwd.
+                path.parent()
+                    .and_then(|dir| dir.file_name())
+                    .and_then(|name| name.to_str())
+                    .filter(|name| name.starts_with('-') && name.len() > 1)
+                    .map(|name| name.replace('-', "/"))
+            });
+        let mut metadata = json!({});
+        if let Some(map) = metadata.as_object_mut() {
+            if let Some(cwd) = &cwd {
+                map.insert("cwd".into(), json!(cwd));
+            }
+            if let Some(title) = meta.as_ref().and_then(|m| m.title.clone()) {
+                map.insert("title".into(), json!(title));
+            }
+            if let Some(m) = meta.as_ref() {
+                map.insert("createdAt".into(), json!(dsh::millis_iso(m.created_at_ms)));
+                map.insert(
+                    "lastActivityAt".into(),
+                    json!(dsh::millis_iso(m.last_activity_ms.max(m.created_at_ms))),
+                );
+            }
+        }
+        let mut guard = instance.lock().await;
+        guard.running = true;
+        if guard.config.is_null() || !guard.config.is_object() {
+            guard.config = json!({});
+        }
+        guard
+            .sessions
+            .entry(session_id.to_string())
+            .or_insert_with(|| SessionRecord {
+                session_id: session_id.to_string(),
+                external_session_id: external_id.to_string(),
+                status: "idle".to_string(),
+                selections: HashMap::new(),
+                metadata,
+                order_seq: 0,
+                run_id: None,
+            });
+        Ok(())
+    }
+
     async fn claude_session_send(&self, params: &Value) -> Result<Value, RuntimeFailure> {
         let (runtime_type, runtime_id) = runtime_identity(params);
         let session_id = params
@@ -1835,6 +2033,95 @@ impl RuntimeManager {
             .await?;
         let prompt_blocks = claude_user_blocks(&raw_blocks);
         let instance = self.instance(&runtime_type, &runtime_id).await;
+        let has_record = {
+            let guard = instance.lock().await;
+            guard.sessions.contains_key(&session_id)
+        };
+        if !has_record {
+            if let Some(external) = params
+                .get("externalSessionId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                // Imported Claude conversation (Connector restarted since the
+                // transcript was last synced): rebuild the record from disk
+                // so the send resumes the existing transcript instead of
+                // failing with `session_not_found`.
+                self.hydrate_claude_record(&runtime_id, &session_id, external, params)
+                    .await?;
+            }
+        }
+        // A Claude Desktop CLI process that already has this conversation
+        // loaded owns its live transcript branch. A second `--resume` CLI
+        // would fork a sibling branch: the desktop UI renders the chain from
+        // its own leaf, so the App turn would never show up on the computer.
+        // Deliver into the desktop CLI's peer inbox instead; the same process
+        // writes the user row and the reply on the branch both views share.
+        //
+        // Only plain text is delivered this way (the peer inbox takes a text
+        // frame); rich/attachment sends keep the Connector-owned CLI path.
+        let plain_text = prompt_blocks.len() == 1
+            && prompt_blocks[0].get("type").and_then(Value::as_str) == Some("text");
+        let desktop_text = prompt_blocks
+            .first()
+            .and_then(|block| block.get("text"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if plain_text {
+            if let Some(text) = desktop_text.clone() {
+                let home = {
+                    let guard = instance.lock().await;
+                    guard.claude.as_ref().map(|state| state.home.clone())
+                };
+                if let Some(home) = home {
+                    let external_hint = {
+                        let guard = instance.lock().await;
+                        guard
+                            .sessions
+                            .get(&session_id)
+                            .map(|record| record.external_session_id.clone())
+                            .or_else(|| {
+                                params
+                                    .get("externalSessionId")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            })
+                    };
+                    if let Some(external_hint) = external_hint {
+                        let home_scan = home.clone();
+                        let ext_scan = external_hint.clone();
+                        let desktop = tokio::task::spawn_blocking(move || {
+                            claude::find_desktop_cli(&home_scan, &ext_scan)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(desktop) = desktop {
+                            let result = self
+                                .claude_peer_deliver(
+                                    &runtime_type,
+                                    &runtime_id,
+                                    &session_id,
+                                    &external_hint,
+                                    &home,
+                                    &desktop,
+                                    &text,
+                                    params,
+                                )
+                                .await;
+                            if result.is_ok() {
+                                return result;
+                            }
+                            tracing::warn!(
+                                error = %result.unwrap_err().message,
+                                external = %external_hint,
+                                "claude desktop peer delivery failed; falling back to connector CLI"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let (external, cwd, run_id) = {
             let mut guard = instance.lock().await;
             let record = guard.sessions.get_mut(&session_id).ok_or_else(|| {
@@ -1957,7 +2244,7 @@ impl RuntimeManager {
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty())
             .map(str::to_string);
-        let raw_permission_mode = selections.get("permissionMode").cloned().or_else(|| {
+        let raw_permission_mode = selections.get("permission").cloned().or_else(|| {
             config
                 .get("permissionMode")
                 .and_then(Value::as_str)
@@ -1968,7 +2255,7 @@ impl RuntimeManager {
         // auto-answers approvals (see `approval_policy`).
         let permission_mode = raw_permission_mode
             .as_deref()
-            .and_then(claude_protocol::normalize_permission_mode)
+            .and_then(claude_protocol::resolve_permission_selection)
             .map(str::to_string);
         let extra_args = config
             .get("extraArgs")
@@ -2010,9 +2297,7 @@ impl RuntimeManager {
             None => (None, None),
         };
         let model = selection_model.or(config_model);
-        let effort = selection_effort
-            .or_else(|| selections.get("reasoning").cloned())
-            .or(config_effort);
+        let effort = selection_effort.or(config_effort);
         let session = self
             .open_claude_session(
                 runtime_id,
@@ -2044,9 +2329,176 @@ impl RuntimeManager {
                 }
             }
         }
-        session.driver.send_user_content(blocks).await?;
-        let _ = client_message_id;
+        session
+            .driver
+            .send_user_content(blocks, client_message_id)
+            .await?;
         Ok(())
+    }
+
+    /// Deliver one plain-text App message through a live Claude Desktop
+    /// CLI's peer inbox, then watch the transcript and publish the turn
+    /// (user row, reply, status, turnEnded) until it finishes.
+    ///
+    /// The desktop CLI asks no permission for peer turns unless its own
+    /// settings say so, and it writes the turn on its own branch, so both
+    /// the desktop window and the App see the same rows.
+    #[allow(clippy::too_many_arguments)]
+    async fn claude_peer_deliver(
+        &self,
+        runtime_type: &str,
+        runtime_id: &str,
+        session_id: &str,
+        external_id: &str,
+        home: &std::path::Path,
+        desktop: &claude::DesktopCli,
+        text: &str,
+        params: &Value,
+    ) -> Result<Value, RuntimeFailure> {
+        let _ = runtime_type;
+        let reporter = self.reporter().await.ok_or_else(|| {
+            RuntimeFailure::new("runtime_unavailable", "connector is not connected")
+        })?;
+        let client_message_id = params
+            .get("clientMessageId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        claude::peer_send_message(desktop, text)
+            .await
+            .map_err(|error| RuntimeFailure::new("runtime_unavailable", error))?;
+        let sent_at_ms = chrono::Utc::now().timestamp_millis();
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let instance = self.instance("claude", runtime_id).await;
+        let external = external_id.to_string();
+        let platform = session_id.to_string();
+        let runtime_id_task = runtime_id.to_string();
+        let client_message_id_task = client_message_id.clone();
+        let text_owned = text.to_string();
+        let home = home.to_path_buf();
+        let reporter_task = reporter.clone();
+        let instance_task = instance.clone();
+        // One watcher per delivery: waits for the peer user row to appear in
+        // the transcript (only then announce "running", so a delivery the
+        // desktop CLI never took does not leave the session stuck busy),
+        // polls until the reply's final row is there, then publishes one
+        // complete timeline calibration plus turnEnded (which flips the
+        // Server's status to idle). 300s bound.
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            let mut announced = false;
+            let mut finished = false;
+            loop {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if tokio::time::Instant::now() > deadline {
+                    break;
+                }
+                let home_scan = home.clone();
+                let ext_scan = external.clone();
+                let text_scan = text_owned.clone();
+                let status = tokio::task::spawn_blocking(move || {
+                    let path = claude::find_transcript(&home_scan, &ext_scan)?;
+                    Some(claude::peer_turn_status(&path, &text_scan, sent_at_ms))
+                })
+                .await
+                .ok()
+                .flatten();
+                match status {
+                    Some(claude::PeerTurnStatus::Finished) => {
+                        finished = true;
+                        break;
+                    }
+                    Some(claude::PeerTurnStatus::Running) => {
+                        if !announced {
+                            announced = true;
+                            let started = json!({
+                                "sessionId": platform,
+                                "runtime": "claude",
+                                "runtimeId": runtime_id_task,
+                                "externalSessionId": external,
+                                "status": "running",
+                                "runId": run_id,
+                            });
+                            let _ = reporter_task.notify("session.state.updated", started).await;
+                            let mut guard = instance_task.lock().await;
+                            if let Some(record) = guard.sessions.get_mut(&platform) {
+                                record.status = "running".into();
+                                record.run_id = Some(run_id.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    Some(claude::PeerTurnStatus::Pending) | None => {
+                        // Delivery still queued behind a running turn, or
+                        // the peer row has not been written yet.
+                        continue;
+                    }
+                }
+            }
+            // Publish the transcript as the authoritative timeline.
+            let home_proj = home.clone();
+            let ext_proj = external.clone();
+            let plat_proj = platform.clone();
+            let items = tokio::task::spawn_blocking(move || {
+                let path = claude::find_transcript(&home_proj, &ext_proj)?;
+                claude::project_history(&ext_proj, &plat_proj, &path).ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(items) = items.filter(|items| !items.is_empty()) {
+                let source_observed = items.iter().rev().find_map(|item| item.updated_at.clone());
+                let wire: Vec<Value> = items
+                    .into_iter()
+                    .map(|item| item.to_json(&platform, "claude", &external, &item.id))
+                    .collect();
+                let _ = reporter_task
+                    .notify(
+                        "timeline.sync",
+                        json!({
+                            "sessionId": platform,
+                            "externalSessionId": external,
+                            "runtime": "claude",
+                            "runtimeId": runtime_id_task,
+                            "complete": true,
+                            "items": wire,
+                            "sourceObservedAt": source_observed,
+                        }),
+                    )
+                    .await;
+            }
+            {
+                let mut guard = instance_task.lock().await;
+                if let Some(record) = guard.sessions.get_mut(&platform) {
+                    if record.run_id.as_deref() == Some(run_id.as_str()) {
+                        record.status = "idle".into();
+                        record.run_id = None;
+                    }
+                }
+            }
+            let mut ended = json!({
+                "sessionId": platform,
+                "runtime": "claude",
+                "runtimeId": runtime_id_task,
+                "externalSessionId": external,
+                "outcome": if finished { "completed" } else { "failed" },
+                "runId": run_id,
+            });
+            if let Some(message_id) = client_message_id_task {
+                ended["sourceEventId"] = json!(format!("{platform}:{message_id}:turnEnd"));
+            }
+            let _ = reporter_task.notify("session.turnEnded", ended).await;
+        });
+        Ok(json!({
+            "ok": true,
+            "messageAccepted": true,
+            "phase": "accepted",
+            "delivery": "desktop-peer",
+            "clientMessageId": client_message_id,
+            "sessionId": session_id,
+            "externalSessionId": external_id,
+            "runtime": "claude",
+            "runtimeId": runtime_id
+        }))
     }
 
     async fn claude_session_interrupt(&self, params: &Value) -> Result<Value, RuntimeFailure> {
@@ -2135,7 +2587,6 @@ impl RuntimeManager {
         runtime_id: &str,
         session_id: &str,
         model_selection: Option<&str>,
-        reasoning: Option<&str>,
         permission_mode: Option<&str>,
     ) -> Result<(), RuntimeFailure> {
         let session = self
@@ -2168,7 +2619,7 @@ impl RuntimeManager {
         {
             patch.model = model;
         }
-        if let Some(effort) = effort.or_else(|| reasoning.map(str::to_string)) {
+        if let Some(effort) = effort {
             patch.effort = Some(effort);
         }
         if let Some(mode) = permission_mode.filter(|value| !value.trim().is_empty()) {
@@ -2301,6 +2752,27 @@ impl RuntimeManager {
         }))
     }
 
+    /// External ids that have a transcript under the Claude home. Lets the
+    /// Server drop imported rows whose local transcript is gone.
+    async fn claude_transcript_ids(&self, runtime_id: &str) -> Vec<String> {
+        let instance = self.instance("claude", runtime_id).await;
+        let home = {
+            let guard = instance.lock().await;
+            guard.claude.as_ref().map(|state| state.home.clone())
+        };
+        let Some(home) = home else {
+            return Vec::new();
+        };
+        tokio::task::spawn_blocking(move || {
+            claude::scan_sessions(&home)
+                .into_iter()
+                .map(|session| session.external_id)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     async fn claude_session_sync(&self, params: &Value) -> Result<Value, RuntimeFailure> {
         let (runtime_type, runtime_id) = runtime_identity(params);
         let session_id = params.get("sessionId").cloned().unwrap_or(Value::Null);
@@ -2334,6 +2806,7 @@ impl RuntimeManager {
             return Ok(json!({
                 "accepted": true,
                 "background": false,
+                "exists": false,
                 "sessionId": session_id,
                 "externalSessionId": external,
                 "items": 0,
@@ -2350,6 +2823,7 @@ impl RuntimeManager {
             .unwrap_or_else(|| claude::platform_session_id(&state.namespace, &external));
         let ext = external.clone();
         let plat = platform.clone();
+        let path_for_meta = path.clone();
         let items =
             match tokio::task::spawn_blocking(move || claude::project_history(&ext, &plat, &path))
                 .await
@@ -2369,6 +2843,56 @@ impl RuntimeManager {
                 }
             };
         let count = items.len();
+        // Refresh the in-memory record from the transcript metadata: a session
+        // imported from history has no record after a Connector restart, and
+        // `session.state` / `selections.update` / `send_message` read it.
+        if let Some(meta) =
+            tokio::task::spawn_blocking(move || claude::read_transcript_meta(&path_for_meta))
+                .await
+                .ok()
+                .flatten()
+        {
+            let instance = self.instance(&runtime_type, &runtime_id).await;
+            let mut guard = instance.lock().await;
+            let entry = guard
+                .sessions
+                .entry(platform.clone())
+                .or_insert_with(|| SessionRecord {
+                    session_id: platform.clone(),
+                    external_session_id: external.clone(),
+                    status: "idle".to_string(),
+                    selections: HashMap::new(),
+                    metadata: json!({}),
+                    order_seq: 0,
+                    run_id: None,
+                });
+            entry.external_session_id = external.clone();
+            if let Some(map) = entry.metadata.as_object_mut() {
+                if let Some(cwd) = &meta.cwd {
+                    map.insert("cwd".into(), json!(cwd));
+                }
+                if let Some(title) = &meta.title {
+                    map.insert("title".into(), json!(title));
+                }
+                map.insert(
+                    "createdAt".into(),
+                    json!(dsh::millis_iso(meta.created_at_ms)),
+                );
+                map.insert(
+                    "lastActivityAt".into(),
+                    json!(dsh::millis_iso(
+                        meta.last_activity_ms.max(meta.created_at_ms)
+                    )),
+                );
+            } else {
+                entry.metadata = json!({
+                    "cwd": meta.cwd,
+                    "title": meta.title,
+                    "createdAt": dsh::millis_iso(meta.created_at_ms),
+                    "lastActivityAt": dsh::millis_iso(meta.last_activity_ms.max(meta.created_at_ms)),
+                });
+            }
+        }
         if count > 0 {
             let source_observed = items.iter().rev().find_map(|item| item.updated_at.clone());
             let wire: Vec<Value> = items
@@ -2391,7 +2915,889 @@ impl RuntimeManager {
         Ok(json!({
             "accepted": true,
             "background": false,
+            "exists": true,
             "sessionId": session_id,
+            "externalSessionId": external,
+            "items": count,
+            "complete": true,
+            "pending": false,
+            "runtime": runtime_type,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    // -- antigravity-acp (resident `agy acp` driver over the AgentDriver trait) --
+
+    /// Build (or reuse) the Antigravity ACP driver for one platform session.
+    async fn open_antigravity_session(
+        &self,
+        runtime_id: &str,
+        session_id: &str,
+        external_id: &str,
+        cwd: &str,
+    ) -> Result<Arc<AntigravitySession>, RuntimeFailure> {
+        let key = (runtime_id.to_string(), session_id.to_string());
+        if let Some(existing) = self.antigravity_sessions.lock().await.get(&key).cloned() {
+            return Ok(existing);
+        }
+        let instance = self
+            .instance(antigravity_acp::RUNTIME_TYPE, runtime_id)
+            .await;
+        let (config, program) = {
+            let guard = instance.lock().await;
+            (
+                guard.config.clone(),
+                antigravity_acp::resolve_cli(&guard.config),
+            )
+        };
+        let program = program
+            .or_else(|| antigravity_acp::resolve_cli(&json!({})))
+            .ok_or_else(|| {
+                RuntimeFailure::new("runtime_unavailable", "本机未找到 agy 可执行文件")
+            })?;
+        let gemini = antigravity_acp::gemini_dir(&config);
+        let driver = antigravity_acp::AgyAcpDriver::new(
+            external_id.to_string(),
+            program,
+            PathBuf::from(cwd),
+            gemini,
+            config.clone(),
+        );
+        let reporter = self.reporter().await;
+        let host = Arc::new(Mutex::new(driver_host::DriverHost::new(
+            reporter,
+            Some(self.reporter.clone()),
+            antigravity_acp::RUNTIME_TYPE,
+            runtime_id,
+            session_id,
+            external_id,
+        )));
+        let session = Arc::new(AntigravitySession {
+            driver: driver.clone(),
+            host: host.clone(),
+        });
+        self.antigravity_sessions
+            .lock()
+            .await
+            .insert(key.clone(), session.clone());
+        let auto = antigravity_acp::auto_approve(&config);
+        driver.arm_idle_reclaim(antigravity_acp::IDLE_TIMEOUT).await;
+        let pump_driver = driver.clone();
+        let pump_host = host.clone();
+        let pump_session_id = session_id.to_string();
+        let pump_instance = instance.clone();
+        tokio::spawn(async move {
+            let mut rx = pump_driver.subscribe();
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        let turn_end = match &event {
+                            driver::DriverEvent::TurnEnd { outcome, .. } => Some(outcome.clone()),
+                            _ => None,
+                        };
+                        let state_error = matches!(
+                            &event,
+                            driver::DriverEvent::State { status, .. } if status == "error"
+                        );
+                        let host_run_id = {
+                            let host = pump_host.lock().await;
+                            host.run_id().map(str::to_string)
+                        };
+                        // `permissionMode = "auto"` is the only configuration that
+                        // lets the Connector answer an approval by itself.
+                        let event = if auto {
+                            if let driver::DriverEvent::Notice {
+                                kind: driver::NoticeKind::Approval,
+                                payload,
+                            } = &event
+                            {
+                                if let Some(request_id) = payload["context"]["approvalSource"]
+                                    ["requestId"]
+                                    .as_str()
+                                    .map(str::to_string)
+                                {
+                                    let answer = driver::Answer::Approval {
+                                        action_id: "approve".to_string(),
+                                        input: None,
+                                    };
+                                    if let Err(error) =
+                                        pump_driver.respond(&request_id, answer).await
+                                    {
+                                        tracing::warn!(
+                                            code = %error.code,
+                                            "antigravity auto approval failed: {}",
+                                            error.message
+                                        );
+                                    }
+                                    driver::DriverEvent::State {
+                                        status: "running".to_string(),
+                                        run_id: None,
+                                    }
+                                } else {
+                                    event
+                                }
+                            } else {
+                                event
+                            }
+                        } else {
+                            event
+                        };
+                        let notifications = {
+                            let mut host = pump_host.lock().await;
+                            host.on_event(event).await
+                        };
+                        if !notifications.is_empty() {
+                            let host = pump_host.lock().await;
+                            let _order = host.notice_chain.lock().await;
+                            let reporter = host.reporter().await;
+                            if let Some(reporter) = reporter {
+                                if let Err(error) = reporter.notify_many(&notifications).await {
+                                    tracing::warn!(%error, "antigravity notification failed");
+                                }
+                            }
+                        }
+                        if let Some(outcome) = turn_end {
+                            {
+                                let mut guard = pump_instance.lock().await;
+                                if let Some(record) = guard.sessions.get_mut(&pump_session_id) {
+                                    let matches = match (&record.run_id, &host_run_id) {
+                                        (Some(record_run), Some(host_run)) => {
+                                            record_run == host_run
+                                        }
+                                        (None, _) => true,
+                                        _ => false,
+                                    };
+                                    if matches {
+                                        record.status = match outcome.as_str() {
+                                            "completed" | "interrupted" => "idle".to_string(),
+                                            _ => "error".to_string(),
+                                        };
+                                        record.run_id = None;
+                                    }
+                                }
+                            }
+                            pump_driver.mark_idle();
+                            pump_driver
+                                .arm_idle_reclaim(antigravity_acp::IDLE_TIMEOUT)
+                                .await;
+                        } else if state_error {
+                            let mut guard = pump_instance.lock().await;
+                            if let Some(record) = guard.sessions.get_mut(&pump_session_id) {
+                                if record.status == "running" {
+                                    record.status = "error".to_string();
+                                }
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        Ok(session)
+    }
+
+    async fn close_all_antigravity_sessions(&self, runtime_id: &str) {
+        let keys: Vec<(String, String)> = self
+            .antigravity_sessions
+            .lock()
+            .await
+            .keys()
+            .filter(|(rt, _)| rt == runtime_id)
+            .cloned()
+            .collect();
+        let mut map = self.antigravity_sessions.lock().await;
+        for key in keys {
+            if let Some(session) = map.remove(&key) {
+                session.driver.close().await;
+            }
+        }
+    }
+
+    async fn antigravity_session_discover(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (_runtime_type, runtime_id) = runtime_identity(params);
+        let instance = self
+            .instance(antigravity_acp::RUNTIME_TYPE, &runtime_id)
+            .await;
+        let state = instance.lock().await.antigravity.clone();
+        let mut sessions: Vec<Value> = Vec::new();
+        if let Some(state) = &state {
+            let scan_state = state.clone();
+            let scan = tokio::task::spawn_blocking(move || {
+                antigravity_acp::scan_sessions(&scan_state.gemini_dir)
+            })
+            .await
+            .unwrap_or_default();
+            for session in scan {
+                let platform =
+                    antigravity_acp::platform_session_id(&state.namespace, &session.external_id);
+                sessions.push(json!({
+                    "sessionId": platform,
+                    "externalSessionId": session.external_id,
+                    "runtime": antigravity_acp::RUNTIME_TYPE,
+                    "runtimeId": runtime_id,
+                    "cwd": Value::Null,
+                    "title": session.title,
+                    "metadata": {"readOnly": false},
+                }));
+            }
+        }
+        Ok(json!({
+            "sessions": sessions,
+            "nextCursor": null,
+            "runtime": antigravity_acp::RUNTIME_TYPE,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    async fn antigravity_session_create(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (_runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| RuntimeFailure::new("invalid_request", "sessionId is required"))?
+            .to_string();
+        let cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .or_else(|| std::env::var("HOME").ok())
+            .unwrap_or_else(|| ".".to_string());
+        let content = params
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let client_message_id = params
+            .get("clientMessageId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let mut selections: HashMap<String, String> = HashMap::new();
+        if let Some(map) = params.get("selections").and_then(Value::as_object) {
+            for (key, value) in map {
+                if let Some(value) = value.as_str() {
+                    selections.insert(key.clone(), value.to_string());
+                }
+            }
+        }
+        let instance = self
+            .instance(antigravity_acp::RUNTIME_TYPE, &runtime_id)
+            .await;
+        {
+            let mut guard = instance.lock().await;
+            guard.running = true;
+            if guard.config.is_null() || !guard.config.is_object() {
+                guard.config = json!({});
+            }
+        }
+        let prompt_blocks = if content.is_empty() {
+            Vec::new()
+        } else {
+            self.acp_prompt_input(antigravity_acp::RUNTIME_TYPE, params, &session_id, &content)
+                .await?
+        };
+        let has_content = !prompt_blocks.is_empty();
+        // The platform session id doubles as the slot / driver key until agy
+        // assigns the conversation id from `session/new`.
+        let external = session_id.clone();
+        let session = self
+            .open_antigravity_session(&runtime_id, &session_id, &external, &cwd)
+            .await?;
+        let native_id = session
+            .driver
+            .native_id()
+            .unwrap_or_else(|| external.clone());
+        let mut record = SessionRecord {
+            session_id: session_id.clone(),
+            external_session_id: native_id.clone(),
+            status: "idle".to_string(),
+            selections,
+            metadata: json!({"cwd": cwd}),
+            order_seq: 0,
+            run_id: None,
+        };
+        let created_run_id = if has_content {
+            Some(record.start_run())
+        } else {
+            None
+        };
+        let initial_selections = record.selections.clone();
+        instance
+            .lock()
+            .await
+            .sessions
+            .insert(session_id.clone(), record);
+        session.driver.set_pending_selections(initial_selections);
+        if has_content {
+            if let Some(run_id) = created_run_id.clone() {
+                let running = {
+                    let mut host = session.host.lock().await;
+                    host.begin_run(Some(run_id))
+                };
+                if let Some(notification) = running {
+                    if let Some(reporter) = self.reporter().await {
+                        if let (Some(method), Some(params)) = (
+                            notification.get("method").and_then(Value::as_str),
+                            notification.get("params"),
+                        ) {
+                            let _ = reporter.notify(method, params.clone()).await;
+                        }
+                    }
+                }
+            }
+            session
+                .driver
+                .send_prompt(prompt_blocks, client_message_id.clone())
+                .await?;
+        }
+        // agy assigns its own conversation id on `session/new`; keep the
+        // platform record in sync so history lookup and sync find it.
+        let assigned = session
+            .driver
+            .native_id()
+            .unwrap_or_else(|| native_id.clone());
+        if let Some(record) = instance.lock().await.sessions.get_mut(&session_id) {
+            record.external_session_id = assigned.clone();
+        }
+        Ok(json!({
+            "ok": true,
+            "created": true,
+            "messageAccepted": true,
+            "phase": if has_content { "accepted" } else { "created" },
+            "sessionId": session_id,
+            "externalSessionId": assigned,
+            "runtime": antigravity_acp::RUNTIME_TYPE,
+            "runtimeId": runtime_id
+        }))
+    }
+
+    async fn antigravity_session_send(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (_runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RuntimeFailure::new("invalid_request", "sessionId is required"))?
+            .to_string();
+        let content = params
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let client_message_id = params
+            .get("clientMessageId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let prompt_blocks = self
+            .acp_prompt_input(antigravity_acp::RUNTIME_TYPE, params, &session_id, &content)
+            .await?;
+        let instance = self
+            .instance(antigravity_acp::RUNTIME_TYPE, &runtime_id)
+            .await;
+        let (external, cwd, run_id) = {
+            let mut guard = instance.lock().await;
+            let record = guard.sessions.get_mut(&session_id).ok_or_else(|| {
+                RuntimeFailure::new("session_not_found", format!("unknown session {session_id}"))
+            })?;
+            if record.status == "running" {
+                return Err(RuntimeFailure::new(
+                    "session_busy",
+                    "该 Antigravity 会话正在生成回复，请等待完成或先中断。",
+                ));
+            }
+            let run_id = record.start_run();
+            let external = record.external_session_id.clone();
+            let cwd = record
+                .metadata
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    params
+                        .get("cwd")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .or_else(|| std::env::var("HOME").ok())
+                .unwrap_or_else(|| ".".to_string());
+            (external, cwd, run_id)
+        };
+        let session = match self
+            .open_antigravity_session(&runtime_id, &session_id, &external, &cwd)
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => {
+                self.reset_antigravity_run(&instance, &session_id, &run_id)
+                    .await;
+                return Err(error);
+            }
+        };
+        {
+            let selections = instance
+                .lock()
+                .await
+                .sessions
+                .get(&session_id)
+                .map(|record| record.selections.clone())
+                .unwrap_or_default();
+            session.driver.set_pending_selections(selections);
+        }
+        {
+            let mut host = session.host.lock().await;
+            if let Some(notification) = host.begin_run(Some(run_id.clone())) {
+                if let Some(reporter) = self.reporter().await {
+                    if let (Some(method), Some(params)) = (
+                        notification.get("method").and_then(Value::as_str),
+                        notification.get("params"),
+                    ) {
+                        let _ = reporter.notify(method, params.clone()).await;
+                    }
+                }
+            }
+        }
+        if let Err(error) = session
+            .driver
+            .send_prompt(prompt_blocks, client_message_id.clone())
+            .await
+        {
+            self.reset_antigravity_run(&instance, &session_id, &run_id)
+                .await;
+            return Err(error);
+        }
+        if let Some(assigned) = session.driver.native_id() {
+            if assigned != external {
+                if let Some(record) = instance.lock().await.sessions.get_mut(&session_id) {
+                    record.external_session_id = assigned.clone();
+                }
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "messageAccepted": true,
+            "phase": "accepted",
+            "clientMessageId": client_message_id,
+            "sessionId": session_id,
+            "externalSessionId": external,
+            "runtime": antigravity_acp::RUNTIME_TYPE,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    async fn reset_antigravity_run(
+        &self,
+        instance: &Arc<Mutex<Instance>>,
+        session_id: &str,
+        run_id: &str,
+    ) {
+        let mut guard = instance.lock().await;
+        if let Some(record) = guard.sessions.get_mut(session_id) {
+            if record.run_id.as_deref() == Some(run_id) {
+                record.status = "idle".to_string();
+                record.run_id = None;
+            }
+        }
+    }
+
+    async fn antigravity_session_interrupt(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (_runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let expected = params.get("expectedRunId").and_then(Value::as_str);
+        let instance = self
+            .instance(antigravity_acp::RUNTIME_TYPE, &runtime_id)
+            .await;
+        let session = self
+            .antigravity_sessions
+            .lock()
+            .await
+            .get(&(runtime_id.clone(), session_id.to_string()))
+            .cloned();
+        {
+            let mut guard = instance.lock().await;
+            let Some(record) = guard.sessions.get(session_id) else {
+                return Ok(
+                    json!({"ok": true, "sessionId": session_id, "runtime": antigravity_acp::RUNTIME_TYPE, "runtimeId": runtime_id}),
+                );
+            };
+            if !record.matches_run(expected) {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "run_mismatch",
+                    "message": "the targeted run is no longer active",
+                    "sessionId": session_id,
+                    "runtime": antigravity_acp::RUNTIME_TYPE,
+                    "runtimeId": runtime_id,
+                }));
+            }
+            if let Some(record) = guard.sessions.get_mut(session_id) {
+                record.status = "idle".to_string();
+                record.run_id = None;
+            }
+        }
+        if let Some(session) = session {
+            let _ = session.driver.interrupt(expected).await;
+        }
+        Ok(
+            json!({"ok": true, "sessionId": session_id, "runtime": antigravity_acp::RUNTIME_TYPE, "runtimeId": runtime_id}),
+        )
+    }
+
+    async fn antigravity_session_close(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (_runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let instance = self
+            .instance(antigravity_acp::RUNTIME_TYPE, &runtime_id)
+            .await;
+        instance.lock().await.sessions.remove(session_id);
+        let session = self
+            .antigravity_sessions
+            .lock()
+            .await
+            .remove(&(runtime_id.clone(), session_id.to_string()));
+        if let Some(session) = session {
+            session.driver.close().await;
+        }
+        Ok(json!({
+            "sessionId": session_id,
+            "ownerGeneration": params.get("ownerGeneration").cloned().unwrap_or(json!(1)),
+            "phase": "closed",
+            "runtime": antigravity_acp::RUNTIME_TYPE,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    async fn antigravity_session_notices(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (_runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let session = self
+            .antigravity_sessions
+            .lock()
+            .await
+            .get(&(runtime_id.clone(), session_id.to_string()))
+            .cloned();
+        let notices = match session {
+            Some(session) => session.driver.pending_notices().await,
+            None => Vec::new(),
+        };
+        Ok(json!({
+            "notices": notices,
+            "runtime": antigravity_acp::RUNTIME_TYPE,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    async fn antigravity_interaction_respond(
+        &self,
+        params: &Value,
+    ) -> Result<Value, RuntimeFailure> {
+        let (_runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let notice_id = params.get("noticeId").and_then(Value::as_str).unwrap_or("");
+        let action_id = params
+            .get("actionId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let input_data = params.get("inputData").cloned();
+        let session = self
+            .antigravity_sessions
+            .lock()
+            .await
+            .get(&(runtime_id.clone(), session_id.to_string()))
+            .cloned();
+        let Some(session) = session else {
+            return Ok(json!({
+                "ok": false,
+                "code": "notice_not_found",
+                "message": "这个待处理请求已失效，请刷新会话。",
+                "sessionId": session_id,
+                "runtime": antigravity_acp::RUNTIME_TYPE,
+                "runtimeId": runtime_id,
+            }));
+        };
+        let request_id = {
+            let host = session.host.lock().await;
+            host.request_id_for_notice(notice_id).map(str::to_string)
+        };
+        let Some(request_id) = request_id else {
+            return Ok(json!({
+                "ok": false,
+                "code": "notice_not_found",
+                "message": "这个待处理请求已失效，请刷新会话。",
+                "sessionId": session_id,
+                "runtime": antigravity_acp::RUNTIME_TYPE,
+                "runtimeId": runtime_id,
+            }));
+        };
+        let answer = if action_id == "submit"
+            || input_data
+                .as_ref()
+                .is_some_and(|value| value.get("answers").is_some())
+        {
+            driver::Answer::Question(input_data.clone().unwrap_or(json!({})))
+        } else {
+            driver::Answer::Approval {
+                action_id: action_id.clone(),
+                input: input_data,
+            }
+        };
+        if let Err(error) = session.driver.respond(&request_id, answer).await {
+            return Ok(json!({
+                "ok": false,
+                "code": error.code,
+                "message": error.message,
+                "sessionId": session_id,
+                "runtime": antigravity_acp::RUNTIME_TYPE,
+                "runtimeId": runtime_id,
+            }));
+        }
+        let mut resolved_notice = session
+            .driver
+            .pending_notice(&request_id)
+            .await
+            .unwrap_or_else(|| json!({"noticeId": notice_id, "context": {"approvalSource": {"requestId": request_id}}}));
+        resolved_notice["noticeId"] = json!(notice_id);
+        resolved_notice["status"] = json!(if action_id.starts_with("reject")
+            || action_id.starts_with("cancel")
+        {
+            "cancelled"
+        } else {
+            "resolved"
+        });
+        resolved_notice["metadata"] = json!({"outcome": action_id});
+        let notifications = {
+            let mut host = session.host.lock().await;
+            host.forget_request(&request_id);
+            host.on_event(driver::DriverEvent::NoticeUpdate {
+                payload: resolved_notice,
+            })
+            .await
+        };
+        {
+            let host = session.host.lock().await;
+            let _guard = host.notice_chain.lock().await;
+            if let Some(reporter) = self.reporter().await {
+                let _ = reporter.notify_many(&notifications).await;
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "noticeId": notice_id,
+            "actionId": action_id,
+            "sessionId": session_id,
+            "runtime": antigravity_acp::RUNTIME_TYPE,
+            "runtimeId": runtime_id,
+        }))
+    }
+
+    async fn antigravity_selections_update(&self, params: &Value) -> Result<Value, RuntimeFailure> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let selections = params
+            .get("selections")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let instance = self
+            .instance(antigravity_acp::RUNTIME_TYPE, &runtime_id)
+            .await;
+        let mut guard = instance.lock().await;
+        let Some(record) = guard.sessions.get_mut(session_id) else {
+            return Err(RuntimeFailure::new(
+                "session_not_found",
+                "session not found",
+            ));
+        };
+        for (key, value) in selections {
+            match value.as_str() {
+                Some(value) => {
+                    record.selections.insert(key, value.to_string());
+                }
+                None => {
+                    record.selections.remove(&key);
+                }
+            }
+        }
+        let model = record.selections.get("model").cloned();
+        let permission = record.selections.get("permission").cloned();
+        let record_selections = record.selections.clone();
+        let state = json!({
+            "sessionId": record.session_id,
+            "runtime": runtime_type,
+            "runtimeId": runtime_id,
+            "externalSessionId": record.external_session_id,
+            "status": record.status,
+            "runId": record.run_id,
+            "selections": record.selections,
+            "statusReason": null,
+            "error": null,
+            "metadata": record.metadata,
+        });
+        drop(guard);
+        if let Some(session) = self
+            .antigravity_sessions
+            .lock()
+            .await
+            .get(&(runtime_id.clone(), session_id.to_string()))
+            .cloned()
+        {
+            // Store the confirmed selections so a later spawn applies them
+            // before the first prompt (the ACP process may be idle-reclaimed).
+            session
+                .driver
+                .set_pending_selections(record_selections.clone());
+            let patch = driver::SelectionPatch {
+                model,
+                effort: None,
+                permission_mode: permission,
+            };
+            if session.driver.is_connected().await
+                && (patch.model.is_some() || patch.permission_mode.is_some())
+            {
+                session.driver.set_options(patch).await?;
+            }
+        }
+        Ok(json!({"ok": true, "state": state, "runtime": runtime_type, "runtimeId": runtime_id}))
+    }
+
+    async fn antigravity_session_sync(
+        &self,
+        params: &Value,
+        instance: &Arc<Mutex<Instance>>,
+    ) -> Result<Value, RuntimeFailure> {
+        let (runtime_type, runtime_id) = runtime_identity(params);
+        let session_id = params.get("sessionId").cloned().unwrap_or(Value::Null);
+        let external = {
+            let guard = instance.lock().await;
+            let from_record = session_id
+                .as_str()
+                .and_then(|id| guard.sessions.get(id))
+                .map(|record| record.external_session_id.clone());
+            from_record.or_else(|| {
+                params
+                    .get("externalSessionId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            })
+        };
+        let Some(external) = external else {
+            return Ok(json!({
+                "accepted": false,
+                "background": false,
+                "sessionId": session_id,
+                "externalSessionId": Value::Null,
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            }));
+        };
+        let session = session_id.as_str().and_then(|id| {
+            self.antigravity_sessions
+                .try_lock()
+                .ok()
+                .and_then(|map| map.get(&(runtime_id.clone(), id.to_string())).cloned())
+        });
+        let state = instance.lock().await.antigravity.clone();
+        let gemini = match (&session, &state) {
+            (Some(session), _) => session.driver.driver_gemini_dir(),
+            (None, Some(state)) => state.gemini_dir.clone(),
+            (None, None) => antigravity_acp::gemini_dir(&json!({})),
+        };
+        let platform_id = session_id
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| external.clone());
+        let ext = external.clone();
+        let path = {
+            let gemini = gemini.clone();
+            let ext = ext.clone();
+            tokio::task::spawn_blocking(move || {
+                antigravity_acp::find_transcript_in_store(&gemini, &ext)
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+        let Some(path) = path else {
+            return Ok(json!({
+                "accepted": true,
+                "background": false,
+                "sessionId": platform_id,
+                "externalSessionId": external,
+                "items": 0,
+                "complete": true,
+                "pending": false,
+                "runtime": runtime_type,
+                "runtimeId": runtime_id,
+            }));
+        };
+        let ext = external.clone();
+        let items = match tokio::task::spawn_blocking(move || {
+            antigravity_acp::project_history(&ext, &path)
+        })
+        .await
+        {
+            Ok(Ok(items)) => items,
+            Ok(Err(error)) => {
+                return Err(RuntimeFailure::new(
+                    "runtime_upstream_error",
+                    format!("读取历史失败：{error}"),
+                ))
+            }
+            Err(error) => {
+                return Err(RuntimeFailure::new(
+                    "runtime_upstream_error",
+                    format!("读取历史失败：{error}"),
+                ))
+            }
+        };
+        let count = items.len();
+        if count > 0 {
+            let source_observed = items.iter().rev().find_map(|item| item.updated_at.clone());
+            let wire: Vec<Value> = items
+                .into_iter()
+                .map(|item| {
+                    item.to_json(
+                        &platform_id,
+                        antigravity_acp::RUNTIME_TYPE,
+                        &external,
+                        &item.id,
+                    )
+                })
+                .collect();
+            let payload = json!({
+                "sessionId": platform_id,
+                "externalSessionId": external,
+                "runtime": antigravity_acp::RUNTIME_TYPE,
+                "runtimeId": runtime_id,
+                "complete": true,
+                "items": wire,
+                "sourceObservedAt": source_observed,
+            });
+            if let Some(reporter) = self.reporter().await {
+                let _ = reporter.notify("timeline.sync", payload).await;
+            }
+        }
+        Ok(json!({
+            "accepted": true,
+            "background": false,
+            "sessionId": platform_id,
             "externalSessionId": external,
             "items": count,
             "complete": true,
@@ -3260,8 +4666,8 @@ impl RuntimeManager {
         if runtime_type == "codex" {
             return self.start_codex(&runtime_id, &config).await;
         }
-        if runtime_type == "antigravity-desktop" {
-            return self.start_desktop(&runtime_id, &config).await;
+        if runtime_type == antigravity_acp::RUNTIME_TYPE {
+            return self.start_antigravity(&runtime_id, &config).await;
         }
         if Self::driver_kind(&runtime_type) == Some(driver::DriverKind::Claude) {
             return self.start_claude(&runtime_id, &config).await;
@@ -3395,55 +4801,73 @@ impl RuntimeManager {
         }))
     }
 
-    async fn start_desktop(
+    /// Start (or keep) the Antigravity ACP runtime: probe `agy acp`, store
+    /// config, register the transcript sync state and start the scan loop.
+    async fn start_antigravity(
         &self,
         runtime_id: &str,
         config: &Value,
     ) -> Result<Value, RuntimeFailure> {
-        antigravity_desktop::ping().await?;
-        let instance = self.instance("antigravity-desktop", runtime_id).await;
-        let existing = instance.lock().await.desktop.clone();
-        let bridge = match existing {
-            Some(existing) => existing,
-            None => {
-                let bridge = antigravity_desktop::DesktopBridge::new(self.reporter.clone());
-                bridge
-                    .start(&self.connector_id.read().await.clone(), runtime_id)
-                    .await?;
-                instance.lock().await.desktop = Some(bridge.clone());
-                bridge
-            }
+        let config = if config.is_object() {
+            config.clone()
+        } else {
+            json!({})
         };
-        bridge
-            .start(&self.connector_id.read().await.clone(), runtime_id)
-            .await?;
-        {
+        let probe = antigravity_acp::probe(&config).await;
+        if let Some(reason) = probe.reason.clone() {
+            return Err(RuntimeFailure::new(
+                "runtime_unavailable",
+                format!("Antigravity ACP 不可用：{reason}"),
+            ));
+        }
+        let connector_id = self.connector_id.read().await.clone();
+        let gemini = antigravity_acp::gemini_dir(&config);
+        let instance = self.instance("antigravity-acp", runtime_id).await;
+        let already_syncing = {
             let mut guard = instance.lock().await;
-            guard.runtime_type = "antigravity-desktop".to_string();
-            guard.config = if config.is_object() {
-                config.clone()
-            } else {
-                json!({})
-            };
+            guard.runtime_type = "antigravity-acp".to_string();
+            guard.config = config.clone();
             guard.running = true;
+            guard.antigravity.is_some()
+        };
+        if !already_syncing {
+            let namespace = format!(
+                "{connector_id}:antigravity-acp:{runtime_id}:{}",
+                gemini.display()
+            );
+            let state = Arc::new(antigravity_acp::AgySyncState::new(
+                namespace,
+                runtime_id.to_string(),
+                gemini,
+            ));
+            instance.lock().await.antigravity = Some(state.clone());
+            let reporter = self.reporter.clone();
+            tokio::spawn(async move {
+                loop {
+                    let current_reporter = reporter.read().await.clone();
+                    agy_sync_once(&state, current_reporter).await;
+                    tokio::time::sleep(DSH_SYNC_INTERVAL).await;
+                }
+            });
         }
         Ok(json!({
             "runtimeId": runtime_id,
-            "runtime": "antigravity-desktop",
+            "runtime": "antigravity-acp",
             "status": "running",
+            "phase": {"code": "ready", "message": "Antigravity ACP 已就绪", "retryable": false},
             "instanceId": format!("native-{runtime_id}"),
         }))
     }
 
-    /// Route antigravity-desktop RPCs to the sidecar bridge. Lifecycle and
+    /// Route `antigravity-acp` session RPCs to the ACP driver. Lifecycle and
     /// config RPCs stay in the generic path.
-    async fn dispatch_desktop(
+    async fn dispatch_antigravity(
         &self,
         method: &str,
         params: &Value,
     ) -> Option<Result<Value, RuntimeFailure>> {
         let (runtime_type, runtime_id) = runtime_identity(params);
-        if runtime_type != antigravity_desktop::RUNTIME_DESKTOP {
+        if runtime_type != antigravity_acp::RUNTIME_TYPE {
             return None;
         }
         match method {
@@ -3452,89 +4876,66 @@ impl RuntimeManager {
             | "runtime.configSchema"
             | "runtime.validateConfig"
             | "runtime.config"
-            | "runtime.discover" => return None,
+            | "runtime.discover"
+            | "runtime.capabilities"
+            | "runtime.permissionCatalog"
+            | "runtime.commands"
+            | "session.commands"
+            | "session.capabilities"
+            | "session.state"
+            | "session.planning.get"
+            | "session.planning.execute"
+            | "session.planning.operation"
+            | "session.goal.get"
+            | "session.goal.execute"
+            | "session.goal.operation"
+            | "session.goal.forget" => return None,
             _ => {}
         }
         let instance = self.instance(&runtime_type, &runtime_id).await;
-        let bridge = instance.lock().await.desktop.clone();
-        let Some(bridge) = bridge else {
-            return Some(match method {
-                "session.state" => Ok(json!({"state": null})),
-                "session.notices" => Ok(json!({"notices": []})),
-                "session.discover" => Ok(json!({"sessions": [], "nextCursor": null})),
-                "session.sync" => Ok(json!({
-                    "accepted": true,
-                    "background": true,
-                    "sessionId": params.get("sessionId").cloned().unwrap_or(Value::Null),
-                    "externalSessionId": params.get("externalSessionId").cloned().unwrap_or(Value::Null)
-                })),
-                "runtime.capabilities" | "session.capabilities" => Ok(json!({
-                    "capabilitySet": antigravity_desktop::capability_set(
-                        &runtime_id,
-                        params.get("sessionId").and_then(Value::as_str),
-                        Some(true),
-                    ),
-                    "runtime": runtime_type,
-                    "runtimeId": runtime_id,
-                })),
-                "runtime.modelCatalog" => Ok(json!({
+        let result = match method {
+            "runtime.modelCatalog" => {
+                // Build the catalog from the live ACP `configOptions` of any
+                // connected session in this runtime; never spawn for it.
+                let sessions: Vec<Arc<AntigravitySession>> = self
+                    .antigravity_sessions
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|((rt, _), _)| rt == &runtime_id)
+                    .map(|(_, session)| session.clone())
+                    .collect();
+                let mut catalog = json!({
                     "catalog": {"runtime": runtime_type, "runtimeId": runtime_id, "revision": 1, "models": []},
                     "runtime": runtime_type,
                     "runtimeId": runtime_id,
-                })),
-                "runtime.permissionCatalog" => Ok(json!({
-                    "catalog": {"runtime": runtime_type, "runtimeId": runtime_id, "revision": 1, "permissions": []},
-                    "runtime": runtime_type,
-                    "runtimeId": runtime_id,
-                })),
-                "runtime.commands" | "session.commands" => {
-                    Ok(json!({"commands": [], "runtime": runtime_type, "runtimeId": runtime_id}))
+                });
+                for session in sessions {
+                    let candidate = session.driver.model_catalog(&runtime_id);
+                    if candidate["catalog"]["models"]
+                        .as_array()
+                        .is_some_and(|models| !models.is_empty())
+                    {
+                        catalog = candidate;
+                        break;
+                    }
                 }
-                _ => Err(RuntimeFailure::new(
-                    "runtime_unavailable",
-                    "请打开 Antigravity 桌面，并启用 Agentary Bridge 插件。",
-                )),
-            });
-        };
-        let result = match method {
-            "runtime.capabilities" => Ok(bridge.runtime_capabilities(params).await),
-            "runtime.modelCatalog" => Ok(bridge.model_catalog(params).await),
-            "runtime.permissionCatalog" => Ok(json!({
-                "catalog": {"runtime": runtime_type, "runtimeId": runtime_id, "revision": 1, "permissions": []},
-                "runtime": runtime_type,
-                "runtimeId": runtime_id,
-            })),
-            "runtime.commands" | "session.commands" => {
-                Ok(json!({"commands": [], "runtime": runtime_type, "runtimeId": runtime_id}))
+                Ok(catalog)
             }
-            "session.discover" => bridge.session_discover().await,
-            "session.create" => bridge.session_create(params).await,
-            "session.send_message" => bridge.session_send_message(params).await,
-            "session.state" => {
-                let session_id = params
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                Ok(bridge.session_state(params, session_id).await)
-            }
-            "session.capabilities" => Ok(bridge.session_capabilities(params).await),
-            "session.selections.update" => bridge.session_selections_update(params).await,
-            "session.sync" => bridge.session_sync(params).await,
-            "session.close" => Ok(bridge.session_close(params).await),
-            "session.notices" => Ok(json!({"notices": []})),
-            "interaction.respond" => Err(RuntimeFailure::new(
-                "agent_capability_unsupported",
-                "Antigravity 桌面桥接没有待处理的审批或提问。",
-            )),
+            "session.discover" => self.antigravity_session_discover(params).await,
+            "session.create" => self.antigravity_session_create(params).await,
+            "session.send_message" => self.antigravity_session_send(params).await,
+            "session.interrupt" => self.antigravity_session_interrupt(params).await,
+            "session.close" => self.antigravity_session_close(params).await,
+            "session.notices" => self.antigravity_session_notices(params).await,
+            "interaction.respond" => self.antigravity_interaction_respond(params).await,
+            "session.sync" => self.antigravity_session_sync(params, &instance).await,
+            "session.selections.update" => self.antigravity_selections_update(params).await,
             "session.steer" => Err(RuntimeFailure::new(
                 "agent_capability_unsupported",
                 "这个 Agent 不支持运行中追加指令",
             )),
-            "session.interrupt" => bridge.session_interrupt(params).await,
-            other => Err(RuntimeFailure::new(
-                "unsupported_method",
-                format!("native connector does not implement {other}"),
-            )),
+            _ => return None,
         };
         Some(result)
     }
@@ -3542,16 +4943,11 @@ impl RuntimeManager {
     async fn stop(&self, params: &Value) -> Result<Value, RuntimeFailure> {
         let (runtime_type, runtime_id) = runtime_identity(params);
         let instance = self.instance(&runtime_type, &runtime_id).await;
-        let (dsh_state, codex_runtime, client, bridge) = {
+        let (dsh_state, codex_runtime, client) = {
             let mut guard = instance.lock().await;
             guard.running = false;
             guard.sessions.clear();
-            (
-                guard.dsh.take(),
-                guard.codex.take(),
-                guard.acp.take(),
-                guard.desktop.take(),
-            )
+            (guard.dsh.take(), guard.codex.take(), guard.acp.take())
         };
         if let Some(dsh_state) = dsh_state {
             dsh_state.stop().await;
@@ -3562,8 +4958,8 @@ impl RuntimeManager {
         if let Some(client) = client {
             client.shutdown().await;
         }
-        if let Some(bridge) = bridge {
-            bridge.stop().await;
+        if runtime_type == antigravity_acp::RUNTIME_TYPE {
+            self.close_all_antigravity_sessions(&runtime_id).await;
         }
         Ok(json!({
             "runtimeId": runtime_id,
@@ -3626,12 +5022,36 @@ impl RuntimeManager {
 
     async fn permission_catalog(&self, params: &Value) -> Result<Value, RuntimeFailure> {
         let (runtime_type, runtime_id) = runtime_identity(params);
+        let permissions: Vec<Value> = if runtime_type == claude::RUNTIME_TYPE {
+            claude_protocol::PERMISSION_MODES
+                .iter()
+                .map(|(mode, label, description, default)| {
+                    json!({
+                        "id": mode,
+                        "selectionId": claude_protocol::permission_selection_id(mode),
+                        "displayName": label,
+                        "description": description,
+                        "default": default,
+                        "metadata": {
+                            "source": "claude.static-permissions",
+                            "enabled": true,
+                            "i18n": {
+                                "labelKey": format!("dashboard.new.permissionModes.claude.{mode}.label"),
+                                "descriptionKey": format!("dashboard.new.permissionModes.claude.{mode}.description"),
+                            },
+                        },
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(json!({
             "catalog": {
                 "runtime": runtime_type,
                 "runtimeId": runtime_id,
                 "revision": 1,
-                "permissions": []
+                "permissions": permissions
             },
             "runtime": runtime_type,
             "runtimeId": runtime_id
@@ -3643,6 +5063,9 @@ impl RuntimeManager {
         match Self::driver_kind(&runtime_type) {
             Some(driver::DriverKind::Dsh) => self.dsh_session_create(params).await,
             Some(driver::DriverKind::Claude) => self.claude_session_create(params).await,
+            Some(driver::DriverKind::AntigravityAcp) => {
+                return self.antigravity_session_create(params).await
+            }
             _ => Err(RuntimeFailure::new(
                 "runtime_unavailable",
                 format!("{runtime_type} native session adapter is not available in this build"),
@@ -3805,6 +5228,26 @@ impl RuntimeManager {
             .get("sessionId")
             .and_then(Value::as_str)
             .unwrap_or("");
+        if Self::driver_kind(&runtime_type) == Some(driver::DriverKind::Claude) {
+            let has_record = {
+                let instance = self.instance(&runtime_type, &runtime_id).await;
+                let guard = instance.lock().await;
+                guard.sessions.contains_key(session_id)
+            };
+            if !has_record {
+                if let Some(external) = params
+                    .get("externalSessionId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    // A Claude transcript on disk is a real session even when
+                    // the Connector has no in-memory record for it yet.
+                    let _ = self
+                        .hydrate_claude_record(&runtime_id, session_id, external, params)
+                        .await;
+                }
+            }
+        }
         let instance = self.instance(&runtime_type, &runtime_id).await;
         let guard = instance.lock().await;
         let Some(record) = guard.sessions.get(session_id) else {
@@ -3852,6 +5295,23 @@ impl RuntimeManager {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        if Self::driver_kind(&runtime_type) == Some(driver::DriverKind::Claude) {
+            let has_record = {
+                let instance = self.instance(&runtime_type, &runtime_id).await;
+                let guard = instance.lock().await;
+                guard.sessions.contains_key(session_id)
+            };
+            if !has_record {
+                if let Some(external) = params
+                    .get("externalSessionId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                {
+                    self.hydrate_claude_record(&runtime_id, session_id, external, params)
+                        .await?;
+                }
+            }
+        }
         let instance = self.instance(&runtime_type, &runtime_id).await;
         let mut guard = instance.lock().await;
         let Some(record) = guard.sessions.get_mut(session_id) else {
@@ -3871,10 +5331,9 @@ impl RuntimeManager {
             }
         }
         let external = record.external_session_id.clone();
-        let (model_selection, reasoning_selection, permission_selection) = (
+        let (model_selection, permission_selection) = (
             record.selections.get("model").cloned(),
-            record.selections.get("reasoning").cloned(),
-            record.selections.get("permissionMode").cloned(),
+            record.selections.get("permission").cloned(),
         );
         let selections_map: serde_json::Map<String, Value> = record
             .selections
@@ -3899,7 +5358,6 @@ impl RuntimeManager {
                 &runtime_id,
                 session_id,
                 model_selection.as_deref(),
-                reasoning_selection.as_deref(),
                 permission_selection.as_deref(),
             )
             .await?;
@@ -4162,6 +5620,24 @@ async fn claude_sync_once(state: &Arc<claude::ClaudeSyncState>, reporter: Option
                 return;
             }
         };
+    // Mirror App-created transcripts into the Claude desktop's CCD session
+    // store (see `claude::apply_desktop_sync`): without a record there the
+    // phone-started conversation never shows in the desktop sidebar.
+    {
+        let home = state.home.clone();
+        let sessions = scan.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let Some(root) = claude::desktop_sessions_root(&home) else {
+                return;
+            };
+            let index = claude::scan_desktop_index(&root);
+            let (removed, written) = claude::apply_desktop_sync(&root, &sessions, &index);
+            if removed > 0 || written > 0 {
+                tracing::info!(removed, written, "claude desktop session records synced");
+            }
+        })
+        .await;
+    }
     let now = crate::time::utc_now();
     let mut notifications: Vec<Value> = Vec::new();
     let mut inventory: Vec<Value> = Vec::new();
@@ -4315,6 +5791,188 @@ async fn claude_sync_once(state: &Arc<claude::ClaudeSyncState>, reporter: Option
             "sessionId": platform,
             "externalSessionId": external,
             "runtime": "claude",
+            "runtimeId": state.runtime_id,
+            "complete": true,
+            "items": items,
+            "sourceObservedAt": source_observed,
+        });
+        let _ = reporter.notify("timeline.sync", params).await;
+    }
+    {
+        let mut published = state.published.lock().unwrap();
+        for session in &scan {
+            published.insert(session.external_id.clone(), session.fingerprint.clone());
+        }
+    }
+    // Sessions seen in a previous scan (persisted across Connector restarts)
+    // but gone from the local transcript directory now (deleted on this
+    // machine) must stop showing on phones: report them as `missing` once so
+    // the Server archives the row.
+    let present: HashSet<String> = scan
+        .iter()
+        .map(|session| session.external_id.clone())
+        .collect();
+    let seen_before = state.load_seen();
+    let gone: Vec<String> = seen_before.difference(&present).cloned().collect();
+    if !gone.is_empty() {
+        let mut missing: Vec<Value> = Vec::new();
+        for external_id in &gone {
+            let platform = claude::platform_session_id(&state.namespace, external_id);
+            missing.push(json!({
+                "method": "session.meta.upsert",
+                "params": {
+                    "runtime": "claude",
+                    "runtimeId": state.runtime_id,
+                    "sessionId": platform,
+                    "externalSessionId": external_id,
+                    "sourceState": {
+                        "availability": "missing",
+                        "reason": "claude.transcript missing",
+                        "observedAt": now,
+                        "observationOrigin": "inventory"
+                    },
+                    "metadata": {
+                        "source": "claude.transcripts",
+                        "hidden": true,
+                        "local_state": "deleted",
+                        "subagent": false
+                    }
+                }
+            }));
+        }
+        let _ = post_dsh_notifications(&reporter, &missing).await;
+        let mut published = state.published.lock().unwrap();
+        let mut status = state.last_status.lock().unwrap();
+        for external_id in &gone {
+            published.remove(external_id);
+            status.remove(external_id);
+        }
+    }
+    state.save_seen(&present);
+}
+
+/// One round of the periodic agy transcript sync: scan
+/// `<gemini_dir>/antigravity-cli/brain` and publish meta/inventory/timeline.
+async fn agy_sync_once(
+    state: &Arc<antigravity_acp::AgySyncState>,
+    reporter: Option<IngestReporter>,
+) {
+    let Some(reporter) = reporter else {
+        return;
+    };
+    let scan_state = state.clone();
+    let scan = match tokio::task::spawn_blocking(move || {
+        antigravity_acp::scan_sessions(&scan_state.gemini_dir)
+    })
+    .await
+    {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            tracing::warn!(%error, "agy transcript scan failed");
+            return;
+        }
+    };
+    let now = crate::time::utc_now();
+    let mut notifications: Vec<Value> = Vec::new();
+    let mut inventory: Vec<Value> = Vec::new();
+    let mut changed: Vec<(String, String, PathBuf)> = Vec::new();
+    for session in &scan {
+        let platform = antigravity_acp::platform_session_id(&state.namespace, &session.external_id);
+        let last_iso = dsh::millis_iso(session.last_activity_ms.max(session.created_at_ms));
+        let created_iso = dsh::millis_iso(session.created_at_ms);
+        let meta = json!({
+            "runtime": antigravity_acp::RUNTIME_TYPE,
+            "runtimeId": state.runtime_id,
+            "sessionId": platform,
+            "externalSessionId": session.external_id,
+            "title": session.title,
+            "cwd": Value::Null,
+            "orderingTime": created_iso,
+            "lastActivityAt": last_iso,
+            "sourceObservedAt": last_iso,
+            "sourceState": {
+                "availability": "available",
+                "reason": "antigravity.local_conversations",
+                "observedAt": now,
+                "observationOrigin": "inventory"
+            },
+            "metadata": {
+                "source": "antigravity.transcripts",
+                "hidden": false,
+                "local_state": "active",
+                "subagent": false
+            }
+        });
+        let previous = state
+            .published
+            .lock()
+            .unwrap()
+            .get(&session.external_id)
+            .cloned();
+        if previous.as_deref() != Some(session.fingerprint.as_str()) {
+            notifications.push(json!({"method": "session.meta.upsert", "params": meta}));
+            changed.push((
+                platform.clone(),
+                session.external_id.clone(),
+                session.log_path.clone(),
+            ));
+        }
+        inventory.push(json!({
+            "sessionId": platform,
+            "externalSessionId": session.external_id,
+            "runtime": antigravity_acp::RUNTIME_TYPE,
+            "runtimeId": state.runtime_id,
+            "sourceState": {
+                "availability": "available",
+                "reason": "antigravity.local_conversations",
+                "observedAt": now,
+                "observationOrigin": "inventory"
+            }
+        }));
+    }
+    notifications.push(json!({
+        "method": "session.inventory.begin",
+        "params": {"runtime": antigravity_acp::RUNTIME_TYPE, "runtimeId": state.runtime_id},
+    }));
+    notifications.push(json!({
+        "method": "session.inventory.complete",
+        "params": {
+            "runtime": antigravity_acp::RUNTIME_TYPE,
+            "runtimeId": state.runtime_id,
+            "complete": true,
+            "sessions": inventory,
+        },
+    }));
+    let _ = post_dsh_notifications(&reporter, &notifications).await;
+    for (platform, external, path) in changed {
+        let ext = external.clone();
+        let items = match tokio::task::spawn_blocking(move || {
+            antigravity_acp::project_history(&ext, &path)
+        })
+        .await
+        {
+            Ok(Ok(items)) => items,
+            _ => continue,
+        };
+        if items.is_empty() {
+            continue;
+        }
+        let source_observed = items.iter().rev().find_map(|item| item.updated_at.clone());
+        let items: Vec<Value> = items
+            .into_iter()
+            .map(|item| {
+                item.to_json(
+                    &platform,
+                    antigravity_acp::RUNTIME_TYPE,
+                    &external,
+                    &item.id,
+                )
+            })
+            .collect();
+        let params = json!({
+            "sessionId": platform,
+            "externalSessionId": external,
+            "runtime": antigravity_acp::RUNTIME_TYPE,
             "runtimeId": state.runtime_id,
             "complete": true,
             "items": items,
@@ -5263,6 +6921,57 @@ mod tests {
     use crate::ingest::TokenSource;
 
     #[test]
+    fn claude_permission_catalog_publishes_every_mode() {
+        let manager = RuntimeManager::new();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let response = runtime
+            .block_on(manager.dispatch(
+                "runtime.permissionCatalog",
+                &json!({"runtime": "claude", "runtimeId": "claude"}),
+            ))
+            .unwrap();
+        let permissions = response["catalog"]["permissions"].as_array().unwrap();
+        let ids: Vec<&str> = permissions
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "default",
+                "acceptEdits",
+                "plan",
+                "auto",
+                "bypassPermissions"
+            ]
+        );
+        let default = permissions
+            .iter()
+            .find(|p| p["id"] == json!("default"))
+            .unwrap();
+        assert_eq!(default["default"], json!(true));
+        for item in permissions {
+            let selection = item["selectionId"].as_str().unwrap();
+            let mode = item["id"].as_str().unwrap();
+            assert_eq!(
+                claude_protocol::resolve_permission_selection(selection),
+                Some(mode)
+            );
+        }
+        // Non-Claude runtimes keep the empty catalog.
+        let empty = runtime
+            .block_on(manager.dispatch(
+                "runtime.permissionCatalog",
+                &json!({"runtime": "dsh", "runtimeId": "dsh"}),
+            ))
+            .unwrap();
+        assert!(empty["catalog"]["permissions"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn claude_model_catalog_defaults_to_aliases_and_prefers_configured() {
         // Without a configured model the catalog still lists usable aliases,
         // so the client's model picker is not empty.
@@ -5356,7 +7065,8 @@ mod tests {
             .iter()
             .map(|item| item["runtimeType"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["codex", "dsh", "antigravity-desktop", "claude"]);
+        assert_eq!(names, vec!["codex", "dsh", "antigravity-acp", "claude"]);
+        assert!(!names.contains(&"antigravity-desktop"));
         for item in value["runtimeTypes"].as_array().unwrap() {
             assert!(item["available"].is_boolean());
             if item["instancePolicy"] == "single" {
@@ -5399,18 +7109,163 @@ mod tests {
             }
             assert!(ids.contains(&"session.send_message"));
         }
+        // Claude publishes a permission catalog; DSH/ACP runs answer it empty.
+        let claude_ids = capability_set("claude", "claude", None);
+        assert!(claude_ids["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["capabilityId"] == json!("catalog.permission")));
+        let dsh_ids = capability_set("dsh", "dsh", None);
+        assert!(!dsh_ids["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["capabilityId"] == json!("catalog.permission")));
+        assert_eq!(
+            descriptor("claude")["capabilities"]["permissionCatalog"],
+            json!(true)
+        );
         let manager = RuntimeManager::new();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let discovery = runtime.block_on(manager.discover());
         for item in discovery["runtimeTypes"].as_array().unwrap() {
             if matches!(
                 item["runtimeType"].as_str(),
-                Some("codex" | "claude" | "antigravity-desktop" | "dsh")
+                Some("codex" | "claude" | "antigravity-acp" | "dsh")
             ) {
                 assert_eq!(item["capabilities"]["workspacePreparation"], json!(false));
                 assert_eq!(item["capabilities"]["asyncCreation"], json!(false));
             }
         }
+    }
+
+    #[test]
+    fn antigravity_descriptor_is_acp_stdio_with_expected_config_schema() {
+        let descriptor = descriptor("antigravity-acp");
+        assert_eq!(descriptor["runtimeType"], json!("antigravity-acp"));
+        assert_eq!(descriptor["displayName"], json!("Antigravity"));
+        assert_eq!(descriptor["implementationType"], json!("acp-stdio"));
+        assert!(descriptor["available"].is_boolean());
+        if descriptor["available"] == json!(true) {
+            assert_eq!(descriptor["reason"], Value::Null);
+        } else {
+            assert!(descriptor["reason"].is_string());
+        }
+        let schema = config_schema("antigravity-acp");
+        for key in [
+            "agyPath",
+            "geminiDir",
+            "authMode",
+            "permissionMode",
+            "extraArgs",
+            "environment",
+        ] {
+            assert!(
+                schema["schema"]["properties"].get(key).is_some(),
+                "missing antigravity-acp config property {key}"
+            );
+        }
+        assert_eq!(
+            schema["schema"]["properties"]["authMode"]["enum"],
+            json!(["agy-login", "api-key", "agent-platform"])
+        );
+        assert_eq!(schema["defaults"]["authMode"], json!("agy-login"));
+        assert_eq!(schema["defaults"]["permissionMode"], json!("default"));
+        assert_eq!(
+            schema["schema"]["properties"]["environment"]["type"],
+            json!("object")
+        );
+        let ids: Vec<&str> = descriptor["configSchema"]["uiSchema"]["order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(ids.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn antigravity_dispatch_routes_and_read_only_rpcs_do_not_spawn_agy() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("spawned");
+        let script = directory.path().join("fake-agy.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch \"{}\"\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manager = RuntimeManager::new();
+        manager.set_connector_id("conn_test").await;
+        manager.set_state_dir(directory.path().join("state")).await;
+        let instance = manager.instance("antigravity-acp", "antigravity-acp").await;
+        let gemini = directory.path().join("gemini");
+        {
+            let mut guard = instance.lock().await;
+            guard.config =
+                json!({"agyPath": script.to_string_lossy(), "geminiDir": gemini.to_string_lossy()});
+            guard.antigravity = Some(Arc::new(antigravity_acp::AgySyncState::new(
+                "conn_test".to_string(),
+                "antigravity-acp".to_string(),
+                gemini.clone(),
+            )));
+        }
+        for (method, params) in [
+            (
+                "session.discover",
+                json!({"runtime": "antigravity-acp", "runtimeId": "antigravity-acp"}),
+            ),
+            (
+                "session.notices",
+                json!({"runtime": "antigravity-acp", "runtimeId": "antigravity-acp", "sessionId": "s1"}),
+            ),
+            (
+                "session.state",
+                json!({"runtime": "antigravity-acp", "runtimeId": "antigravity-acp", "sessionId": "s1"}),
+            ),
+        ] {
+            let _ = manager.dispatch(method, &params).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !marker.exists(),
+            "read-only antigravity RPCs must not spawn agy"
+        );
+        // session.discover returns agy conversations from the transcript store.
+        let brain = directory
+            .path()
+            .join("gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join("conv-x")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&brain).unwrap();
+        std::fs::write(
+            brain.join("transcript.jsonl"),
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hi","created_at":"2026-12-24T10:00:00Z"}"#,
+        )
+        .unwrap();
+        let discovered = manager
+            .dispatch(
+                "session.discover",
+                &json!({"runtime": "antigravity-acp", "runtimeId": "antigravity-acp"}),
+            )
+            .await
+            .unwrap();
+        let sessions = discovered["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["externalSessionId"], json!("conv-x"));
+        assert_eq!(sessions[0]["runtime"], json!("antigravity-acp"));
+        assert!(sessions[0]["sessionId"]
+            .as_str()
+            .unwrap()
+            .starts_with("sess_agy_"));
     }
 
     #[tokio::test]
@@ -5535,7 +7390,7 @@ mod tests {
             acp: Some(client),
             dsh: Some(state),
             codex: None,
-            desktop: None,
+            antigravity: None,
             claude: None,
             sessions: HashMap::new(),
         }))
@@ -5768,14 +7623,6 @@ mod tests {
             )
             .unwrap();
 
-        let antigravity_app_data = directory.path().join("antigravity");
-        std::fs::create_dir_all(antigravity_app_data.join("annotations")).unwrap();
-        std::fs::write(
-            antigravity_app_data.join("annotations/conv-archived-1.pbtxt"),
-            r#"title:"A" archived:true"#,
-        )
-        .unwrap();
-
         let manager = Arc::new(RuntimeManager::new());
         manager.set_connector_id("conn_test").await;
         manager.set_state_dir(state_dir).await;
@@ -5791,11 +7638,6 @@ mod tests {
                     "codex",
                     "rti_codex",
                     json!({"codexHome": codex_home.to_string_lossy()}),
-                ),
-                (
-                    "antigravity-desktop",
-                    "rti_antigravity",
-                    json!({"appData": antigravity_app_data.to_string_lossy()}),
                 ),
             ] {
                 targets.insert(
@@ -5856,10 +7698,6 @@ mod tests {
             BTreeSet::from([
                 ("codex".to_string(), "codex-archived-1".to_string()),
                 ("dsh".to_string(), "dsh-archived-1".to_string()),
-                (
-                    "antigravity-desktop".to_string(),
-                    "conv-archived-1".to_string()
-                ),
             ])
         );
         let initial_count = mock.notifications.lock().await.len();
@@ -6132,7 +7970,7 @@ mod live_projection_tests {
             acp: None,
             dsh: Some(state),
             codex: None,
-            desktop: None,
+            antigravity: None,
             claude: None,
             sessions,
         }));

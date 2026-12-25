@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (
@@ -84,6 +84,17 @@ CREATE TABLE IF NOT EXISTS sync_queue (
 CREATE INDEX IF NOT EXISTS sync_queue_pending_idx
     ON sync_queue (state, available_at, seq);
 
+CREATE TABLE IF NOT EXISTS runtime_operations (
+    operation_key TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL,
+    result_json TEXT,
+    updated_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS runtime_operations_expiry_idx
+    ON runtime_operations (expires_at);
+
 CREATE TABLE IF NOT EXISTS usage_files (
     source TEXT PRIMARY KEY,
     scanned TEXT,
@@ -115,6 +126,15 @@ pub struct Checkpoint {
     pub cursor: Option<Value>,
     pub metadata: Option<Value>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeOperationRecord {
+    pub fingerprint: String,
+    pub state: String,
+    pub result: Option<Value>,
+    pub updated_at: i64,
+    pub expires_at: i64,
 }
 
 impl StateStore {
@@ -274,6 +294,171 @@ impl StateStore {
             out.push((key, serde_json::from_str(&text)?));
         }
         Ok(out)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum OperationClaim {
+    Claimed,
+    Accepted(Value),
+    Pending,
+    Conflict,
+}
+
+impl StateStore {
+    /// Atomically claim one runtime operation. The caller may execute only on
+    /// `Claimed`; an already accepted operation replays its stored result; a
+    /// live pending row or a different fingerprint blocks re-execution.
+    pub fn operation_claim(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        now: i64,
+        expires_at: i64,
+    ) -> Result<OperationClaim, ConnectorError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let inserted = transaction.execute(
+            "INSERT INTO runtime_operations \
+             (operation_key, fingerprint, state, result_json, updated_at, expires_at) \
+             VALUES (?1, ?2, 'pending', NULL, ?3, ?4) \
+             ON CONFLICT (operation_key) DO NOTHING",
+            params![key, fingerprint, now, expires_at],
+        )?;
+        if inserted == 1 {
+            transaction.commit()?;
+            return Ok(OperationClaim::Claimed);
+        }
+        let row = transaction
+            .query_row(
+                "SELECT fingerprint, state, result_json, expires_at \
+                 FROM runtime_operations WHERE operation_key = ?1",
+                params![key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((existing_fingerprint, state, result_json, existing_expires)) = row else {
+            transaction.rollback()?;
+            return Err(ConnectorError::Invalid(
+                "runtime operation disappeared while claiming".into(),
+            ));
+        };
+        if existing_fingerprint != fingerprint {
+            transaction.rollback()?;
+            return Ok(OperationClaim::Conflict);
+        }
+        if state == "accepted" {
+            let result = result_json
+                .map(|text| serde_json::from_str::<Value>(&text))
+                .transpose()?
+                .unwrap_or(Value::Null);
+            transaction.commit()?;
+            return Ok(OperationClaim::Accepted(result));
+        }
+        if existing_expires > now {
+            transaction.commit()?;
+            return Ok(OperationClaim::Pending);
+        }
+        transaction.execute(
+            "UPDATE runtime_operations \
+             SET updated_at = ?2, expires_at = ?3 \
+             WHERE operation_key = ?1",
+            params![key, now, expires_at],
+        )?;
+        transaction.commit()?;
+        Ok(OperationClaim::Claimed)
+    }
+}
+
+impl StateStore {
+    /// Stored receipt for one runtime write operation (`session.send_message`
+    /// or `session.steer`) keyed by method/session/clientMessageId.
+    pub fn operation_get(
+        &self,
+        key: &str,
+    ) -> Result<Option<RuntimeOperationRecord>, ConnectorError> {
+        let connection = self.lock();
+        let row = connection
+            .query_row(
+                "SELECT fingerprint, state, result_json, updated_at, expires_at \
+                 FROM runtime_operations WHERE operation_key = ?1",
+                params![key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((fingerprint, state, result_json, updated_at, expires_at)) = row else {
+            return Ok(None);
+        };
+        let result = match result_json {
+            Some(text) => Some(serde_json::from_str(&text)?),
+            None => None,
+        };
+        Ok(Some(RuntimeOperationRecord {
+            fingerprint,
+            state,
+            result,
+            updated_at,
+            expires_at,
+        }))
+    }
+
+    pub fn operation_put(
+        &self,
+        key: &str,
+        fingerprint: &str,
+        state: &str,
+        result: Option<&Value>,
+        updated_at: i64,
+        expires_at: i64,
+    ) -> Result<(), ConnectorError> {
+        let encoded = result.map(serde_json::to_string).transpose()?;
+        let connection = self.lock();
+        connection.execute(
+            "INSERT INTO runtime_operations \
+             (operation_key, fingerprint, state, result_json, updated_at, expires_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT (operation_key) DO UPDATE SET \
+                 fingerprint = excluded.fingerprint, \
+                 state = excluded.state, \
+                 result_json = excluded.result_json, \
+                 updated_at = excluded.updated_at, \
+                 expires_at = excluded.expires_at",
+            params![key, fingerprint, state, encoded, updated_at, expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn operation_delete(&self, key: &str) -> Result<(), ConnectorError> {
+        let connection = self.lock();
+        connection.execute(
+            "DELETE FROM runtime_operations WHERE operation_key = ?1",
+            params![key],
+        )?;
+        Ok(())
+    }
+
+    pub fn operation_prune(&self, now: i64) -> Result<(), ConnectorError> {
+        let connection = self.lock();
+        connection.execute(
+            "DELETE FROM runtime_operations WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        Ok(())
     }
 
     pub fn get_checkpoint(
@@ -522,5 +707,52 @@ mod tests {
         assert!(table_columns(&connection, "usage_records")
             .iter()
             .any(|name| name == "acknowledged_at"));
+    }
+
+    #[test]
+    fn runtime_operations_round_trip_prune_and_delete() {
+        let store = StateStore::open_in_memory().unwrap();
+        store
+            .operation_put(
+                "send:sess:cid",
+                "fp-1",
+                "accepted",
+                Some(&serde_json::json!({"ok": true})),
+                100,
+                200,
+            )
+            .unwrap();
+        let record = store.operation_get("send:sess:cid").unwrap().unwrap();
+        assert_eq!(record.fingerprint, "fp-1");
+        assert_eq!(record.state, "accepted");
+        assert_eq!(record.result, Some(serde_json::json!({"ok": true})));
+        assert_eq!(record.expires_at, 200);
+
+        store
+            .operation_put("send:sess:old", "fp-2", "pending", None, 100, 150)
+            .unwrap();
+        store.operation_prune(199).unwrap();
+        assert!(store.operation_get("send:sess:old").unwrap().is_none());
+        assert!(store.operation_get("send:sess:cid").unwrap().is_some());
+
+        store.operation_delete("send:sess:cid").unwrap();
+        assert!(store.operation_get("send:sess:cid").unwrap().is_none());
+    }
+
+    #[test]
+    fn opening_a_v2_database_adds_runtime_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL); PRAGMA user_version = 2;")
+                .unwrap();
+        }
+        let store = StateStore::open(&path).unwrap();
+        let connection = store.lock();
+        assert!(table_columns(&connection, "runtime_operations")
+            .iter()
+            .any(|name| name == "operation_key"));
     }
 }

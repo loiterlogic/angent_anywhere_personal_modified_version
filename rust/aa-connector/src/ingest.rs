@@ -1,13 +1,11 @@
 //! HTTP ingest reporter used by native runtime adapters and the DSH sync service.
 
 use crate::error::ConnectorError;
+use crate::http::{HttpClient, HttpError};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::RwLock;
-use url::Url;
 
 /// A rejected notification returned by the Server's ingest endpoint.
 #[derive(Debug, Clone)]
@@ -31,6 +29,29 @@ impl IngestRejection {
             self.code,
             self.message
         )
+    }
+}
+
+/// One rejected notification from a batched ingest POST, with its position in
+/// the submitted `notifications` array.
+#[derive(Debug, Clone)]
+pub struct BatchRejection {
+    pub index: usize,
+    pub rejection: IngestRejection,
+}
+
+/// Outcome of a batched ingest POST that the Server answered with 2xx.
+#[derive(Debug, Clone, Default)]
+pub struct BatchPostOutcome {
+    pub rejected: Vec<BatchRejection>,
+    /// The Server reported a rejection without an index, so every row in the
+    /// batch must be treated as rejected.
+    pub whole_batch_rejected: bool,
+}
+
+impl BatchPostOutcome {
+    pub fn is_clean(&self) -> bool {
+        self.rejected.is_empty()
     }
 }
 
@@ -111,6 +132,7 @@ pub struct TokenSource {
     connector_id: String,
     connector_token: String,
     cached: RwLock<Option<(String, i64)>>,
+    http: Arc<HttpClient>,
 }
 
 impl TokenSource {
@@ -124,7 +146,13 @@ impl TokenSource {
             connector_id: connector_id.into(),
             connector_token: connector_token.into(),
             cached: RwLock::new(None),
+            http: HttpClient::new(),
         })
+    }
+
+    /// Shared pooled HTTP client bound to this Connector's credentials.
+    pub fn http(&self) -> Arc<HttpClient> {
+        self.http.clone()
     }
 
     /// The cached token, refreshed when it is missing, forced, or near expiry.
@@ -138,9 +166,11 @@ impl TokenSource {
         }
         let authorization = format!("Connector {}:{}", self.connector_id, self.connector_token);
         let (status, text) = http_post(
+            &self.http,
             &self.server_url,
             "/api/v2/connector/auth",
             &authorization,
+            &[],
             &[],
             Duration::from_secs(30),
         )
@@ -192,39 +222,47 @@ fn token_error(error: TokenError) -> IngestError {
 #[derive(Clone)]
 pub struct IngestReporter {
     tokens: Arc<TokenSource>,
+    delivery: Option<Arc<crate::delivery::Delivery>>,
 }
-
-trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
 
 #[allow(deprecated)]
-fn ensure_crypto_provider() {
+pub(crate) fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-pub(crate) fn host_header(url: &Url) -> String {
-    match (url.host_str(), url.port()) {
-        (Some(host), Some(port)) if Some(port) != url.port_or_known_default() => {
-            format!("{host}:{port}")
-        }
-        (Some(host), _) => host.to_string(),
-        _ => "localhost".to_string(),
-    }
 }
 
 impl IngestReporter {
     pub fn new(tokens: Arc<TokenSource>) -> Self {
-        Self { tokens }
+        Self {
+            tokens,
+            delivery: None,
+        }
     }
 
+    pub fn with_delivery(
+        tokens: Arc<TokenSource>,
+        delivery: Arc<crate::delivery::Delivery>,
+    ) -> Self {
+        Self {
+            tokens,
+            delivery: Some(delivery),
+        }
+    }
+
+    /// Enqueue a notification on the durable ordered delivery lane. Errors are
+    /// returned when no queue is configured; callers then fall back to the
+    /// synchronous path.
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), ConnectorError> {
-        self.notify_many(&[json!({"method": method, "params": params})])
-            .await
+        let notification = crate::delivery::notification_envelope(method, params);
+        self.notify_many(&[notification]).await
     }
 
     pub async fn notify_many(&self, notifications: &[Value]) -> Result<(), ConnectorError> {
+        if let Some(delivery) = &self.delivery {
+            delivery.enqueue_many(notifications)?;
+            return Ok(());
+        }
         match self
-            .post_notifications(notifications, Duration::from_secs(30))
+            .post_notifications_with_key(notifications, Duration::from_secs(30), None)
             .await
         {
             Ok(()) => Ok(()),
@@ -238,9 +276,49 @@ impl IngestReporter {
         notifications: &[Value],
         timeout: Duration,
     ) -> Result<(), IngestError> {
+        self.post_notifications_with_key(notifications, timeout, None)
+            .await
+    }
+
+    /// POST one ingest batch with an optional `Idempotency-Key` header.
+    pub async fn post_notifications_with_key(
+        &self,
+        notifications: &[Value],
+        timeout: Duration,
+        idempotency_key: Option<&str>,
+    ) -> Result<(), IngestError> {
+        let outcome = self
+            .post_notifications_batch(notifications, timeout, idempotency_key)
+            .await?;
+        if outcome.rejected.is_empty() {
+            return Ok(());
+        }
+        let first = &outcome.rejected[0].rejection;
+        let retryable = outcome.rejected.iter().all(|item| item.rejection.retryable);
+        Err(IngestError::NotificationRejected {
+            retryable,
+            first: first.clone(),
+            count: outcome.rejected.len(),
+        })
+    }
+
+    /// POST one ingest batch and return which notifications the Server
+    /// rejected, keyed by their index in `notifications`. A 2xx response is
+    /// not "all accepted": the Server reports per-notification rejections in
+    /// the body, and a batched caller must be able to retry only those.
+    pub async fn post_notifications_batch(
+        &self,
+        notifications: &[Value],
+        timeout: Duration,
+        idempotency_key: Option<&str>,
+    ) -> Result<BatchPostOutcome, IngestError> {
         let body = json!({"notifications": notifications});
+        let extra: Vec<(&str, &str)> = idempotency_key
+            .filter(|value| !value.is_empty())
+            .map(|value| vec![("Idempotency-Key", value)])
+            .unwrap_or_default();
         let (status, text) = self
-            .post_json("/api/v2/connector/ingest", &body, timeout)
+            .post_json_with_headers("/api/v2/connector/ingest", &body, timeout, &extra)
             .await?;
         if status == 413 {
             return Err(IngestError::Rejected(
@@ -260,52 +338,55 @@ impl IngestReporter {
         }
         let payload: Value = match serde_json::from_str(&text) {
             Ok(value) => value,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(BatchPostOutcome::default()),
         };
         let rejected = payload
             .get("rejected")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        if rejected.is_empty() {
-            return Ok(());
+        let mut outcome = BatchPostOutcome::default();
+        for item in &rejected {
+            let Some(object) = item.as_object() else {
+                continue;
+            };
+            let index = object
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize);
+            let rejection = IngestRejection {
+                method: object
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+                code: object
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("notification_rejected")
+                    .to_string(),
+                message: object
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("backend rejected connector notification")
+                    .to_string(),
+                retryable: object
+                    .get("retryable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            if let Some(index) = index {
+                outcome.rejected.push(BatchRejection { index, rejection });
+            } else {
+                // A Server that omits the index rejects the batch as a whole.
+                outcome.whole_batch_rejected = true;
+                outcome.rejected.push(BatchRejection {
+                    index: 0,
+                    rejection,
+                });
+            }
         }
-        let first = rejected
-            .first()
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let entry = IngestRejection {
-            method: first
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-            code: first
-                .get("code")
-                .and_then(Value::as_str)
-                .unwrap_or("notification_rejected")
-                .to_string(),
-            message: first
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("backend rejected connector notification")
-                .to_string(),
-            retryable: first
-                .get("retryable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        };
-        let retryable = rejected.iter().all(|item| {
-            item.get("retryable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        });
-        Err(IngestError::NotificationRejected {
-            retryable,
-            first: entry,
-            count: rejected.len(),
-        })
+        Ok(outcome)
     }
 
     /// POST a pre-encoded JSON body to an API path, returning `(status, body)`.
@@ -315,9 +396,20 @@ impl IngestReporter {
         body: &Value,
         timeout: Duration,
     ) -> Result<(u16, String), IngestError> {
+        self.post_json_with_headers(path, body, timeout, &[]).await
+    }
+
+    pub async fn post_json_with_headers(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: Duration,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(u16, String), IngestError> {
         let bytes = serde_json::to_vec(body)
             .map_err(|error| IngestError::Failed(format!("serialize ingest body: {error}")))?;
-        self.post_bytes(path, &bytes, timeout).await
+        self.post_bytes_with_headers(path, &bytes, timeout, extra_headers)
+            .await
     }
 
     /// POST raw JSON bytes, refreshing the access token once when the Server
@@ -329,11 +421,23 @@ impl IngestReporter {
         body: &[u8],
         timeout: Duration,
     ) -> Result<(u16, String), IngestError> {
+        self.post_bytes_with_headers(path, body, timeout, &[]).await
+    }
+
+    pub async fn post_bytes_with_headers(
+        &self,
+        path: &str,
+        body: &[u8],
+        timeout: Duration,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(u16, String), IngestError> {
         let token = self.tokens.token(false).await.map_err(token_error)?;
         let (status, text) = http_post(
+            &self.tokens.http,
             &self.tokens.server_url,
             path,
             &format!("Bearer {token}"),
+            extra_headers,
             body,
             timeout,
         )
@@ -343,9 +447,11 @@ impl IngestReporter {
         }
         let token = self.tokens.token(true).await.map_err(token_error)?;
         http_post(
+            &self.tokens.http,
             &self.tokens.server_url,
             path,
             &format!("Bearer {token}"),
+            extra_headers,
             body,
             timeout,
         )
@@ -353,123 +459,31 @@ impl IngestReporter {
     }
 }
 
-/// One HTTP/1.1 POST with `Connection: close`, returning `(status, body)`.
+/// One POST through the shared pooled client, returning `(status, body)`.
 async fn http_post(
+    http: &HttpClient,
     server_url: &str,
     path: &str,
     authorization: &str,
+    extra_headers: &[(&str, &str)],
     body: &[u8],
     timeout: Duration,
 ) -> Result<(u16, String), IngestError> {
-    let mut url = Url::parse(server_url)
-        .map_err(|error| IngestError::Failed(format!("invalid server URL: {error}")))?;
-    let base = url.path().trim_end_matches('/');
-    let full_path = if base.is_empty() || base == "/" {
-        path.to_string()
-    } else {
-        format!("{base}/{path}")
-    };
-    url.set_path(&full_path);
-    url.set_query(None);
-    let host = url
-        .host_str()
-        .ok_or_else(|| IngestError::Failed("server URL has no host".to_string()))?
-        .to_string();
-    let port = url
-        .port_or_known_default()
-        .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-    let tcp = TcpStream::connect((host.as_str(), port))
-        .await
-        .map_err(|error| IngestError::Unavailable(format!("connect backend: {error}")))?;
-    let stream: Box<dyn IoStream> = if url.scheme() == "https" {
-        ensure_crypto_provider();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        #[allow(deprecated)]
-        let config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        let server_name = rustls::pki_types::ServerName::try_from(host.clone())
-            .map_err(|error| IngestError::Failed(format!("invalid TLS host: {error}")))?;
-        Box::new(
-            connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|error| IngestError::Unavailable(format!("tls handshake: {error}")))?,
+    match http
+        .post_bytes(
+            server_url,
+            path,
+            authorization,
+            extra_headers,
+            body,
+            timeout,
         )
-    } else {
-        Box::new(tcp)
-    };
-    let request = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nContent-Type: application/json\r\nAuthorization: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        url.path(),
-        host_header(&url),
-        authorization,
-        body.len()
-    );
-    let exchange = async move {
-        let mut stream = stream;
-        stream
-            .write_all(request.as_bytes())
-            .await
-            .map_err(|error| IngestError::Unavailable(format!("write request: {error}")))?;
-        stream
-            .write_all(body)
-            .await
-            .map_err(|error| IngestError::Unavailable(format!("write body: {error}")))?;
-        let mut response = Vec::new();
-        stream
-            .read_to_end(&mut response)
-            .await
-            .map_err(|error| IngestError::Unavailable(format!("read response: {error}")))?;
-        Ok::<Vec<u8>, IngestError>(response)
-    };
-    let response = tokio::time::timeout(timeout, exchange)
         .await
-        .map_err(|_| IngestError::Unavailable("ingest request timed out".to_string()))??;
-    let text = String::from_utf8_lossy(&response);
-    let (head, raw_body) = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))
-        .unwrap_or((text.as_ref(), ""));
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(0);
-    let chunked = head
-        .to_ascii_lowercase()
-        .lines()
-        .any(|line| line.starts_with("transfer-encoding:") && line.contains("chunked"));
-    let body = if chunked {
-        decode_chunked(raw_body)
-    } else {
-        raw_body.to_string()
-    };
-    Ok((status, body))
-}
-
-fn decode_chunked(input: &str) -> String {
-    let mut output = String::new();
-    let mut remaining = input;
-    while let Some((size_line, rest)) = remaining.split_once("\r\n") {
-        let size = usize::from_str_radix(size_line.trim().split(';').next().unwrap_or(""), 16)
-            .unwrap_or(0);
-        if size == 0 || rest.len() < size {
-            break;
-        }
-        output.push_str(&rest[..size]);
-        remaining = rest
-            .get(size + 2..)
-            .or_else(|| rest.get(size..))
-            .unwrap_or("");
-        if remaining.is_empty() {
-            break;
-        }
+    {
+        Ok(result) => Ok(result),
+        Err(HttpError::Unavailable(message)) => Err(IngestError::Unavailable(message)),
+        Err(HttpError::Invalid(message)) => Err(IngestError::Failed(message)),
     }
-    output
 }
 
 #[cfg(test)]

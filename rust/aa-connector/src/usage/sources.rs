@@ -1,6 +1,6 @@
-//! Local desktop usage log discovery, mirroring Python `connector/usage/source.py`.
+//! Local desktop usage log discovery.
 //!
-//! Finds DSH, Codex, Raccoon and Antigravity session logs, including zstd
+//! Finds DSH, Codex, Claude Code and Antigravity session logs, including zstd
 //! compressed DSH files. Antigravity project labels come from its
 //! `conversation_summaries.db` summary table.
 
@@ -14,8 +14,7 @@ pub enum SourceTool {
     Codex,
     Antigravity,
     Dsh,
-    Raccoon,
-    Trae,
+    Claude,
 }
 
 impl SourceTool {
@@ -24,8 +23,7 @@ impl SourceTool {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
             Self::Dsh => "dsh",
-            Self::Raccoon => "raccoon",
-            Self::Trae => "trae",
+            Self::Claude => "claude",
         }
     }
 
@@ -37,23 +35,15 @@ impl SourceTool {
             Some(Self::Antigravity)
         } else if name.eq_ignore_ascii_case("dsh") {
             Some(Self::Dsh)
-        } else if name.eq_ignore_ascii_case("raccoon") {
-            Some(Self::Raccoon)
-        } else if name.eq_ignore_ascii_case("trae") {
-            Some(Self::Trae)
+        } else if name.eq_ignore_ascii_case("claude") {
+            Some(Self::Claude)
         } else {
             None
         }
     }
 
-    pub fn all() -> [Self; 5] {
-        [
-            Self::Codex,
-            Self::Antigravity,
-            Self::Dsh,
-            Self::Raccoon,
-            Self::Trae,
-        ]
+    pub fn all() -> [Self; 4] {
+        [Self::Codex, Self::Antigravity, Self::Dsh, Self::Claude]
     }
 }
 
@@ -70,8 +60,7 @@ pub struct DesktopSources {
     pub codex_home: PathBuf,
     pub antigravity_homes: Vec<PathBuf>,
     pub dsh_home: PathBuf,
-    pub raccoon_home: PathBuf,
-    pub trae_homes: Vec<PathBuf>,
+    pub claude_home: PathBuf,
 }
 
 impl DesktopSources {
@@ -92,43 +81,12 @@ impl DesktopSources {
                 home.join(".gemini").join("antigravity-cli"),
             ],
             dsh_home: env_or("DSH_HOME", home.join(".dsh")),
-            raccoon_home: env_or(
-                "BOX_AGENT_HOME",
-                home.join(".config").join("office-raccoon").join("agent"),
-            ),
-            // Note: `TRAE_USER_DATA_DIR` points at `~/.trae-cn` (config), not the
-            // Electron user data dir that holds `logs/`, so it must not be used here.
-            trae_homes: vec![home.join(".config").join("Trae CN")],
+            claude_home: env_or("CLAUDE_CONFIG_DIR", home.join(".claude")),
         }
     }
 
     /// Logs from the enabled local usage sources. Unreadable directories are
     /// skipped; scanning logs its own per-file failures.
-    /// Trae's per-turn checkpoint events live under the harness temp dir and are
-    /// removed once the turn is persisted, so they need frequent polling.
-    pub fn trae_checkpoint_dirs(&self) -> Vec<PathBuf> {
-        if let Some(dir) = std::env::var_os("HARNESS_CHECKPOINT_DIR")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-        {
-            return vec![dir];
-        }
-        let mut dirs = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
-            for entry in entries.flatten() {
-                if !entry.file_name().to_string_lossy().starts_with("ai-agent-") {
-                    continue;
-                }
-                let dir = entry.path().join("harness").join("stable");
-                if dir.is_dir() {
-                    dirs.push(dir);
-                }
-            }
-        }
-        dirs.sort();
-        dirs
-    }
-
     pub fn logs(&self, enabled: &[SourceTool]) -> Vec<UsageLog> {
         let is_enabled = |tool: SourceTool| enabled.contains(&tool);
         let mut out = Vec::new();
@@ -145,13 +103,8 @@ impl DesktopSources {
         if is_enabled(SourceTool::Dsh) {
             collect_dsh(&self.dsh_home, &mut out);
         }
-        if is_enabled(SourceTool::Raccoon) {
-            collect_raccoon(&self.raccoon_home, &mut out);
-        }
-        if is_enabled(SourceTool::Trae) {
-            for root in &self.trae_homes {
-                collect_trae(root, &mut out);
-            }
+        if is_enabled(SourceTool::Claude) {
+            collect_claude(&self.claude_home, &mut out);
         }
         out
     }
@@ -240,54 +193,50 @@ fn parse_dsh_log_name(name: &str) -> Option<u32> {
     }
 }
 
-fn collect_raccoon(home: &Path, out: &mut Vec<UsageLog>) {
-    let root = home.join("sessions");
-    let mut files = Vec::new();
-    walk(&root, &mut |path| {
-        if path.file_name().and_then(|value| value.to_str()) == Some("session.jsonl")
-            && regular_file(path)
-        {
-            files.push(path.to_path_buf());
-        }
-    });
-    files.sort();
-    out.extend(files.into_iter().map(|path| UsageLog {
-        tool: SourceTool::Raccoon,
-        path,
-        session: None,
-        project: None,
-    }));
-}
-
-/// Trae IDE renderer logs: `<user-data>/logs/<session>/window<N>/renderer*.log`.
-/// The IDE writes per-message credit consumption there.
-fn collect_trae(root: &Path, out: &mut Vec<UsageLog>) {
-    let logs = root.join("logs");
-    let mut files = Vec::new();
-    walk(&logs, &mut |path| {
+/// Claude Code session logs: `<config>/projects/<project-dir>/<session-id>.jsonl`.
+/// The project directory name is the encoded workspace path; the file stem is
+/// the session id.
+fn collect_claude(home: &Path, out: &mut Vec<UsageLog>) {
+    let projects = home.join("projects");
+    let mut files: Vec<(PathBuf, String, String)> = Vec::new();
+    walk(&projects, &mut |path| {
         if !regular_file(path) {
             return;
         }
         let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
             return;
         };
-        if !name.starts_with("renderer") || !name.ends_with(".log") {
-            return;
-        }
-        let Some(window) = path.parent().and_then(|value| value.file_name()) else {
+        let Some(session) = name.strip_suffix(".jsonl") else {
             return;
         };
-        if !window.to_string_lossy().starts_with("window") {
+        if session.is_empty() {
             return;
         }
-        files.push(path.to_path_buf());
+        let mut components = path.components();
+        // Skip components up to and including `projects` to read the project dir.
+        let mut project = String::new();
+        let mut seen_projects = false;
+        for component in components.by_ref() {
+            let text = component.as_os_str().to_string_lossy();
+            if seen_projects {
+                project = text.to_string();
+                break;
+            }
+            if text == "projects" {
+                seen_projects = true;
+            }
+        }
+        if project.is_empty() {
+            return;
+        }
+        files.push((path.to_path_buf(), project, session.to_string()));
     });
-    files.sort();
-    out.extend(files.into_iter().map(|path| UsageLog {
-        tool: SourceTool::Trae,
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    out.extend(files.into_iter().map(|(path, project, session)| UsageLog {
+        tool: SourceTool::Claude,
         path,
-        session: None,
-        project: None,
+        session: Some(session),
+        project: Some(project),
     }));
 }
 
@@ -464,8 +413,7 @@ mod tests {
             codex_home: root.join("codex"),
             antigravity_homes: vec![root.join("antigravity")],
             dsh_home: root.join("dsh"),
-            raccoon_home: root.join("raccoon"),
-            trae_homes: vec![root.join("trae")],
+            claude_home: root.join("claude"),
         }
     }
 
@@ -477,10 +425,9 @@ mod tests {
             SourceTool::parse("antigravity"),
             Some(SourceTool::Antigravity)
         );
-        assert_eq!(SourceTool::parse("raccoon"), Some(SourceTool::Raccoon));
-        assert_eq!(SourceTool::parse("Trae"), Some(SourceTool::Trae));
+        assert_eq!(SourceTool::parse("claude"), Some(SourceTool::Claude));
         assert_eq!(SourceTool::parse("unknown"), None);
-        assert_eq!(SourceTool::all().len(), 5);
+        assert_eq!(SourceTool::all().len(), 4);
     }
 
     #[test]
@@ -489,13 +436,12 @@ mod tests {
         let root = dir.path();
         touch(&root.join("codex/sessions/rollout-x.jsonl"));
         touch(&root.join("dsh/sessions/x/session.v1.jsonl"));
-        touch(&root.join("raccoon/sessions/x/session.jsonl"));
         touch(
             &root.join(
                 "antigravity/brain/11111111-1111-1111-1111-111111111111/.system_generated/logs/transcript.jsonl",
             ),
         );
-        touch(&root.join("trae/logs/20260101T000000/window1/renderer.log"));
+        touch(&root.join("claude/projects/-tmp-proj/abc-123.jsonl"));
         let sources = fake_sources(root);
 
         assert!(sources.logs(&[]).is_empty());
@@ -509,18 +455,20 @@ mod tests {
         assert_eq!(dsh[0].tool, SourceTool::Dsh);
         assert_eq!(dsh[0].path, root.join("dsh/sessions/x/session.v1.jsonl"));
 
-        let trae = sources.logs(&[SourceTool::Trae]);
-        assert_eq!(trae.len(), 1);
-        assert_eq!(trae[0].tool, SourceTool::Trae);
+        let claude = sources.logs(&[SourceTool::Claude]);
+        assert_eq!(claude.len(), 1);
+        assert_eq!(claude[0].tool, SourceTool::Claude);
         assert_eq!(
-            trae[0].path,
-            root.join("trae/logs/20260101T000000/window1/renderer.log")
+            claude[0].path,
+            root.join("claude/projects/-tmp-proj/abc-123.jsonl")
         );
+        assert_eq!(claude[0].session.as_deref(), Some("abc-123"));
+        assert_eq!(claude[0].project.as_deref(), Some("-tmp-proj"));
 
         let both = sources.logs(&[SourceTool::Dsh, SourceTool::Codex]);
         let tools: Vec<SourceTool> = both.iter().map(|log| log.tool).collect();
         assert_eq!(tools, vec![SourceTool::Codex, SourceTool::Dsh]);
 
-        assert_eq!(sources.logs(&SourceTool::all()).len(), 5);
+        assert_eq!(sources.logs(&SourceTool::all()).len(), 4);
     }
 }

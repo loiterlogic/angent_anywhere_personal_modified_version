@@ -2,18 +2,20 @@
 
 use crate::config::ConnectorConfig;
 use crate::control::ConnectorShared;
+use crate::delivery::Delivery;
 use crate::error::ConnectorError;
-use crate::ingest::{host_header, IngestReporter, TokenError, TokenSource};
+use crate::ingest::{IngestReporter, TokenError, TokenSource};
 use crate::local;
 use crate::runtime::{RuntimeFailure, RuntimeManager};
 use crate::state::StateStore;
 use crate::usage::sync::UsageSync;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
@@ -43,19 +45,9 @@ enum BackendError {
     Transient(String),
 }
 
-trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
-
 #[allow(deprecated)]
 fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-}
-
-#[allow(deprecated)]
-fn tls_config(roots: rustls::RootCertStore) -> rustls::ClientConfig {
-    rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth()
 }
 
 fn api_url(server_url: &str, suffix: &str) -> Result<String, ConnectorError> {
@@ -185,78 +177,89 @@ async fn upload_prepared_download(
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ConnectorError::Invalid("token is required".to_string()))?;
-    let mut url = Url::parse(server_url)
-        .map_err(|error| ConnectorError::Invalid(format!("invalid server URL: {error}")))?;
-    let base = url.path().trim_end_matches('/');
-    let suffix = if upload_url.starts_with('/') {
-        upload_url.to_string()
+    // Query tokens travel in the URL; the shared client applies the base path
+    // from `serverUrl` and keeps the full exchange under one timeout.
+    let upload_path = if upload_url.starts_with('/') {
+        format!("{upload_url}?token={token}")
     } else {
-        format!("/{upload_url}")
+        format!("/{upload_url}?token={token}")
     };
-    let full_path = if base.is_empty() || base == "/" {
-        suffix
-    } else {
-        format!("{base}{suffix}")
-    };
-    url.set_path(&full_path);
-    url.set_query(Some(&format!("token={}", token)));
     let access_token = tokens
         .token(false)
         .await
         .map_err(|error| ConnectorError::Invalid(error.to_string()))?;
-    let body = std::fs::read(&path)?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| ConnectorError::Invalid("server URL has no host".to_string()))?;
-    let port = url
-        .port_or_known_default()
-        .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
-    let tcp = TcpStream::connect((host, port)).await?;
-    let stream: Box<dyn IoStream> = if url.scheme() == "https" {
-        ensure_crypto_provider();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = tls_config(roots);
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
-            .map_err(|error| ConnectorError::Invalid(format!("invalid TLS host: {error}")))?;
-        let tls = connector.connect(server_name, tcp).await?;
-        Box::new(tls)
-    } else {
-        Box::new(tcp)
-    };
-    let request = format!(
-        "PUT {}?token={} HTTP/1.1\r\nHost: {}\r\nAccept: application/json\r\nAuthorization: Bearer {}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        url.path(),
-        token,
-        host_header(&url),
-        access_token,
-        body.len()
-    );
-    let exchange = async move {
-        let mut stream = stream;
-        stream.write_all(request.as_bytes()).await?;
-        stream.write_all(&body).await?;
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await?;
-        Ok::<Vec<u8>, ConnectorError>(response)
-    };
-    let response = tokio::time::timeout(Duration::from_secs(300), exchange)
+    let body = tokio::fs::read(&path).await?;
+    let (status, _text) = tokens
+        .http()
+        .put_bytes(
+            server_url,
+            &upload_path,
+            &format!("Bearer {access_token}"),
+            "application/octet-stream",
+            &body,
+            Duration::from_secs(300),
+        )
         .await
-        .map_err(|_| ConnectorError::Invalid("prepared download upload timed out".to_string()))??;
-    let text = String::from_utf8_lossy(&response);
-    let status = text
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(0);
+        .map_err(|error| ConnectorError::Invalid(error.to_string()))?;
     if !(200..300).contains(&status) {
         return Err(ConnectorError::Invalid(format!(
             "prepared download upload returned HTTP {status}"
         )));
     }
     Ok(())
+}
+
+const MAX_CONCURRENT_RPC: usize = 16;
+const OUTBOUND_CAPACITY: usize = 256;
+type SessionLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
+
+fn is_priority_request(method: &str) -> bool {
+    matches!(method, "session.interrupt" | "interaction.respond")
+}
+
+fn is_session_write(method: &str) -> bool {
+    matches!(
+        method,
+        "session.create"
+            | "session.send_message"
+            | "session.steer"
+            | "session.selections.update"
+            | "session.close"
+    )
+}
+
+fn session_lock_key(method: &str, params: &Value) -> Option<String> {
+    if !is_session_write(method) {
+        return None;
+    }
+    let runtime = params
+        .get("runtime")
+        .or_else(|| params.get("runtimeType"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let runtime_id = params
+        .get("runtimeId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(runtime);
+    let session = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    Some(format!("{runtime_id}\u{0}{session}"))
+}
+
+async fn release_session_lock(locks: &SessionLocks, key: Option<String>) {
+    let Some(key) = key else {
+        return;
+    };
+    let mut map = locks.lock().await;
+    let removable = map
+        .get(&key)
+        .is_some_and(|lock| Arc::strong_count(lock) == 1);
+    if removable {
+        map.remove(&key);
+    }
 }
 
 fn response_for(id: &str, result: Result<Value, RpcError>) -> Value {
@@ -282,6 +285,19 @@ pub async fn run_backend(config: ConnectorConfig, shared: Arc<ConnectorShared>) 
     let runtime = Arc::new(RuntimeManager::new());
     runtime.set_connector_id(&config.connector_id).await;
     runtime.set_state_dir(connector_sidecar_dir(&config)).await;
+    match open_operations_state(&config) {
+        Ok(state) => {
+            runtime.set_operations_store(Arc::new(state)).await;
+        }
+        Err(error) => {
+            shared.log(
+                "warn",
+                &format!("runtime operations state unavailable: {error}"),
+                None,
+            );
+        }
+    }
+    let archive_sync = runtime.clone().start_archive_sync().await;
     shared.log("info", "native runtime manager ready", None);
     let usage = match open_usage_state(&config) {
         Ok(state) => {
@@ -298,10 +314,57 @@ pub async fn run_backend(config: ConnectorConfig, shared: Arc<ConnectorShared>) 
             None
         }
     };
-    let exit = run_backend_loop(&config, &shared, &runtime, usage.clone()).await;
+    let tokens = TokenSource::new(
+        &config.server_url,
+        &config.connector_id,
+        &config.connector_token,
+    );
+    runtime
+        .set_attachment_source(
+            config.server_url.clone(),
+            tokens.clone(),
+            connector_sidecar_dir(&config).join("attachments"),
+        )
+        .await;
+    let delivery = match open_delivery_state(&config) {
+        Ok(state) => {
+            let delivery = Delivery::new(Arc::new(state), tokens.clone());
+            delivery.start().await;
+            Some(delivery)
+        }
+        Err(error) => {
+            shared.log(
+                "warn",
+                &format!("ingest delivery state unavailable: {error}"),
+                None,
+            );
+            None
+        }
+    };
+    let reporter = match &delivery {
+        Some(delivery) => IngestReporter::with_delivery(tokens.clone(), delivery.clone()),
+        None => IngestReporter::new(tokens.clone()),
+    };
+    runtime.set_reporter(reporter.clone()).await;
+    if let Some(usage) = &usage {
+        usage.set_reporter(reporter).await;
+    }
+    let exit = run_backend_loop(
+        &config,
+        &shared,
+        &runtime,
+        usage.clone(),
+        tokens,
+        delivery.clone(),
+    )
+    .await;
     if let Some(usage) = &usage {
         usage.stop().await;
     }
+    if let Some(delivery) = &delivery {
+        delivery.stop().await;
+    }
+    archive_sync.abort();
     runtime.stop_all().await;
     exit
 }
@@ -327,7 +390,56 @@ fn connector_sidecar_dir(config: &ConnectorConfig) -> std::path::PathBuf {
 /// `usage/<sha256(serverUrl, connectorId)>.sqlite3`, matching the Python
 /// connector layout so existing pending records survive the migration.
 fn open_usage_state(config: &ConnectorConfig) -> Result<StateStore, ConnectorError> {
-    let base = config
+    let base = state_base_dir(config);
+    let scope = usage_scope(&config.server_url, &config.connector_id);
+    let path = base.join("usage").join(format!("{scope}.sqlite3"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    StateStore::open(&path)
+}
+
+/// Pending ingest notifications survive a reconnect or process restart under
+/// the same state directory layout as usage, scoped by server + connector.
+fn open_delivery_state(config: &ConnectorConfig) -> Result<StateStore, ConnectorError> {
+    let base = state_base_dir(config);
+    let scope = usage_scope(&config.server_url, &config.connector_id);
+    let path = base.join("ingest").join(format!("{scope}.sqlite3"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    StateStore::open(&path)
+}
+
+/// Deduplication ledger for ordinary send / steer operations, scoped by the
+/// same server+connector hash as usage and ingest state.
+fn open_operations_state(config: &ConnectorConfig) -> Result<StateStore, ConnectorError> {
+    let base = state_base_dir(config);
+    let scope = usage_scope(&config.server_url, &config.connector_id);
+    let path = base.join("operations").join(format!("{scope}.sqlite3"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    StateStore::open(&path)
+}
+
+fn state_base_dir(config: &ConnectorConfig) -> std::path::PathBuf {
+    config
         .state_path
         .as_deref()
         .filter(|value| !value.trim().is_empty())
@@ -342,18 +454,7 @@ fn open_usage_state(config: &ConnectorConfig) -> Result<StateStore, ConnectorErr
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
                 .join(".agentary")
-        });
-    let scope = usage_scope(&config.server_url, &config.connector_id);
-    let path = base.join("usage").join(format!("{scope}.sqlite3"));
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-    StateStore::open(&path)
+        })
 }
 
 fn usage_scope(server_url: &str, connector_id: &str) -> String {
@@ -371,10 +472,12 @@ async fn run_backend_loop(
     config: &ConnectorConfig,
     shared: &Arc<ConnectorShared>,
     runtime: &Arc<RuntimeManager>,
-    usage: Option<Arc<UsageSync>>,
+    _usage: Option<Arc<UsageSync>>,
+    tokens: Arc<TokenSource>,
+    delivery: Option<Arc<Delivery>>,
 ) -> BackendExit {
     loop {
-        match run_once(config, shared, runtime, usage.clone()).await {
+        match run_once(config, shared, runtime, tokens.clone(), delivery.clone()).await {
             Ok(()) => {
                 shared.log("info", "connector connection closed; reconnecting", None);
             }
@@ -450,27 +553,231 @@ fn protocol_capabilities(discovery: &Value, revision: u64) -> Value {
     json!({"revision": revision, "capabilities": capabilities})
 }
 
+async fn run_connection(
+    websocket: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    config: &ConnectorConfig,
+    shared: &Arc<ConnectorShared>,
+    runtime: &Arc<RuntimeManager>,
+    tokens: &Arc<TokenSource>,
+) -> Result<(), BackendError> {
+    // Publish protocol capability inventory in the background so discovery
+    // probing never delays the first RPC on this connection.
+    {
+        let runtime = runtime.clone();
+        tokio::spawn(async move {
+            let Some(reporter) = runtime.reporter().await else {
+                return;
+            };
+            let discovery = runtime.discover().await;
+            let revision = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(1);
+            let payload = protocol_capabilities(&discovery, revision);
+            if let Err(error) = reporter
+                .notify("protocol.capabilitiesUpdated", payload)
+                .await
+            {
+                tracing::warn!(%error, "protocol capability report failed");
+            }
+        });
+    }
+    let (mut write, mut read) = websocket.split();
+    let (outgoing, mut outgoing_rx) = mpsc::channel::<Message>(OUTBOUND_CAPACITY);
+    let pong_outgoing = outgoing.clone();
+    let heartbeat_seconds = config.heartbeat_seconds.max(0.2);
+    let writer = tokio::spawn(async move {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs_f64(heartbeat_seconds));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let message = tokio::select! {
+                _ = heartbeat.tick() => Message::Text(json!({
+                    "type": "notification",
+                    "method": "connector.heartbeat",
+                    "params": {},
+                }).to_string().into()),
+                incoming = outgoing_rx.recv() => {
+                    let Some(message) = incoming else {
+                        return Err(BackendError::Transient(
+                            "connector websocket writer stopped".to_string(),
+                        ));
+                    };
+                    message
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), write.send(message))
+                .await
+                .map_err(|_| BackendError::Transient("websocket write timed out".to_string()))?
+                .map_err(|error| BackendError::Transient(error.to_string()))?;
+        }
+    });
+    let (requests_tx, mut requests_rx) = mpsc::channel::<Value>(OUTBOUND_CAPACITY);
+    let reader = tokio::spawn(async move {
+        loop {
+            let Some(incoming) = read.next().await else {
+                return Err(BackendError::Transient(
+                    "backend websocket ended".to_string(),
+                ));
+            };
+            let message = incoming.map_err(|error| BackendError::Transient(error.to_string()))?;
+            match message {
+                Message::Text(text) => {
+                    let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+                        continue;
+                    };
+                    if value.get("type").and_then(Value::as_str) != Some("request") {
+                        continue;
+                    }
+                    if value.get("id").and_then(Value::as_str).is_none() {
+                        continue;
+                    }
+                    requests_tx.send(value).await.map_err(|_| {
+                        BackendError::Transient("connector RPC dispatcher stopped".to_string())
+                    })?;
+                }
+                Message::Ping(payload) => {
+                    pong_outgoing
+                        .send(Message::Pong(payload))
+                        .await
+                        .map_err(|_| {
+                            BackendError::Transient(
+                                "connector websocket writer stopped".to_string(),
+                            )
+                        })?;
+                }
+                Message::Close(frame) => {
+                    if let Some(frame) = frame {
+                        let code = u16::from(frame.code);
+                        let reason = frame.reason.as_str().to_ascii_lowercase();
+                        let auth_close = code == 4001
+                            && reason.contains("connector")
+                            && ["invalid", "revok", "delet", "credential"]
+                                .iter()
+                                .any(|marker| reason.contains(marker));
+                        if auth_close {
+                            return Err(BackendError::AuthFailed(format!(
+                                "connector credential no longer valid: {reason}"
+                            )));
+                        }
+                        return Err(BackendError::Transient(format!(
+                            "backend websocket closed code={code} reason={reason}"
+                        )));
+                    }
+                    return Err(BackendError::Transient(
+                        "backend websocket closed".to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    });
+    let concurrency = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC));
+    let session_locks: SessionLocks = Arc::new(Mutex::new(HashMap::new()));
+    let mut tasks = JoinSet::new();
+    let mut writer = writer;
+    let mut reader = reader;
+    let mut requests_open = true;
+    let result = loop {
+        while tasks.try_join_next().is_some() {}
+        tokio::select! {
+            incoming = requests_rx.recv(), if requests_open => {
+                let Some(request) = incoming else {
+                    requests_open = false;
+                    continue;
+                };
+                let id = request
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let method = request
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let params = request.get("params").cloned().unwrap_or(Value::Null);
+                tracing::debug!(method = %method, session = ?params.get("sessionId"), "connector rpc request");
+                let shared = shared.clone();
+                let runtime = runtime.clone();
+                let tokens = tokens.clone();
+                let config = config.clone();
+                let concurrency = concurrency.clone();
+                let session_locks = session_locks.clone();
+                let outgoing = outgoing.clone();
+                tasks.spawn(async move {
+                    let session_key = session_lock_key(&method, &params);
+                    let lock = match session_key.as_ref() {
+                        Some(key) => {
+                            let existing = {
+                                let mut locks = session_locks.lock().await;
+                                locks
+                                    .entry(key.clone())
+                                    .or_insert_with(|| Arc::new(Mutex::new(())))
+                                    .clone()
+                            };
+                            Some(existing.lock_owned().await)
+                        }
+                        None => None,
+                    };
+                    let _permit = if is_priority_request(&method) {
+                        None
+                    } else {
+                        match concurrency.acquire_owned().await {
+                            Ok(permit) => Some(permit),
+                            Err(_) => {
+                                drop(lock);
+                                release_session_lock(&session_locks, session_key).await;
+                                return;
+                            }
+                        }
+                    };
+                    let result =
+                        dispatch_request(&method, &params, &shared, &runtime, &config, &tokens)
+                            .await;
+                    if let Err(error) = &result {
+                        tracing::debug!(method = %method, code = %error.code, message = %error.message, "connector rpc failed");
+                    }
+                    drop(_permit);
+                    drop(lock);
+                    release_session_lock(&session_locks, session_key).await;
+                    let response = response_for(&id, result);
+                    let _ = outgoing
+                        .send(Message::Text(response.to_string().into()))
+                        .await;
+                });
+            }
+            finished = &mut writer => {
+                break match finished {
+                    Ok(result) => result,
+                    Err(_) => Err(BackendError::Transient("connector websocket writer stopped".to_string())),
+                };
+            }
+            finished = &mut reader => {
+                break match finished {
+                    Ok(result) => result,
+                    Err(_) => Err(BackendError::Transient("connector websocket reader stopped".to_string())),
+                };
+            }
+        }
+    };
+    reader.abort();
+    writer.abort();
+    tasks.abort_all();
+    result
+}
+
 async fn run_once(
     config: &ConnectorConfig,
     shared: &Arc<ConnectorShared>,
     runtime: &Arc<RuntimeManager>,
-    usage: Option<Arc<UsageSync>>,
+    tokens: Arc<TokenSource>,
+    delivery: Option<Arc<Delivery>>,
 ) -> Result<(), BackendError> {
-    // One token source per connection: the reporter refreshes on its own, so a
-    // connection that outlives the 900 s access token keeps uploading.
-    let tokens = TokenSource::new(
-        &config.server_url,
-        &config.connector_id,
-        &config.connector_token,
-    );
     let access_token = authenticate(&tokens).await?;
-    runtime
-        .set_reporter(IngestReporter::new(tokens.clone()))
-        .await;
-    if let Some(usage) = &usage {
-        usage
-            .set_reporter(IngestReporter::new(tokens.clone()))
-            .await;
+    if let Some(delivery) = &delivery {
+        delivery.wake();
     }
     let ws_url = websocket_url(&config.server_url)
         .map_err(|error| BackendError::Transient(error.to_string()))?;
@@ -502,104 +809,73 @@ async fn run_once(
                 other => BackendError::Transient(other.to_string()),
             })?;
     shared.log("info", "connector connected to backend websocket", None);
-    // Publish protocol capability inventory right after connecting, mirroring
-    // the Python connector's `protocol.capabilitiesUpdated` notification.
-    if let Some(reporter) = runtime.reporter().await {
-        let discovery = runtime.discover().await;
-        let revision = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(1);
-        let payload = protocol_capabilities(&discovery, revision);
-        let _ = reporter
-            .notify("protocol.capabilitiesUpdated", payload)
-            .await;
+    run_connection(websocket, config, shared, runtime, &tokens).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priority_methods_and_session_write_keys_are_classified() {
+        assert!(is_priority_request("session.interrupt"));
+        assert!(is_priority_request("interaction.respond"));
+        assert!(!is_priority_request("session.send_message"));
+        assert!(!is_priority_request("runtime.discover"));
+        let params = json!({"runtime": "dsh", "runtimeId": "dsh", "sessionId": "s1"});
+        assert_eq!(
+            session_lock_key("session.send_message", &params).as_deref(),
+            Some("dsh\u{0}s1")
+        );
+        assert!(session_lock_key("session.state", &params).is_none());
+        assert_ne!(
+            session_lock_key("session.send_message", &params),
+            session_lock_key(
+                "session.send_message",
+                &json!({"runtime": "dsh", "runtimeId": "dsh", "sessionId": "s2"})
+            )
+        );
     }
-    let (mut write, mut read) = websocket.split();
-    let heartbeat_seconds = config.heartbeat_seconds.max(0.2);
-    let mut heartbeat = tokio::time::interval(Duration::from_secs_f64(heartbeat_seconds));
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = heartbeat.tick() => {
-                let notification = json!({
-                    "type": "notification",
-                    "method": "connector.heartbeat",
-                    "params": {},
-                });
-                write
-                    .send(Message::Text(notification.to_string().into()))
-                    .await
-                    .map_err(|error| BackendError::Transient(error.to_string()))?;
-            }
-            incoming = read.next() => {
-                let Some(message) = incoming else {
-                    return Err(BackendError::Transient("backend websocket ended".to_string()));
-                };
-                let message = message.map_err(|error| BackendError::Transient(error.to_string()))?;
-                match message {
-                    Message::Text(text) => {
-                        let value: Value = match serde_json::from_str(text.as_str()) {
-                            Ok(value) => value,
-                            Err(_) => continue,
-                        };
-                        if value.get("type").and_then(Value::as_str) != Some("request") {
-                            continue;
-                        }
-                        let id = match value.get("id").and_then(Value::as_str) {
-                            Some(id) => id.to_string(),
-                            None => continue,
-                        };
-                        let method = value.get("method").and_then(Value::as_str).unwrap_or("");
-                        let params = value.get("params").cloned().unwrap_or(Value::Null);
-                        let response = response_for(
-                            &id,
-                            dispatch_request(
-                                method,
-                                &params,
-                                shared,
-                                runtime,
-                                config,
-                                &tokens,
-                            )
-                            .await,
-                        );
-                        write
-                            .send(Message::Text(response.to_string().into()))
-                            .await
-                            .map_err(|error| BackendError::Transient(error.to_string()))?;
-                    }
-                    Message::Ping(payload) => {
-                        write
-                            .send(Message::Pong(payload))
-                            .await
-                            .map_err(|error| BackendError::Transient(error.to_string()))?;
-                    }
-                    Message::Close(frame) => {
-                        if let Some(frame) = frame {
-                            let code = u16::from(frame.code);
-                            let reason = frame.reason.as_str().to_ascii_lowercase();
-                            let auth_close = code == 4001
-                                && reason.contains("connector")
-                                && ["invalid", "revok", "delet", "credential"]
-                                    .iter()
-                                    .any(|marker| reason.contains(marker));
-                            if auth_close {
-                                return Err(BackendError::AuthFailed(format!(
-                                    "connector credential no longer valid: {reason}"
-                                )));
-                            }
-                            return Err(BackendError::Transient(format!(
-                                "backend websocket closed code={code} reason={reason}"
-                            )));
-                        }
-                        return Err(BackendError::Transient(
-                            "backend websocket closed".to_string(),
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
+
+    #[tokio::test]
+    async fn concurrent_requests_are_bounded_by_the_semaphore() {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let permit = semaphore.clone().acquire_owned().await.unwrap();
+        let waiting = {
+            let semaphore = semaphore.clone();
+            tokio::spawn(async move { semaphore.acquire_owned().await.is_ok() })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(permit);
+        assert!(waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn session_lock_serializes_same_session_and_releases_on_drop() {
+        let locks: SessionLocks = Arc::new(Mutex::new(HashMap::new()));
+        let params = json!({"runtime": "dsh", "runtimeId": "dsh", "sessionId": "s1"});
+        let key = session_lock_key("session.send_message", &params).unwrap();
+        let lock = {
+            let mut map = locks.lock().await;
+            map.entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let first = lock.clone().lock_owned().await;
+        let second = {
+            let lock = lock.clone();
+            tokio::spawn(async move {
+                let _guard = lock.lock_owned().await;
+                true
+            })
+        };
+        drop(lock);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!second.is_finished());
+        drop(first);
+        assert!(second.await.unwrap());
+        release_session_lock(&locks, Some(key)).await;
+        assert!(locks.lock().await.is_empty());
     }
 }

@@ -79,6 +79,10 @@ pub struct ClaudeTranslator {
     usage_limit_open: bool,
     /// Last reported rate_limit resetsAt (dedupe notices).
     last_rate_limit: Option<String>,
+    /// Platform send id of the turn currently in flight (echoed on the user
+    /// message row and on the turn-end notice so clients can retire the
+    /// optimistic row and the "working" indicator).
+    turn_client_message_id: Option<String>,
 }
 
 const MAX_TOOL_OUTPUT: usize = 64 * 1024;
@@ -97,6 +101,7 @@ impl ClaudeTranslator {
             pending: HashMap::new(),
             usage_limit_open: false,
             last_rate_limit: None,
+            turn_client_message_id: None,
         }
     }
 
@@ -140,6 +145,13 @@ impl ClaudeTranslator {
         }
     }
 
+    /// Record the send id of the turn the driver just wrote to the CLI. The
+    /// `user` frame the CLI echoes back and the closing `result` frame both
+    /// carry it through to the platform notifications.
+    pub fn set_turn_client_message_id(&mut self, client_message_id: Option<String>) {
+        self.turn_client_message_id = client_message_id;
+    }
+
     pub fn usage(&self) -> Option<UsageSnapshot> {
         self.usage.clone()
     }
@@ -167,6 +179,7 @@ impl ClaudeTranslator {
                 if let Some(model) = frame.get("model").and_then(Value::as_str) {
                     self.model = Some(model.to_string());
                 }
+                self.observe_init_context_window(frame);
                 Vec::new()
             }
             Some("api_retry") => {
@@ -631,16 +644,19 @@ impl ClaudeTranslator {
             if let Some(limit) = self.classify_usage_limit(&text, Some(error)) {
                 events.extend(self.usage_limit_notice(limit));
             } else if let Some(failure) = self.classify_auth(&text, error) {
+                let mut notice = self.notice_base(
+                    "auth_error",
+                    "notification",
+                    format!("notice_claude_auth_{}", self.external_id),
+                    "error",
+                    "Claude 需要重新登录或检查凭据".into(),
+                    Some(failure.message.clone()),
+                );
+                notice["context"]["code"] = json!(failure.code);
+                notice["context"]["message"] = json!(failure.message);
                 events.push(DriverEvent::Notice {
                     kind: NoticeKind::AuthError,
-                    payload: self.notice_base(
-                        "auth_error",
-                        "notification",
-                        format!("notice_claude_auth_{}", self.external_id),
-                        "error",
-                        "Claude 需要重新登录或检查凭据".into(),
-                        Some(failure.message),
-                    ),
+                    payload: notice,
                 });
             }
             // Synthetic frames are not conversation content.
@@ -745,7 +761,10 @@ impl ClaudeTranslator {
                     }
                     if name == "TodoWrite" || name == "ExitPlanMode" {
                         if let Some(steps) = plan_steps(&input) {
-                            events.push(DriverEvent::Plan { steps });
+                            events.push(DriverEvent::Plan {
+                                plan_id: aa_contract::display::DEFAULT_PLAN_ID.to_string(),
+                                steps,
+                            });
                         }
                     }
                 }
@@ -791,10 +810,28 @@ impl ClaudeTranslator {
             return Vec::new();
         }
         let message = frame.get("message").cloned().unwrap_or(Value::Null);
-        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
-            return Vec::new();
-        };
         let mut events = Vec::new();
+        // A plain human turn arrives as a user frame with text blocks (the CLI
+        // echoes our own `user_message_line` back). Emit it once so clients
+        // can render the user side; tool_result blocks are handled below.
+        if let Some(text) = human_user_text(frame, &message) {
+            let key = frame
+                .get("uuid")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!("user:{}", &crate::runtime::dsh::sha256_hex(&text)[..16])
+                });
+            events.push(DriverEvent::UserMessage {
+                item: self.item_for("message", &format!("user:{key}")),
+                text,
+                client_message_id: self.turn_client_message_id.clone(),
+            });
+        }
+        let Some(blocks) = message.get("content").and_then(Value::as_array) else {
+            return events;
+        };
         for block in blocks {
             if block.get("type").and_then(Value::as_str) != Some("tool_result") {
                 continue;
@@ -861,6 +898,9 @@ impl ClaudeTranslator {
             .unwrap_or(false)
             || subtype == "error"
             || subtype.starts_with("error_");
+        if let Some(window) = claude_context_window_from_result(frame, self.model.as_deref()) {
+            self.context_window = Some(window);
+        }
         if let Some(usage) = frame.get("usage") {
             if let Some(mut snapshot) =
                 UsageSnapshot::from_provider_usage(usage, self.model.as_deref())
@@ -933,6 +973,7 @@ impl ClaudeTranslator {
             usage: self.usage.clone(),
             model: self.model.clone(),
             error,
+            client_message_id: self.turn_client_message_id.take(),
         });
         events
     }
@@ -1146,6 +1187,20 @@ impl ClaudeTranslator {
         self.context_window = Some(window);
     }
 
+    /// Fill the context window from the `system/init` frame when the CLI
+    /// reports it (model catalog entries may carry `contextWindow`).
+    fn observe_init_context_window(&mut self, frame: &Value) {
+        let window = frame
+            .get("contextWindow")
+            .or_else(|| frame.get("context_window"))
+            .and_then(Value::as_u64)
+            .filter(|value| *value > 0)
+            .or_else(|| claude_context_window_hint(self.model.as_deref().unwrap_or("")));
+        if let Some(window) = window {
+            self.context_window = Some(window);
+        }
+    }
+
     fn notice_base(
         &self,
         kind: &str,
@@ -1265,6 +1320,47 @@ impl ClaudeTranslator {
     }
 }
 
+/// Plain human text of a `user` frame, or `None` when the frame only carries
+/// tool results or machine-injected content. Human prompts arrive as either a
+/// string `content` or an array of `text` blocks, optionally tagged with
+/// `origin.kind == "human"`.
+fn human_user_text(frame: &Value, message: &Value) -> Option<String> {
+    let origin_kind = frame
+        .get("origin")
+        .and_then(|o| o.get("kind"))
+        .and_then(Value::as_str);
+    if origin_kind == Some("peer") {
+        // Peer-inbox delivery of an App message: the CLI wraps it in its
+        // "Another Claude session sent a message" envelope; show the typed
+        // text, the same as `project_history` does for the transcript row.
+        return proto::peer_message_text(frame).filter(|text| !text.trim().is_empty());
+    }
+    if let Some(origin) = origin_kind {
+        if origin != "human" {
+            return None;
+        }
+    }
+    let content = message.get("content")?;
+    let text = match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| {
+                (block.get("type").and_then(Value::as_str) == Some("text"))
+                    .then(|| block.get("text").and_then(Value::as_str))
+                    .flatten()
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 fn is_rate_limit_text(text: &str) -> bool {
     let lower = text.to_lowercase();
     lower.contains("rate limit") || lower.contains("rate_limit") || lower.contains("429")
@@ -1379,6 +1475,44 @@ fn iso_millis(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|moment| moment.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
         .unwrap_or_default()
+}
+
+/// Explicit `[1m]` model suffix is the only reliable bare-name hint
+/// (orca `claudeContextWindowHint`).
+fn claude_context_window_hint(model: &str) -> Option<u64> {
+    model
+        .trim()
+        .to_ascii_lowercase()
+        .ends_with("[1m]")
+        .then_some(1_000_000)
+}
+
+/// Context window from a Claude `result` frame's `modelUsage` (largest window
+/// among entries whose key matches the current model; falls back to the
+/// largest reported window — orca `claudeContextWindowFromResult`).
+fn claude_context_window_from_result(frame: &Value, model: Option<&str>) -> Option<u64> {
+    let usage = frame.get("modelUsage").and_then(Value::as_object)?;
+    let entries: Vec<(String, u64)> = usage
+        .iter()
+        .filter_map(|(key, value)| {
+            let window = value.get("contextWindow").and_then(Value::as_u64)?;
+            (window > 0).then(|| (key.clone(), window))
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let base = |name: &str| name.split('[').next().unwrap_or(name).trim().to_string();
+    if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
+        if let Some((_, window)) = entries
+            .iter()
+            .filter(|(key, _)| key == model || base(key) == base(model))
+            .max_by_key(|(_, window)| *window)
+        {
+            return Some(*window);
+        }
+    }
+    entries.iter().map(|(_, window)| *window).max()
 }
 
 const MONTHS: [&str; 12] = [
@@ -1498,6 +1632,60 @@ mod tests {
 
     fn text_delta(_message: &str, index: u64, text: &str) -> Value {
         json!({"type": "stream_event", "session_id": "ext", "event": {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}}})
+    }
+
+    #[test]
+    fn user_frame_echoes_in_flight_client_message_id_through_turn_end() {
+        // The App sends `clientMessageId`; the CLI echoes the user frame and
+        // later closes the turn with a `result` frame. Both notifications must
+        // carry the id so the phone can retire its optimistic row.
+        let mut t = ClaudeTranslator::new("ext");
+        t.set_turn_client_message_id(Some("opt_123".into()));
+        let user = t.on_frame(&json!({
+            "type": "user",
+            "uuid": "u1",
+            "origin": {"kind": "human"},
+            "message": {"role": "user", "content": [{"type": "text", "text": "你好"}]}
+        }));
+        let echoed = user
+            .iter()
+            .find_map(|event| match event {
+                DriverEvent::UserMessage {
+                    item,
+                    text,
+                    client_message_id,
+                } => Some((item.clone(), text.clone(), client_message_id.clone())),
+                _ => None,
+            })
+            .expect("user message");
+        assert_eq!(echoed.1, "你好");
+        assert_eq!(echoed.2.as_deref(), Some("opt_123"));
+        let result = t.on_frame(&json!({"type": "result", "subtype": "success", "result": "ok"}));
+        let ended = result
+            .iter()
+            .find_map(|event| match event {
+                DriverEvent::TurnEnd {
+                    outcome,
+                    client_message_id,
+                    ..
+                } => Some((outcome.clone(), client_message_id.clone())),
+                _ => None,
+            })
+            .expect("turn end");
+        assert_eq!(ended.0, "completed");
+        assert_eq!(ended.1.as_deref(), Some("opt_123"));
+        // The id belongs to one turn only: a stale result must not carry it.
+        let next = t.on_frame(&json!({"type": "result", "subtype": "success", "result": "ok"}));
+        let stale = next
+            .iter()
+            .find_map(|event| match event {
+                DriverEvent::TurnEnd {
+                    client_message_id, ..
+                } => Some(client_message_id.clone()),
+                _ => None,
+            })
+            .expect("second turn end");
+        assert_eq!(stale, None);
     }
 
     #[test]
@@ -1677,6 +1865,28 @@ mod tests {
         assert!(t.on_frame(&meta).is_empty());
         let notification = json!({"type": "user", "origin": {"kind": "task-notification"}, "message": {"role": "user", "content": "note"}});
         assert!(t.on_frame(&notification).is_empty());
+    }
+
+    #[test]
+    fn human_user_frame_emits_user_message() {
+        let mut t = ClaudeTranslator::new("ext");
+        let frame = json!({"type": "user", "uuid": "u-1", "origin": {"kind": "human"},
+            "message": {"role": "user", "content": [{"type": "text", "text": "hello"}]}});
+        let events = t.on_frame(&frame);
+        let message = events.iter().find_map(|event| match event {
+            DriverEvent::UserMessage { item, text, .. } => Some((item.clone(), text.clone())),
+            _ => None,
+        });
+        let (item, text) = message.expect("user message event");
+        assert_eq!(text, "hello");
+        assert_eq!(item, t.item_for("message", "user:u-1"));
+        // A tool_result-only frame must not emit a user message.
+        let tool_result = json!({"type": "user", "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}]}});
+        let events = t.on_frame(&tool_result);
+        assert!(events
+            .iter()
+            .all(|event| !matches!(event, DriverEvent::UserMessage { .. })));
     }
 
     #[test]
@@ -1933,7 +2143,7 @@ mod tests {
         let frame = json!({"type": "assistant", "message": {"id": "m", "model": "x", "content": [{"type": "tool_use", "id": "t1", "name": "TodoWrite", "input": {"todos": [{"content": "a", "status": "completed"}, {"content": "b", "status": "in_progress"}]}}]}});
         let events = t.on_frame(&frame);
         let steps = events.iter().find_map(|event| match event {
-            DriverEvent::Plan { steps } => Some(steps.clone()),
+            DriverEvent::Plan { steps, .. } => Some(steps.clone()),
             _ => None,
         });
         let steps = steps.unwrap();

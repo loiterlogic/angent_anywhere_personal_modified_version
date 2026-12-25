@@ -1021,16 +1021,202 @@ fn regex_strip_field_codes(value: &str) -> String {
     out
 }
 
+/// The only desktop apps the connector will launch or stop on behalf of a
+/// client. Keyed by desktop-entry id (lowercased, with common aliases), so an
+/// unknown or arbitrary `appId` never reaches the process table. Each entry
+/// carries the executable basenames used to find the app's processes.
+const MANAGED_APPS: &[(&str, &[&str])] = &[
+    ("awesun", &["awesun", "awesun_daemon", "sunloginclient"]),
+    (
+        "flclash",
+        &["flclash", "flclashcore", "flclashhelperservice"],
+    ),
+    ("chatgpt", &["chatgpt", "codex"]),
+    ("antigravity", &["antigravity"]),
+    ("com.anthropic.claude", &["claude-desktop", "claude"]),
+    ("dsh-desktop-next", &["dsh-desktop-next", "dsh-float-chat"]),
+];
+
+fn managed_app_entry(app_id: &str) -> Option<&'static (&'static str, &'static [&'static str])> {
+    let needle = app_id.trim().to_ascii_lowercase();
+    MANAGED_APPS.iter().find(|(id, _)| *id == needle)
+}
+
+#[cfg(target_os = "linux")]
+fn is_running_binary(names: &[&str]) -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        // Never consider ourselves (the connector) as one of the apps.
+        if pid == std::process::id() {
+            continue;
+        }
+        let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            continue;
+        };
+        let comm = comm.trim().to_ascii_lowercase();
+        if names.iter().any(|candidate| comm == *candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_running_binary(_names: &[&str]) -> bool {
+    false
+}
+
+/// Cooperative stop: SIGTERM every process of the app, wait up to 3 s for
+/// them to go away, then SIGKILL the rest. Processes are matched by
+/// executable basename via /proc/<pid>/comm (no shell, no pattern from the
+/// request), so only the whitelisted app's own processes can be signalled.
+#[cfg(target_os = "linux")]
+fn signal_binaries(names: &[&str], signal: &str) -> Result<usize, ConnectorError> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Ok(0);
+    };
+    let mut signalled = 0usize;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid <= 1 || pid == std::process::id() {
+            continue;
+        }
+        let Ok(comm) = fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            continue;
+        };
+        let comm = comm.trim().to_ascii_lowercase();
+        if !names.iter().any(|candidate| comm == *candidate) {
+            continue;
+        }
+        // Skip zombies: signalling them is a no-op and they linger until reaped.
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if stat
+                .rsplit(')')
+                .next()
+                .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+            {
+                continue;
+            }
+        }
+        let status = Command::new("kill")
+            .args([signal, &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|error| ConnectorError::Invalid(format!("kill_failed: {error}")))?;
+        if status.success() {
+            signalled += 1;
+        }
+    }
+    Ok(signalled)
+}
+
+#[cfg(target_os = "linux")]
+fn apps_stop(app_id: &str, names: &[&str]) -> Result<Value, ConnectorError> {
+    if !is_running_binary(names) {
+        return Ok(json!({"appId": app_id, "stopped": false, "wasRunning": false}));
+    }
+    signal_binaries(names, "-TERM")?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !is_running_binary(names) {
+            return Ok(json!({"appId": app_id, "stopped": true, "wasRunning": true}));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Grace period over: force-kill whatever is left of the app's processes.
+    signal_binaries(names, "-KILL")?;
+    std::thread::sleep(Duration::from_millis(300));
+    let still = is_running_binary(names);
+    Ok(json!({"appId": app_id, "stopped": !still, "wasRunning": true}))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apps_stop(app_id: &str, _names: &[&str]) -> Result<Value, ConnectorError> {
+    Ok(json!({"appId": app_id, "stopped": false, "wasRunning": false}))
+}
+
+/// Enable the GNOME system proxy pointing at the local FlClash mixed port.
+/// FlClash exposes no CLI/dbus switch for "system proxy" (only its UI and its
+/// own prefs), so the launch flow sets GNOME's proxy settings directly, the
+/// same keys FlClash itself writes when its "system proxy" toggle is on:
+///   mode=manual, http/https host=127.0.0.1 port=7890, socks 4/5 port=7890,
+///   ignore-hosts includes localhost/127.0.0.0/8/link-local.
+/// Best effort: missing gsettings (non-GNOME session) is reported, not fatal.
+#[cfg(target_os = "linux")]
+fn enable_flclash_system_proxy() -> Result<Value, ConnectorError> {
+    if which("gsettings").is_none() {
+        return Ok(json!({"enabled": false, "reason": "gsettings not available"}));
+    }
+    const SCHEMA: &str = "org.gnome.system.proxy";
+    let port = 7890u16;
+    let host = "127.0.0.1";
+    let ignore_hosts = "['localhost', '127.0.0.0/8', '::1']";
+    let run = |args: &[&str]| -> Result<String, ConnectorError> {
+        let output = Command::new("gsettings")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| ConnectorError::Invalid(format!("gsettings_failed: {error}")))?;
+        if !output.status.success() {
+            return Err(ConnectorError::Invalid(format!(
+                "gsettings_failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    for (schema, key, value) in [
+        (SCHEMA, "mode", "manual"),
+        ("org.gnome.system.proxy.http", "host", host),
+        ("org.gnome.system.proxy.http", "port", &port.to_string()),
+        ("org.gnome.system.proxy.https", "host", host),
+        ("org.gnome.system.proxy.https", "port", &port.to_string()),
+        ("org.gnome.system.proxy.socks", "host", host),
+        ("org.gnome.system.proxy.socks", "port", &port.to_string()),
+        (SCHEMA, "ignore-hosts", ignore_hosts),
+    ] {
+        run(&["set", schema, key, value])?;
+    }
+    let mode = run(&["get", SCHEMA, "mode"])?;
+    Ok(
+        json!({"enabled": mode.contains("manual"), "mode": mode.trim_matches('\''), "host": host, "port": port}),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn enable_flclash_system_proxy() -> Result<Value, ConnectorError> {
+    Ok(json!({"enabled": false, "reason": "platform unsupported"}))
+}
+
 fn apps_list() -> Value {
     let apps = discover_apps();
     let views: Vec<Value> = apps
         .iter()
         .map(|app| {
+            let running = managed_app_entry(&app.app_id)
+                .map(|(_, names)| is_running_binary(names))
+                .unwrap_or(false);
             json!({
                 "appId": app.app_id,
                 "name": app.name,
                 "icon": app.icon,
-                "running": false,
+                "running": running,
             })
         })
         .collect();
@@ -1043,10 +1229,28 @@ fn apps_launch(params: &Value) -> Result<Value, ConnectorError> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty() && !value.contains('/'))
         .ok_or_else(|| ConnectorError::Invalid("appId must be a desktop entry id".to_string()))?;
+    let managed = managed_app_entry(app_id)
+        .ok_or_else(|| ConnectorError::Invalid(format!("app not managed: {app_id}")))?;
     let app = discover_apps()
         .into_iter()
         .find(|app| app.app_id == app_id)
         .ok_or_else(|| ConnectorError::Invalid(format!("app not found: {app_id}")))?;
+    let already_running = is_running_binary(managed.1);
+    if already_running {
+        // Starting an already-running app is a no-op (its single-instance
+        // handling focuses the window); still make sure the proxy state the
+        // launch flow promises is in place for FlClash.
+        let proxy = if app_id.eq_ignore_ascii_case("flclash") {
+            Some(enable_flclash_system_proxy()?)
+        } else {
+            None
+        };
+        let mut result = json!({"appId": app_id, "launched": true, "alreadyRunning": true});
+        if let Some(proxy) = proxy {
+            result["proxy"] = proxy;
+        }
+        return Ok(result);
+    }
     let app_env = graphical_env();
     if std::env::consts::OS == "linux"
         && !app_env
@@ -1083,7 +1287,40 @@ fn apps_launch(params: &Value) -> Result<Value, ConnectorError> {
             )));
         }
     }
-    Ok(json!({"appId": app_id, "launched": true, "alreadyRunning": false}))
+    let mut result = json!({"appId": app_id, "launched": true, "alreadyRunning": false});
+    if app_id.eq_ignore_ascii_case("flclash") {
+        // Launching FlClash turns the system proxy on (same as its UI toggle).
+        result["proxy"] = enable_flclash_system_proxy()?;
+    }
+    Ok(result)
+}
+
+fn apps_stop_command(params: &Value) -> Result<Value, ConnectorError> {
+    let app_id = params
+        .get("appId")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty() && !value.contains('/'))
+        .ok_or_else(|| ConnectorError::Invalid("appId must be a desktop entry id".to_string()))?;
+    let (managed_id, names) = managed_app_entry(app_id)
+        .map(|(id, names)| (*id, *names))
+        .ok_or_else(|| ConnectorError::Invalid(format!("app not managed: {app_id}")))?;
+    let stopped = apps_stop(managed_id, names)?;
+    // Stopping FlClash also turns the system proxy back off, so the desktop
+    // is not left pointing at a closed proxy port.
+    if managed_id == "flclash" {
+        #[cfg(target_os = "linux")]
+        {
+            if which("gsettings").is_some() {
+                let _ = Command::new("gsettings")
+                    .args(["set", "org.gnome.system.proxy", "mode", "none"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+    Ok(stopped)
 }
 
 pub async fn dispatch(method: &str, params: &Value) -> Result<Value, ConnectorError> {
@@ -1099,6 +1336,7 @@ pub async fn dispatch(method: &str, params: &Value) -> Result<Value, ConnectorEr
         "system.power.profile" => power_profile(params),
         "apps.list" => Ok(apps_list()),
         "apps.launch" => apps_launch(params),
+        "apps.stop" => apps_stop_command(params),
         other => Err(ConnectorError::Invalid(format!(
             "unsupported local method: {other}"
         ))),
@@ -1113,6 +1351,7 @@ pub const LOCAL_METHODS: &[&str] = &[
     "fs.readText",
     "apps.list",
     "apps.launch",
+    "apps.stop",
     "system.metrics",
     "system.power.state",
     "system.power.inhibit",
@@ -1156,5 +1395,33 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.to_string().contains("stale"));
+    }
+
+    #[test]
+    fn managed_app_whitelist_covers_the_six_apps_and_nothing_else() {
+        for id in [
+            "awesun",
+            "FlClash",
+            "com.anthropic.Claude",
+            "dsh-desktop-next",
+            "antigravity",
+            "chatgpt",
+        ] {
+            assert!(managed_app_entry(id).is_some(), "{id} must be managed");
+        }
+        for id in ["org.gnome.Calculator", "some-arbitrary-app", "", "bas h"] {
+            assert!(managed_app_entry(id).is_none(), "{id} must be rejected");
+        }
+        let error = apps_stop_command(&json!({"appId": "org.gnome.Calculator"}))
+            .expect_err("non-whitelisted stop must fail");
+        assert!(error.to_string().contains("app not managed"));
+    }
+
+    #[test]
+    fn apps_stop_reports_was_running_for_an_idle_app() {
+        // A name that cannot match any real process: stop reports it was not running.
+        let result = apps_stop("test-app-not-running", &["aa-connector-no-such-process"]).unwrap();
+        assert_eq!(result["wasRunning"], json!(false));
+        assert_eq!(result["stopped"], json!(false));
     }
 }

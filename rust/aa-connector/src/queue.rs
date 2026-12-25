@@ -95,6 +95,95 @@ pub fn enqueue(
     })
 }
 
+/// Replace the newest pending `timeline.itemUpsert` for the same item with a
+/// newer streaming preview instead of queueing another row behind it. A
+/// streaming turn emits one upsert per delta (each carrying the whole text),
+/// and only the latest preview matters: older rows would each cost a POST and
+/// a Server transaction. Returns true when an existing row was updated.
+pub fn replace_pending_item_upsert(
+    state: &StateStore,
+    kind: &str,
+    payload: &Value,
+    max_bytes: i64,
+) -> Result<bool, ConnectorError> {
+    let session_id = payload
+        .pointer("/params/sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let item_id = payload
+        .pointer("/params/item/id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if session_id.is_empty() || item_id.is_empty() {
+        return Ok(false);
+    }
+    let encoded = serde_json::to_string(payload)?;
+    let new_bytes = encoded.len() as i64;
+    state.transaction(|tx| {
+        let rows: Vec<(i64, String, i64)> = {
+            let mut statement = tx.prepare(
+                "SELECT seq, payload_json, payload_bytes FROM sync_queue \
+                 WHERE kind = ?1 AND state = 'pending' ORDER BY seq DESC LIMIT 64",
+            )?;
+            let mapped = statement
+                .query_map(params![kind], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        };
+        for (seq, json, old_bytes) in rows {
+            let Ok(existing) = serde_json::from_str::<Value>(&json) else {
+                continue;
+            };
+            if existing.get("method").and_then(Value::as_str) != Some("timeline.itemUpsert") {
+                continue;
+            }
+            // Only supersede a pending *preview*; a pending final row carries the
+            // completed text and must reach the Server as-is.
+            let existing_is_preview = existing
+                .pointer("/params/item/status")
+                .and_then(Value::as_str)
+                == Some("running")
+                || existing
+                    .pointer("/params/item/source/streaming")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+            if !existing_is_preview {
+                continue;
+            }
+            if existing
+                .pointer("/params/sessionId")
+                .and_then(Value::as_str)
+                != Some(session_id)
+                || existing.pointer("/params/item/id").and_then(Value::as_str) != Some(item_id)
+            {
+                continue;
+            }
+            let pending_bytes: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(payload_bytes), 0) FROM sync_queue \
+                 WHERE state IN ('pending', 'inflight')",
+                [],
+                |row| row.get(0),
+            )?;
+            if pending_bytes - old_bytes + new_bytes > max_bytes {
+                return Ok(false);
+            }
+            // Keep the original seq so the item stays ahead of anything enqueued after it.
+            tx.execute(
+                "UPDATE sync_queue SET payload_json = ?2, payload_bytes = ?3 WHERE seq = ?1",
+                params![seq, encoded, new_bytes],
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    })
+}
+
 pub fn pending_bytes(state: &StateStore) -> Result<i64, ConnectorError> {
     let connection = state.lock();
     Ok(connection.query_row(
@@ -317,5 +406,72 @@ mod tests {
             Some(json!({"seq": 9}))
         );
         assert_eq!(stats(&store).unwrap().total_count, 0);
+    }
+
+    fn upsert(session: &str, item: &str, status: &str, text: &str) -> Value {
+        json!({
+            "method": "timeline.itemUpsert",
+            "params": {
+                "sessionId": session,
+                "item": {
+                    "id": item,
+                    "status": status,
+                    "content": {"text": text},
+                },
+            },
+        })
+    }
+
+    #[test]
+    fn replacing_a_pending_preview_keeps_one_row_and_its_seq() {
+        let store = StateStore::open_in_memory().unwrap();
+        let first = upsert("s1", "item-1", "running", "he");
+        enqueue(&store, "ingest", &first, "k1", 100, 10_000).unwrap();
+        enqueue(
+            &store,
+            "ingest",
+            &json!({"method": "session.state.updated", "params": {}}),
+            "k2",
+            100,
+            10_000,
+        )
+        .unwrap();
+        let newer = upsert("s1", "item-1", "running", "hello world");
+        assert!(replace_pending_item_upsert(&store, "ingest", &newer, 10_000).unwrap());
+        let leased = lease_batch(&store, 100, 10, 10_000, 30).unwrap();
+        assert_eq!(leased.len(), 2);
+        assert_eq!(
+            leased[0].payload["params"]["item"]["content"]["text"],
+            json!("hello world")
+        );
+        assert_eq!(leased[1].payload["method"], json!("session.state.updated"));
+    }
+
+    #[test]
+    fn replacing_never_overwrites_a_final_row_or_another_item() {
+        let store = StateStore::open_in_memory().unwrap();
+        enqueue(
+            &store,
+            "ingest",
+            &upsert("s1", "item-1", "done", "final"),
+            "k1",
+            100,
+            10_000,
+        )
+        .unwrap();
+        let preview = upsert("s1", "item-1", "running", "partial");
+        assert!(!replace_pending_item_upsert(&store, "ingest", &preview, 10_000).unwrap());
+        enqueue(
+            &store,
+            "ingest",
+            &upsert("s1", "item-2", "running", "other"),
+            "k2",
+            100,
+            10_000,
+        )
+        .unwrap();
+        let preview2 = upsert("s1", "item-1", "running", "partial");
+        assert!(!replace_pending_item_upsert(&store, "ingest", &preview2, 10_000).unwrap());
+        assert_eq!(stats(&store).unwrap().pending_count, 2);
     }
 }

@@ -22,8 +22,6 @@ const SOURCES_ENV: &str = "AA_CONNECTOR_USAGE_SOURCES";
 const RETRY_INITIAL: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-/// Trae turns keep their replay events only until persisted, so poll often.
-const TRAE_TOKEN_POLL: Duration = Duration::from_secs(2);
 /// The Server caps a batch at 250 records and its ingest body near 2 MiB.
 const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
 
@@ -177,9 +175,7 @@ async fn usage_loop(
 ) {
     let scan_interval = settings.scan_interval;
     let enabled_sources = settings.sources;
-    let trae_enabled = enabled_sources.contains(&SourceTool::Trae);
     let mut next_scan = tokio::time::Instant::now();
-    let mut next_trae_tokens = tokio::time::Instant::now();
     let mut next_upload = tokio::time::Instant::now();
     let mut next_maintenance = tokio::time::Instant::now();
     let mut attempt = 0u32;
@@ -209,24 +205,6 @@ async fn usage_loop(
                 }
                 Ok(Err(error)) => tracing::warn!(%error, "usage maintenance failed"),
                 Err(error) => tracing::warn!(%error, "usage maintenance task failed"),
-            }
-        }
-        let now = tokio::time::Instant::now();
-        if trae_enabled && now >= next_trae_tokens {
-            next_trae_tokens = now + TRAE_TOKEN_POLL;
-            let dirs = sources.trae_checkpoint_dirs();
-            if !dirs.is_empty() {
-                let store = state.clone();
-                let stop = stopping.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    scan::scan_trae_token_dirs(&store, &dirs, Some(&stop))
-                })
-                .await;
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(%error, "trae token scan failed"),
-                    Err(error) => tracing::warn!(%error, "trae token scan task failed"),
-                }
             }
         }
         let now = tokio::time::Instant::now();
@@ -277,10 +255,7 @@ async fn usage_loop(
                 }
             }
         }
-        let mut next = next_scan.min(next_upload).min(next_maintenance);
-        if trae_enabled {
-            next = next.min(next_trae_tokens);
-        }
+        let next = next_scan.min(next_upload).min(next_maintenance);
         let delay = next.saturating_duration_since(tokio::time::Instant::now());
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
@@ -303,18 +278,14 @@ fn scan_logs(
         if stopping.load(Ordering::Relaxed) {
             break;
         }
-        let result = if log.tool == SourceTool::Trae {
-            scan::scan_trae_file(state, &log.path, Some(stopping))
-        } else {
-            scan::scan_file_with_context(
-                state,
-                log.tool.wire(),
-                &log.path,
-                Some(stopping),
-                log.session.as_deref(),
-                log.project.as_deref(),
-            )
-        };
+        let result = scan::scan_file_with_context(
+            state,
+            log.tool.wire(),
+            &log.path,
+            Some(stopping),
+            log.session.as_deref(),
+            log.project.as_deref(),
+        );
         match result {
             Ok(outcome) => {
                 if !outcome.skipped {

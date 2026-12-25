@@ -1,6 +1,4 @@
-//! Streaming DSH/Raccoon/Codex/Antigravity JSONL usage parsers, kept faithful
-//! to the Python `connector/usage/{dsh,raccoon,codex,antigravity}.py`
-//! allowlisted projections.
+//! Streaming DSH/Codex/Claude/Antigravity JSONL usage parsers.
 
 use super::record::{
     call, count, label, timestamp, tool_counts, workspace, CallInput, ToolCounts, UsageRecord,
@@ -11,8 +9,8 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParserKind {
     Dsh,
-    Raccoon,
     Codex,
+    Claude,
     Antigravity,
 }
 
@@ -68,8 +66,8 @@ impl ParserState {
         let object = row.as_object()?;
         match self.kind {
             ParserKind::Dsh => self.process_dsh(object),
-            ParserKind::Raccoon => self.process_raccoon(object),
             ParserKind::Codex => self.process_codex(object),
+            ParserKind::Claude => self.process_claude(object),
             ParserKind::Antigravity => self.process_antigravity(object),
         }
     }
@@ -166,81 +164,64 @@ impl ParserState {
         None
     }
 
-    fn process_raccoon(&mut self, row: &Map<String, Value>) -> Option<UsageRecord> {
-        let kind = row.get("type").and_then(Value::as_str);
-        let empty = Map::new();
-        let data = row.get("data").and_then(Value::as_object).unwrap_or(&empty);
-        match kind {
-            Some("session") => {
-                self.session = label(row.get("id"), 256);
-                self.project = workspace(row.get("cwd"));
-                self.model = None;
-            }
-            Some("request/header") => {
-                let config = data
-                    .get("header")
-                    .and_then(Value::as_object)
-                    .and_then(|header| header.get("config"))
-                    .and_then(Value::as_object);
-                if let Some(config) = config {
-                    if let Some(model) = label(config.get("model"), 256) {
-                        self.model = Some(model);
-                    }
-                }
-            }
-            Some("assistant/message") => {
-                let session = self.session.clone()?;
-                let seq = count(row.get("seq"))?;
-                let at = timestamp(row.get("time"))?;
-                let message = data.get("message").and_then(Value::as_object);
-                let usage = message
-                    .and_then(|value| value.get("usage"))
-                    .and_then(Value::as_object)?;
-                if usage.is_empty() {
-                    return None;
-                }
-                let tools = match message.and_then(|value| value.get("tool_calls")) {
-                    Some(Value::Array(calls)) => {
-                        let names = calls.iter().map(|item| {
-                            item.as_object()
-                                .and_then(|object| object.get("function"))
-                                .and_then(Value::as_object)
-                                .and_then(|function| function.get("name"))
-                                .and_then(Value::as_str)
-                                .map(str::to_string)
-                        });
-                        Some(tool_counts(names))
-                    }
-                    _ => None,
-                };
-                let turn = count(data.get("turn")).map(|value| value.to_string());
-                let replies = message
-                    .and_then(|value| value.get("content"))
-                    .map(|content| i64::from(truthy(Some(content))));
-                let tokens = [
-                    count(usage.get("prompt_tokens")),
-                    count(usage.get("completion_tokens")),
-                    count(usage.get("cached_tokens")),
-                    None,
-                    None,
-                ];
-                return Some(call(CallInput {
-                    tool: "raccoon",
-                    session: &session,
-                    event: seq,
-                    at,
-                    project: self.project.clone(),
-                    model: self.model.clone(),
-                    turn,
-                    channel: None,
-                    tokens,
-                    replies,
-                    tools,
-                }));
-            }
-            _ => {}
+    /// Claude Code session transcripts: one `assistant` row per API block,
+    /// with the message-level usage repeated on each block. Rows sharing a
+    /// `message.id` are the same API response, so the first row wins.
+    fn process_claude(&mut self, row: &Map<String, Value>) -> Option<UsageRecord> {
+        if row.get("type").and_then(Value::as_str) != Some("assistant") {
+            return None;
         }
-        None
+        let session = self.session.clone()?;
+        let message = row.get("message").and_then(Value::as_object)?;
+        let message_id = label(message.get("id"), 256)?;
+        let usage = message.get("usage").and_then(Value::as_object)?;
+        if usage.is_empty() {
+            return None;
+        }
+        let at = timestamp(row.get("timestamp"))?;
+        let model = label(message.get("model"), 256).or_else(|| self.model.clone());
+        let event =
+            i64::from_str_radix(&super::record::sha256_hex(message_id.as_bytes())[..16], 16)
+                .ok()?;
+        let output_details = usage
+            .get("output_tokens_details")
+            .and_then(Value::as_object);
+        let tokens = [
+            count(usage.get("input_tokens")),
+            count(usage.get("output_tokens")),
+            count(usage.get("cache_read_input_tokens")),
+            count(usage.get("cache_creation_input_tokens")),
+            output_details.and_then(|details| count(details.get("thinking_tokens"))),
+        ];
+        if tokens.iter().all(Option::is_none) {
+            return None;
+        }
+        let replies = message
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|parts| {
+                i64::from(parts.iter().any(|part| {
+                    let object = part.as_object();
+                    object
+                        .and_then(|object| object.get("type"))
+                        .and_then(Value::as_str)
+                        == Some("text")
+                        && truthy(object.and_then(|object| object.get("text")))
+                }))
+            });
+        Some(call(CallInput {
+            tool: "claude",
+            session: &session,
+            event,
+            at,
+            project: self.project.clone(),
+            model,
+            turn: None,
+            channel: None,
+            tokens,
+            replies,
+            tools: None,
+        }))
     }
 
     /// Codex rollout rows. Mirrors `usage/codex.py` including the rich/legacy
@@ -610,43 +591,43 @@ mod tests {
     }
 
     #[test]
-    fn raccoon_projection_matches_python_fields() {
-        let mut parser = ParserState::new(ParserKind::Raccoon);
+    fn claude_projection_dedupes_message_blocks() {
+        let mut parser = ParserState::with_context(
+            ParserKind::Claude,
+            Some("claude-sess".to_string()),
+            Some("-tmp-work".to_string()),
+        );
+        let message = json!({
+            "id": "msg_abc",
+            "model": "claude-sonnet-5",
+            "content": [{"type": "text", "text": "hello"}],
+            "usage": {
+                "input_tokens": 120,
+                "output_tokens": 30,
+                "cache_read_input_tokens": 40,
+                "cache_creation_input_tokens": 5,
+                "output_tokens_details": {"thinking_tokens": 7}
+            }
+        });
         let rows = [
-            json!({"type": "session", "id": "r-sess", "cwd": "/tmp/work"}),
-            json!({"type": "request/header", "data": {"header": {"config": {"model": "raccoon-1"}}}}),
-            json!({
-                "type": "assistant/message",
-                "seq": 9,
-                "time": "2026-01-01T00:00:05+00:00",
-                "data": {
-                    "turn": "t1",
-                    "message": {
-                        "content": "done",
-                        "usage": {"prompt_tokens": 20, "completion_tokens": 7, "cached_tokens": 3},
-                        "tool_calls": [{"function": {"name": "execute_command"}}]
-                    }
-                }
-            }),
+            json!({"type": "user", "message": {"role": "user", "content": "hi"}}),
+            json!({"type": "assistant", "timestamp": "2026-01-01T00:00:05Z", "message": message}),
+            json!({"type": "assistant", "timestamp": "2026-01-01T00:00:05.010Z", "message": message}),
         ];
-        let record = rows
-            .iter()
-            .filter_map(|row| parser.process(row))
-            .next()
-            .expect("record");
-        assert_eq!(record.tool, "raccoon");
-        assert_eq!(record.session_id.as_deref(), Some("r-sess"));
-        assert_eq!(record.project.as_deref(), Some("/tmp/work"));
-        assert_eq!(record.model.as_deref(), Some("raccoon-1"));
-        assert_eq!(record.turn_id, None);
-        assert_eq!(record.input_tokens, Some(20));
-        assert_eq!(record.output_tokens, Some(7));
-        assert_eq!(record.cache_read_tokens, Some(3));
-        assert_eq!(record.cache_write_tokens, None);
-        assert_eq!(record.reasoning_tokens, None);
+        let records: Vec<_> = rows.iter().filter_map(|row| parser.process(row)).collect();
+        assert_eq!(records.len(), 2);
+        let record = &records[0];
+        assert_eq!(record.tool, "claude");
+        assert_eq!(record.session_id.as_deref(), Some("claude-sess"));
+        assert_eq!(record.project.as_deref(), Some("-tmp-work"));
+        assert_eq!(record.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(record.input_tokens, Some(120));
+        assert_eq!(record.output_tokens, Some(30));
+        assert_eq!(record.cache_read_tokens, Some(40));
+        assert_eq!(record.cache_write_tokens, Some(5));
+        assert_eq!(record.reasoning_tokens, Some(7));
         assert_eq!(record.replies, Some(1));
-        assert_eq!(record.tool_calls, Some(1));
-        assert_eq!(record.shell_commands, Some(1));
+        assert_eq!(record.id, records[1].id);
     }
 
     #[test]

@@ -267,10 +267,7 @@ async fn rpc_control_starts_authenticated_websocket_rpc_and_updates_state() {
         .iter()
         .filter_map(|item| item["runtimeType"].as_str())
         .collect();
-    assert_eq!(
-        types,
-        vec!["codex", "dsh", "antigravity-desktop", "raccoon"]
-    );
+    assert_eq!(types, vec!["codex", "dsh", "antigravity-acp", "claude"]);
 
     // Wait for the device settings request to be answered and reflected in state.
     let mut applied = false;

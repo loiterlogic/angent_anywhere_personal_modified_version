@@ -20,13 +20,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 /// Stable driver selection by wire `runtime_type`. P2 adds
-/// `antigravity-acp`; P5-P6 orchestration builds on the same surface.
+/// `antigravity-acp`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverKind {
     Claude,
     Codex,
     Dsh,
-    AntigravityDesktop,
+    AntigravityAcp,
 }
 
 impl DriverKind {
@@ -35,7 +35,7 @@ impl DriverKind {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
             "dsh" => Some(Self::Dsh),
-            "antigravity-desktop" => Some(Self::AntigravityDesktop),
+            "antigravity-acp" => Some(Self::AntigravityAcp),
             _ => None,
         }
     }
@@ -149,6 +149,9 @@ pub struct DriverItem {
     pub revision: i64,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
+    /// Platform `clientMessageId` echoed on the user row so clients can
+    /// reconcile their optimistic row with the persisted one.
+    pub client_message_id: Option<String>,
 }
 
 impl DriverItem {
@@ -169,6 +172,18 @@ impl DriverItem {
         source_item_id: &str,
     ) -> Value {
         let now = utc_now();
+        let mut source = json!({
+            "runtime": runtime,
+            "sessionId": external,
+            "itemId": source_item_id,
+        });
+        if let Some(client_message_id) = self
+            .client_message_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            source["clientMessageId"] = json!(client_message_id);
+        }
         json!({
             "id": self.id,
             "sessionId": session_id,
@@ -176,11 +191,7 @@ impl DriverItem {
             "status": self.status,
             "role": self.role,
             "content": self.content,
-            "source": {
-                "runtime": runtime,
-                "sessionId": external,
-                "itemId": source_item_id,
-            },
+            "source": source,
             "orderSeq": self.order_seq,
             "revision": self.revision,
             "contentHash": self.content_hash(),
@@ -197,106 +208,20 @@ pub struct HistoryPage {
     pub next_cursor: Option<String>,
 }
 
-/// Live usage snapshot. Field names mirror the provider usage keys plus the
-/// normalized context fields the status bar needs.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct UsageSnapshot {
-    pub input_tokens: u64,
-    pub cache_creation_input_tokens: u64,
-    pub cache_read_input_tokens: u64,
-    pub output_tokens: u64,
-    /// Tokens currently occupying the context window (input side of the last
-    /// call: input + cache read + cache creation).
-    pub context_tokens: u64,
-    /// Context window size when known.
-    pub context_window: Option<u64>,
-    pub model: Option<String>,
-}
+/// Live usage snapshot. The wire shape and field names live in
+/// `aa_contract::display::UsageSnapshot` (contract module for all three
+/// runtimes); the driver re-exports it so existing `driver::UsageSnapshot`
+/// paths stay valid without a second definition.
+pub use aa_contract::display::UsageSnapshot;
 
-impl UsageSnapshot {
-    pub fn total(&self) -> u64 {
-        self.input_tokens
-            + self.cache_creation_input_tokens
-            + self.cache_read_input_tokens
-            + self.output_tokens
-    }
+/// Notice categories emitted as `notice.upsert`. Canonical kind strings live
+/// in `aa_contract::display::NoticeKind` (quota → `usage_limit`).
+pub use aa_contract::display::NoticeKind;
 
-    pub fn from_provider_usage(usage: &Value, model: Option<&str>) -> Option<Self> {
-        let positive = |key: &str| -> Option<u64> {
-            usage
-                .get(key)
-                .and_then(Value::as_u64)
-                .filter(|value| *value > 0)
-        };
-        let input = positive("input_tokens");
-        let cache_creation = positive("cache_creation_input_tokens");
-        let cache_read = positive("cache_read_input_tokens");
-        let output = positive("output_tokens");
-        if input.is_none() && cache_creation.is_none() && cache_read.is_none() && output.is_none() {
-            return None;
-        }
-        let input = input.unwrap_or(0);
-        let cache_creation = cache_creation.unwrap_or(0);
-        let cache_read = cache_read.unwrap_or(0);
-        Some(Self {
-            input_tokens: input,
-            cache_creation_input_tokens: cache_creation,
-            cache_read_input_tokens: cache_read,
-            output_tokens: output.unwrap_or(0),
-            context_tokens: input + cache_creation + cache_read,
-            context_window: None,
-            model: model.map(str::to_string),
-        })
-    }
-
-    pub fn to_json(&self) -> Value {
-        json!({
-            "inputTokens": self.input_tokens,
-            "cacheCreationInputTokens": self.cache_creation_input_tokens,
-            "cacheReadInputTokens": self.cache_read_input_tokens,
-            "outputTokens": self.output_tokens,
-            "contextTokens": self.context_tokens,
-            "contextWindow": self.context_window,
-            "model": self.model,
-        })
-    }
-}
-
-/// Notice categories emitted as `notice.upsert`. Serialized as kebab/lower
-/// strings in `payload.kind` while the notice itself keeps the existing
-/// `type` / `interactionType` shape the clients already render.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoticeKind {
-    Approval,
-    Question,
-    Form,
-    Quota,
-    AuthError,
-    Retry,
-    Compact,
-}
-
-impl NoticeKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Approval => "approval",
-            Self::Question => "question",
-            Self::Form => "form",
-            Self::Quota => "quota",
-            Self::AuthError => "auth_error",
-            Self::Retry => "retry",
-            Self::Compact => "compact",
-        }
-    }
-}
-
-/// One plan step (`TodoWrite` / ExitPlanMode / Codex plan).
-#[derive(Debug, Clone)]
-pub struct PlanStep {
-    pub id: String,
-    pub title: String,
-    pub status: String,
-}
+/// One plan step (`TodoWrite` / ExitPlanMode / Codex plan / Agy plan). The
+/// wire shape lives in `aa_contract::display::PlanStep`; statuses normalize to
+/// `pending` / `in_progress` / `completed`.
+pub use aa_contract::display::PlanStep;
 
 /// Provider-agnostic driver events. The item ids and `call_id`s are stable
 /// across live events and history replay so a refresh never duplicates rows.
@@ -308,6 +233,16 @@ pub enum DriverEvent {
     State {
         status: String,
         run_id: Option<String>,
+    },
+    /// Final text of a human user message (the prompt that started a turn).
+    /// Emitted once the driver confirms it, so clients can render the user
+    /// side of the conversation instead of an assistant-only timeline.
+    /// `client_message_id` is the platform send id echoed from the turn so
+    /// clients can match the row against their optimistic local row.
+    UserMessage {
+        item: String,
+        text: String,
+        client_message_id: Option<String>,
     },
     /// Streamed text for one assistant message item.
     TextDelta { item: String, text: String },
@@ -335,19 +270,26 @@ pub enum DriverEvent {
         exit_code: Option<i32>,
         input: Option<Value>,
     },
-    /// Plan steps updated.
-    Plan { steps: Vec<PlanStep> },
+    /// Plan steps updated (replaces the single per-session plan item in
+    /// place; an empty list clears the plan). `plan_id` is stable per
+    /// session and defaults to `aa_contract::display::DEFAULT_PLAN_ID`.
+    Plan {
+        plan_id: String,
+        steps: Vec<PlanStep>,
+    },
     /// Notice upserted to the Server (`notice.upsert`). `payload` is the full
     /// notice JSON (noticeId, status, type, actions, context …).
     Notice { kind: NoticeKind, payload: Value },
     /// Notice lifecycle change (`resolved` / `failed` / `cancelled`).
     NoticeUpdate { payload: Value },
-    /// Turn finished.
+    /// Turn finished. `client_message_id` is the platform send id of the
+    /// prompt that started this turn (echoed on the turn-end notice).
     TurnEnd {
         outcome: String,
         usage: Option<UsageSnapshot>,
         model: Option<String>,
         error: Option<RuntimeFailure>,
+        client_message_id: Option<String>,
     },
     /// Live usage / context snapshot (no notice, no timeline item).
     Usage { snapshot: UsageSnapshot },
@@ -456,9 +398,9 @@ mod tests {
         assert_eq!(DriverKind::parse("codex"), Some(DriverKind::Codex));
         assert_eq!(DriverKind::parse("dsh"), Some(DriverKind::Dsh));
         assert_eq!(
-            DriverKind::parse("antigravity-desktop"),
-            Some(DriverKind::AntigravityDesktop)
+            DriverKind::parse("antigravity-acp"),
+            Some(DriverKind::AntigravityAcp)
         );
-        assert_eq!(DriverKind::parse("antigravity-acp"), None);
+        assert_eq!(DriverKind::parse("antigravity-desktop"), None);
     }
 }

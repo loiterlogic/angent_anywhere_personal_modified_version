@@ -1,11 +1,9 @@
-//! `aa-connector` / `anywhere-cli` Phase 4 local commands.
+//! `aa-connector` local commands.
 
-use crate::config::ConnectorConfig;
 use crate::control;
 use crate::error::ConnectorError;
 use crate::queue;
 use crate::state::StateStore;
-use crate::supervisor::{supervise_until_signal, AdapterSpec, Supervisor, SupervisorConfig};
 use crate::usage::scan;
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -25,31 +23,6 @@ pub struct Cli {
 pub enum Commands {
     /// Show state database, queue and usage backlog status.
     Status {
-        #[arg(long, env = "AGENT_CONNECTOR_DATA_DIR")]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        state: Option<PathBuf>,
-    },
-    /// Scan one DSH or Raccoon JSONL usage log into the state store.
-    ScanUsage {
-        #[arg(long, env = "AGENT_CONNECTOR_DATA_DIR")]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        state: Option<PathBuf>,
-        #[arg(long)]
-        tool: String,
-        #[arg(long)]
-        file: PathBuf,
-    },
-    /// Run a runtime adapter process under the restart supervisor until Ctrl-C.
-    Supervise {
-        #[arg(long)]
-        runtime: String,
-        #[arg(last = true, required = true)]
-        adapter: Vec<String>,
-    },
-    /// Read the connector configuration stored in state.db.
-    Config {
         #[arg(long, env = "AGENT_CONNECTOR_DATA_DIR")]
         data_dir: Option<PathBuf>,
         #[arg(long)]
@@ -118,50 +91,6 @@ pub async fn run() -> Result<(), ConnectorError> {
                 }))?
             );
         }
-        Commands::ScanUsage {
-            data_dir,
-            state,
-            tool,
-            file,
-        } => {
-            let path = resolve_state_path(state, data_dir)?;
-            let store = StateStore::open(&path)?;
-            let outcome = scan::scan_file(&store, &tool, &file, None)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "source": outcome.source,
-                    "skipped": outcome.skipped,
-                    "recordsSeen": outcome.records_seen,
-                    "recordsInserted": outcome.records_inserted,
-                    "pending": scan::pending_count(&store)?,
-                }))?
-            );
-        }
-        Commands::Supervise { runtime, adapter } => {
-            let (program, args) = adapter.split_first().ok_or_else(|| {
-                ConnectorError::Invalid("adapter command is required".to_string())
-            })?;
-            let spec = AdapterSpec::new(runtime, program.trim()).with_args(args.iter().cloned());
-            supervise_until_signal(spec).await?;
-        }
-        Commands::Config { data_dir, state } => {
-            let path = resolve_state_path(state, data_dir)?;
-            let store = StateStore::open(&path)?;
-            match store.connector_config_row()? {
-                Some(config) => {
-                    let redacted = ConnectorConfig {
-                        connector_token: "***".to_string(),
-                        ..config
-                    };
-                    println!("{}", serde_json::to_string_pretty(&redacted)?);
-                }
-                None => {
-                    eprintln!("no connector configuration in {}", path.display());
-                    return Err(ConnectorError::Invalid("connector config missing".into()));
-                }
-            }
-        }
         Commands::Version => {
             println!(
                 "{}",
@@ -180,10 +109,4 @@ pub async fn run() -> Result<(), ConnectorError> {
         }
     }
     Ok(())
-}
-
-/// Kept so integration tests can construct a supervisor without duplicating
-/// the default config. The network transport will attach here in Phase 4.
-pub fn new_supervisor() -> Supervisor {
-    Supervisor::new(SupervisorConfig::default())
 }

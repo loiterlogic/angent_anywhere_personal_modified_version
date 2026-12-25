@@ -19,7 +19,7 @@ use super::driver::{
 };
 use super::{driver::AgentDriver, RuntimeFailure};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -349,6 +349,10 @@ pub struct ClaudeSyncState {
     pub published: StdMutex<HashMap<String, String>>,
     /// Last derived live status per external session id ("running" / "idle").
     pub last_status: StdMutex<HashMap<String, String>>,
+    /// External session ids seen in the previous scan, persisted across
+    /// Connector restarts so a transcript deleted while the Connector was
+    /// down is still reported as `missing` on the next scan.
+    pub seen_path: Option<PathBuf>,
 }
 
 impl ClaudeSyncState {
@@ -359,8 +363,405 @@ impl ClaudeSyncState {
             home,
             published: StdMutex::new(HashMap::new()),
             last_status: StdMutex::new(HashMap::new()),
+            seen_path: None,
         }
     }
+
+    /// Load the persisted seen-id set (empty when the file is absent or
+    /// unreadable — a corrupt cache just behaves like a fresh start).
+    pub fn load_seen(&self) -> HashSet<String> {
+        let Some(path) = &self.seen_path else {
+            return HashSet::new();
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return HashSet::new();
+        };
+        serde_json::from_str::<Vec<String>>(&text)
+            .map(|ids| ids.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// Persist the current scan's ids atomically (temp file + rename) so the
+    /// next scan (or restart) knows which transcripts disappeared.
+    pub fn save_seen(&self, ids: &HashSet<String>) {
+        let Some(path) = &self.seen_path else {
+            return;
+        };
+        let mut list: Vec<&String> = ids.iter().collect();
+        list.sort();
+        let Ok(encoded) = serde_json::to_string(&list) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, encoded).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop session records (Claude-3p "Code" tab)
+// ---------------------------------------------------------------------------
+//
+// A transcript in `~/.claude/projects/**/<id>.jsonl` is not by itself a
+// session the desktop lists: the Claude desktop app (Claude-3p, Code tab)
+// renders its sidebar from `claude-code-sessions/<account>/<org>/local_*.json`
+// CCD records, one `cliSessionId` each. Records are written by the Electron
+// main process only, so a transcript created by a Connector-launched CLI (or
+// by a peer-delivered App turn) never gets one and the desktop stays blind to
+// it. The connector sync writes a pointer record for such transcripts so the
+// App-started conversation shows up on the desktop; once the desktop writes
+// its own record for the same `cliSessionId`, the pointer is redundant and is
+// dropped.
+
+/// Desktop (Claude-3p "Code" tab) session pointer written for the App-created
+/// transcripts the sync loop sees.
+#[derive(Debug, Clone)]
+pub struct DesktopSessionWrite {
+    /// Full path of the `local_<uuid>.json` record.
+    pub path: PathBuf,
+    /// Serialized record body.
+    pub body: String,
+    /// `cliSessionId` of the transcript the record points at.
+    pub cli_session_id: String,
+}
+
+/// One `local_*.json` CCD record found under the desktop session store.
+#[derive(Debug, Clone)]
+pub struct DesktopIndexEntry {
+    pub path: PathBuf,
+    pub cli_session_id: Option<String>,
+    pub created_at: i64,
+    pub last_activity: i64,
+    /// The record body carries the marker written by this connector; a
+    /// desktop-owned record never has it.
+    pub connector_pointer: bool,
+}
+
+fn parse_ms_value(value: Option<&Value>) -> Option<i64> {
+    match value {
+        Some(Value::Number(number)) => number.as_i64(),
+        Some(Value::String(text)) => text.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Locate the desktop's CCD session store. The desktop keeps its Electron
+/// `userData` at `~/.config/Claude-3p` (or `Claude` on older installs); a
+/// custom `CLAUDE_CONFIG_DIR` puts `claude-code-sessions` in its parent
+/// directory instead, so that sibling is checked first.
+pub fn desktop_sessions_root(home: &std::path::Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = home.parent() {
+        candidates.push(parent.to_path_buf());
+    }
+    if let Some(config_dir) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        candidates.push(config_dir.join("Claude-3p"));
+        candidates.push(config_dir.join("Claude"));
+    } else if let Some(user_home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(user_home.join(".config").join("Claude-3p"));
+        candidates.push(user_home.join(".config").join("Claude"));
+    }
+    for candidate in candidates {
+        let dir = candidate.join("claude-code-sessions");
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Read every CCD record under `<root>/<account>/<org>/local_*.json`.
+/// Corrupt or foreign records are skipped: a broken pointer must never take
+/// down the sync loop.
+pub fn scan_desktop_index(root: &std::path::Path) -> Vec<DesktopIndexEntry> {
+    let mut out = Vec::new();
+    let Ok(accounts) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for account in accounts.flatten() {
+        if !account.path().is_dir() {
+            continue;
+        }
+        let Ok(orgs) = std::fs::read_dir(account.path()) else {
+            continue;
+        };
+        for org in orgs.flatten() {
+            if !org.path().is_dir() {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(org.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let name = file.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if !name.starts_with("local_") || !name.ends_with(".json") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(file.path()) else {
+                    continue;
+                };
+                let Ok(record) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                // A pointer written by an earlier connector version predates
+                // the marker: `local_<cliSessionId>.json` named after the
+                // transcript itself was never written by the desktop.
+                let cli_session_id = record
+                    .get("cliSessionId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                let marked = record
+                    .get("connectorKeyHolders")
+                    .and_then(|holders| holders.get("agentaryConnectorSync"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let named_after_transcript = cli_session_id
+                    .as_deref()
+                    .is_some_and(|cli| name == format!("local_{cli}.json"));
+                out.push(DesktopIndexEntry {
+                    path: file.path(),
+                    cli_session_id,
+                    created_at: parse_ms_value(record.get("createdAt")).unwrap_or(0),
+                    last_activity: parse_ms_value(record.get("lastActivityAt")).unwrap_or(0),
+                    connector_pointer: marked || named_after_transcript,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Pick the account/org directory new records go to: the one holding the most
+/// records (there is one in practice; an empty directory could exist from a
+/// previous sign-in).
+pub fn desktop_account_dir(root: &std::path::Path, index: &[DesktopIndexEntry]) -> Option<PathBuf> {
+    let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+    for entry in index {
+        if let Some(dir) = entry.path.parent() {
+            *counts.entry(dir.to_path_buf()).or_default() += 1;
+        }
+    }
+    if let Some((dir, _)) = counts
+        .into_iter()
+        .max_by(|(a, a_count), (b, b_count)| a_count.cmp(b_count).then_with(|| b.cmp(a)))
+    {
+        return Some(dir);
+    }
+    for account in std::fs::read_dir(root).ok()?.flatten() {
+        if !account.path().is_dir() {
+            continue;
+        }
+        for org in std::fs::read_dir(account.path()).ok()?.flatten() {
+            if org.path().is_dir() {
+                return Some(org.path());
+            }
+        }
+    }
+    None
+}
+
+/// A CCD record body for a transcript that has no desktop record yet. The
+/// shape mirrors the desktop's own records so its loader accepts the file;
+/// `connectorKeyHolders.agentaryConnectorSync` marks it as our pointer (the
+/// desktop never sets that key, so once the desktop writes its own record for
+/// the same `cliSessionId` the pointer can be told apart and dropped).
+fn desktop_record_body(cli_session_id: &str, summary: &ClaudeSessionSummary, now_ms: i64) -> Value {
+    let cwd = summary
+        .cwd
+        .clone()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".to_string()));
+    let created = if summary.created_at_ms > 0 {
+        summary.created_at_ms
+    } else {
+        now_ms
+    };
+    let last_activity = if summary.last_activity_ms > 0 {
+        summary.last_activity_ms.max(created)
+    } else {
+        now_ms.max(created)
+    };
+    let title = summary
+        .title
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "会话".to_string());
+    json!({
+        "recordKind": "ccd",
+        "sessionId": format!("local_{cli_session_id}"),
+        "cliSessionId": cli_session_id,
+        "cwd": cwd,
+        "originCwd": cwd,
+        "folderPlace": {"cwd": cwd, "realPath": cwd},
+        "lastFocusedAt": now_ms,
+        "createdAt": created,
+        "lastActivityAt": last_activity,
+        "lastTurnEdgeAt": last_activity,
+        "isArchived": false,
+        "title": title,
+        "titleSource": "auto",
+        "permissionMode": "default",
+        "remoteMcpServersConfig": [],
+        "completedTurns": 0,
+        "usedBeforeMcpScan": false,
+        "interruptedAwaitingPerson": null,
+        "lastSpawnRootDetected": false,
+        "bypassChosenInApp": false,
+        "autoChosenInApp": false,
+        "appSpokeLast": false,
+        "startedFromEnvironmentId": null,
+        "remoteControlAutoEligible": false,
+        "steeredByRemoteClient": false,
+        "alwaysAllowedReasons": [],
+        "sessionPermissionUpdates": [],
+        "classifierSummaryEnabled": true,
+        "reportFindingsCard": true,
+        "turnBoxDeclared": true,
+        "turnBoxMounted": true,
+        "autoModeServerFallbackPrompt": true,
+        "spawnSeed": {},
+        "connectorKeyHolders": {"agentaryConnectorSync": true},
+    })
+}
+
+/// Plan the desktop session record work for one sync pass.
+///
+/// * a transcript that has a CCD record (its own or the desktop's) is left
+///   alone — the desktop list already shows it;
+/// * a transcript with none gets a pointer record in `account_dir`;
+/// * a pointer record whose transcript now has a desktop-owned record for the
+///   same `cliSessionId` is removed (the desktop adopted the session under its
+///   own `local_<uuid>.json`);
+/// * a pointer record whose transcript disappeared is removed.
+///
+/// `sessions` is the full scan (so "disappeared" is judged against it), not
+/// just the changed subset.
+/// Scratch transcripts (`/tmp/...`, e2e harness runs) never get a pointer.
+fn summary_is_scratch(summary: &ClaudeSessionSummary) -> bool {
+    let cwd = summary.cwd.as_deref().unwrap_or("");
+    cwd == "/tmp" || cwd.starts_with("/tmp/") || cwd.starts_with("/private/tmp/")
+}
+
+pub fn plan_desktop_sync(
+    root: &std::path::Path,
+    sessions: &[ClaudeSessionSummary],
+    index: &[DesktopIndexEntry],
+) -> (Vec<PathBuf>, Vec<DesktopSessionWrite>) {
+    let _ = root;
+    let mut remove: Vec<PathBuf> = Vec::new();
+    let mut writes: Vec<DesktopSessionWrite> = Vec::new();
+    let desktop_owned: HashSet<&str> = index
+        .iter()
+        .filter(|entry| !entry.connector_pointer)
+        .filter_map(|entry| entry.cli_session_id.as_deref())
+        .collect();
+    let account_dir = desktop_account_dir(root, index);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for entry in index {
+        if !entry.connector_pointer {
+            continue;
+        }
+        let cli = entry.cli_session_id.as_deref().unwrap_or("");
+        let transcript = sessions.iter().find(|session| session.external_id == cli);
+        let transcript_live = transcript.is_some();
+        let adopted = desktop_owned.contains(cli);
+        // A pointer whose transcript lives in `/tmp` was written by an older
+        // build (or a harness run); it should never be in the desktop list.
+        let scratch = transcript.is_some_and(summary_is_scratch);
+        if adopted || !transcript_live || scratch {
+            remove.push(entry.path.clone());
+        }
+    }
+    let Some(account_dir) = account_dir else {
+        return (remove, writes);
+    };
+    let has_pointer: HashSet<&str> = index
+        .iter()
+        .filter(|entry| entry.connector_pointer)
+        .filter_map(|entry| entry.cli_session_id.as_deref())
+        .collect();
+    for session in sessions {
+        let cli = session.external_id.as_str();
+        // Scratch transcripts (`/tmp/...`, e2e harness runs) are not real
+        // conversations; listing them in the desktop sidebar is noise.
+        if summary_is_scratch(session) {
+            continue;
+        }
+        if desktop_owned.contains(cli)
+            || has_pointer.contains(cli)
+            || remove.iter().any(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name == format!("local_{cli}.json"))
+            })
+        {
+            continue;
+        }
+        let path = account_dir.join(format!("local_{cli}.json"));
+        if path.exists() {
+            continue;
+        }
+        writes.push(DesktopSessionWrite {
+            path,
+            body: desktop_record_body(cli, session, now_ms).to_string(),
+            cli_session_id: cli.to_string(),
+        });
+    }
+    (remove, writes)
+}
+
+/// Apply a plan to disk. Writes are atomic (temp + rename) and never
+/// overwrite a record that appeared after the scan; removal only touches
+/// files carrying the connector pointer marker.
+pub fn apply_desktop_sync(
+    root: &std::path::Path,
+    sessions: &[ClaudeSessionSummary],
+    index: &[DesktopIndexEntry],
+) -> (usize, usize) {
+    let (remove, writes) = plan_desktop_sync(root, sessions, index);
+    let mut removed = 0;
+    for path in remove {
+        // Re-check the marker: a desktop-owned record must never be deleted
+        // even if its cliSessionId matched a pointer's.
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let still_ours = record
+            .get("connectorKeyHolders")
+            .and_then(|holders| holders.get("agentaryConnectorSync"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if still_ours && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    let mut written = 0;
+    for write in writes {
+        if write.path.exists() {
+            continue;
+        }
+        if let Some(parent) = write.path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+        }
+        let tmp = write.path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &write.body).is_ok() && std::fs::rename(&tmp, &write.path).is_ok() {
+            written += 1;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    (removed, written)
 }
 
 /// One Claude Code conversation discovered from `~/.claude/projects`.
@@ -490,11 +891,326 @@ fn scan_one(path: &std::path::Path) -> Option<ClaudeSessionSummary> {
     })
 }
 
+/// Lightweight metadata for one transcript, used when the Connector meets a
+/// Claude session row it has no in-memory record for yet (imported inventory
+/// row or a transcript created outside the Connector). Parses the file once.
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeTranscriptMeta {
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub created_at_ms: i64,
+    pub last_activity_ms: i64,
+}
+
+pub fn read_transcript_meta(path: &std::path::Path) -> Option<ClaudeTranscriptMeta> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut meta = ClaudeTranscriptMeta::default();
+    let mut first_user_text: Option<String> = None;
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if meta.cwd.is_none() {
+            if let Some(value) = entry.get("cwd").and_then(Value::as_str) {
+                if !value.is_empty() {
+                    meta.cwd = Some(value.to_string());
+                }
+            }
+        }
+        if let Some(ms) = parse_iso_ms(entry.get("timestamp").and_then(Value::as_str)) {
+            if meta.created_at_ms == 0 || ms < meta.created_at_ms {
+                meta.created_at_ms = ms;
+            }
+            if ms > meta.last_activity_ms {
+                meta.last_activity_ms = ms;
+            }
+        }
+        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "custom-title" => {
+                if let Some(value) = entry.get("customTitle").and_then(Value::as_str) {
+                    if !value.trim().is_empty() {
+                        meta.title = Some(value.trim().to_string());
+                    }
+                }
+            }
+            "user" if first_user_text.is_none() => {
+                if entry.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if proto::is_injected_user_message(&entry) {
+                    continue;
+                }
+                let text = entry
+                    .get("message")
+                    .and_then(|msg| msg.get("content"))
+                    .and_then(|content| {
+                        if let Some(s) = content.as_str() {
+                            Some(s.to_string())
+                        } else {
+                            content.as_array().and_then(|blocks| {
+                                blocks.iter().find_map(|b| {
+                                    (b.get("type").and_then(Value::as_str) == Some("text"))
+                                        .then(|| b.get("text").and_then(Value::as_str))
+                                        .flatten()
+                                        .map(str::to_string)
+                                })
+                            })
+                        }
+                    })
+                    .filter(|t| !t.trim().is_empty());
+                first_user_text = text;
+            }
+            _ => {}
+        }
+    }
+    if meta.title.is_none() {
+        meta.title = first_user_text.map(|t| {
+            t.lines()
+                .next()
+                .unwrap_or(&t)
+                .chars()
+                .take(120)
+                .collect::<String>()
+        });
+    }
+    Some(meta)
+}
+
 /// Locate the transcript file for one Claude session id.
 pub fn find_transcript(root: &std::path::Path, external_id: &str) -> Option<PathBuf> {
     transcript_files(root)
         .into_iter()
         .find(|path| path.file_stem().and_then(|v| v.to_str()) == Some(external_id))
+}
+
+/// A Claude Code CLI process started by Claude Desktop that currently has
+/// `sessionId` loaded. That process owns the conversation's live branch: a
+/// `--resume` from a second CLI forks a sibling branch at the same parent,
+/// and the desktop UI (which renders the chain from its own leaf) never sees
+/// the forked turn. Delivering into the desktop CLI's peer inbox instead runs
+/// the turn in the same process, on the same branch both views share.
+#[derive(Debug, Clone)]
+pub struct DesktopCli {
+    pub pid: u32,
+    pub status: String,
+    pub socket_path: PathBuf,
+    pub peer_token: String,
+    /// Peer parity class of the desktop CLI (`"bypass"` / `"prompting"`),
+    /// read from its `--permission-mode` command-line flag. `None` when the
+    /// mode could not be determined; peer delivery is then skipped.
+    pub mode_class: Option<String>,
+}
+
+/// Read the permission-mode class the CLI process was launched with.
+/// `/proc/<pid>/cmdline` is NUL separated and carries the launch flags the
+/// CLI itself uses for its peer-message parity check.
+fn proc_permission_mode(pid: u32) -> Option<String> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args: Vec<String> = raw
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    let mut mode: Option<String> = None;
+    let mut dangerously_skip = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if let Some(value) = arg.strip_prefix("--permission-mode=") {
+            mode = Some(value.to_string());
+        } else if arg == "--permission-mode" {
+            mode = iter.next().cloned();
+        } else if arg == "--dangerously-skip-permissions" {
+            dangerously_skip = true;
+        }
+    }
+    let mode = mode.or_else(|| dangerously_skip.then(|| "bypassPermissions".to_string()))?;
+    Some(proto::permission_mode_class(&mode).to_string())
+}
+
+/// Find the live Claude Desktop CLI attached to `external_id`.
+///
+/// Reads the CLI's own registry (`<home>/sessions/<pid>.json`): desktop
+/// processes carry a `hostSessionId`, Connector-spawned ones do not. The peer
+/// auth token sits next to it in `<pid>.<sha256(socket path)>.key`.
+pub fn find_desktop_cli(home: &std::path::Path, external_id: &str) -> Option<DesktopCli> {
+    let sessions = home.join("sessions");
+    let entries = std::fs::read_dir(&sessions).ok()?;
+    let mut best: Option<(u64, DesktopCli)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|v| v.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if value.get("sessionId").and_then(Value::as_str) != Some(external_id) {
+            continue;
+        }
+        if value
+            .get("hostSessionId")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            continue;
+        }
+        let Some(pid) = value.get("pid").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(socket) = value.get("messagingSocketPath").and_then(Value::as_str) else {
+            continue;
+        };
+        if !std::path::Path::new(socket).exists()
+            || !std::path::Path::new(&format!("/proc/{pid}")).exists()
+        {
+            continue;
+        }
+        let digest = super::dsh::sha256_hex(socket);
+        let Ok(key_text) = std::fs::read_to_string(sessions.join(format!("{pid}.{digest}.key")))
+        else {
+            continue;
+        };
+        let Ok(key) = serde_json::from_str::<Value>(&key_text) else {
+            continue;
+        };
+        let Some(token) = key.get("peerToken").and_then(Value::as_str) else {
+            continue;
+        };
+        let updated = value.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+        let candidate = DesktopCli {
+            pid: pid as u32,
+            status: value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("idle")
+                .to_string(),
+            socket_path: PathBuf::from(socket),
+            peer_token: token.to_string(),
+            mode_class: proc_permission_mode(pid as u32),
+        };
+        if best.as_ref().is_none_or(|(seen, _)| updated >= *seen) {
+            best = Some((updated, candidate));
+        }
+    }
+    best.map(|(_, cli)| cli)
+}
+
+/// Deliver one user message into a live Claude CLI's peer inbox: an auth line
+/// (`{"type":"auth","token":...}`) followed by a stream-json user frame.
+///
+/// The text is wrapped in the CLI's `<cross-session-message from-mode="…">`
+/// envelope so the recipient's permission-mode parity check passes: a
+/// bypassPermissions desktop session holds peer messages that don't assert a
+/// mode class (cause `no-mode-asserted`), and in a prompting session the
+/// message is delivered directly. `from-mode` mirrors the recipient's own
+/// class (the Connector is the user's App, not another agent), so same-class
+/// delivery always holds. Without a known class we refuse to send and let the
+/// caller fall back to the Connector-owned CLI path.
+pub async fn peer_send_message(cli: &DesktopCli, text: &str) -> Result<(), String> {
+    let mode_class = cli
+        .mode_class
+        .as_deref()
+        .ok_or_else(|| format!("permission mode of desktop cli {} is unknown", cli.pid))?;
+    let wrapped = proto::cross_session_message(mode_class, text);
+    let mut stream = tokio::net::UnixStream::connect(&cli.socket_path)
+        .await
+        .map_err(|error| format!("connect {}: {error}", cli.socket_path.display()))?;
+    let auth = json!({"type": "auth", "token": cli.peer_token});
+    let message = json!({"type": "user", "message": {"role": "user", "content": wrapped}});
+    let payload = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&auth).map_err(|error| error.to_string())?,
+        serde_json::to_string(&message).map_err(|error| error.to_string())?
+    );
+    stream
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|error| error.to_string())?;
+    stream.flush().await.map_err(|error| error.to_string())?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+/// How far a peer-delivered turn has got in the transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerTurnStatus {
+    /// The CLI has not written the peer user row yet (still queued behind a
+    /// running turn, or the delivery never reached the inbox).
+    Pending,
+    /// The user row is in and the model has not finished its reply.
+    Running,
+    /// A final assistant row (stop_reason end_turn / stop_sequence) follows.
+    Finished,
+}
+
+/// Inspect the transcript for the peer-delivered turn carrying `text`: a
+/// `user` row with `origin.kind == "peer"` whose wrapped content contains the
+/// text, then the first final (non-tool_use) assistant row after it.
+pub fn peer_turn_status(path: &std::path::Path, text: &str, sent_at_ms: i64) -> PeerTurnStatus {
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return PeerTurnStatus::Pending;
+    };
+    let mut user_ts: Option<i64> = None;
+    let mut saw_assistant = false;
+    // The peer row plus a final reply row (or only the reply row, once the
+    // row itself has scrolled past whatever window we read) is what marks
+    // the turn finished; the caller only invokes this for the text it just
+    // delivered.
+    for line in body.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let ts = parse_iso_ms(entry.get("timestamp").and_then(Value::as_str));
+        let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        if user_ts.is_none() {
+            if kind != "user" {
+                continue;
+            }
+            let is_peer = entry
+                .get("origin")
+                .and_then(|origin| origin.get("kind"))
+                .and_then(Value::as_str)
+                == Some("peer");
+            if !is_peer || ts.is_some_and(|ms| ms < sent_at_ms - 5000) {
+                continue;
+            }
+            let content = entry
+                .get("message")
+                .and_then(|msg| msg.get("content"))
+                .and_then(|content| content.as_str())
+                .unwrap_or("");
+            if content.contains(text) {
+                user_ts = ts;
+            }
+            continue;
+        }
+        if kind != "assistant" {
+            continue;
+        }
+        let stop = entry
+            .get("message")
+            .and_then(|msg| msg.get("stop_reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let after_user = ts
+            .zip(user_ts)
+            .is_none_or(|(assistant_ms, user_ms)| assistant_ms >= user_ms);
+        if after_user {
+            if matches!(stop, "end_turn" | "stop_sequence" | "max_tokens") {
+                return PeerTurnStatus::Finished;
+            }
+            saw_assistant = true;
+        }
+    }
+    if saw_assistant || user_ts.is_some() {
+        PeerTurnStatus::Running
+    } else {
+        PeerTurnStatus::Pending
+    }
 }
 
 /// Project one transcript into timeline items. Text, thinking and tool
@@ -543,13 +1259,57 @@ pub fn project_history(
             .filter(|model| !model.is_empty() && *model != "<synthetic>")
             .map(str::to_string);
         let role = if kind == "user" { "user" } else { "assistant" };
-        // Live translation only surfaces user rows when they carry tool
-        // results; a plain user text row must not appear after a refresh.
+        // A human prompt row (plain text, not a tool result) projects as a
+        // role:"user" message so a refresh keeps the user side of the
+        // conversation. Tool-result-only rows keep the existing handling.
         if kind == "user"
             && !blocks
                 .iter()
                 .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
         {
+            let text = if proto::is_peer_user_message(&entry) {
+                // Peer-delivered App message: show what the user typed, not
+                // the CLI's "Another Claude session sent a message" wrapper.
+                match proto::peer_message_text(&entry) {
+                    Some(text) => text,
+                    None => continue,
+                }
+            } else {
+                blocks
+                    .iter()
+                    .filter_map(|block| {
+                        (block.get("type").and_then(Value::as_str) == Some("text"))
+                            .then(|| block.get("text").and_then(Value::as_str))
+                            .flatten()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            order += 1;
+            // Match the id the live translator emits for the echoed user
+            // frame (`item_for("message", "user:<uuid>")`), so a refresh
+            // reconciles the same row instead of duplicating it.
+            let key = entry
+                .get("uuid")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(|uuid| format!("user:{uuid}"))
+                .unwrap_or_else(|| format!("user:{}", &super::dsh::sha256_hex(&text)[..16]));
+            items.push(DriverItem {
+                id: super::driver::item_id(external_id, "message", &key),
+                item_type: "message".into(),
+                status: "done".into(),
+                role: Some("user".into()),
+                content: json!({"kind": "markdown", "format": "markdown", "text": text}),
+                order_seq: order,
+                revision: 1,
+                created_at: ts.clone(),
+                updated_at: ts.clone(),
+                client_message_id: None,
+            });
             continue;
         }
         let message_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
@@ -584,6 +1344,7 @@ pub fn project_history(
                         revision: 1,
                         created_at: ts.clone(),
                         updated_at: ts.clone(),
+                        client_message_id: None,
                     };
                     if let Some(model) = &model {
                         item.content["model"] = json!(model);
@@ -618,6 +1379,7 @@ pub fn project_history(
                         revision: 1,
                         created_at: ts.clone(),
                         updated_at: ts.clone(),
+                        client_message_id: None,
                     });
                 }
                 "tool_use" => {
@@ -640,6 +1402,7 @@ pub fn project_history(
                         revision: 1,
                         created_at: ts.clone(),
                         updated_at: ts.clone(),
+                        client_message_id: None,
                     };
                     tool_index.insert(call_id.to_string(), items.len());
                     items.push(item);
@@ -691,6 +1454,7 @@ pub fn project_history(
                                 revision: 1,
                                 created_at: ts.clone(),
                                 updated_at: ts.clone(),
+                                client_message_id: None,
                             });
                         }
                     }
@@ -726,24 +1490,23 @@ pub fn tool_content(
     error: Option<&str>,
     model: Option<&str>,
 ) -> Value {
-    let mut content = json!({
-        "kind": "tool",
-        "tool": name,
-        "name": name,
-        "toolKind": proto::tool_kind(name),
-        "status": status,
-        "input": input,
-        "provider": "claude",
-    });
-    if let Some(target) = proto::tool_target(input) {
-        content["target"] = json!(target);
-    }
-    if let Some(output) = output {
-        content["output"] = json!(output);
-    }
-    if let Some(error) = error {
-        content["error"] = json!(error);
-    }
+    // Shared tool content envelope (aa_contract::display::tool_content): the
+    // provider category (`toolKind`) and normalized renderer category
+    // (`kind` / `category`) are kept apart so clients render every runtime the
+    // same way.
+    let provider_kind = proto::tool_kind(name);
+    let mut content = aa_contract::display::tool_content(
+        name,
+        &provider_kind,
+        None,
+        status,
+        input,
+        output,
+        error,
+        None,
+        proto::tool_target(input).as_deref(),
+        "claude",
+    );
     if let Some(model) = model {
         content["model"] = json!(model);
     }
@@ -1276,6 +2039,13 @@ impl ClaudeDriver {
         self.capabilities.lock().unwrap().clone()
     }
 
+    /// A driver opened for a conversation whose transcript already exists on
+    /// disk must `--resume` that session; `--session-id` would fail because
+    /// the id is taken. Called before `open` for hydrated/imported sessions.
+    pub fn mark_existing_session(&self) {
+        self.spawned_once.store(true, Ordering::SeqCst);
+    }
+
     async fn ensure_connection(
         &self,
         model: Option<&str>,
@@ -1433,8 +2203,18 @@ impl ClaudeDriver {
 
     /// Send one user turn, lazily (re)spawning the CLI if the idle reclaim
     /// closed the connection or the process died.
-    pub async fn send_user_content(&self, content: Vec<Value>) -> Result<(), RuntimeFailure> {
+    pub async fn send_user_content(
+        &self,
+        content: Vec<Value>,
+        client_message_id: Option<String>,
+    ) -> Result<(), RuntimeFailure> {
         let connection = self.ensure_connection(None, None, None).await?;
+        // Record the send id before writing: the CLI's first echoed frame
+        // can arrive on the reader task before this call returns.
+        self.translator
+            .lock()
+            .await
+            .set_turn_client_message_id(client_message_id);
         connection
             .write_line(&proto::user_message_line(&content))
             .await?;
@@ -1517,7 +2297,10 @@ impl AgentDriver for ClaudeDriver {
     }
 
     fn send_turn<'a>(&'a self, prompt: TurnInput) -> BoxFuture<'a, Result<(), RuntimeFailure>> {
-        Box::pin(async move { self.send_user_content(prompt.content).await })
+        Box::pin(async move {
+            self.send_user_content(prompt.content, prompt.client_message_id)
+                .await
+        })
     }
 
     fn set_options<'a>(&'a self, sel: SelectionPatch) -> BoxFuture<'a, Result<(), RuntimeFailure>> {
@@ -1537,6 +2320,7 @@ impl AgentDriver for ClaudeDriver {
                     .await?;
                 if let Some(resolved) = response.get("model").and_then(Value::as_str) {
                     self.translator.lock().await.model = Some(resolved.to_string());
+                    self.launch.lock().unwrap().model = Some(resolved.to_string());
                 }
             }
             if let Some(mode) = sel
@@ -1544,7 +2328,7 @@ impl AgentDriver for ClaudeDriver {
                 .as_deref()
                 .filter(|value| !value.trim().is_empty())
             {
-                let mode = proto::normalize_permission_mode(mode).ok_or_else(|| {
+                let mode = proto::resolve_permission_selection(mode).ok_or_else(|| {
                     RuntimeFailure::new("invalid_request", format!("未知权限模式：{mode}"))
                 })?;
                 connection
@@ -1554,6 +2338,36 @@ impl AgentDriver for ClaudeDriver {
                         CONTROL_TIMEOUT,
                     )
                     .await?;
+                // Idle reclaim kills the CLI; the next turn respawns from
+                // `launch`, so a live pick must also become the stored mode or
+                // the respawned process silently returns to the old one.
+                self.launch.lock().unwrap().permission_mode = Some(mode.to_string());
+            }
+            if let Some(effort) = sel
+                .effort
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                // Claude >= 2.1.50 applies effort mid-session through
+                // `apply_flag_settings` (orca `claude-structured-options.ts`);
+                // older builds never answer it. A refusal must surface as a
+                // real failure instead of a silent success.
+                connection
+                    .control_request(
+                        proto::ControlSubtype::ApplyFlagSettings,
+                        json!({"settings": {"effortLevel": effort.trim()}}),
+                        CONTROL_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|error| {
+                        RuntimeFailure::new(
+                            "capability_unavailable",
+                            format!(
+                                "当前 Claude CLI 不支持运行中修改思考强度：{}",
+                                error.message
+                            ),
+                        )
+                    })?;
             }
             Ok(())
         })
@@ -1930,6 +2744,7 @@ done"#
     *'"subtype":"initialize"'*) echo '{{"type":"control_response","response":{{"subtype":"success","request_id":"'"$rid"'","response":{{"models":[{{"value":"default","resolvedModel":"claude-opus-5-6"}}]}}}}}}' ;;
     *'"subtype":"set_model"'*) echo '{{"type":"control_response","response":{{"subtype":"success","request_id":"'"$rid"'","response":{{"model":"claude-sonnet-5-6"}}}}}}' ;;
     *'"subtype":"set_permission_mode"'*) echo '{{"type":"control_response","response":{{"subtype":"success","request_id":"'"$rid"'","response":{{"mode":"acceptEdits"}}}}}}' ;;
+    *'"subtype":"apply_flag_settings"'*) echo '{{"type":"control_response","response":{{"subtype":"success","request_id":"'"$rid"'","response":{{}}}}}}' ;;
     *'"subtype":"interrupt"'*) echo '{{"type":"control_response","response":{{"subtype":"success","request_id":"'"$rid"'","response":{{"models":[],"commands":[]}}}}}}' ;;
   esac
 done"#
@@ -1959,7 +2774,7 @@ done"#
         driver
             .set_options(SelectionPatch {
                 model: Some("sonnet".into()),
-                effort: None,
+                effort: Some("high".into()),
                 permission_mode: Some("acceptEdits".into()),
             })
             .await
@@ -1974,6 +2789,11 @@ done"#
         assert!(
             text.contains("\"subtype\":\"set_permission_mode\"")
                 && text.contains("\"mode\":\"acceptEdits\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"subtype\":\"apply_flag_settings\"")
+                && text.contains("\"effortLevel\":\"high\""),
             "{text}"
         );
         assert!(text.contains("\"subtype\":\"interrupt\""), "{text}");
@@ -1994,13 +2814,367 @@ done"#
         let items = project_history("ext", "plat", &path).unwrap();
         let ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
         let expect = [
+            super::super::driver::item_id("ext", "message", "user:u1"),
             super::super::driver::item_id("ext", "thinking", "block:msg_1:0"),
             super::super::driver::item_id("ext", "tool", "call_1"),
             super::super::driver::item_id("ext", "message", "block:msg_2:0"),
         ];
         assert_eq!(ids, expect.iter().map(String::as_str).collect::<Vec<_>>());
-        assert_eq!(items[1].status, "completed");
-        assert_eq!(items[1].content["output"], "hi");
-        assert!(items[0].content["collapsed"].as_bool().unwrap_or(false));
+        assert_eq!(items[0].role.as_deref(), Some("user"));
+        assert_eq!(items[0].content["text"], "hi");
+        assert_eq!(items[2].status, "completed");
+        assert_eq!(items[2].content["output"], "hi");
+        assert!(items[1].content["collapsed"].as_bool().unwrap_or(false));
+    }
+
+    #[test]
+    fn project_history_unwraps_peer_app_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let peer = serde_json::json!({
+            "type": "user",
+            "isMeta": true,
+            "origin": {"kind": "peer", "from": "unknown"},
+            "uuid": "pu1",
+            "timestamp": "2026-12-25T02:19:23.226Z",
+            "message": {"role": "user", "content": "Another Claude session sent a message:\nApp 里发的\n\nThis came from another Claude session — not typed"}
+        });
+        let task_note = serde_json::json!({
+            "type": "user",
+            "isMeta": true,
+            "uuid": "tn1",
+            "message": {"role": "user", "content": "injected"}
+        });
+        let lines = [peer.to_string(), task_note.to_string()];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let items = project_history("ext", "plat", &path).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].role.as_deref(), Some("user"));
+        assert_eq!(items[0].content["text"], "App 里发的");
+        assert_eq!(
+            items[0].id,
+            super::super::driver::item_id("ext", "message", "user:pu1")
+        );
+    }
+
+    fn desktop_summary(external_id: &str, title: &str) -> ClaudeSessionSummary {
+        ClaudeSessionSummary {
+            external_id: external_id.to_string(),
+            cwd: Some("/work/project".into()),
+            title: Some(title.into()),
+            last_activity_ms: 1_700_000_100_000,
+            created_at_ms: 1_700_000_000_000,
+            log_path: PathBuf::from("/tmp/unused.jsonl"),
+            fingerprint: "1:2".into(),
+        }
+    }
+
+    #[test]
+    fn desktop_sync_writes_pointer_only_for_unlisted_transcripts_and_drops_adopted_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claude-code-sessions");
+        let account = root.join("acct").join("org");
+        std::fs::create_dir_all(&account).unwrap();
+
+        // Desktop's own record for a Desktop-created session.
+        let desktop_record = serde_json::json!({
+            "recordKind": "ccd",
+            "sessionId": "local_desktop-session-1",
+            "cliSessionId": "desktop-session-1",
+            "cwd": "/work/project",
+            "createdAt": 1_700_000_000_000i64,
+            "lastActivityAt": 1_700_000_050_000i64,
+            "title": "desktop",
+        });
+        std::fs::write(
+            account.join("local_desktop-session-1.json"),
+            desktop_record.to_string(),
+        )
+        .unwrap();
+
+        let sessions = vec![
+            desktop_summary("desktop-session-1", "desktop"),
+            desktop_summary("app-session-1", "app"),
+        ];
+        let (removed, writes) = plan_desktop_sync(&root, &sessions, &scan_desktop_index(&root));
+        assert!(removed.is_empty());
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].cli_session_id, "app-session-1");
+        assert_eq!(writes[0].path, account.join("local_app-session-1.json"));
+
+        // Apply: the pointer lands with the marker and the desktop fields.
+        let index = scan_desktop_index(&root);
+        let (removed, written) = apply_desktop_sync(&root, &sessions, &index);
+        assert_eq!((removed, written), (0, 1));
+        let written_record: Value = serde_json::from_str(
+            &std::fs::read_to_string(account.join("local_app-session-1.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written_record["recordKind"], json!("ccd"));
+        assert_eq!(written_record["sessionId"], json!("local_app-session-1"));
+        assert_eq!(written_record["cliSessionId"], json!("app-session-1"));
+        assert_eq!(written_record["cwd"], json!("/work/project"));
+        assert_eq!(written_record["isArchived"], json!(false));
+        assert_eq!(
+            written_record["connectorKeyHolders"]["agentaryConnectorSync"],
+            json!(true)
+        );
+
+        // Second pass: idempotent, the pointer is kept.
+        let index = scan_desktop_index(&root);
+        assert!(index
+            .iter()
+            .any(|e| e.connector_pointer && e.cli_session_id.as_deref() == Some("app-session-1")));
+        let (removed, writes) = plan_desktop_sync(&root, &sessions, &index);
+        assert!(removed.is_empty() && writes.is_empty());
+
+        // The desktop rescues the session under its own record name: the
+        // pointer is now redundant and dropped, the desktop record stays.
+        let adopted = serde_json::json!({
+            "recordKind": "ccd",
+            "sessionId": "local_other-uuid",
+            "cliSessionId": "app-session-1",
+            "cwd": "/work/project",
+            "createdAt": 1_700_000_000_000i64,
+            "lastActivityAt": 1_700_000_100_000i64,
+            "isArchived": false,
+            "title": "app",
+        });
+        std::fs::write(account.join("local_other-uuid.json"), adopted.to_string()).unwrap();
+        let index = scan_desktop_index(&root);
+        let (removed, writes) = plan_desktop_sync(&root, &sessions, &index);
+        assert_eq!(removed, vec![account.join("local_app-session-1.json")]);
+        assert!(writes.is_empty());
+        let (removed, written) = apply_desktop_sync(&root, &sessions, &index);
+        assert_eq!((removed, written), (1, 0));
+        assert!(!account.join("local_app-session-1.json").exists());
+        assert!(account.join("local_other-uuid.json").exists());
+    }
+
+    #[test]
+    fn desktop_sync_never_deletes_a_desktop_owned_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claude-code-sessions");
+        let account = root.join("acct").join("org");
+        std::fs::create_dir_all(&account).unwrap();
+        // A desktop record whose name happens to match the transcript id
+        // format but has no connector marker must survive removal.
+        let record = serde_json::json!({
+            "recordKind": "ccd",
+            "sessionId": "local_gone-session",
+            "cliSessionId": "gone-session",
+            "cwd": "/work/project",
+            "createdAt": 1_700_000_000_000i64,
+            "lastActivityAt": 1_700_000_000_000i64,
+            "title": "gone",
+        });
+        let path = account.join("local_gone-session.json");
+        std::fs::write(&path, record.to_string()).unwrap();
+        // `scan_desktop_index` classifies the name-matched record as a
+        // pointer, so `apply_desktop_sync` must re-check the marker before
+        // deleting — the record above has none and must stay.
+        let index = scan_desktop_index(&root);
+        let sessions = vec![desktop_summary("other-session", "other")];
+        let (removed, written) = apply_desktop_sync(&root, &sessions, &index);
+        assert_eq!(removed, 0);
+        assert_eq!(written, 1);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn desktop_sync_skips_scratch_transcripts_and_drops_their_stale_pointers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claude-code-sessions");
+        let account = root.join("acct").join("org");
+        std::fs::create_dir_all(&account).unwrap();
+        // A real session already has a desktop record so the account dir is
+        // the one chosen for new pointers.
+        std::fs::write(
+            account.join("local_desktop-1.json"),
+            serde_json::json!({
+                "recordKind": "ccd",
+                "sessionId": "local_desktop-1",
+                "cliSessionId": "desktop-1",
+                "cwd": "/work/project",
+                "createdAt": 1_700_000_000_000i64,
+                "lastActivityAt": 1_700_000_000_000i64,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Stale pointer left by an older build for a /tmp harness session.
+        let stale = account.join("local_scratch-1.json");
+        std::fs::write(
+            &stale,
+            serde_json::json!({
+                "recordKind": "ccd",
+                "sessionId": "local_scratch-1",
+                "cliSessionId": "scratch-1",
+                "cwd": "/tmp/e2e-p1/work",
+                "createdAt": 1_700_000_000_000i64,
+                "lastActivityAt": 1_700_000_000_000i64,
+                "connectorKeyHolders": {"agentaryConnectorSync": true},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut scratch = desktop_summary("scratch-1", "pong");
+        scratch.cwd = Some("/tmp/e2e-p1/work".into());
+        let mut scratch_two = desktop_summary("scratch-2", "pong");
+        scratch_two.cwd = Some("/tmp".into());
+        let sessions = vec![
+            desktop_summary("desktop-1", "desktop"),
+            desktop_summary("app-1", "app"),
+            scratch,
+            scratch_two,
+        ];
+        let index = scan_desktop_index(&root);
+        let (removed, writes) = plan_desktop_sync(&root, &sessions, &index);
+        assert_eq!(removed, vec![stale.clone()]);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].cli_session_id, "app-1");
+        let (removed_count, written) = apply_desktop_sync(&root, &sessions, &index);
+        assert_eq!((removed_count, written), (1, 1));
+        assert!(!stale.exists());
+        assert!(account.join("local_app-1.json").exists());
+        assert!(!account.join("local_scratch-2.json").exists());
+    }
+
+    #[test]
+    fn desktop_sync_removes_pointer_when_transcript_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claude-code-sessions");
+        let account = root.join("acct").join("org");
+        std::fs::create_dir_all(&account).unwrap();
+        let pointer = serde_json::json!({
+            "recordKind": "ccd",
+            "sessionId": "local_dead-session",
+            "cliSessionId": "dead-session",
+            "cwd": "/work/project",
+            "createdAt": 1_700_000_000_000i64,
+            "lastActivityAt": 1_700_000_000_000i64,
+            "title": "dead",
+            "connectorKeyHolders": {"agentaryConnectorSync": true},
+        });
+        let path = account.join("local_dead-session.json");
+        std::fs::write(&path, pointer.to_string()).unwrap();
+        let (removed, written) = apply_desktop_sync(&root, &[], &scan_desktop_index(&root));
+        assert_eq!((removed, written), (1, 0));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn peer_turn_status_walks_pending_running_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(
+            peer_turn_status(&path, "ping", 1000),
+            PeerTurnStatus::Pending
+        );
+        let user = serde_json::json!({
+            "type": "user",
+            "origin": {"kind": "peer"},
+            "timestamp": "1970-01-01T00:00:02.000Z",
+            "message": {"role": "user", "content": "Another Claude session sent a message:\nping\n\nsuffix"}
+        });
+        let thinking_tool = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "1970-01-01T00:00:03.000Z",
+            "message": {"stop_reason": "tool_use", "content": []}
+        });
+        let final_row = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "1970-01-01T00:00:04.000Z",
+            "message": {"stop_reason": "end_turn", "content": []}
+        });
+        std::fs::write(&path, user.to_string()).unwrap();
+        assert_eq!(
+            peer_turn_status(&path, "ping", 1000),
+            PeerTurnStatus::Running
+        );
+        let both = [user.to_string(), thinking_tool.to_string()].join("\n");
+        std::fs::write(&path, both).unwrap();
+        assert_eq!(
+            peer_turn_status(&path, "ping", 1000),
+            PeerTurnStatus::Running
+        );
+        let done = [
+            user.to_string(),
+            thinking_tool.to_string(),
+            final_row.to_string(),
+        ]
+        .join("\n");
+        std::fs::write(&path, done).unwrap();
+        assert_eq!(
+            peer_turn_status(&path, "ping", 1000),
+            PeerTurnStatus::Finished
+        );
+        // A row that is too old relative to the send is ignored (another
+        // turn's transcript lines).
+        std::fs::write(&path, user.to_string()).unwrap();
+        assert_eq!(
+            peer_turn_status(&path, "ping", 10_000_000),
+            PeerTurnStatus::Pending
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_send_message_writes_auth_and_user_frames() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("inbox.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).await.unwrap();
+            buf
+        });
+        let cli = DesktopCli {
+            pid: 1,
+            status: "idle".into(),
+            socket_path: sock,
+            peer_token: "tok123".into(),
+            mode_class: Some("bypass".into()),
+        };
+        peer_send_message(&cli, "hello\nworld").await.unwrap();
+        let received = server.await.unwrap();
+        let lines: Vec<Value> = received
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines[0],
+            serde_json::json!({"type": "auth", "token": "tok123"})
+        );
+        assert_eq!(lines[1]["type"], "user");
+        assert_eq!(
+            lines[1]["message"]["content"],
+            "<cross-session-message from-mode=\"bypass\">\nhello\nworld\n</cross-session-message>"
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_send_message_refuses_without_a_known_mode_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("inbox.sock");
+        let _listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let cli = DesktopCli {
+            pid: 1,
+            status: "idle".into(),
+            socket_path: sock,
+            peer_token: "tok123".into(),
+            mode_class: None,
+        };
+        assert!(peer_send_message(&cli, "hello").await.is_err());
+    }
+
+    #[test]
+    fn permission_mode_class_maps_bypass_only() {
+        assert_eq!(proto::permission_mode_class("bypassPermissions"), "bypass");
+        assert_eq!(proto::permission_mode_class("default"), "prompting");
+        assert_eq!(proto::permission_mode_class("acceptEdits"), "prompting");
+        assert_eq!(proto::permission_mode_class("plan"), "prompting");
     }
 }
