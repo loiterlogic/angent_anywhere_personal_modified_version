@@ -101,4 +101,36 @@ PY
   echo "==> Updated $AUTOSTART"
 fi
 
+# Install/refresh the aa-gateway systemd user unit (the single owner of the
+# gateway process). The binary itself is materialized from this AppImage by
+# the daemon/app on first run; the unit only needs the stable path.
+GATEWAY_BIN_DIR="$HOME_DIR/.agentary/desktop/gateway-bin/3.1.0"
+GATEWAY_BIN="$GATEWAY_BIN_DIR/aa-gateway"
+UNIT_DIR="$HOME_DIR/.config/systemd/user"
+UNIT_FILE="$UNIT_DIR/aa-gateway.service"
+mkdir -p "$UNIT_DIR"
+cat > "$UNIT_FILE" <<EOF
+[Unit]
+Description=Agentary local model gateway (aa-gateway, 127.0.0.1:18832)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart="$GATEWAY_BIN" --data-dir "$HOME_DIR/.agentary/desktop" serve
+Restart=always
+RestartSec=2
+StandardOutput=append:$HOME_DIR/.agentary/desktop/logs/gateway-service.log
+StandardError=append:$HOME_DIR/.agentary/desktop/logs/gateway-service.log
+
+[Install]
+WantedBy=default.target
+EOF
+chmod 644 "$UNIT_FILE"
+if command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1; then
+  systemctl --user enable aa-gateway.service >/dev/null 2>&1 || true
+  echo "==> Installed $UNIT_FILE"
+else
+  echo "==> Wrote $UNIT_FILE (systemd user bus not reachable; enable later with: systemctl --user enable --now aa-gateway.service)"
+fi
+
 echo "Done."

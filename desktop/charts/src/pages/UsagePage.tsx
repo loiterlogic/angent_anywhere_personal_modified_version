@@ -8,7 +8,6 @@ import { StatCard } from "@/components/ui/stat-card";
 import { StatCardGroup } from "@/components/ui/stat-card-group";
 import { Widget } from "@/components/ui/widget";
 import { DropdownSelect, type DropdownOption } from "@/components/DropdownSelect";
-import TokenSplitPie from "@/TokenSplitPie";
 import TrendCard, { type TrendMode, type TrendPayload } from "@/TrendCard";
 import {
   Icon,
@@ -30,7 +29,7 @@ const PERIODS = [
   { id: "all", label: "全部" },
 ];
 
-function usageFilterCatalog(res: any, usageTool: string) {
+function usageFilterCatalog(res: any, usageTools: string[]) {
   const options = (res && res.ok && res.report && res.report.options) || {};
   const keys = (list: any) =>
     Array.isArray(list)
@@ -44,11 +43,26 @@ function usageFilterCatalog(res: any, usageTool: string) {
   const byTool =
     options.toolModels && typeof options.toolModels === "object" ? options.toolModels : null;
   let toolModels = models;
-  if (usageTool) {
-    if (byTool && Array.isArray(byTool[usageTool])) {
-      toolModels = byTool[usageTool].filter((key: any) => typeof key === "string" && key);
-    } else {
+  if (usageTools.length && byTool) {
+    const allowed = new Set<string>();
+    let missing = false;
+    usageTools.forEach((tool) => {
+      if (Array.isArray(byTool[tool])) {
+        byTool[tool].forEach((key: any) => {
+          if (typeof key === "string" && key) allowed.add(key);
+        });
+      } else {
+        missing = true;
+      }
+    });
+    if (missing) {
       toolModels = models;
+    } else {
+      const ordered = models.filter((model) => allowed.has(model));
+      const extras = Array.from(allowed)
+        .filter((model) => !models.includes(model))
+        .sort();
+      toolModels = [...ordered, ...extras];
     }
   }
   return { tools, models: toolModels };
@@ -119,6 +133,42 @@ function buildTrendPayload(days: any[], dayTools: any[]): TrendPayload {
   };
 }
 
+function buildHourlyTrendPayload(date: string, dayHours: any[], dayOnly: any[]): TrendPayload {
+  const tokens = new Array<number>(24).fill(0);
+  const costs = new Array<number>(24).fill(0);
+  (Array.isArray(dayHours) ? dayHours : []).forEach((row) => {
+    if (!row) return;
+    const rowDate = String(row.date == null ? "" : row.date);
+    if (date && rowDate && rowDate !== date) return;
+    const hour = Number(row.hour);
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) return;
+    tokens[hour] += Number(row.tokens) || 0;
+    costs[hour] += Number(row.costCny) || 0;
+  });
+  let unassignedTokens = 0;
+  let unassignedCost = 0;
+  (Array.isArray(dayOnly) ? dayOnly : []).forEach((row) => {
+    if (!row) return;
+    const rowDate = String(row.date == null ? "" : row.date);
+    if (date && rowDate && rowDate !== date) return;
+    unassignedTokens += Number(row.tokens) || 0;
+    unassignedCost += Number(row.costCny) || 0;
+  });
+  const labels = Array.from({ length: 24 }, (_, hour) =>
+    `${String(hour).padStart(2, "0")}:00`
+  );
+  return {
+    dates: labels.map((label) => `${date}T${label}:00`),
+    labels,
+    series: [],
+    totalTokens: tokens,
+    totalCost: costs,
+    granularity: "hour",
+    unassignedTokens,
+    unassignedCost,
+  };
+}
+
 function UsageGuide({
   title,
   text,
@@ -155,13 +205,24 @@ function UsageGuide({
   );
 }
 
+function sortByTokens(items: any[]): any[] {
+  return (Array.isArray(items) ? items : [])
+    .slice()
+    .sort(
+      (a, b) =>
+        (Number(b?.tokens) || 0) - (Number(a?.tokens) || 0) ||
+        (Number(b?.costCny) || 0) - (Number(a?.costCny) || 0)
+    );
+}
+
 function RankList({ items, type }: { items: any[]; type: "tool" | "model" }) {
-  if (!items || !items.length) return <p className="muted small">暂无数据</p>;
-  const maxTokens = Math.max(...items.map((item) => Number(item.tokens) || 0), 1);
+  const sorted = useMemo(() => sortByTokens(items || []), [items]);
+  if (!sorted.length) return <p className="muted small">暂无数据</p>;
+  const maxTokens = Math.max(...sorted.map((item) => Number(item.tokens) || 0), 1);
   const isTool = type === "tool";
   return (
     <>
-      {items.map((item, index) => {
+      {sorted.map((item, index) => {
         const tokens = Number(item.tokens) || 0;
         const cost = Number(item.costCny) || 0;
         const width = Math.max(2, Math.min(100, (tokens / maxTokens) * 100));
@@ -188,19 +249,20 @@ function RankList({ items, type }: { items: any[]; type: "tool" | "model" }) {
   );
 }
 
-function ModelRankList({ items, usageTool }: { items: any[]; usageTool: string }) {
-  if (!items || !items.length) return <p className="muted small">暂无数据</p>;
-  const maxTokens = Math.max(...items.map((item) => Number(item.tokens) || 0), 1);
+function ModelRankList({ items, scopeTool }: { items: any[]; scopeTool: string }) {
+  const sorted = useMemo(() => sortByTokens(items || []), [items]);
+  if (!sorted.length) return <p className="muted small">暂无数据</p>;
+  const maxTokens = Math.max(...sorted.map((item) => Number(item.tokens) || 0), 1);
   return (
     <>
-      {items.map((item, index) => {
+      {sorted.map((item, index) => {
         const tool = String(item.tool == null ? "" : item.tool);
         const model = String(item.model == null ? "" : item.model);
         const tokens = Number(item.tokens) || 0;
         const cost = Number(item.costCny) || 0;
         const width = Math.max(2, Math.min(100, (tokens / maxTokens) * 100));
         const label =
-          tool && !usageTool ? `${toolLabel(tool)} · ${model || "未知"}` : model || "未知";
+          tool && !scopeTool ? `${toolLabel(tool)} · ${model || "未知"}` : model || "未知";
         return (
           <div className="rank-row" key={`${tool}-${model}-${index}`}>
             <div className="rank-head">
@@ -227,9 +289,9 @@ function ModelRankList({ items, usageTool }: { items: any[]; usageTool: string }
 export default function UsagePage({ active }: { active: boolean }) {
   const app = useApp();
   const { snapshot, refreshState, sessionKey } = app;
-  const [period, setPeriod] = useState("7d");
-  const [usageTool, setUsageTool] = useState("");
-  const [usageModel, setUsageModel] = useState("");
+  const [period, setPeriod] = useState("today");
+  const [usageTools, setUsageTools] = useState<string[]>([]);
+  const [usageModels, setUsageModels] = useState<string[]>([]);
   const [res, setRes] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -251,7 +313,7 @@ export default function UsagePage({ active }: { active: boolean }) {
           return;
         }
       }
-      const key = [period, usageTool, usageModel, accountKey].join("|");
+      const key = [period, usageTools.join(","), usageModels.join(","), accountKey].join("|");
       if (!force && res && cacheKeyRef.current === key) return;
       const seq = seqRef.current + 1;
       seqRef.current = seq;
@@ -260,8 +322,8 @@ export default function UsagePage({ active }: { active: boolean }) {
       try {
         const next = await invokeCmd("get_usage", {
           period,
-          tool: usageTool || null,
-          model: usageModel || null,
+          tools: usageTools,
+          models: usageModels,
         });
         if (seq !== seqRef.current) return;
         setRes(next);
@@ -274,17 +336,17 @@ export default function UsagePage({ active }: { active: boolean }) {
         if (seq === seqRef.current) setLoading(false);
       }
     },
-    [accountKey, period, usageModel, usageTool, refreshState, snapshot, res]
+    [accountKey, period, usageModels, usageTools, refreshState, snapshot, res]
   );
 
   useEffect(() => {
     if (active) loadUsage(false);
-  }, [active, period, usageTool, usageModel, accountKey, sessionKey, refreshState]);
+  }, [active, period, usageTools, usageModels, accountKey, sessionKey, refreshState]);
 
   useEffect(() => {
     if (sessionKey !== 0) {
-      setUsageTool("");
-      setUsageModel("");
+      setUsageTools([]);
+      setUsageModels([]);
       cacheKeyRef.current = "";
       if (active) loadUsage(true);
     }
@@ -292,22 +354,26 @@ export default function UsagePage({ active }: { active: boolean }) {
   }, [sessionKey]);
 
   const catalog = useMemo(
-    () => usageFilterCatalog(res, usageTool),
-    [res, usageTool]
+    () => usageFilterCatalog(res, usageTools),
+    [res, usageTools]
   );
 
   const toolOptions: DropdownOption[] = useMemo(() => {
     const list = catalog.tools.slice();
-    if (usageTool && !list.includes(usageTool)) list.unshift(usageTool);
+    usageTools.forEach((tool) => {
+      if (!list.includes(tool)) list.unshift(tool);
+    });
     return [
       { value: "", label: "全部 Agent" },
       ...list.map((key) => ({ value: key, label: toolLabel(key) })),
     ];
-  }, [catalog.tools, usageTool]);
+  }, [catalog.tools, usageTools]);
 
   const modelOptions: DropdownOption[] = useMemo(() => {
     const list = catalog.models.slice();
-    if (usageModel && !list.includes(usageModel)) list.unshift(usageModel);
+    usageModels.forEach((model) => {
+      if (!list.includes(model)) list.unshift(model);
+    });
     if (!list.length) {
       return [{ value: "", label: "该 Agent 暂无可选模型", disabled: true }];
     }
@@ -315,7 +381,7 @@ export default function UsagePage({ active }: { active: boolean }) {
       { value: "", label: "全部模型" },
       ...list.map((key) => ({ value: key, label: key })),
     ];
-  }, [catalog.models, usageModel]);
+  }, [catalog.models, usageModels]);
 
   const account = snapshot?.account;
   const noModels = !catalog.models.length;
@@ -334,7 +400,7 @@ export default function UsagePage({ active }: { active: boolean }) {
     body = (
       <UsageGuide
         title="登录后查看用量统计"
-        text="展示 Token 与费用汇总、工具/模型占比和按天趋势，数据来自自托管 Server（含 DSH）。"
+        text="展示 Token 与费用汇总、工具/模型消耗和按天/分时趋势，数据来自自托管 Server（含 DSH）。"
       />
     );
   } else if (error) {
@@ -392,7 +458,7 @@ export default function UsagePage({ active }: { active: boolean }) {
       days.every((d: any) => !(Number(d.tokens) || 0) && !(Number(d.costCny) || 0));
 
     if (isEmpty) {
-      const filtered = !!usageTool || !!usageModel;
+      const filtered = usageTools.length > 0 || usageModels.length > 0;
       body = (
         <div className="ui-panel">
           <div className="empty-state">
@@ -406,10 +472,20 @@ export default function UsagePage({ active }: { active: boolean }) {
         </div>
       );
     } else {
-      const trend = buildTrendPayload(days, dayTools);
-      const inTokens = Number(totals.inputTokens) || 0;
-      const cacheTokens = Number(totals.cacheReadTokens) || 0;
-      const outTokens = Number(totals.outputTokens) || 0;
+      const dayHours = Array.isArray(report.dayHours) ? report.dayHours : null;
+      const dayOnly = Array.isArray(report.dayOnly) ? report.dayOnly : [];
+      const isHourly = period === "today" && dayHours != null;
+      const hourDate = String(
+        report.toDate ||
+          (days.length ? days[days.length - 1]?.date : "") ||
+          dayHours?.[0]?.date ||
+          dayOnly[0]?.date ||
+          ""
+      );
+      const trend =
+        isHourly && hourDate
+          ? buildHourlyTrendPayload(hourDate, dayHours, dayOnly)
+          : buildTrendPayload(days, dayTools);
       body = (
         <>
           {account.expired ? (
@@ -430,9 +506,9 @@ export default function UsagePage({ active }: { active: boolean }) {
           </StatCardGroup>
 
           <DashboardGrid className="aa-usage-grid">
-            <DashboardGridItem colSpan={{ base: 12, lg: 8 }}>
+            <DashboardGridItem colSpan={{ base: 12 }}>
               <ChartCard
-                title="按天趋势"
+                title={isHourly ? "今日分时" : "按天趋势"}
                 height={300}
                 actions={
                   <div className="segmented" role="group" aria-label="趋势指标">
@@ -458,25 +534,18 @@ export default function UsagePage({ active }: { active: boolean }) {
                 <TrendCard payload={trend} mode={mode} />
               </ChartCard>
             </DashboardGridItem>
-            <DashboardGridItem colSpan={{ base: 12, lg: 4 }}>
-              <Widget title="Token 分布" className="aa-token-widget">
-                <TokenSplitPie
-                  input={inTokens}
-                  cache={cacheTokens}
-                  output={outTokens}
-                  layout="stacked"
-                />
-              </Widget>
-            </DashboardGridItem>
             <DashboardGridItem colSpan={{ base: 12, md: 6 }}>
-              <Widget title="工具占比">
+              <Widget title="工具消耗">
                 <RankList items={tools} type="tool" />
               </Widget>
             </DashboardGridItem>
             <DashboardGridItem colSpan={{ base: 12, md: 6 }}>
-              <Widget title="模型占比">
+              <Widget title="模型消耗">
                 {modelTools.length ? (
-                  <ModelRankList items={modelTools} usageTool={usageTool} />
+                  <ModelRankList
+                    items={modelTools}
+                    scopeTool={usageTools.length === 1 ? usageTools[0] : ""}
+                  />
                 ) : (
                   <RankList items={models} type="model" />
                 )}
@@ -524,30 +593,36 @@ export default function UsagePage({ active }: { active: boolean }) {
         <div className="filter-field">
           <DropdownSelect
             ariaLabel="Agent"
-            value={usageTool}
+            values={usageTools}
             options={toolOptions}
-            onChange={(value) => {
-              if (value === usageTool) return;
-              setUsageTool(value);
-              setUsageModel("");
+            onChange={(nextTools) => {
+              const allowed = new Set(usageFilterCatalog(res, nextTools).models);
+              setUsageTools(nextTools);
+              setUsageModels((current) => current.filter((model) => allowed.has(model)));
             }}
           />
         </div>
         <div className="filter-field">
           <DropdownSelect
             ariaLabel="模型"
-            value={usageModel}
+            values={usageModels}
             options={modelOptions}
             disabled={noModels}
-            title={usageTool && noModels ? "该 Agent 暂无可选模型" : ""}
-            onChange={(value) => {
-              if (value === usageModel) return;
-              setUsageModel(value);
-            }}
+            title={
+              usageTools.length && noModels
+                ? "该 Agent 暂无可选模型"
+                : usageModels.map((model) => model).join("、")
+            }
+            onChange={(nextModels) => setUsageModels(nextModels)}
           />
         </div>
       </div>
-      <div className="aa-page-body">{body}</div>
+      <div
+        className={`aa-page-body${loading && res ? " is-refreshing" : ""}`}
+        aria-busy={loading}
+      >
+        {body}
+      </div>
     </>
   );
 }

@@ -2,20 +2,15 @@ use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 
-fn main() {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let default_bin = manifest.join("../rust/target/release/aa-connector");
-    let bin = std::env::var("AA_CONNECTOR_BIN")
+fn embed_binary(env_name: &str, default_path: PathBuf, label: &str, hash_env: &str, path_env: &str) {
+    let bin = std::env::var(env_name)
         .map(PathBuf::from)
-        .unwrap_or(default_bin);
-    println!("cargo:rerun-if-env-changed=AA_CONNECTOR_BIN");
+        .unwrap_or(default_path);
+    println!("cargo:rerun-if-env-changed={env_name}");
     println!("cargo:rerun-if-changed={}", bin.display());
-    println!("cargo:rerun-if-changed=ui");
-    println!("cargo:rerun-if-changed=tauri.conf.json");
-    println!("cargo:rerun-if-changed=icons");
     let resolved = std::fs::canonicalize(&bin).unwrap_or_else(|error| {
         panic!(
-            "aa-connector binary not found at {} ({error}); build rust/aa-connector release or set AA_CONNECTOR_BIN",
+            "{label} binary not found at {} ({error}); build it first or set {env_name}",
             bin.display()
         )
     });
@@ -23,10 +18,28 @@ fn main() {
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", resolved.display()));
     let digest = Sha256::digest(&bytes);
     let sha256: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    println!(
-        "cargo:rustc-env=AA_CONNECTOR_BIN_EMBED_PATH={}",
-        resolved.display()
+    println!("cargo:rustc-env={path_env}={}", resolved.display());
+    println!("cargo:rustc-env={hash_env}={sha256}");
+}
+
+fn main() {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    embed_binary(
+        "AA_CONNECTOR_BIN",
+        manifest.join("../rust/target/release/aa-connector"),
+        "aa-connector",
+        "AA_CONNECTOR_BIN_SHA256",
+        "AA_CONNECTOR_BIN_EMBED_PATH",
     );
-    println!("cargo:rustc-env=AA_CONNECTOR_BIN_SHA256={sha256}");
+    embed_binary(
+        "AA_GATEWAY_BIN",
+        manifest.join("../rust/target/release/aa-gateway"),
+        "aa-gateway",
+        "AA_GATEWAY_BIN_SHA256",
+        "AA_GATEWAY_BIN_EMBED_PATH",
+    );
+    println!("cargo:rerun-if-changed=ui");
+    println!("cargo:rerun-if-changed=tauri.conf.json");
+    println!("cargo:rerun-if-changed=icons");
     tauri_build::build();
 }

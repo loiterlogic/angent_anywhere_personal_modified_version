@@ -9,18 +9,18 @@ export interface DropdownOption {
 
 export function DropdownSelect({
   ariaLabel,
-  value,
+  values,
   options,
   disabled = false,
   title = "",
   onChange,
 }: {
   ariaLabel: string;
-  value: string;
+  values: string[];
   options: DropdownOption[];
   disabled?: boolean;
   title?: string;
-  onChange: (value: string) => void;
+  onChange: (values: string[]) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(-1);
@@ -28,10 +28,17 @@ export function DropdownSelect({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  const selected = useMemo(
-    () => options.find((option) => option.value === value) || options[0],
-    [options, value]
-  );
+  const selectedLabels = useMemo(() => {
+    const labels = new Map(options.map((option) => [option.value, option.label]));
+    return values.map((value) => labels.get(value) || value);
+  }, [options, values]);
+
+  const display = useMemo(() => {
+    if (!selectedLabels.length) return options[0]?.label || "";
+    if (selectedLabels.length === 1) return selectedLabels[0];
+    if (selectedLabels.length === 2) return selectedLabels.join("、");
+    return `${selectedLabels[0]} 等 ${selectedLabels.length} 项`;
+  }, [options, selectedLabels]);
 
   useEffect(() => {
     if (disabled) setOpen(false);
@@ -50,9 +57,11 @@ export function DropdownSelect({
 
   useEffect(() => {
     if (!open) return;
-    const selectedIndex = options.findIndex((option) => option.value === value);
+    const selectedIndex = options.findIndex((option) =>
+      option.value === "" ? values.length === 0 : values.includes(option.value)
+    );
     setActive(selectedIndex >= 0 ? selectedIndex : 0);
-  }, [open, options, value]);
+  }, [open, options, values]);
 
   useEffect(() => {
     if (!open || active < 0) return;
@@ -79,11 +88,17 @@ export function DropdownSelect({
     }
   }
 
-  function choose(index: number) {
+  function toggle(index: number) {
     const option = options[index];
     if (!option || option.disabled) return;
-    close(true);
-    if (option.value !== value) onChange(option.value);
+    if (!option.value) {
+      onChange([]);
+      return;
+    }
+    const next = values.includes(option.value)
+      ? values.filter((value) => value !== option.value)
+      : [...values, option.value];
+    onChange(next);
   }
 
   function onKeyDown(event: React.KeyboardEvent<HTMLButtonElement>) {
@@ -95,7 +110,7 @@ export function DropdownSelect({
     } else if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       if (!open) setOpen(true);
-      else if (active >= 0) choose(active);
+      else if (active >= 0) toggle(active);
     } else if (event.key === "Escape" && open) {
       event.preventDefault();
       close();
@@ -115,14 +130,14 @@ export function DropdownSelect({
         aria-expanded={open}
         aria-label={ariaLabel}
         disabled={disabled}
-        title={title}
+        title={title || selectedLabels.join("、")}
         onClick={() => {
           if (disabled) return;
           setOpen((current) => !current);
         }}
         onKeyDown={onKeyDown}
       >
-        <span className="aa-dropdown-value">{selected?.label || ""}</span>
+        <span className="aa-dropdown-value">{display}</span>
         <Icon name="chevron-down" size={13} className="aa-dropdown-caret" />
       </button>
       <div
@@ -130,10 +145,19 @@ export function DropdownSelect({
         className="aa-dropdown-menu"
         role="listbox"
         aria-label={ariaLabel}
+        aria-multiselectable="true"
         hidden={!open}
+        onKeyDown={(event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            close(true);
+          }
+        }}
       >
         {options.map((option, index) => {
-          const isSelected = !disabled && option.value === value;
+          const isSelected =
+            !disabled &&
+            (option.value === "" ? values.length === 0 : values.includes(option.value));
           return (
             <button
               key={`${option.value}-${index}`}
@@ -148,7 +172,7 @@ export function DropdownSelect({
               onMouseMove={() => {
                 if (!option.disabled && index !== active) setActive(index);
               }}
-              onClick={() => choose(index)}
+              onClick={() => toggle(index)}
             >
               <span className="aa-dropdown-option-text">{option.label}</span>
               <svg

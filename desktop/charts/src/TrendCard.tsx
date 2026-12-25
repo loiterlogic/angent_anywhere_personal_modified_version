@@ -1,14 +1,10 @@
 import { curveMonotoneX } from "d3-shape";
-import { useMemo } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import ComposedChart from "@/components/charts/composed-chart";
 import Grid from "@/components/charts/grid";
 import Line from "@/components/charts/line";
 import SeriesBar from "@/components/charts/series-bar";
-import {
-  ChartTooltip,
-  TooltipContent,
-  type TooltipRow,
-} from "@/components/charts/tooltip";
+import { ChartTooltip } from "@/components/charts/tooltip";
 import XAxis from "@/components/charts/x-axis";
 import { YAxis } from "@/components/charts/y-axis";
 
@@ -26,6 +22,9 @@ export interface TrendPayload {
   series: TrendSeries[];
   totalTokens: number[];
   totalCost: number[];
+  granularity?: "day" | "hour";
+  unassignedTokens?: number;
+  unassignedCost?: number;
 }
 
 export type TrendMode = "tokens" | "cost";
@@ -37,6 +36,14 @@ const dayTitleFmt = new Intl.DateTimeFormat("zh-CN", {
   month: "long",
   day: "numeric",
   weekday: "short",
+});
+
+const hourTitleFmt = new Intl.DateTimeFormat("zh-CN", {
+  month: "long",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
 });
 
 function fmtTokens(value: number): string {
@@ -66,6 +73,102 @@ function parseDay(date: string): Date {
   return new Date(`${date}T00:00:00`);
 }
 
+function parseHour(date: string): Date {
+  return new Date(date);
+}
+
+interface TrendHover {
+  index: number;
+  point: Record<string, unknown>;
+}
+
+interface HoverStore {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => TrendHover | null;
+  set: (next: TrendHover | null) => void;
+}
+
+function createHoverStore(): HoverStore {
+  let value: TrendHover | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => value,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    set: (next) => {
+      if (next === value) return;
+      value = next;
+      listeners.forEach((listener) => listener());
+    },
+  };
+}
+
+function TrendReadout({
+  store,
+  series,
+  isHour,
+  isTokens,
+  valueFormatter,
+}: {
+  store: HoverStore;
+  series: TrendSeries[];
+  isHour: boolean;
+  isTokens: boolean;
+  valueFormatter: (value: number) => string;
+}) {
+  const hover = useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    store.getSnapshot
+  );
+  const hoverDate = hover?.point?.date;
+  const hoverTitle = hover
+    ? (isHour ? hourTitleFmt : dayTitleFmt).format(
+        hoverDate instanceof Date ? hoverDate : new Date()
+      )
+    : "";
+  const rows = hover
+    ? [
+        {
+          key: TOTAL_SERIES_KEY,
+          color: TOTAL_BAR_FILL,
+          label: isTokens ? "总用量" : "总费用",
+          value: Number(hover.point[TOTAL_SERIES_KEY]) || 0,
+        },
+        ...series.map((item) => ({
+          key: item.key,
+          color: item.color,
+          label: item.label,
+          value: Number(hover.point[item.key]) || 0,
+        })),
+      ]
+    : [];
+  return (
+    <div className={`aa-trend-readout${hover ? " is-active" : ""}`} aria-live="polite">
+      {hover ? (
+        <>
+          <span className="aa-trend-readout-title">{hoverTitle}</span>
+          <span className="aa-trend-readout-rows">
+            {rows.map((row) => (
+              <span className="aa-trend-readout-item" key={row.key}>
+                <i style={{ background: row.color }} />
+                <span>{row.label}</span>
+                <b>{valueFormatter(row.value)}</b>
+              </span>
+            ))}
+          </span>
+        </>
+      ) : (
+        <span className="muted small">将鼠标移到图表上查看各时段明细</span>
+      )}
+    </div>
+  );
+}
+
 export default function TrendCard({
   payload,
   mode,
@@ -74,11 +177,21 @@ export default function TrendCard({
   mode: TrendMode;
 }) {
   const { dates, labels, series, totalTokens, totalCost } = payload;
+  const isHour = payload.granularity === "hour";
+  const unassignedTokens = Number(payload.unassignedTokens) || 0;
+  const unassignedCost = Number(payload.unassignedCost) || 0;
+  const [hoverStore] = useState(createHoverStore);
+  const handleHoverChange = useCallback(
+    (state: TrendHover | null) => {
+      hoverStore.set(state);
+    },
+    [hoverStore]
+  );
 
   const chartData = useMemo(() => {
     return dates.map((date, index) => {
       const row: Record<string, unknown> = {
-        date: parseDay(date),
+        date: isHour ? parseHour(date) : parseDay(date),
         [TOTAL_SERIES_KEY]:
           mode === "tokens"
             ? (totalTokens[index] ?? 0)
@@ -92,13 +205,13 @@ export default function TrendCard({
       }
       return row;
     });
-  }, [dates, series, totalTokens, totalCost, mode]);
+  }, [dates, isHour, series, totalTokens, totalCost, mode]);
 
   const isTokens = mode === "tokens";
   const valueFormatter = isTokens ? fmtTokens : fmtCostValue;
 
   if (!dates.length) {
-    return <p className="muted small">暂无按天数据</p>;
+    return <p className="muted small">{isHour ? "暂无按小时数据" : "暂无按天数据"}</p>;
   }
 
   return (
@@ -126,6 +239,14 @@ export default function TrendCard({
               curve={curveMonotoneX}
             />
           ))}
+          {isHour && series.length === 0 ? (
+            <Line
+              dataKey={TOTAL_SERIES_KEY}
+              stroke="var(--ink-3)"
+              strokeWidth={2}
+              curve={curveMonotoneX}
+            />
+          ) : null}
           <XAxis labels={labels} />
           <YAxis
             numTicks={4}
@@ -138,29 +259,27 @@ export default function TrendCard({
             dateLabels={labels}
             indicatorColor="var(--ink-3)"
             dotSize={4}
+            showBox={false}
+            onHoverChange={handleHoverChange}
             datePillStyle={{
               background: "var(--tooltip-bg)",
               color: "var(--tooltip-ink)",
             }}
-            content={({ point }) => {
-              const date = point.date instanceof Date ? point.date : new Date();
-              const rows: TooltipRow[] = [
-                {
-                  color: TOTAL_BAR_FILL,
-                  label: isTokens ? "总用量" : "总费用",
-                  value: valueFormatter(Number(point[TOTAL_SERIES_KEY]) || 0),
-                },
-                ...series.map((item) => ({
-                  color: item.color,
-                  label: item.label,
-                  value: valueFormatter(Number(point[item.key]) || 0),
-                })),
-              ];
-              return <TooltipContent title={dayTitleFmt.format(date)} rows={rows} />;
-            }}
           />
         </ComposedChart>
       </div>
+      <TrendReadout
+        store={hoverStore}
+        series={series}
+        isHour={isHour}
+        isTokens={isTokens}
+        valueFormatter={valueFormatter}
+      />
+      {isHour && (isTokens ? unassignedTokens > 0 : unassignedCost > 0) ? (
+        <p className="muted small" style={{ marginTop: 8 }}>
+          另有 {valueFormatter(isTokens ? unassignedTokens : unassignedCost)} 无小时明细，未计入分时
+        </p>
+      ) : null}
     </div>
   );
 }

@@ -7,6 +7,7 @@ use agentary_desktop::autostart;
 use agentary_desktop::binding;
 use agentary_desktop::codex_accounts;
 use agentary_desktop::connector;
+use agentary_desktop::gateway;
 use agentary_desktop::ipc;
 use agentary_desktop::state::{self, Account, AppCore};
 use serde_json::{json, Value};
@@ -61,9 +62,6 @@ fn spawn_codex_login_notifier(root: std::path::PathBuf) {
 
 #[tauri::command]
 fn codex_list_accounts(core: State<'_, Arc<AppCore>>) -> Result<Value, String> {
-    if let Err(error) = codex_accounts::migrate_if_needed(&core.root) {
-        core.log(&format!("codex account migration failed: {error}"));
-    }
     let codex_home = codex_accounts::default_codex_home();
     let accounts = codex_accounts::list_accounts(&core.root, &codex_home)?;
     let active_account_id = codex_accounts::load_store(&core.root)
@@ -262,7 +260,10 @@ fn logout(core: State<'_, Arc<AppCore>>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn set_server(core: State<'_, Arc<AppCore>>, api_base_url: String) -> Result<Value, String> {
+async fn migrate_server(
+    core: State<'_, Arc<AppCore>>,
+    api_base_url: String,
+) -> Result<Value, String> {
     let base = state::normalize_server_origin(&api_base_url)?;
     api::check_server(&base).await.map_err(|e| e.to_string())?;
     auth::cancel_login_task(&core);
@@ -271,10 +272,9 @@ async fn set_server(core: State<'_, Arc<AppCore>>, api_base_url: String) -> Resu
         &json!({ "cmd": "stop" }),
         Duration::from_secs(10),
     );
-    core.clear_account()?;
-    core.write_settings(&base)?;
-    auth::reset_login(&core, "服务器已切换，请重新登录。");
-    core.log(&format!("server switched to {base}"));
+    core.migrate_server(&base)?;
+    auth::reset_login(&core, "服务器已迁移，请重新登录。");
+    core.log(&format!("server migrated to {base}"));
     Ok(core.snapshot())
 }
 
@@ -463,23 +463,31 @@ fn get_connector_logs(core: State<'_, Arc<AppCore>>) -> Value {
     logs
 }
 
+fn normalize_usage_filters(values: Option<Vec<String>>) -> Vec<String> {
+    let mut result = Vec::new();
+    for value in values.unwrap_or_default() {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || result.iter().any(|item| item == trimmed) {
+            continue;
+        }
+        result.push(trimmed.to_string());
+    }
+    result
+}
+
 #[tauri::command]
 async fn get_usage(
     core: State<'_, Arc<AppCore>>,
     period: String,
-    tool: Option<String>,
-    model: Option<String>,
+    tools: Option<Vec<String>>,
+    models: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let period = match period.as_str() {
         "today" | "7d" | "30d" | "90d" | "all" => period,
         _ => "7d".to_string(),
     };
-    let tool = tool
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    let model = model
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
+    let tools = normalize_usage_filters(tools);
+    let models = normalize_usage_filters(models);
     let account = {
         let inner = core.inner.lock().unwrap();
         inner.account.clone()
@@ -500,16 +508,16 @@ async fn get_usage(
             &account.access_token,
             &period,
             "Asia/Shanghai",
-            tool.as_deref(),
-            model.as_deref(),
+            &tools,
+            &models,
         )
         .await
         {
             Ok(report) => json!({
                 "ok": true,
                 "period": period,
-                "tool": tool,
-                "model": model,
+                "tools": tools,
+                "models": models,
                 "report": report,
             }),
             Err(error) if error.status == 401 => {
@@ -612,6 +620,14 @@ async fn list_runtimes(core: State<'_, Arc<AppCore>>) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn get_session_runtime_status(core: State<'_, Arc<AppCore>>) -> Result<Value, String> {
+    let (account, connector_id) = account_and_connector(&core)?;
+    api::session_runtime_status(&account.api_base_url, &account.access_token, &connector_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn discover_runtimes(core: State<'_, Arc<AppCore>>) -> Result<Value, String> {
     let (account, connector_id) = account_and_connector(&core)?;
     api::discover_runtimes(&account.api_base_url, &account.access_token, &connector_id)
@@ -709,6 +725,176 @@ fn create_main_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_gateway_started(core: &AppCore) -> Result<Value, String> {
+    let supervisor = gateway::GatewaySupervisor::new(core.root.clone());
+    supervisor.ensure_started()
+}
+
+#[tauri::command]
+fn gateway_status(core: State<'_, Arc<AppCore>>) -> Value {
+    let supervisor = gateway::GatewaySupervisor::new(core.root.clone());
+    let mut status = supervisor.status();
+    let view = gateway::config_view(&core.root);
+    status["config"] = view["config"].clone();
+    status["credentialAccounts"] = view["credentialAccounts"].clone();
+    status["configPath"] = view["configPath"].clone();
+    status
+}
+
+/// 账号池实时状态：正在处理的请求数与最近调用时间，来自运行中的网关。
+#[tauri::command]
+fn gateway_live_accounts(core: State<'_, Arc<AppCore>>) -> Value {
+    gateway::fetch_live_accounts(&core.root)
+}
+
+#[tauri::command]
+fn gateway_start(core: State<'_, Arc<AppCore>>) -> Result<Value, String> {
+    let result = ensure_gateway_started(&core)?;
+    Ok(result)
+}
+
+#[tauri::command]
+fn gateway_stop(core: State<'_, Arc<AppCore>>) -> Value {
+    let supervisor = gateway::GatewaySupervisor::new(core.root.clone());
+    supervisor.stop();
+    supervisor.status()
+}
+
+#[tauri::command]
+fn gateway_restart(core: State<'_, Arc<AppCore>>) -> Result<Value, String> {
+    let supervisor = gateway::GatewaySupervisor::new(core.root.clone());
+    supervisor.restart()
+}
+
+#[tauri::command]
+fn gateway_config(core: State<'_, Arc<AppCore>>) -> Value {
+    gateway::config_view(&core.root)
+}
+
+#[tauri::command]
+fn gateway_set_model(
+    core: State<'_, Arc<AppCore>>,
+    channel: String,
+    model: String,
+    enabled: bool,
+) -> Result<Value, String> {
+    gateway::set_model_enabled(&core.root, &channel, &model, enabled)
+}
+
+#[tauri::command]
+fn gateway_reorder_accounts(
+    core: State<'_, Arc<AppCore>>,
+    channel: String,
+    order: Vec<String>,
+) -> Result<Value, String> {
+    gateway::reorder_accounts(&core.root, &channel, &order)
+}
+
+#[tauri::command]
+fn gateway_import_credential(
+    core: State<'_, Arc<AppCore>>,
+    channel: String,
+    json_text: String,
+    nickname: Option<String>,
+) -> Result<Value, String> {
+    gateway::import_credential(&core.root, &channel, &json_text, nickname.as_deref())
+}
+
+#[tauri::command]
+fn gateway_remove_account(
+    core: State<'_, Arc<AppCore>>,
+    channel: String,
+    account_id: String,
+) -> Result<Value, String> {
+    gateway::remove_account(&core.root, &channel, &account_id)
+}
+
+#[tauri::command]
+fn gateway_raccoon_switch_account(
+    core: State<'_, Arc<AppCore>>,
+    account_id: String,
+) -> Result<Value, String> {
+    gateway::raccoon_switch_account(&core.root, &account_id)
+}
+
+#[tauri::command]
+fn gateway_refresh_models(core: State<'_, Arc<AppCore>>, channel: String) -> Result<Value, String> {
+    let supervisor = gateway::GatewaySupervisor::new(core.root.clone());
+    supervisor.ensure_started()?;
+    gateway::refresh_models(&core.root, &channel)
+}
+
+#[tauri::command]
+fn gateway_open_login(core: State<'_, Arc<AppCore>>, channel: String) -> Result<Value, String> {
+    if gateway::is_oauth_login_channel(&channel) {
+        let started = gateway::channel_login_start(&core.root, &channel)?;
+        let url = started
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("网关未返回 {} 授权地址", channel))?
+            .to_string();
+        if !url.is_empty() {
+            gateway::open_in_browser(&url)?;
+        }
+        return Ok(json!({
+            "ok": true,
+            "url": url,
+            "mode": if channel == "raccoon" { "oauth-loopback" } else { "oauth-device" },
+        }));
+    }
+    let Some(url) = gateway::login_url(&channel) else {
+        return Err(format!("未知渠道：{channel}"));
+    };
+    let _ = core;
+    gateway::open_in_browser(url)?;
+    Ok(json!({"ok": true, "url": url}))
+}
+
+#[tauri::command]
+fn gateway_channel_login_status(
+    core: State<'_, Arc<AppCore>>,
+    channel: String,
+) -> Result<Value, String> {
+    gateway::channel_login_status(&core.root, &channel)
+}
+
+#[tauri::command]
+fn gateway_credits(core: State<'_, Arc<AppCore>>) -> Result<Value, String> {
+    gateway::fetch_credits(&core.root)
+}
+
+#[tauri::command]
+fn gateway_checkin(
+    core: State<'_, Arc<AppCore>>,
+    channel: Option<String>,
+) -> Result<Value, String> {
+    gateway::run_checkin(&core.root, channel.as_deref())
+}
+
+#[tauri::command]
+fn gateway_test_account(
+    core: State<'_, Arc<AppCore>>,
+    channel: String,
+    account_id: String,
+) -> Result<Value, String> {
+    gateway::test_account(&core.root, &channel, &account_id)
+}
+
+#[tauri::command]
+fn gateway_test_accounts(core: State<'_, Arc<AppCore>>, channel: String) -> Result<Value, String> {
+    gateway::test_accounts(&core.root, &channel)
+}
+
+#[tauri::command]
+fn gateway_sync_claude_models(core: State<'_, Arc<AppCore>>) -> Result<Value, String> {
+    gateway::sync_claude_models(&core.root)
+}
+
+#[tauri::command]
+fn gateway_logs(core: State<'_, Arc<AppCore>>, lines: Option<usize>) -> Value {
+    json!({"text": gateway::read_log_tail(&core.root, lines.unwrap_or(200))})
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -717,7 +903,7 @@ fn main() {
             start_login,
             cancel_login,
             logout,
-            set_server,
+            migrate_server,
             recover_device,
             get_device_status,
             restart_connector,
@@ -726,6 +912,7 @@ fn main() {
             get_usage_settings,
             save_usage_price,
             list_runtimes,
+            get_session_runtime_status,
             discover_runtimes,
             save_runtime_config,
             save_connector_settings,
@@ -741,12 +928,29 @@ fn main() {
             codex_login_state,
             codex_cancel_login,
             codex_refresh_usage,
+            gateway_status,
+            gateway_live_accounts,
+            gateway_start,
+            gateway_stop,
+            gateway_restart,
+            gateway_config,
+            gateway_set_model,
+            gateway_reorder_accounts,
+            gateway_remove_account,
+            gateway_raccoon_switch_account,
+            gateway_import_credential,
+            gateway_refresh_models,
+            gateway_open_login,
+            gateway_channel_login_status,
+            gateway_credits,
+            gateway_checkin,
+            gateway_test_account,
+            gateway_test_accounts,
+            gateway_sync_claude_models,
+            gateway_logs,
         ])
         .setup(|app| {
             let core = AppCore::new().map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-            if let Err(error) = codex_accounts::migrate_if_needed(&core.root) {
-                core.log(&format!("codex account migration failed: {error}"));
-            }
             let autostart_pref = core.inner.lock().unwrap().preferences.autostart;
             autostart::ensure_default(autostart_pref);
             let exe = std::env::current_exe()

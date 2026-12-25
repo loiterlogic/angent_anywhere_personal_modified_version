@@ -1,13 +1,12 @@
 import type { CSSProperties, ReactNode } from "react";
 
-export const TOOL_ORDER = ["codex", "antigravity", "dsh", "trae", "raccoon"];
+export const TOOL_ORDER = ["codex", "antigravity", "dsh", "claude"];
 
 export const TOOL_META: Record<string, { label: string; color: string }> = {
   codex: { label: "codex", color: "var(--chart-1)" },
   antigravity: { label: "antigravity", color: "var(--chart-2)" },
   dsh: { label: "DeepSeek Harness", color: "var(--chart-3)" },
-  trae: { label: "Trae", color: "var(--chart-4)" },
-  raccoon: { label: "商汤小浣熊", color: "var(--chart-5)" },
+  claude: { label: "Claude", color: "var(--claude-orange)" },
 };
 
 export const PALETTE = [

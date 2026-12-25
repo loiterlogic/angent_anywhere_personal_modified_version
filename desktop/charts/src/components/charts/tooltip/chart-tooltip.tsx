@@ -139,6 +139,13 @@ export interface ChartTooltipProps {
     point: Record<string, unknown>;
     index: number;
   }) => React.ReactNode;
+  /** Whether to render the floating tooltip panel. Default: `true`. */
+  showBox?: boolean;
+  /** Notified when the hovered point changes (`null` when hover ends). */
+  onHoverChange?: (state: {
+    index: number;
+    point: Record<string, unknown>;
+  } | null) => void;
   /** Custom row renderer - return array of TooltipRow */
   rows?: (point: Record<string, unknown>) => TooltipRow[];
   /**
@@ -308,6 +315,8 @@ const ChartTooltipInner = memo(function ChartTooltipInner({
   indicatorEndColor,
   indicatorEnd = "plot",
   content,
+  showBox = true,
+  onHoverChange,
   rows: rowsRenderer,
   dotColor: dotColorProp,
   children,
@@ -410,6 +419,20 @@ const ChartTooltipInner = memo(function ChartTooltipInner({
   ]);
 
   const visible = tooltipData !== null;
+  const hoveredIndex = tooltipData?.index ?? null;
+  const hoveredPoint = tooltipData?.point ?? null;
+  useEffect(() => {
+    if (!onHoverChange) return;
+    onHoverChange(
+      hoveredIndex != null && hoveredPoint
+        ? { index: hoveredIndex, point: hoveredPoint }
+        : null
+    );
+  }, [hoveredIndex, hoveredPoint, onHoverChange]);
+  useEffect(() => {
+    if (!onHoverChange) return undefined;
+    return () => onHoverChange(null);
+  }, [onHoverChange]);
   const x = tooltipData?.x ?? 0;
   const xWithMargin = x + margin.left;
 
@@ -657,31 +680,33 @@ const ChartTooltipInner = memo(function ChartTooltipInner({
       )}
 
       {/* Tooltip Box */}
-      <TooltipBox
-        animate={boxMotion.animate}
-        animateSize={animateSize}
-        backgroundColor={backgroundColor}
-        className={className}
-        containerHeight={height}
-        containerRef={containerRef}
-        containerWidth={width}
-        exit={exit}
-        panelStyle={panelStyle}
-        springConfig={boxMotion.springConfig}
-        {...boxPlacement}
-        visible={visible}
-      >
-        {content && tooltipData
-          ? content({
-              point: tooltipData.point,
-              index: tooltipData.index,
-            })
-          : !content && (
-              <TooltipContent rows={tooltipRows} title={title}>
-                {children}
-              </TooltipContent>
-            )}
-      </TooltipBox>
+      {showBox ? (
+        <TooltipBox
+          animate={boxMotion.animate}
+          animateSize={animateSize}
+          backgroundColor={backgroundColor}
+          className={className}
+          containerHeight={height}
+          containerRef={containerRef}
+          containerWidth={width}
+          exit={exit}
+          panelStyle={panelStyle}
+          springConfig={boxMotion.springConfig}
+          {...boxPlacement}
+          visible={visible}
+        >
+          {content && tooltipData
+            ? content({
+                point: tooltipData.point,
+                index: tooltipData.index,
+              })
+            : !content && (
+                <TooltipContent rows={tooltipRows} title={title}>
+                  {children}
+                </TooltipContent>
+              )}
+        </TooltipBox>
+      ) : null}
 
       {/* Date/Category Ticker - only show for vertical charts */}
       <DatePillTracker

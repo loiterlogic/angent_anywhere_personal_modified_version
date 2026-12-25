@@ -5,11 +5,10 @@ import { PageHeader } from "@/components/ui/page-header";
 import { SettingsLayout } from "@/components/ui/settings-layout";
 import { Icon, fmtTime } from "@/lib/appFormat";
 
-type SettingsTab = "account" | "server" | "device" | "connector" | "app";
+type SettingsTab = "account" | "device" | "connector" | "app";
 
 const SETTINGS_TABS: { id: SettingsTab; title: string; icon: string }[] = [
   { id: "account", title: "账号", icon: "key" },
-  { id: "server", title: "服务器", icon: "activity" },
   { id: "device", title: "设备", icon: "settings" },
   { id: "connector", title: "Connector", icon: "refresh" },
   { id: "app", title: "应用", icon: "bar" },
@@ -21,8 +20,7 @@ export default function SettingsPage({ active }: { active: boolean }) {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("account");
   const [messages, setMessages] = useState<Record<string, { text: string; kind: string } | undefined>>({});
   const [busy, setBusy] = useState<Record<string, boolean>>({});
-  const [serverInput, setServerInput] = useState("");
-  const [serverDirty, setServerDirty] = useState(false);
+  const [migrateInput, setMigrateInput] = useState("");
   const [syncInput, setSyncInput] = useState("30");
   const [proxyInput, setProxyInput] = useState("");
 
@@ -32,14 +30,10 @@ export default function SettingsPage({ active }: { active: boolean }) {
 
   useEffect(() => {
     if (!snapshot) return;
-    setServerInput((current) => {
-      if (serverDirty && current) return current;
-      return snapshot.apiBaseUrl || "";
-    });
     setSyncInput(String(snapshot.connectorSettings?.syncIntervalSeconds ?? 30));
     setProxyInput(String(snapshot.connectorSettings?.connectorProxy ?? ""));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [snapshot?.apiBaseUrl, snapshot?.connectorSettings?.syncIntervalSeconds, snapshot?.connectorSettings?.connectorProxy]);
+  }, [snapshot?.connectorSettings?.syncIntervalSeconds, snapshot?.connectorSettings?.connectorProxy]);
 
   useEffect(() => {
     if (active) setMessages({});
@@ -85,25 +79,32 @@ export default function SettingsPage({ active }: { active: boolean }) {
     }
   };
 
-  const setServer = async () => {
-    const value = serverInput.trim();
+  const migrateServer = async () => {
+    const value = migrateInput.trim();
     if (!value) {
-      setMessage("server", "请输入服务器地址。", "err");
+      setMessage("migrate", "请输入新的服务器地址。", "err");
       return;
     }
-    setBusy((b) => ({ ...b, server: true }));
-    setMessage("server", "正在检查服务器…", "info");
+    if (
+      !window.confirm(
+        `将服务器迁移到 ${value}？\n\n会退出登录，并清空本机的账号、设备绑定与 Connector 配置，完成后需要重新登录。`,
+      )
+    ) {
+      return;
+    }
+    setBusy((b) => ({ ...b, migrate: true }));
+    setMessage("migrate", "正在检查服务器并迁移…", "info");
     try {
-      await invokeCmd("set_server", { apiBaseUrl: value });
-      setServerDirty(false);
+      await invokeCmd("migrate_server", { apiBaseUrl: value });
+      setMigrateInput("");
       resetSession();
-      setMessage("server", "服务器已切换，请重新登录。", "ok");
+      setMessage("migrate", "服务器已迁移，请重新登录。", "ok");
       await refreshState();
     } catch (err) {
-      setMessage("server", errorText(err), "err");
+      setMessage("migrate", errorText(err), "err");
       toast(errorText(err), "err");
     } finally {
-      setBusy((b) => ({ ...b, server: false }));
+      setBusy((b) => ({ ...b, migrate: false }));
     }
   };
 
@@ -195,7 +196,6 @@ export default function SettingsPage({ active }: { active: boolean }) {
     messages.login?.kind || (login.status === "error" ? "err" : login.status === "ready" ? "ok" : "info");
 
   const binding = snapshot?.binding;
-  const cs = snapshot?.connectorSettings || { connectorProxy: "", syncIntervalSeconds: 30 };
   const c = snapshot?.connector || {};
   const infoVersion = snapshot?.version || "3.1.0";
   const root = snapshot?.root || "";
@@ -258,40 +258,10 @@ export default function SettingsPage({ active }: { active: boolean }) {
         </div>
       );
     }
-    if (settingsTab === "server") {
-      return (
-        <div className="card settings-card">
-          <h2>服务器地址</h2>
-          <p className="muted small">切换服务器会退出当前登录并停止 Connector，需要重新登录。</p>
-          <div className="inline-form" style={{ marginTop: 14 }}>
-            <input
-              type="text"
-              placeholder="https://example.com"
-              spellCheck={false}
-              autoComplete="off"
-              aria-label="服务器地址"
-              value={serverInput}
-              onChange={(event) => {
-                setServerInput(event.target.value);
-                setServerDirty(true);
-              }}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") setServer();
-              }}
-            />
-            <button type="button" disabled={!!busy.server} onClick={setServer}>
-              保存并切换
-            </button>
-          </div>
-          {messages.server ? (
-            <p className={`message ${messages.server.kind}`}>{messages.server.text}</p>
-          ) : null}
-        </div>
-      );
-    }
     if (settingsTab === "device") {
       return (
-        <div className="card settings-card">
+        <>
+        <div className="card settings-card" style={{ marginBottom: 16 }}>
           <h2>重新绑定设备</h2>
           <div className="kv">
             {binding ? (
@@ -340,6 +310,33 @@ export default function SettingsPage({ active }: { active: boolean }) {
             <p className={`message ${messages.recover.kind}`}>{messages.recover.text}</p>
           ) : null}
         </div>
+        <div className="card settings-card">
+          <h2>服务迁移</h2>
+          <p className="muted small">
+            仅换机、重装或迁移服务器时使用：写入新地址并清空当前账号、设备绑定与 Connector 配置，随后重新登录。
+          </p>
+          <div className="inline-form" style={{ marginTop: 14 }}>
+            <input
+              type="text"
+              placeholder="https://new-server.example"
+              spellCheck={false}
+              autoComplete="off"
+              aria-label="新服务器地址"
+              value={migrateInput}
+              onChange={(event) => setMigrateInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") void migrateServer();
+              }}
+            />
+            <button type="button" disabled={!!busy.migrate} onClick={() => void migrateServer()}>
+              迁移服务器
+            </button>
+          </div>
+          {messages.migrate ? (
+            <p className={`message ${messages.migrate.kind}`}>{messages.migrate.text}</p>
+          ) : null}
+        </div>
+        </>
       );
     }
     if (settingsTab === "connector") {

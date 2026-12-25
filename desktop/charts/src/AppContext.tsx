@@ -1,6 +1,6 @@
 import { createContext, useContext } from "react";
 
-export type TabId = "usage" | "codex" | "pricing" | "status" | "settings";
+export type TabId = "usage" | "codex" | "gateway" | "pricing" | "status" | "settings";
 export type ThemePreference = "system" | "light" | "dark";
 export type ToastKind = "info" | "ok" | "err";
 

@@ -261,15 +261,10 @@ pub fn default_root() -> PathBuf {
     home_dir().join(".agentary").join("desktop")
 }
 
-pub fn default_old_root() -> PathBuf {
-    home_dir().join(".agentary").join("dsh-bridge-next")
-}
-
-/// Idempotent directory setup + one-time migration; safe for both GUI and daemon startup.
-pub fn initialize_state(root: &Path, old_root: &Path) -> Result<(), String> {
+/// Idempotent directory setup; safe for both GUI and daemon startup.
+pub fn initialize_state(root: &Path) -> Result<(), String> {
     create_dir_mode(root, 0o700)?;
     create_dir_mode(&root.join("logs"), 0o700)?;
-    migrate_if_needed(root, old_root)?;
     let settings_path = root.join("settings.json");
     if !settings_path.exists() {
         let settings = Settings {
@@ -301,114 +296,10 @@ pub fn load_connector_settings(root: &Path) -> ConnectorSettings {
         .unwrap_or_default()
 }
 
-fn copy_missing(src: &Path, dst: &Path, old_root: &Path, new_root: &Path) -> Result<(), String> {
-    let meta =
-        fs::symlink_metadata(src).map_err(|e| format!("读取迁移源失败 {}：{e}", src.display()))?;
-    if meta.is_dir() {
-        create_dir_mode(dst, 0o700)?;
-        let entries =
-            fs::read_dir(src).map_err(|e| format!("读取目录失败 {}：{e}", src.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| e.to_string())?;
-            copy_missing(
-                &entry.path(),
-                &dst.join(entry.file_name()),
-                old_root,
-                new_root,
-            )?;
-        }
-        return Ok(());
-    }
-    if !meta.is_file() || dst.exists() {
-        return Ok(());
-    }
-    let relative = src.strip_prefix(old_root).unwrap_or(src);
-    if relative == Path::new("connector/connector.json") {
-        if let Some(mut value) = read_json::<Value>(src) {
-            if let Some(object) = value.as_object_mut() {
-                let connector_id = object
-                    .get("connectorId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let mut state_path = object
-                    .get("statePath")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                if let Some(current) = state_path.as_deref() {
-                    if let Ok(rel) = Path::new(current).strip_prefix(old_root) {
-                        state_path = Some(new_root.join(rel).display().to_string());
-                    }
-                }
-                if state_path.is_none() {
-                    if let Some(id) = connector_id.as_deref() {
-                        state_path = Some(
-                            new_root
-                                .join("connector")
-                                .join(format!("{id}.sqlite3"))
-                                .display()
-                                .to_string(),
-                        );
-                    }
-                }
-                if let Some(path) = state_path {
-                    object.insert("statePath".into(), Value::String(path));
-                }
-                if let Some(Value::String(current)) = object.get("attachmentsRoot").cloned() {
-                    if let Ok(rel) = Path::new(&current).strip_prefix(old_root) {
-                        object.insert(
-                            "attachmentsRoot".into(),
-                            Value::String(new_root.join(rel).display().to_string()),
-                        );
-                    }
-                }
-            }
-            return write_json(dst, &value);
-        }
-    }
-    if let Some(parent) = dst.parent() {
-        create_dir_mode(parent, 0o700)?;
-    }
-    fs::copy(src, dst).map_err(|e| format!("复制失败 {}：{e}", src.display()))?;
-    set_mode(dst, 0o600);
-    Ok(())
-}
-
-/// Copy legacy DSH plugin state once; the old directory is only ever read.
-pub fn migrate_if_needed(root: &Path, old_root: &Path) -> Result<(), String> {
-    let receipt = root.join("migration.json");
-    if receipt.exists() {
-        return Ok(());
-    }
-    if old_root.is_dir() {
-        for name in [
-            "settings.json",
-            "account.json",
-            "bindings",
-            "connector-settings.json",
-            "connector",
-            "usage",
-        ] {
-            let source = old_root.join(name);
-            if source.exists() {
-                copy_missing(&source, &root.join(name), old_root, root)?;
-            }
-        }
-    }
-    write_json(
-        &receipt,
-        &json!({
-            "version": 1,
-            "source": old_root.display().to_string(),
-            "migratedAt": now_ms(),
-        }),
-    )
-}
-
 impl AppCore {
     pub fn new() -> Result<std::sync::Arc<Self>, String> {
         let root = default_root();
-        let old_root = default_old_root();
-        initialize_state(&root, &old_root)?;
+        initialize_state(&root)?;
         let settings = load_settings(&root);
 
         let mut account = read_json::<Account>(&root.join("account.json"));
@@ -526,6 +417,51 @@ impl AppCore {
     }
 }
 
+impl AppCore {
+    /// Switch the fixed server address for new-machine / reinstall / service migration.
+    pub fn migrate_server(&self, base: &str) -> Result<(), String> {
+        migrate_server_files(&self.root, base)?;
+        let mut inner = self.inner.lock().unwrap();
+        inner.settings = Settings {
+            api_base_url: base.to_string(),
+        };
+        inner.account = None;
+        inner.binding = None;
+        Ok(())
+    }
+}
+
+/// Rewrite settings and clear everything tied to the previous server together so
+/// settings, account, bindings and connector config never disagree on disk.
+pub fn migrate_server_files(root: &Path, base: &str) -> Result<(), String> {
+    let account_path = root.join("account.json");
+    if account_path.exists() {
+        fs::remove_file(&account_path).map_err(|e| format!("删除账号状态失败：{e}"))?;
+    }
+    let bindings_dir = root.join("bindings");
+    if bindings_dir.is_dir() {
+        for entry in
+            fs::read_dir(&bindings_dir).map_err(|e| format!("读取设备绑定目录失败：{e}"))?
+        {
+            let entry = entry.map_err(|e| format!("读取设备绑定目录失败：{e}"))?;
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) == Some("json") {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("删除设备绑定失败 {}：{e}", path.display()))?;
+            }
+        }
+    }
+    let connector_config = root.join("connector").join("connector.json");
+    if connector_config.exists() {
+        fs::remove_file(&connector_config).map_err(|e| format!("删除 Connector 配置失败：{e}"))?;
+    }
+    let settings = Settings {
+        api_base_url: base.to_string(),
+    };
+    write_json(&root.join("settings.json"), &settings)?;
+    Ok(())
+}
+
 fn write_connector_config(
     root: &Path,
     api_base_url: &str,
@@ -625,4 +561,33 @@ pub fn prepare_connector_spec(
         logs_dir,
         proxy,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_server_files_clears_account_bindings_and_connector_config() {
+        let root = std::env::temp_dir().join(format!("agentary-state-test-{}", now_ms()));
+        let _ = fs::remove_dir_all(&root);
+        initialize_state(&root).unwrap();
+        write_json(&root.join("account.json"), &json!({"userId": "u"})).unwrap();
+        create_dir_mode(&root.join("bindings"), 0o700).unwrap();
+        write_json(&root.join("bindings").join("old.json"), &json!({})).unwrap();
+        create_dir_mode(&root.join("connector"), 0o700).unwrap();
+        write_json(
+            &root.join("connector").join("connector.json"),
+            &json!({"serverUrl": "https://old.example.com"}),
+        )
+        .unwrap();
+
+        migrate_server_files(&root, "https://new.example.com").unwrap();
+
+        assert_eq!(load_settings(&root).api_base_url, "https://new.example.com");
+        assert!(!root.join("account.json").exists());
+        assert!(!root.join("bindings").join("old.json").exists());
+        assert!(!root.join("connector").join("connector.json").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

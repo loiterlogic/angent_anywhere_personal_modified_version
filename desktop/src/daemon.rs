@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use agentary_desktop::codex_accounts;
 use agentary_desktop::connector::Supervisor;
+use agentary_desktop::gateway::{GatewaySupervisor, http_get};
 use agentary_desktop::ipc;
 use agentary_desktop::state;
 use ksni::blocking::{Handle as TrayHandle, TrayMethods};
@@ -502,6 +503,28 @@ fn handle_client(
             codex_refresh.store(true, Ordering::SeqCst);
             json!({ "ok": true })
         }
+        "gateway_start" => {
+            let supervisor = GatewaySupervisor::new(root.to_path_buf());
+            match supervisor.start() {
+                Ok(status) => json!({ "ok": true, "gateway": status }),
+                Err(error) => json!({ "ok": false, "error": error }),
+            }
+        }
+        "gateway_stop" => {
+            let supervisor = GatewaySupervisor::new(root.to_path_buf());
+            supervisor.stop();
+            json!({ "ok": true, "gateway": supervisor.status() })
+        }
+        "gateway_status" => {
+            let supervisor = GatewaySupervisor::new(root.to_path_buf());
+            let mut status = supervisor.status();
+            if let Some(config) = agentary_desktop::gateway::load_config(root) {
+                if let Ok(control) = http_get(config.port, &config.api_key, "/control/status") {
+                    status["control"] = control;
+                }
+            }
+            json!({ "ok": true, "gateway": status })
+        }
         "shutdown" => {
             trigger_shutdown = true;
             json!({ "ok": true, "stopping": true })
@@ -555,8 +578,7 @@ fn ipc_loop(
 
 fn main() {
     let root = state::default_root();
-    let old_root = state::default_old_root();
-    if let Err(error) = state::initialize_state(&root, &old_root) {
+    if let Err(error) = state::initialize_state(&root) {
         eprintln!("daemon init failed: {error}");
         std::process::exit(1);
     }
@@ -610,14 +632,32 @@ fn main() {
         DAEMON_LOG,
         &format!("daemon started pid={}", std::process::id()),
     );
-    if let Err(error) = codex_accounts::migrate_if_needed(&root) {
-        state::log_line(
-            &root,
-            DAEMON_LOG,
-            &format!("codex account migration failed: {error}"),
-        );
+    // The gateway is owned by the aa-gateway.service user unit; make sure it
+    // is installed against the bundled binary and running. A failure must not
+    // stop the daemon (the connector is independent of the gateway).
+    {
+        let gateway_root = root.clone();
+        let _ = thread::Builder::new()
+            .name("gateway-ensure".into())
+            .spawn(move || {
+                let supervisor = GatewaySupervisor::new(gateway_root.clone());
+                match supervisor.ensure_started() {
+                    Ok(status) => state::log_line(
+                        &gateway_root,
+                        DAEMON_LOG,
+                        &format!(
+                            "gateway ensured via systemd state={}",
+                            status.get("state").and_then(Value::as_str).unwrap_or("?")
+                        ),
+                    ),
+                    Err(error) => state::log_line(
+                        &gateway_root,
+                        DAEMON_LOG,
+                        &format!("gateway ensure failed: {error}"),
+                    ),
+                }
+            });
     }
-
     let supervisor = Arc::new(Supervisor::new());
     match start_connector_from_disk(&root, &supervisor) {
         Ok(true) => state::log_line(

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const API_NAMESPACE: &str = "/api/v2";
-pub const OAUTH_CLIENT_ID: &str = "agentary-dsh-plugin";
+pub const OAUTH_CLIENT_ID: &str = "agentary-desktop-app";
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -273,12 +273,16 @@ pub async fn usage_report(
     token: &str,
     period: &str,
     time_zone: &str,
-    tool: Option<&str>,
-    model: Option<&str>,
+    tools: &[String],
+    models: &[String],
 ) -> Result<Value, ApiError> {
-    let mut query = format!("period={}&timeZone={}", encode(period), encode(time_zone));
-    for (key, value) in [("tool", tool), ("model", model)] {
-        if let Some(value) = value {
+    let mut query = format!(
+        "period={}&timeZone={}&compact=true",
+        encode(period),
+        encode(time_zone)
+    );
+    for (key, values) in [("tool", tools), ("model", models)] {
+        for value in values {
             query.push_str(&format!("&{key}={}", encode(value)));
         }
     }
@@ -517,4 +521,169 @@ pub fn encode(value: &str) -> String {
         }
     }
     out
+}
+
+/// `GET /api/v2/sessions` — one page of non-archived, non-subagent sessions.
+pub async fn list_sessions(base: &str, token: &str, limit: i64) -> Result<Value, ApiError> {
+    let request = client()
+        .get(url(
+            base,
+            &format!("/sessions?limit={}", limit.clamp(1, 100)),
+        ))
+        .headers(bearer(token))
+        .timeout(Duration::from_secs(20));
+    let response = send(request).await?;
+    json_response(response, "").await
+}
+
+/// `GET /api/v2/sessions/{id}/runtime/usage` — `{sessionId, usage|null, updatedAt, serverTime}`.
+pub async fn session_runtime_usage(
+    base: &str,
+    token: &str,
+    session_id: &str,
+) -> Result<Value, ApiError> {
+    let request = client()
+        .get(url(
+            base,
+            &format!("/sessions/{}/runtime/usage", encode(session_id)),
+        ))
+        .headers(bearer(token))
+        .timeout(Duration::from_secs(8));
+    let response = send(request).await?;
+    json_response(response, "").await
+}
+
+/// `GET /api/v2/sessions/{id}/runtime/notices` — `{notices:[...], serverTime}`.
+pub async fn session_runtime_notices(
+    base: &str,
+    token: &str,
+    session_id: &str,
+) -> Result<Value, ApiError> {
+    let request = client()
+        .get(url(
+            base,
+            &format!("/sessions/{}/runtime/notices", encode(session_id)),
+        ))
+        .headers(bearer(token))
+        .timeout(Duration::from_secs(8));
+    let response = send(request).await?;
+    json_response(response, "").await
+}
+
+/// Per-session live status for the desktop StatusPage (read-only list).
+///
+/// Sessions come from `GET /sessions` (the endpoint already excludes
+/// archived and `kind=subagent` rows and is scoped to the logged-in user).
+/// We keep every active (`running`/`waiting_approval`) session plus the most
+/// recent 50; usage and notices are fetched concurrently with short timeouts
+/// and a per-session failure only leaves that row's fields empty.
+pub async fn session_runtime_status(
+    base: &str,
+    token: &str,
+    connector_id: &str,
+) -> Result<Value, ApiError> {
+    let listing = list_sessions(base, token, 100).await?;
+    let all = listing
+        .get("sessions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut selected: Vec<Value> = Vec::new();
+    for session in all {
+        let archived = session
+            .get("archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let kind = session
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("chat");
+        if archived || kind == "subagent" {
+            continue;
+        }
+        // Only the currently bound connector's sessions (the list endpoint is
+        // user-scoped, not connector-scoped).
+        if !connector_id.is_empty()
+            && session
+                .get("connectorId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id != connector_id)
+        {
+            continue;
+        }
+        let status = session
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("idle");
+        let active = matches!(status, "running" | "waiting_approval" | "starting");
+        if active || selected.len() < 50 {
+            selected.push(session);
+        }
+    }
+    let mut tasks = Vec::with_capacity(selected.len());
+    for session in selected {
+        let base = base.to_string();
+        let token = token.to_string();
+        tasks.push(tokio::spawn(async move {
+            let session_id = session
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let (usage, notices) = tokio::join!(
+                session_runtime_usage(&base, &token, &session_id),
+                session_runtime_notices(&base, &token, &session_id),
+            );
+            (session, usage.ok(), notices.ok())
+        }));
+    }
+    let mut rows: Vec<Value> = Vec::new();
+    for task in tasks {
+        let Ok((session, usage_res, notices_res)) = task.await else {
+            continue;
+        };
+        let usage = usage_res
+            .as_ref()
+            .and_then(|value| value.get("usage"))
+            .filter(|value| value.is_object())
+            .cloned();
+        let updated_at = usage_res
+            .as_ref()
+            .and_then(|value| value.get("updatedAt"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let notices = notices_res
+            .as_ref()
+            .and_then(|value| value.get("notices"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let open: Vec<Value> = notices
+            .iter()
+            .filter(|notice| notice.get("status").and_then(Value::as_str) == Some("open"))
+            .cloned()
+            .collect();
+        rows.push(json!({
+            "sessionId": session.get("id").cloned().unwrap_or(Value::Null),
+            "title": session.get("title").cloned().unwrap_or(Value::Null),
+            "runtime": session.get("runtimeType")
+                .or_else(|| session.get("runtime"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "runtimeName": session.get("runtimeName").cloned().unwrap_or(Value::Null),
+            "status": session.get("status").cloned().unwrap_or(Value::Null),
+            "connectorOnline": session.get("connectorStatus").and_then(Value::as_str) == Some("online"),
+            "lastActivityAt": session.get("lastActivityAt").cloned().unwrap_or(Value::Null),
+            "usage": usage,
+            "usageUpdatedAt": updated_at,
+            "notices": open,
+            "usageError": usage_res.is_none(),
+            "noticesError": notices_res.is_none(),
+        }));
+    }
+    Ok(json!({
+        "sessions": rows,
+        "serverTime": listing.get("serverTime").cloned().unwrap_or(Value::Null),
+        "fetchedAt": iso_now(),
+    }))
 }

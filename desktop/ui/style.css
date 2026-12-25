@@ -1326,3 +1326,23 @@ input[type="number"] { -moz-appearance: textfield; }
   .page-enter, .command-panel, .toast { animation: none; }
   *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
+
+/* Session runtime status list (StatusPage, P4) */
+.session-status-table { min-width: 760px; }
+.session-status-table td { vertical-align: top; }
+.session-id-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--ink-1);
+  font-size: 12px;
+  cursor: pointer;
+}
+.session-id-copy:hover { background: var(--accent-soft); }
+.session-row-title { margin-top: 4px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-notice-list { margin: 6px 0 0; padding-left: 16px; font-size: 12px; color: var(--ink-2); }
+.session-notice-list li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 280px; }

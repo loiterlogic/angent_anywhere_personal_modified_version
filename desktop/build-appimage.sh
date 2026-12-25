@@ -4,6 +4,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 CONNECTOR="$ROOT/rust/target/release/aa-connector"
+GATEWAY="$ROOT/rust/target/release/aa-gateway"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -13,6 +14,14 @@ while [ $# -gt 0 ]; do
       ;;
     --connector=*)
       CONNECTOR="${1#*=}"
+      shift
+      ;;
+    --gateway)
+      GATEWAY="$2"
+      shift 2
+      ;;
+    --gateway=*)
+      GATEWAY="${1#*=}"
       shift
       ;;
     -h|--help)
@@ -33,11 +42,17 @@ if [ ! -f "$CONNECTOR" ]; then
   echo "Build it first (cargo build --release -p aa-connector) or pass --connector <path>." >&2
   exit 1
 fi
+if [ ! -f "$GATEWAY" ]; then
+  echo "aa-gateway release binary not found: $GATEWAY" >&2
+  echo "Build it first (cargo build --release -p aa-gateway) or pass --gateway <path>." >&2
+  exit 1
+fi
 CONNECTOR="$(readlink -f "$CONNECTOR")"
 echo "==> Embedding connector: $CONNECTOR ($(du -h "$CONNECTOR" | cut -f1))"
+echo "==> Embedding gateway: $GATEWAY ($(du -h "$GATEWAY" | cut -f1))"
 
 echo "==> Building desktop release binaries"
-AA_CONNECTOR_BIN="$CONNECTOR" cargo build --release --bins --manifest-path "$HERE/Cargo.toml" --target-dir "$HERE/target"
+AA_CONNECTOR_BIN="$CONNECTOR" AA_GATEWAY_BIN="$GATEWAY" cargo build --release --bins --manifest-path "$HERE/Cargo.toml" --target-dir "$HERE/target"
 BIN="$HERE/target/release/agentary"
 DAEMON_BIN="$HERE/target/release/agentary-daemon"
 if [ ! -x "$BIN" ] || [ ! -x "$DAEMON_BIN" ]; then

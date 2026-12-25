@@ -157,6 +157,8 @@
     --chart-3: oklch(0.74 0.105 232);
     --chart-4: oklch(0.48 0.095 152);
     --chart-5: oklch(0.68 0.14 352);
+    /* Claude brand orange, used by the Claude usage series. */
+    --claude-orange: #d97757;
     --aa-split-input: oklch(0.7 0.115 43);
     --aa-split-cache: oklch(0.7 0.095 187);
     --aa-split-output: oklch(0.62 0.12 294);
@@ -226,6 +228,7 @@ html[data-theme="dark"] {
     --chart-3: oklch(0.78 0.105 232);
     --chart-4: oklch(0.64 0.1 152);
     --chart-5: oklch(0.74 0.14 352);
+    --claude-orange: #e08a6c;
 }
 
 .aa-trend-chart {
@@ -477,6 +480,7 @@ html[data-theme="dark"] {
 }
 
 .aa-page-body { display: flex; flex-direction: column; gap: 16px; }
+.aa-page-body.is-refreshing { opacity: 0.55; transition: opacity 120ms ease; }
 
 /* Vibra PageHeader / SectionHeader wear the warm editorial type. */
 .aa-page-header [data-slot="page-header-title"] {
@@ -554,6 +558,52 @@ html[data-theme="dark"] {
 
 .aa-trend-chart { margin-top: 4px; }
 
+.aa-trend-readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 14px;
+  min-height: 58px;
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.aa-trend-readout-title {
+  font-weight: 600;
+  color: var(--ink-1);
+}
+
+.aa-trend-readout-rows {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+}
+
+.aa-trend-readout-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.aa-trend-readout-item > i {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.aa-trend-readout-item > b {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-1);
+  font-variant-numeric: tabular-nums;
+}
+
 .aa-split.is-stacked {
     flex-direction: column;
     align-items: stretch;
@@ -566,9 +616,19 @@ html[data-theme="dark"] {
     border-radius: 9px;
 }
 
+/* The shell's `button { display: inline-flex }` is unlayered and beats the
+   layered `md:hidden` utility, so the small-screen Select stayed visible on
+   desktop and ate the first grid column. Keep the toggle unlayered too. */
+@media (max-width: 767px) {
+    .aa-settings-layout [data-slot="select-trigger"] { display: flex; }
+    .aa-settings-layout [data-slot="settings-layout-nav"] { display: none; }
+}
 @media (min-width: 768px) {
     .aa-settings-layout [data-slot="select-trigger"] { display: none; }
     .aa-settings-layout [data-slot="settings-layout-nav"] { display: flex; }
+    .aa-settings-layout [data-slot="settings-layout-grid"]:not([data-sections-in-sidebar]) {
+        grid-template-columns: 220px minmax(0, 1fr);
+    }
 }
 
 @media (min-width: 760px) {
@@ -586,3 +646,138 @@ html[data-theme="dark"] {
     .ledger-input { width: 64px; padding: 0 6px; }
     .pricing-table .actions .small-btn { padding: 0 8px; }
 }
+/* Gateway page: summary strip, model rows and drag-sortable account rows. */
+.gateway-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 20px 32px;
+}
+.gateway-summary-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.gateway-summary-label { font-size: 11px; color: var(--ink-4); letter-spacing: 0.02em; }
+.gateway-summary-actions { margin-left: auto; }
+.gateway-api-key { user-select: all; word-break: break-all; color: var(--ink-1); line-height: 1.4; }
+.gateway-copy-key {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 1.6;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.gateway-copy-key:hover { color: var(--ink-1); background: var(--surface-hover); }
+.gateway-channel-tabs { align-self: flex-start; flex-wrap: wrap; }
+.gateway-account-live { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.gateway-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: gateway-live-pulse 1.2s ease-in-out infinite;
+}
+@keyframes gateway-live-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+.gateway-model-list { display: flex; flex-direction: column; gap: 2px; }
+.gateway-model-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  cursor: pointer;
+}
+.gateway-model-row:hover { background: var(--surface-hover); }
+.gateway-model-row input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px; }
+.gateway-model-name { font-size: 13px; color: var(--ink-1); }
+.gateway-model-id { margin-left: auto; font-size: 11px; color: var(--ink-4); }
+.gateway-hint { margin: 10px 0 0; font-size: 12px; color: var(--ink-3); }
+.gateway-account-list { display: flex; flex-direction: column; gap: 4px; }
+.gateway-account-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  cursor: grab;
+}
+.gateway-account-row.is-dragging {
+  cursor: grabbing;
+  background: var(--surface-hover);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28), 0 0 0 1px var(--accent);
+  position: relative;
+  z-index: 1;
+}
+.gateway-account-list.is-dragging { user-select: none; }
+.gateway-account-order { width: 14px; text-align: center; font-size: 12px; color: var(--ink-4); font-variant-numeric: tabular-nums; }
+.gateway-drag-handle {
+  color: var(--ink-4);
+  font-size: 13px;
+  letter-spacing: -1px;
+  user-select: none;
+  cursor: grab;
+  padding: 4px 3px;
+  margin: -4px -3px;
+  border-radius: 6px;
+  touch-action: none;
+}
+.gateway-drag-handle:hover { color: var(--ink-1); background: var(--surface-hover); }
+.gateway-account-list.is-dragging .gateway-drag-handle { cursor: grabbing; color: var(--ink-1); }
+.gateway-availability { border: 0; cursor: pointer; font: inherit; padding: 0 6px; line-height: 1.6; }
+.gateway-availability:hover { filter: brightness(1.1); }
+.gateway-checkin-list { display: flex; flex-direction: column; gap: 6px; }
+.gateway-checkin-row { display: flex; align-items: center; }
+.gateway-checkin-line { font-size: 13px; color: var(--ink-1); }
+.gateway-checkin-line.is-failed { color: var(--danger, #e05d5d); font-weight: 600; }
+.gateway-account-credits { display: inline-flex; align-items: center; flex-shrink: 0; }
+.gateway-credits { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap; }
+.gateway-credits.is-unknown { color: var(--ink-4); }
+.gateway-account-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+.gateway-account-name { font-size: 13px; color: var(--ink-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gateway-account-id { font-size: 11px; color: var(--ink-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gateway-import-textarea { font-family: var(--font-mono, monospace); font-size: 12px; resize: vertical; min-height: 160px; }
+
+/* Gateway page: legacy .field style used by the JSON import dialog. */
+.gateway-import-textarea {
+  width: 100%;
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--ink-1);
+  border-radius: 10px;
+  padding: 8px 10px;
+  outline: none;
+}
+.gateway-import-textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.gateway-remove-account {
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-4);
+  font: inherit;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1.5;
+}
+.gateway-remove-account:hover { color: var(--danger, #e05d5d); background: var(--surface-hover); }
+.gateway-switch-account {
+  flex-shrink: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  line-height: 1.5;
+}
+.gateway-switch-account:hover { background: var(--surface-hover); }
+.gateway-switch-account:disabled { opacity: 0.5; cursor: default; }

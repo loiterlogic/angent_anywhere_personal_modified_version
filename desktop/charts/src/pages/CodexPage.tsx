@@ -224,7 +224,7 @@ function AccountName({
 
 export default function CodexPage({ active }: { active: boolean }) {
   const app = useApp();
-  const { toast, refreshState, sessionKey } = app;
+  const { toast, sessionKey } = app;
   const [accounts, setAccounts] = useState<any[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [login, setLogin] = useState({ status: "idle", message: "", url: null as string | null });
@@ -562,10 +562,9 @@ export default function CodexPage({ active }: { active: boolean }) {
   const renderLoginStatus = () => {
     const status = login.status || "idle";
     const message = login.message || "";
-    if (status === "idle" && !message) return null;
-    const cls = status === "ready" ? "ok" : status === "error" ? "err" : "info";
-    const fallback =
-      status === "authorizing" ? "等待浏览器完成授权…" : status === "ready" ? "登录完成。" : status === "error" ? "登录失败。" : "";
+    if (status !== "authorizing" && status !== "error") return null;
+    const cls = status === "error" ? "err" : "info";
+    const fallback = status === "authorizing" ? "等待浏览器完成授权…" : "登录失败。";
     const url = login.url || "";
     return (
       <div className={`codex-login-status ${cls}`}>

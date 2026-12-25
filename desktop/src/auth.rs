@@ -105,7 +105,7 @@ pub async fn start_login(core: Arc<AppCore>) -> Result<Value, String> {
         .append_pair("scope", "profile")
         .append_pair("state", &state)
         .finish();
-    let auth_url = format!("{base}/#/plugin-oauth?{query}");
+    let auth_url = format!("{base}/#/desktop-oauth?{query}");
     let flow_id = binding::random_uuid();
     set_login(
         &core,
@@ -205,8 +205,7 @@ async fn run_login_flow(
                         "授权未能完成：{}。请回到桌面应用查看详情并重试。",
                         escape_html(&message)
                     );
-                    respond_html(&mut stream, "200 OK", "授权未完成 · Agentary", &page)
-                        .await;
+                    respond_html(&mut stream, "200 OK", "授权未完成 · Agentary", &page).await;
                 }
             }
         }
@@ -326,23 +325,11 @@ async fn complete_login(
         .get("email")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let avatar = profile
-        .get("avatar")
-        .and_then(Value::as_str)
-        .filter(|v| {
-            v.len() <= 256 * 1024
-                && (v.starts_with("data:image/png;base64,")
-                    || v.starts_with("data:image/jpeg;base64,")
-                    || v.starts_with("data:image/jpg;base64,")
-                    || v.starts_with("data:image/webp;base64,")
-                    || v.starts_with("data:image/gif;base64,"))
-        })
-        .map(str::to_string);
     let account = Account {
         user_id,
         display_name,
         email,
-        avatar,
+        avatar: None,
         api_base_url: base.to_string(),
         access_token,
         expires_at: now_ms() + expires_in * 1000,

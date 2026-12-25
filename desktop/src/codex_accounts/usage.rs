@@ -771,9 +771,6 @@ pub async fn fetch_usage_for_account(
     if !account.is_chatgpt() {
         return Err("API Key 账号不支持额度查询。".into());
     }
-    if is_active && codex_process_running() {
-        return Ok(cached_or_empty(root, account_id));
-    }
 
     let mut current = account;
     if let AuthData::ChatGPT { access_token, .. } = &current.auth_data {
@@ -1219,7 +1216,8 @@ PID COMMAND
         assert!(detect_codex_in_process_list(sample, 999));
         let only_self = "PID COMMAND\n100 /usr/local/bin/codex\n";
         assert!(!detect_codex_in_process_list(only_self, 100));
-        let desktop = "PID COMMAND\n200 /opt/agentary/agentary\n201 /opt/codex-switcher/codex-switcher\n";
+        let desktop =
+            "PID COMMAND\n200 /opt/agentary/agentary\n201 /opt/codex-switcher/codex-switcher\n";
         assert!(!detect_codex_in_process_list(desktop, 999));
         let app_server = "PID COMMAND\n300 /usr/local/bin/codex app-server\n";
         assert!(detect_codex_in_process_list(app_server, 999));

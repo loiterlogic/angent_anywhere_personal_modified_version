@@ -87,7 +87,7 @@ function SettingsLayout({
   return (
     <div
       data-slot="settings-layout"
-      className={cn("flex w-full flex-col gap-6", className)}
+      className={cn("aa-settings-layout flex w-full flex-col gap-6", className)}
       {...props}
     >
       {title || description ? (
@@ -100,6 +100,7 @@ function SettingsLayout({
       ) : null}
 
       <div
+        data-slot="settings-layout-grid"
         data-sections-in-sidebar={sectionsInSidebar || undefined}
         className={cn("grid gap-6 md:gap-8", !sectionsInSidebar && "md:grid-cols-[220px_1fr]")}
       >

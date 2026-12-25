@@ -326,8 +326,8 @@ export default function PricingPage({ active }: { active: boolean }) {
         try {
           const usage = await invokeCmd("get_usage", {
             period: "all",
-            tool: null,
-            model: null,
+            tools: [],
+            models: [],
           });
           const models = usage?.report?.options?.models;
           if (Array.isArray(models)) {

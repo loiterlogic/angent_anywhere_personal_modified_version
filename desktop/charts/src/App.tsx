@@ -8,6 +8,7 @@ import {
 } from "@/AppContext";
 import { Icon } from "@/lib/appFormat";
 import CodexPage from "@/pages/CodexPage";
+import GatewayPage from "@/pages/GatewayPage";
 import PricingPage from "@/pages/PricingPage";
 import SettingsPage from "@/pages/SettingsPage";
 import StatusPage from "@/pages/StatusPage";
@@ -18,6 +19,7 @@ const THEME_PREFERENCES: ThemePreference[] = ["system", "light", "dark"];
 const PAGE_LABELS: Record<TabId, string> = {
   usage: "用量统计",
   codex: "Codex 账号",
+  gateway: "模型网关",
   pricing: "模型定价",
   status: "运行状态",
   settings: "系统设置",
@@ -29,6 +31,7 @@ const NAV_GROUPS: { label: string; items: { id: TabId; label: string; icon: stri
     items: [
       { id: "usage", label: "用量统计", icon: "bar" },
       { id: "codex", label: "Codex 账号", icon: "key" },
+      { id: "gateway", label: "模型网关", icon: "activity" },
     ],
   },
   {
@@ -213,8 +216,8 @@ export default function App() {
   }, [refreshState, tab]);
 
   const commandItems = useMemo(() => {
-    const keys: TabId[] = ["usage", "codex", "pricing", "status", "settings"];
-    const icons = ["bar", "key", "dollar", "activity", "settings"];
+    const keys: TabId[] = ["usage", "codex", "gateway", "pricing", "status", "settings"];
+    const icons = ["bar", "key", "activity", "dollar", "activity", "settings"];
     const pages = keys.map((id, index) => ({
       id: `page-${id}`,
       label: PAGE_LABELS[id],
@@ -440,6 +443,11 @@ export default function App() {
           <section className={`tab${tab === "usage" ? " active" : ""}`}>
             <div className="page-inner page-enter">
               <UsagePage active={tab === "usage"} />
+            </div>
+          </section>
+          <section className={`tab${tab === "gateway" ? " active" : ""}`}>
+            <div className="page-inner page-enter">
+              <GatewayPage active={tab === "gateway"} />
             </div>
           </section>
           <section className={`tab${tab === "codex" ? " active" : ""}`}>

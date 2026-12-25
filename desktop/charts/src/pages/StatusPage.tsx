@@ -84,11 +84,15 @@ function RuntimeCard({
     if (!root) return;
     const config: Record<string, any> = { ...current };
     try {
-      root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-runtime-field]").forEach((input) => {
+      root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>("[data-runtime-field]").forEach((input) => {
         const key = input.dataset.runtimeField || "";
         const type = input.dataset.fieldType;
         if (type === "boolean") {
           config[key] = !!(input as HTMLInputElement).checked;
+        } else if (type === "enum") {
+          const raw = input.value.trim();
+          if (raw === "") delete config[key];
+          else config[key] = raw;
         } else if (type === "integer") {
           const raw = input.value.trim();
           if (raw === "") delete config[key];
@@ -183,6 +187,29 @@ function RuntimeCard({
                   <span>{prop.description || "启用"}</span>
                 </label>
               </div>
+            );
+          }
+          if (Array.isArray(prop.enum)) {
+            const options = prop.enum.map((item: any) => String(item));
+            const selected = value === undefined || value === null ? "" : String(value);
+            return (
+              <label className="field" key={key}>
+                <span className="field-title">
+                  {label} <span className="type">{`enum · ${key}`}</span>
+                </span>
+                <select
+                  data-runtime-field={key}
+                  data-field-type="enum"
+                  defaultValue={selected}
+                >
+                  {options.includes(selected) ? null : <option value="">（未设置）</option>}
+                  {options.map((option: string) => (
+                    <option key={option} value={option}>
+                      {option}
+                    </option>
+                  ))}
+                </select>
+              </label>
             );
           }
           if (type === "integer" || type === "number") {
@@ -281,6 +308,59 @@ function RuntimeCard({
   );
 }
 
+const SESSION_RUNTIME_LABELS: Record<string, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  "antigravity-acp": "Antigravity",
+  antigravity: "Antigravity",
+  dsh: "DSH",
+};
+
+const SESSION_STATUS_LABELS: Record<string, [string, string]> = {
+  running: ["运行中", "ok"],
+  waiting_approval: ["等待审批", "warn"],
+  starting: ["启动中", "warn"],
+  idle: ["空闲", "muted"],
+  error: ["异常", "err"],
+  blocked: ["已阻塞", "err"],
+  disconnected: ["已断开", "muted"],
+};
+
+function sessionRuntimeLabel(row: any): string {
+  const key = String(row.runtime || "").toLowerCase();
+  if (SESSION_RUNTIME_LABELS[key]) return SESSION_RUNTIME_LABELS[key];
+  return row.runtimeName || row.runtime || "—";
+}
+
+function sessionStatusInfo(row: any): [string, string] {
+  const status = String(row.status || "unknown");
+  if (SESSION_STATUS_LABELS[status]) return SESSION_STATUS_LABELS[status];
+  return [status, "muted"];
+}
+
+function contextUsageLabel(usage: any): { text: string; pct: number | null } {
+  if (!usage || typeof usage !== "object") return { text: "—", pct: null };
+  const tokens = Number(usage.contextTokens || 0);
+  const window = usage.contextWindow == null ? null : Number(usage.contextWindow);
+  if (!Number.isFinite(tokens) || tokens <= 0) return { text: "—", pct: null };
+  if (window == null || !Number.isFinite(window) || window <= 0) {
+    return { text: `${tokens}`, pct: null };
+  }
+  const pct = Math.max(0, Math.min(100, Math.round((tokens / window) * 100)));
+  return { text: `${tokens} / ${window} · ${pct}%`, pct };
+}
+
+function contextUsageBadge(pct: number | null): string {
+  if (pct == null) return "muted";
+  if (pct > 85) return "err";
+  if (pct >= 60) return "warn";
+  return "ok";
+}
+
+function noticeTitle(notice: any): string {
+  return String(notice.title || notice.kind || notice.noticeId || "通知");
+}
+
 export default function StatusPage({ active }: { active: boolean }) {
   const app = useApp();
   const { snapshot, refreshState, toast, sessionKey } = app;
@@ -297,6 +377,11 @@ export default function StatusPage({ active }: { active: boolean }) {
   const [runtimesLoading, setRuntimesLoading] = useState(false);
   const [openRuntimes, setOpenRuntimes] = useState<Set<string>>(new Set());
   const pollingRef = useRef(false);
+  const [sessionStatus, setSessionStatus] = useState<any>(null);
+  const [sessionStatusError, setSessionStatusError] = useState<string | null>(null);
+  const [sessionStatusLoading, setSessionStatusLoading] = useState(false);
+  const sessionStatusBusyRef = useRef(false);
+  const [copiedSessionId, setCopiedSessionId] = useState<string | null>(null);
 
   const refreshDeviceStatus = useCallback(async () => {
     const snap = app.snapshot;
@@ -370,14 +455,62 @@ export default function StatusPage({ active }: { active: boolean }) {
     [runtimesLoading, toast]
   );
 
+  const loadSessionStatus = useCallback(async (silent = false) => {
+    if (sessionStatusBusyRef.current) return;
+    const snap = app.snapshot;
+    if (!snap || !snap.account) {
+      setSessionStatus(null);
+      setSessionStatusError(null);
+      return;
+    }
+    sessionStatusBusyRef.current = true;
+    if (!silent) setSessionStatusLoading(true);
+    try {
+      const next = await invokeCmd("get_session_runtime_status");
+      setSessionStatus(next);
+      setSessionStatusError(null);
+    } catch (err) {
+      setSessionStatusError(friendlyRuntimeError(errorText(err)));
+    } finally {
+      sessionStatusBusyRef.current = false;
+      setSessionStatusLoading(false);
+    }
+  }, [app.snapshot]);
+
+  const copySessionId = useCallback((sessionId: string) => {
+    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      toast("无法访问剪贴板", "err");
+      return;
+    }
+    clipboard.writeText(sessionId).then(
+      () => {
+        setCopiedSessionId(sessionId);
+        window.setTimeout(() => setCopiedSessionId((current) => (current === sessionId ? null : current)), 1500);
+      },
+      () => toast("复制失败", "err")
+    );
+  }, [toast]);
+
   useEffect(() => {
     if (!active) return undefined;
     void refreshDeviceStatus();
     void refreshLogs();
     void loadRuntimes(false);
+    void loadSessionStatus(false);
     return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, sessionKey]);
+
+  // Session status polling: only while the page tab is active and visible.
+  useEffect(() => {
+    if (!active) return undefined;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      void loadSessionStatus(true);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [active, loadSessionStatus]);
 
   useEffect(() => {
     if (!active) return undefined;
@@ -402,6 +535,7 @@ export default function StatusPage({ active }: { active: boolean }) {
     void refreshLogs();
     void refreshDeviceStatus();
     void loadRuntimes(false);
+    void loadSessionStatus(false);
     toast("已刷新状态", "info");
   };
 
@@ -648,6 +782,130 @@ export default function StatusPage({ active }: { active: boolean }) {
     );
   };
 
+  const sessionRows: any[] = sessionStatus && Array.isArray(sessionStatus.sessions) ? sessionStatus.sessions : [];
+  const sessionStatusBody = () => {
+    if (!snapshot || !snapshot.account) {
+      return (
+        <div className="ui-panel">
+          <div className="empty-state">
+            <p>登录并绑定设备后可查看各会话的实时状态。</p>
+          </div>
+        </div>
+      );
+    }
+    if (snapshot.account.expired) {
+      return (
+        <div className="ui-panel">
+          <div className="empty-state">
+            <p>登录已失效，请重新登录后查看会话状态。</p>
+          </div>
+        </div>
+      );
+    }
+    if (sessionStatusError && !sessionStatus) {
+      return (
+        <div className="banner err">
+          <span>{sessionStatusError}</span>
+          <button className="small-btn" type="button" onClick={() => loadSessionStatus(false)}>
+            <Icon name="refresh" size={12} />
+            重试
+          </button>
+        </div>
+      );
+    }
+    if (sessionStatusLoading && !sessionStatus) {
+      return (
+        <div className="ui-panel">
+          <div className="empty-state">
+            <span className="spinner" />
+            正在加载会话状态…
+          </div>
+        </div>
+      );
+    }
+    if (!sessionRows.length) {
+      const connectorOffline = snapshot.connector && snapshot.connector.state && snapshot.connector.state !== "running";
+      return (
+        <div className="ui-panel">
+          <div className="empty-state">
+            <p>
+              {connectorOffline
+                ? "Connector 当前离线，无法读取会话实时状态。"
+                : "当前没有进行中的会话。"}
+            </p>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="card table-wrap">
+        <table className="data-table session-status-table">
+          <thead>
+            <tr>
+              <th>会话</th>
+              <th>运行时</th>
+              <th>状态</th>
+              <th>上下文用量</th>
+              <th>待处理通知</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sessionRows.map((row: any) => {
+              const id = String(row.sessionId || "");
+              const [statusText, statusBadge] = sessionStatusInfo(row);
+              const usage = contextUsageLabel(row.usage);
+              const notices: any[] = Array.isArray(row.notices) ? row.notices : [];
+              return (
+                <tr key={id}>
+                  <td>
+                    <button
+                      type="button"
+                      className="session-id-copy mono"
+                      title={id}
+                      onClick={() => copySessionId(id)}
+                    >
+                      {id.length > 14 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id}
+                      <span className="muted small">
+                        {copiedSessionId === id ? " 已复制" : " 复制"}
+                      </span>
+                    </button>
+                    {row.title ? <div className="muted small session-row-title">{row.title}</div> : null}
+                  </td>
+                  <td>
+                    <span className="badge accent">{sessionRuntimeLabel(row)}</span>
+                  </td>
+                  <td>
+                    <span className={`badge ${statusBadge}`}>{statusText}</span>
+                  </td>
+                  <td className="num">
+                    <span className={`badge ${contextUsageBadge(usage.pct)}`}>{usage.text}</span>
+                  </td>
+                  <td>
+                    {notices.length ? (
+                      <>
+                        <span className="badge warn">{notices.length} 条待处理</span>
+                        <ul className="session-notice-list">
+                          {notices.slice(0, 3).map((notice: any, index: number) => (
+                            <li key={notice.noticeId || index} title={noticeTitle(notice)}>
+                              {noticeTitle(notice)}
+                            </li>
+                          ))}
+                          {notices.length > 3 ? <li className="muted">… 另有 {notices.length - 3} 条</li> : null}
+                        </ul>
+                      </>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  };
+
   return (
     <>
       <PageHeader
@@ -704,6 +962,29 @@ export default function StatusPage({ active }: { active: boolean }) {
             }
           />
           <div>{runtimesBody()}</div>
+          <SectionHeader
+            className="aa-section-header"
+            title="按会话的实时状态"
+            description={
+              sessionStatus && sessionStatus.fetchedAt
+                ? `只读 · 每 4 秒刷新 · 最后更新 ${String(sessionStatus.fetchedAt).replace("T", " ").replace("Z", " UTC")}`
+                : "只读 · 每 4 秒刷新"
+            }
+            actions={
+              <div className="controls">
+                <button
+                  className="ghost small-btn"
+                  type="button"
+                  disabled={sessionStatusLoading}
+                  onClick={() => loadSessionStatus(false)}
+                >
+                  <Icon name="refresh" size={12} />
+                  {sessionStatusLoading ? "刷新中…" : "刷新"}
+                </button>
+              </div>
+            }
+          />
+          <div>{sessionStatusBody()}</div>
         </>
       ) : null}
 

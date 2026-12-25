@@ -268,10 +268,6 @@ pub fn auth_json_path(codex_home: &Path) -> PathBuf {
     codex_home.join("auth.json")
 }
 
-pub fn default_legacy_accounts_path() -> PathBuf {
-    home_dir().join(".codex-switcher").join("accounts.json")
-}
-
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Atomically replace `path` with `content`, creating the parent directory if needed.
@@ -420,55 +416,6 @@ pub fn auth_dot_json_for_account(account: &StoredAccount) -> Result<AuthDotJson,
             })
         }
     }
-}
-
-/// One-time migration from `~/.codex-switcher/accounts.json`.
-/// Returns `true` when a new store was written.
-pub fn migrate_if_needed(root: &Path) -> Result<bool, String> {
-    migrate_if_needed_from(root, &default_legacy_accounts_path())
-}
-
-pub fn migrate_if_needed_from(root: &Path, legacy_path: &Path) -> Result<bool, String> {
-    let _lock = lock_accounts(root)?;
-    let own = accounts_path(root);
-    if own.exists() {
-        return Ok(false);
-    }
-    if !legacy_path.exists() {
-        return Ok(false);
-    }
-    let content = fs::read_to_string(legacy_path).map_err(|e| {
-        format!(
-            "读取旧 Codex Switcher 账号文件失败 {}：{e}",
-            legacy_path.display()
-        )
-    })?;
-    let legacy: AccountsStore = serde_json::from_str(&content).map_err(|e| {
-        format!(
-            "旧 Codex Switcher 账号文件格式无效 {}：{e}",
-            legacy_path.display()
-        )
-    })?;
-    let accounts: Vec<StoredAccount> = legacy
-        .accounts
-        .into_iter()
-        .filter(|account| account.is_chatgpt())
-        .collect();
-    let kept_ids: HashSet<String> = accounts.iter().map(|account| account.id.clone()).collect();
-    let active_account_id = legacy.active_account_id.filter(|id| kept_ids.contains(id));
-    let masked_account_ids = legacy
-        .masked_account_ids
-        .into_iter()
-        .filter(|id| kept_ids.contains(id))
-        .collect();
-    let store = AccountsStore {
-        version: legacy.version.max(1),
-        accounts,
-        active_account_id,
-        masked_account_ids,
-    };
-    save_store(root, &store)?;
-    Ok(true)
 }
 
 /// Reconcile the stored active account with `codex_home/auth.json`.
@@ -835,10 +782,8 @@ mod tests {
     impl TestDir {
         fn new() -> Self {
             let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "agentary-codex-test-{}-{id}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("agentary-codex-test-{}-{id}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -963,79 +908,8 @@ mod tests {
     }
 
     #[test]
-    fn migration_keeps_only_chatgpt_accounts_and_does_not_touch_auth_json() {
+    fn corrupt_store_errors_without_overwrite() {
         let dir = TestDir::new();
-        let legacy_path = dir.path.join("legacy-accounts.json");
-        let codex_home = dir.path.join("codex-home");
-        let auth_before = r#"{"OPENAI_API_KEY":"sk-live","unrelated":true}"#;
-        fs::create_dir_all(&codex_home).unwrap();
-        fs::write(auth_json_path(&codex_home), auth_before).unwrap();
-
-        let api_key = StoredAccount {
-            id: "api-1".into(),
-            name: "API".into(),
-            email: None,
-            plan_type: None,
-            subscription_expires_at: None,
-            auth_mode: AuthMode::ApiKey,
-            auth_data: AuthData::ApiKey {
-                key: "sk-old".into(),
-            },
-            created_at: Utc::now(),
-            last_used_at: None,
-        };
-        let chatgpt = chatgpt_account("Alice", Some("alice@example.com"), "acct-a", "a");
-        let legacy_store = AccountsStore {
-            version: 1,
-            accounts: vec![api_key.clone(), chatgpt.clone()],
-            active_account_id: Some(api_key.id.clone()),
-            masked_account_ids: vec![api_key.id.clone(), chatgpt.id.clone()],
-        };
-        let legacy_text = serde_json::to_string_pretty(&legacy_store).unwrap();
-        fs::write(&legacy_path, &legacy_text).unwrap();
-
-        let migrated = migrate_if_needed_from(&dir.path, &legacy_path).unwrap();
-        assert!(migrated);
-        let store = load_store(&dir.path).unwrap();
-        assert_eq!(store.accounts.len(), 1);
-        assert_eq!(store.accounts[0].id, chatgpt.id);
-        assert!(store.active_account_id.is_none());
-        assert_eq!(store.masked_account_ids, vec![chatgpt.id.clone()]);
-        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), legacy_text);
-        assert_eq!(
-            fs::read_to_string(auth_json_path(&codex_home)).unwrap(),
-            auth_before
-        );
-
-        // Existing own file means migration is skipped.
-        let second = migrate_if_needed_from(&dir.path, &legacy_path).unwrap();
-        assert!(!second);
-    }
-
-    #[test]
-    fn migration_preserves_active_when_it_points_to_chatgpt_account() {
-        let dir = TestDir::new();
-        let legacy_path = dir.path.join("legacy.json");
-        let account = chatgpt_account("Alice", Some("alice@example.com"), "acct-a", "a");
-        let store = AccountsStore {
-            version: 1,
-            accounts: vec![account.clone()],
-            active_account_id: Some(account.id.clone()),
-            masked_account_ids: vec![],
-        };
-        fs::write(&legacy_path, serde_json::to_string(&store).unwrap()).unwrap();
-        assert!(migrate_if_needed_from(&dir.path, &legacy_path).unwrap());
-        let migrated = load_store(&dir.path).unwrap();
-        assert_eq!(migrated.active_account_id, Some(account.id));
-    }
-
-    #[test]
-    fn migration_is_skipped_when_legacy_missing_and_corrupt_store_errors_without_overwrite() {
-        let dir = TestDir::new();
-        let missing = dir.path.join("missing.json");
-        assert!(!migrate_if_needed_from(&dir.path, &missing).unwrap());
-        assert!(!accounts_path(&dir.path).exists());
-
         let corrupt = "{ this is not json";
         fs::write(accounts_path(&dir.path), corrupt).unwrap();
         let error = load_store(&dir.path).unwrap_err();
