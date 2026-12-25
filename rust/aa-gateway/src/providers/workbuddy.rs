@@ -1015,7 +1015,18 @@ fn classify_error(status: u16, body: &str) -> GatewayError {
     if lower.contains("11128") {
         return GatewayError::RateLimited(format!("workbuddy: {message}"));
     }
-    if status == 401 || status == 403 || lower.contains("11133") {
+    // APISIX 边缘网关返回的 HTML 401/403 是在请求到达业务服务之前按路由/边缘策略
+    // 拦截的（同一 token 在别的接口/别的模型上仍返回 200，已在 DSH 插件 issue #305
+    // 与本机多主机实测复现）。把它当 AuthRequired 会让网关误走刷新甚至判死；这里
+    // 归为普通 Upstream 错误，由号池换下一个账号/模型重试即可。
+    if (status == 401 || status == 403)
+        && (lower.contains("<html>") || lower.contains("openresty") || lower.contains("apisix"))
+    {
+        return GatewayError::Upstream(format!(
+            "workbuddy: edge gateway HTTP {status} (APISIX route/gate rejection)"
+        ));
+    }
+    if status == 401 || status == 403 || lower.contains("11133") || lower.contains("12153") {
         return GatewayError::AuthRequired(format!("workbuddy: {message}"));
     }
     if status == 429
@@ -1051,6 +1062,24 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["role"], "system");
         assert_eq!(messages[0]["content"], "hi");
+    }
+
+    #[test]
+    fn apisix_html_401_is_upstream_not_auth_required() {
+        let html = "<html>\r\n<head><title>401 Authorization Required</title></head>\r\n<body><center>openresty</center>Powered by Apache APISIX</body></html>";
+        assert!(matches!(
+            classify_error(401, html),
+            GatewayError::Upstream(_)
+        ));
+        let biz = "{\"code\":12153,\"msg\":\"refresh token revoked\"}";
+        assert!(matches!(
+            classify_error(401, biz),
+            GatewayError::AuthRequired(_)
+        ));
+        assert!(matches!(
+            classify_error(401, "{\"code\":11133}"),
+            GatewayError::AuthRequired(_)
+        ));
     }
 
     #[test]

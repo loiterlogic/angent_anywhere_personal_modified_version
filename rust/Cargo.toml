@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["aa-contract", "aa-core", "aa-server", "aa-connector"]
+members = ["aa-contract", "aa-core", "aa-server", "aa-connector", "aa-gateway"]
 
 [workspace.package]
 version = "3.1.0"
@@ -24,6 +24,7 @@ uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 futures-util = "0.3"
+regex = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 clap = { version = "4", features = ["derive", "env"] }
 tempfile = "3"

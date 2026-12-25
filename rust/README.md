@@ -1,13 +1,14 @@
 # Rust workspace（3.0 重构）
 
-Cargo workspace 包含四个 crate：
+Cargo workspace 包含五个 crate：
 
 | Crate | 状态 | 说明 |
 | --- | --- | --- |
 | `aa-contract` | Phase 1 | 线类型、规范化 JSON、域分离哈希与 JSON Schema 派生 |
 | `aa-core` | Phase 1 | 时间线排序/去重/修订号、标题投影、内容哈希 |
 | `aa-server` | Phase 2 数据面切片 + Phase 3 部分 | Axum + sqlx 数据面；见下方覆盖范围 |
-| `aa-connector` | Phase 4 本地核心切片 | SQLite 状态库、旧文件迁移、发件箱、用量扫描、适配器 supervisor |
+| `aa-connector` | Phase 4 本地核心切片 | SQLite 状态库、发件箱、用量扫描、原生运行时适配器 |
+| `aa-gateway` | P4 | 本机模型渠道网关（trae / 小浣熊 / WorkBuddy / MiniMax），OpenAI/Anthropic 兼容 |
 
 ## 常用命令
 
@@ -49,7 +50,7 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
   `pbkdf2_sha256` 口令与浏览器 verifier 校验。已有 Python 生成的固定令牌向量。
 - REST：`/api/v2/health`、`/health/live`、`/health/ready`、
   `/auth/config`、`/auth/password-salt`、`/auth/login`、`/auth/me`、
-  `/ws-ticket`、`/sessions`、`/sessions/list`、`/sessions/{id}/meta`、
+  `/ws-ticket`、`/sessions`、`/sessions/{id}/meta`、
   `/timeline`、`/events`、`/snapshot`（history 与最小数据面快照）、
   `/connector/auth`、`/connector/ingest`。
 - 时间线：`timeline.itemUpsert`、`timeline.sync`（增量与 `complete` 快照）；
@@ -57,12 +58,13 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
   标题投影、`latest_item_*` 摘要投影、提交后进程内广播。
 - 幂等：`Idempotency-Key` + PostgreSQL advisory lock + `aa_request_idempotency`，
   同键同体重放，同键异体返回 409。
-- 实时：`/dashboard/ws`（`mode=delta-v1` 时 snapshot + 增量 revision）、
-  `/sessions/{id}/ws`（订阅、事件增量、lag/超大窗口时 `session.snapshotRequired`），
-  单条消息字节上限与慢消费者兜底。
+- 实时：`/api/v2/realtime/v3` 多路复用控制 WebSocket（dashboard snapshot/delta-v1 +
+  `session:` 订阅与游标补偿、lag/超大窗口时 `session.snapshotRequired`），单条消息字节上限与慢消费者兜底；
+  HTTP 补偿保留 `GET /sessions/{id}/events`、`GET /sessions/{id}/snapshot`，旧 `/dashboard/ws` 与
+  `/sessions/{id}/ws` 已移除。
 - schema：`aa-server migrate` 内嵌 `migrations/0000_baseline_v2_64.sql`（空库直接建全量）+
   `0001_v3_expand.sql` + `0002_v3_experience.sql` + `0003_v3_search_messages.sql` + `0004_drop_search_index.sql` +
-  `0005_drop_unused_tables.sql` + `0006_drop_fs_preview_tokens.sql`，已有 Alembic `v2_64` 库无重放接管；
+  `0005_drop_unused_tables.sql` + `0006_drop_fs_preview_tokens.sql` + 后续 `0013_oauth_refresh_tokens.sql` 等，已有 Alembic `v2_64` 库无重放接管；
   启动与 ready 只校验版本，不在请求路径跑 DDL。
 
 当前状态（个人自用精简后）：
@@ -85,19 +87,18 @@ PostgreSQL 集成测试需要一次性数据库，绝不能指向生产库。脚
 - 用量扫描：DSH / 小浣熊 JSONL 流式解析、文件指纹跳过、事务内游标、ack 后
   才推进 `acknowledged`；与历史 Python 实现逐字段一致（黄金记录在
   `contracts/v3/fixtures/`）；65,500 行扫描已单独测量。
-- 适配器 supervisor：行分隔 JSON stdio 协议、每个适配器独立进程/任务、
-  崩溃仅影响自身、指数退避重启、stop/shutdown。
-- 本地 CLI：`status`、`scan-usage`、`supervise`、`config`、`start`、
-  `rpc`、`version`（输出二进制版本、`schemaVersion` 与本地控制 `contractVersion`）；
-  `aa-connector` 与 `anywhere-cli` 同一实现。
+- 本地 CLI：`status`、`start`、`rpc`、`version`（输出二进制版本、`schemaVersion`
+  与本地控制 `contractVersion`）；唯一二进制入口为 `aa-connector`。
 - 后端传输（Phase 6 续）：`POST /api/v2/connector/auth` 获取 Connector access token，
   Bearer WebSocket `/api/v2/connector/ws` JSON-RPC、心跳与重连；`connector.deviceSettings.apply`
   在 Rust 内处理；本地 `rpc` 走 stdio `stdio-json-v1`，支持 getState/getPaths/getConfig/
   saveConfig/acquireOwnership/start/stop/restart/readLogs/events/shutdown。
 - 原生 runtime（无 Python worker，`worker.rs` 已删）：`runtime/mod.rs`、`runtime/codex.rs` +
   `runtime/codex_ipc.rs`（Codex 原生 adapter，app-server JSON-RPC / IPC，已实现会话执行）、
-  `runtime/acp.rs`（小浣熊 ACP stdio）、`runtime/antigravity_desktop.rs`（Antigravity 桌面桥接
-  `antigravity-desktop`，通过本机 sidecar 驱动正在运行的 Antigravity 桌面）、`runtime/dsh.rs`
+  `runtime/acp.rs`（ACP stdio 客户端；`dsh` 自动放行权限，`antigravity-acp` 权限上行）、
+  `runtime/antigravity_acp.rs`（Antigravity 官方 `agy acp` 运行时 `antigravity-acp`：懒启动/空闲回收、
+  每会话 `--app-data-dir` 槽位、审批/提问/表单上行、quota/模型/鉴权错误分类、transcript 历史投影）、
+  `runtime/dsh.rs`
   （DSH 原生 ACP 实现：直接拉起官方 `dsh --profile acp`，懒启动、空闲约 30s 回收；本地扫描
   `~/.dsh/sessions/**/session.v4.jsonl.zstd` 发现会话并忽略归档/`origin=subagent`，投影 user 与
   assistant 文本时间线，映射持久化在 `dsh-session-map.json`）。
