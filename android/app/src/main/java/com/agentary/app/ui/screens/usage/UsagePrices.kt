@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -68,7 +69,6 @@ internal fun UsagePrices(
     val selected = model
     if (selected == null) {
         AABottomSheet(stringResource(R.string.usage_prices), onClose, onBack = onBack) {
-            UsageHint(stringResource(R.string.usage_price_hint))
             AATextField(
                 value = search,
                 onValueChange = { search = it },
@@ -91,7 +91,7 @@ internal fun UsagePrices(
                     },
                 )
             }
-            if (prices.isEmpty()) UsageHint(stringResource(R.string.usage_empty))
+            if (prices.isEmpty()) UsageHint(stringResource(R.string.usage_empty_short))
             val draftName = search.trim()
             if (usageKey(draftName) && settings.prices.none { it.model == draftName }) {
                 UsageButton(
@@ -335,6 +335,7 @@ private data class WindowDraft(val days: Set<Int> = (0..4).toSet(), val start: S
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WindowFields(
     index: Int,

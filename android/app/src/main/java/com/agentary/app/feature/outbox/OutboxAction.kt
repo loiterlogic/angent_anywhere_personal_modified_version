@@ -29,6 +29,10 @@ data class OutboxAction(
     val createdAt: Long,
     val updatedAt: Long,
     val lastError: String?,
+    /** Opaque token identifying the current lease holder; null before first claim. */
+    val leaseToken: String? = null,
+    /** Point after which the action must not be sent (stops, approval responses). */
+    val expiresAt: Long? = null,
 )
 
 data class OutboxCounts(val pending: Int, val failed: Int)
@@ -40,7 +44,9 @@ data class OutboxAttachment(
     val mediaType: String = "",
     val size: Long = 0,
     val sha256: String? = null,
-    /** Base64 bytes for an attachment that still has to be uploaded on flush. */
+    /** App-private file holding bytes until upload completes. */
+    val localPath: String? = null,
+    /** Legacy rows may still carry Base64 payloads; new writes use [localPath]. */
     val dataBase64: String? = null,
 )
 
@@ -79,11 +85,17 @@ object OutboxPayloads {
                 .put("mediaType", attachment.mediaType)
                 .put("size", attachment.size)
                 .put("sha256", attachment.sha256 ?: JSONObject.NULL)
+                .put("localPath", attachment.localPath ?: JSONObject.NULL)
                 .put("dataBase64", attachment.dataBase64 ?: JSONObject.NULL)
         }))
         .toString()
 
-    fun interrupt(): String = JSONObject().toString()
+    fun interrupt(expectedRunId: String): String = JSONObject()
+        .put("expectedRunId", expectedRunId)
+        .toString()
+
+    internal fun parseInterrupt(value: String): String? =
+        JSONObject(value).optString("expectedRunId").takeIf { it.isNotBlank() }
 
     fun noticeResponse(
         noticeId: String,
@@ -101,13 +113,15 @@ object OutboxPayloads {
             val item = array.optJSONObject(index) ?: return@List null
             val fileId = item.optString("fileId")
             val data = item.optString("dataBase64").takeIf { it.isNotBlank() && it != "null" }
-            if (fileId.isBlank() && data == null) return@List null
+            val localPath = item.optString("localPath").takeIf { it.isNotBlank() && it != "null" }
+            if (fileId.isBlank() && data == null && localPath == null) return@List null
             OutboxAttachment(
                 fileId = fileId,
                 name = item.optString("name"),
                 mediaType = item.optString("mediaType"),
                 size = item.optLong("size"),
                 sha256 = item.optString("sha256").takeIf { it.isNotBlank() && it != "null" },
+                localPath = localPath,
                 dataBase64 = data,
             )
         }.filterNotNull()

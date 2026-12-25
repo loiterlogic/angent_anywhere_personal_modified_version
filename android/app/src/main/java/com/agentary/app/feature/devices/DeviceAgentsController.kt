@@ -45,16 +45,29 @@ class DeviceAgentBusyException : IllegalStateException("Another Agent operation 
 class DeviceAgentsController(
     val connectorId: String,
     private val operations: DeviceAgentOperations,
+    private val cache: DeviceDataCache? = null,
 ) {
-    private val mutableState = MutableStateFlow(DeviceAgentsState(inventory = DeviceAgentInventory(connectorId)))
+    private val cachedInventory = cache?.agentInventory(connectorId)
+    private val mutableState = MutableStateFlow(
+        DeviceAgentsState(
+            inventory = cachedInventory ?: DeviceAgentInventory(connectorId),
+            loaded = cachedInventory != null,
+        ),
+    )
     val state: StateFlow<DeviceAgentsState> = mutableState.asStateFlow()
     private var generation = 0L
     private val refreshLock = Mutex()
 
+    private fun updateState(transform: (DeviceAgentsState) -> DeviceAgentsState) {
+        mutableState.update { current ->
+            transform(current).also { cache?.putAgentInventory(connectorId, it.inventory) }
+        }
+    }
+
     /** Only a new realtime snapshot can replace the visible instances, never a cached replay. */
     internal fun acceptDashboardRuntimes(runtimes: List<DeviceRuntime>): Boolean {
         if (state.value.busy || refreshLock.isLocked) return false
-        mutableState.update { it.copy(inventory = it.inventory.copy(runtimes = runtimes)) }
+        updateState { it.copy(inventory = it.inventory.copy(runtimes = runtimes)) }
         return true
     }
 
@@ -85,7 +98,7 @@ class DeviceAgentsController(
     ): Result<Unit> {
         val current = ++generation
         if (!quiet) {
-            mutableState.update {
+            updateState {
                 it.copy(loading = !discover || !it.loaded, discovering = discover, loadFailed = false, loadErrorMessage = null)
             }
         }
@@ -114,7 +127,7 @@ class DeviceAgentsController(
             throw error
         }
         if (current != generation) return result.map { }
-        mutableState.update { state ->
+        updateState { state ->
             result.fold(
                 onSuccess = { inventory ->
                     state.copy(inventory = inventory, loaded = true, loading = false, discovering = false)
@@ -155,7 +168,7 @@ class DeviceAgentsController(
 
     suspend fun delete(runtime: DeviceRuntime): Result<DeviceRuntime> = perform(runtime.id) {
         operations.deleteDeviceRuntimeConfig(connectorId, runtime.id).getOrThrow().also { response ->
-            mutableState.update { state ->
+            updateState { state ->
                 state.copy(inventory = state.inventory.copy(runtimes = state.inventory.runtimes.afterRuntimeDeletion(runtime.id, response)))
             }
         }
@@ -168,7 +181,7 @@ class DeviceAgentsController(
     private suspend fun perform(id: String, action: suspend () -> DeviceRuntime): Result<DeviceRuntime> {
         if (state.value.busy) return Result.failure(DeviceAgentBusyException())
         generation++
-        mutableState.update { it.copy(busyId = id, loading = false, discovering = false) }
+        updateState { it.copy(busyId = id, loading = false, discovering = false) }
         try {
             val result = try {
                 Result.success(action())
@@ -179,23 +192,23 @@ class DeviceAgentsController(
             }
             val current = ++generation
             val refreshed = loadInventory(discover = false)
-            mutableState.update { state ->
+            updateState { state ->
                 val inventory = refreshed.getOrNull()?.takeIf { current == generation } ?: state.inventory
                 state.copy(inventory = inventory, loaded = state.loaded || refreshed.isSuccess)
             }
             return result
         } finally {
             // Also after cancellation, so a page that stopped waiting never stays locked.
-            mutableState.update { it.copy(busyId = null) }
+            updateState { it.copy(busyId = null) }
         }
     }
 
     private fun settleCancelledRefresh(current: Long) {
-        if (current == generation) mutableState.update { it.copy(loading = false, discovering = false) }
+        if (current == generation) updateState { it.copy(loading = false, discovering = false) }
     }
 
     private fun replace(runtime: DeviceRuntime) {
-        mutableState.update { state ->
+        updateState { state ->
             state.copy(inventory = state.inventory.copy(runtimes = state.inventory.runtimes.withRuntime(runtime)))
         }
     }

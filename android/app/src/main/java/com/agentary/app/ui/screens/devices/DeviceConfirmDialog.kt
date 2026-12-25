@@ -9,11 +9,6 @@ import com.agentary.app.ui.designsystem.AAConfirmDialog
 internal sealed interface DeviceConfirmAction {
     data object DeleteDevice : DeviceConfirmAction
     data class DeleteRuntimeConfig(val runtime: DeviceRuntime) : DeviceConfirmAction
-    data class ArchiveAllSessions(
-        val deviceName: String,
-        val archived: Boolean,
-        val scopeLabel: String,
-    ) : DeviceConfirmAction
 }
 
 @Composable
@@ -56,23 +51,6 @@ internal fun DeviceConfirmDialog(
                 busy -> stringResource(R.string.device_confirm_deleting)
                 errorMessage != null -> stringResource(R.string.device_confirm_retry_delete)
                 else -> stringResource(R.string.device_confirm_delete_runtime_config)
-            }
-        }
-        is DeviceConfirmAction.ArchiveAllSessions -> {
-            danger = false
-            title = stringResource(
-                if (action.archived) R.string.device_confirm_archive_all_title else R.string.device_confirm_unarchive_all_title,
-                action.scopeLabel,
-            )
-            body = if (action.archived) {
-                stringResource(R.string.device_confirm_archive_all_body, action.deviceName)
-            } else {
-                stringResource(R.string.device_confirm_unarchive_all_body, action.deviceName)
-            }
-            confirmLabel = if (busy) {
-                stringResource(R.string.common_working)
-            } else {
-                stringResource(if (action.archived) R.string.device_confirm_archive_all_confirm else R.string.device_confirm_unarchive_all_confirm)
             }
         }
     }

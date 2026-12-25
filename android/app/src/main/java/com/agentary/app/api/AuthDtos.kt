@@ -15,7 +15,6 @@ data class AuthMeResponse(
     val userId: String,
     val role: String,
     val disabled: Boolean,
-    val avatar: String?,
     val serverTime: String,
     val email: String? = null,
     val displayName: String = "",
@@ -27,13 +26,8 @@ data class AuthMeResponse(
 
 data class AuthConfigResponse(
     val needsBootstrap: Boolean,
-    val registrationOpen: Boolean,
-    val oauthRegistrationOpen: Boolean,
-    val oauthEnabled: Boolean,
-    val oauthProviderLabel: String?,
     val setupTokenExpiresAt: String?,
     val serverTime: String,
-    val emailVerificationRequired: Boolean = false,
 )
 
 data class OAuthTokenResponse(
@@ -42,21 +36,5 @@ data class OAuthTokenResponse(
     val expiresIn: Int,
     val scope: String,
     val refreshToken: String?,
-)
-
-data class MobileLoginStatusResponse(
-    val status: String,
-    val userId: String?,
-    val deviceName: String?,
-    val expiresAt: String?,
-    val requestedAt: String?,
-    val approvedAt: String?,
-    val serverTime: String,
-)
-
-data class MobileLoginExchangeResponse(
-    val auth: AuthResponse,
-    val refreshToken: String,
-    val expiresAt: String,
-    val serverTime: String,
+    val refreshExpiresIn: Int? = null,
 )

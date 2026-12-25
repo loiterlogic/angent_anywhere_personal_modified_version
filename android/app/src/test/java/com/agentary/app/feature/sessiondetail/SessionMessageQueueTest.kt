@@ -133,6 +133,75 @@ class SessionMessageQueueTest {
         assertEquals(9L, queue.revision)
     }
 
+    @Test
+    fun serverQueuedItemClearsMatchingLocalOutboxWaitOnly() {
+        val waiting = TimelineMessage(
+            id = "msg_local",
+            sourceItemId = "msg_local",
+            author = MessageAuthor.User,
+            text = "saved locally",
+            status = "pending",
+            badge = "Pending",
+            clientMessageId = "msg_local",
+            optimistic = true,
+            localOutboxWaiting = true,
+        )
+        val sending = TimelineMessage(
+            id = "msg_sending",
+            sourceItemId = "msg_sending",
+            author = MessageAuthor.User,
+            text = "in flight",
+            status = "pending",
+            badge = "Pending",
+            clientMessageId = "msg_sending",
+            optimistic = true,
+        )
+        val state = opened().copy(
+            timeline = SessionTimelineState(messages = listOf(waiting, sending)),
+            sending = true,
+        )
+
+        val matched = reduceRealtimeEvents(testLabels, state, listOf(queueEvent(1, "local")), emptyList())
+        assertEquals(listOf("msg_sending"), matched.messages.map { it.id })
+        assertTrue(matched.sending)
+
+        val onlyLocal = state.copy(timeline = SessionTimelineState(messages = listOf(waiting)))
+        val accepted = reduceRealtimeEvents(testLabels, onlyLocal, listOf(queueEvent(1, "local")), emptyList())
+        assertTrue(accepted.messages.isEmpty())
+        assertFalse(accepted.sending)
+
+        val unrelated = reduceRealtimeEvents(testLabels, onlyLocal, listOf(queueEvent(1, "other")), emptyList())
+        assertEquals(listOf("msg_local"), unrelated.messages.map { it.id })
+    }
+
+    @Test
+    fun applyQueueObservationClearsStoredLocalWaitPlaceholder() {
+        val controller = SessionDetailController(
+            testLabels,
+            SessionsApi(ApiClient()),
+            auth("http://127.0.0.1:1"),
+        )
+        var state = controller.addOptimisticMessage(
+            SESSION_ID,
+            opened(),
+            "waiting locally",
+            "msg_local",
+        )
+        state = controller.markOptimisticMessage(
+            SESSION_ID,
+            state,
+            "msg_local",
+            status = "pending",
+            localOutboxWaiting = true,
+        )
+        assertTrue(controller.optimisticMessages(SESSION_ID).any { it.id == "msg_local" })
+
+        val accepted = controller.applyQueueObservation(SESSION_ID, state, queue(1, "local"))
+        assertTrue(accepted.messages.none { it.id == "msg_local" })
+        assertFalse(accepted.sending)
+        assertTrue(controller.optimisticMessages(SESSION_ID).isEmpty())
+    }
+
     private fun withServer(
         response: MockResponse,
         block: suspend (MockWebServer, SessionDetailController) -> Unit,

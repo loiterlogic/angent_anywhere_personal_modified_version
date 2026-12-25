@@ -1,8 +1,8 @@
 package com.agentary.app.api
 
-import com.agentary.app.feature.auth.MobileAuthSession
-import com.agentary.app.feature.auth.MobileAuthSessionRefresher
-import com.agentary.app.feature.auth.MobileAuthSessionStore
+import com.agentary.app.feature.auth.AuthRefreshSession
+import com.agentary.app.feature.auth.AuthRefreshSessionStore
+import com.agentary.app.feature.auth.AuthSessionRefresher
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -20,17 +20,20 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
-class ApiClientMobileRefreshTest {
+class ApiClientTokenRefreshTest {
     @Test
     fun expiredAccessTokenRefreshesAndRetries() = withServer { server ->
         val client = server.client()
         assertTrue(client.getJson(server.origin, "/sessions", "expired").getBoolean("ok"))
         assertEquals(listOf("Bearer expired", "Bearer renewed"), server.authorizations)
         assertEquals(1, server.refreshCalls.get())
-        assertEquals("renewed", server.store.readMobileAuthSession().accessToken)
-        assertEquals("refresh", server.store.readMobileAuthSession().refreshToken)
+        assertEquals("renewed", server.store.readAuthRefreshSession().accessToken)
+        assertEquals("refresh", server.store.readAuthRefreshSession().refreshToken)
         assertTrue(server.unauthorized.isEmpty())
-        assertEquals("refresh", JSONObject(server.refreshBodies.single()).getString("refreshToken"))
+        val refreshBody = server.refreshBodies.single()
+        assertTrue(refreshBody.contains("grant_type=refresh_token"))
+        assertTrue(refreshBody.contains("client_id=agentary-mobile"))
+        assertTrue(refreshBody.contains("refresh_token=refresh"))
         assertEquals(listOf<String?>(null), server.refreshAuthorizations)
     }
 
@@ -96,7 +99,7 @@ class ApiClientMobileRefreshTest {
 
     @Test
     fun rejectedRefreshNotifiesUnauthorized() {
-        listOf(401, 403).forEach { status ->
+        listOf(400, 401, 403).forEach { status ->
             withServer { server ->
                 server.refreshStatus = status
                 assertEquals(401, failure { server.client().getJson(server.origin, "/sessions", "expired") }.statusCode)
@@ -151,7 +154,7 @@ class ApiClientMobileRefreshTest {
 
     @Test
     fun refreshCannotRestoreSessionAfterSignOut() = withServer { server ->
-        server.onRefresh = { server.store.session = MobileAuthSession(server.origin, "", "") }
+        server.onRefresh = { server.store.session = AuthRefreshSession(server.origin, "", "") }
         assertEquals(401, failure { server.client().getJson(server.origin, "/sessions", "expired") }.statusCode)
         assertEquals("", server.store.session.accessToken)
         assertEquals(1, server.authorizations.size)
@@ -176,7 +179,7 @@ class ApiClientMobileRefreshTest {
 
     @Test
     fun differentServerDoesNotReceiveRefreshToken() = withServer { server ->
-        val refresher = MobileAuthSessionRefresher(server.store)
+        val refresher = AuthSessionRefresher(server.store)
         assertNull(refresher.refreshAccessToken("https://other.example", "expired"))
         assertEquals(0, server.refreshCalls.get())
     }
@@ -207,13 +210,13 @@ class ApiClientMobileRefreshTest {
         }
     }
 
-    private class MemorySessionStore(@Volatile var session: MobileAuthSession) : MobileAuthSessionStore {
-        override fun readMobileAuthSession(): MobileAuthSession = session
+    private class MemorySessionStore(@Volatile var session: AuthRefreshSession) : AuthRefreshSessionStore {
+        override fun readAuthRefreshSession(): AuthRefreshSession = session
 
         @Synchronized
-        override fun saveRefreshedAuthSession(session: MobileAuthSession, auth: AuthResponse): Boolean {
+        override fun saveRefreshedAuthSession(session: AuthRefreshSession, token: OAuthTokenResponse): Boolean {
             if (this.session != session) return false
-            this.session = session.copy(accessToken = auth.accessToken)
+            this.session = session.copy(accessToken = token.accessToken)
             return true
         }
     }
@@ -221,7 +224,7 @@ class ApiClientMobileRefreshTest {
     private class TestServer {
         private val http = MockWebServer().apply { start() }
         val origin = http.url("/").toString().trimEnd('/')
-        val store = MemorySessionStore(MobileAuthSession(origin, "expired", "refresh"))
+        val store = MemorySessionStore(AuthRefreshSession(origin, "expired", "refresh"))
         val refreshCalls = AtomicInteger()
         val authorizations = Collections.synchronizedList(mutableListOf<String?>())
         val refreshAuthorizations = Collections.synchronizedList(mutableListOf<String?>())
@@ -243,7 +246,7 @@ class ApiClientMobileRefreshTest {
                     val requestBody = request.body.readUtf8()
                     val status: Int
                     val response: String
-                    if (request.path.orEmpty().endsWith("/auth/mobile-login/refresh")) {
+                    if (request.path.orEmpty().endsWith("/oauth/token")) {
                         refreshCalls.incrementAndGet()
                         refreshBodies.add(requestBody)
                         refreshAuthorizations.add(authorization)
@@ -253,7 +256,7 @@ class ApiClientMobileRefreshTest {
                         }
                         status = refreshStatus
                         response = if (status == 200) {
-                            """{"userId":"user","role":"member","accessToken":"renewed","tokenType":"bearer","serverTime":"2026-10-03T00:00:00Z"}"""
+                            """{"access_token":"renewed","token_type":"Bearer","expires_in":604800,"scope":"profile","refresh_token":"refresh","refresh_expires_in":2592000}"""
                         } else {
                             """{"detail":"refresh failed"}"""
                         }
@@ -278,7 +281,7 @@ class ApiClientMobileRefreshTest {
         }
 
         fun client(): ApiClient {
-            val refresher = MobileAuthSessionRefresher(store)
+            val refresher = AuthSessionRefresher(store)
             return ApiClient(
                 onUnauthorized = { unauthorized.add(it) },
                 refreshAccessToken = refresher::refreshAccessToken,

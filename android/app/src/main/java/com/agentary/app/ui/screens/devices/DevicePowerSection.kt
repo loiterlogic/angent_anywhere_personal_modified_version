@@ -4,41 +4,39 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import com.agentary.app.ui.designsystem.AAText
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentary.app.R
 import com.agentary.app.feature.devices.DevicePowerController
+import com.agentary.app.ui.designsystem.AASpace
+import com.agentary.app.ui.designsystem.AAText
 import com.agentary.app.ui.designsystem.LocalAAColors
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.MonitorOff
 import com.composables.icons.lucide.RefreshCw
 import com.composables.icons.lucide.Zap
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
- * Power control for the working device. The Connector is the only one that can
- * do it, so the card is renderable only when the page is online; every field is
- * optional, and a missing value is left out rather than shown as a false off.
- *
- * The three controls stay separate because they do not pull the same way:
- * staying awake protects running work, turning the panel off saves real
- * wattage, and a profile trades battery for throughput.
+ * Power controls for the working device, shown inside the device "more" sheet.
+ * The Connector is the only one that can do it, so the controls are active only
+ * while the sheet is open and the device is online; every field is optional.
  */
 @Composable
 internal fun DevicePowerSection(
@@ -68,23 +66,12 @@ internal fun DevicePowerSection(
         if (!available) confirmDisplayOff = false
     }
 
-    SectionBlock(
-        title = stringResource(R.string.device_power_section),
-        action = {
-            if (available && state.error != null) {
-                SmallActionButton(
-                    icon = Lucide.RefreshCw,
-                    label = stringResource(R.string.common_retry),
-                    danger = false,
-                    enabled = !state.loading,
-                    onClick = { scope.launch { controller.refresh() } },
-                )
-            }
-        },
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         PowerToggleRow(
             title = stringResource(R.string.device_power_inhibit_title),
-            description = stringResource(R.string.device_power_inhibit_description),
             checked = power?.inhibited == true,
             enabled = power?.supportsInhibit == true && canAct,
             onCheckedChange = { scope.launch { controller.setInhibit(it) } },
@@ -92,7 +79,6 @@ internal fun DevicePowerSection(
 
         PowerActionRow(
             title = stringResource(R.string.device_power_display_title),
-            description = stringResource(R.string.device_power_display_description),
             label = stringResource(R.string.device_power_display_off),
             enabled = power?.supportsDisplayOff == true && canAct && !displayCoolingDown,
             onClick = { confirmDisplayOff = true },
@@ -102,27 +88,36 @@ internal fun DevicePowerSection(
                 text = stringResource(R.string.device_power_display_sent_ago, secondsSinceDisplayOff),
                 style = AAText.caption,
                 color = colors.faint,
-                modifier = Modifier.padding(bottom = 8.dp),
+                modifier = Modifier.padding(bottom = 4.dp),
             )
         }
 
         if (power?.supportsProfile == true) {
-            Text(
-                text = stringResource(R.string.device_power_profile_title),
-                color = colors.ink,
-                style = AAText.cardTitle,
-                modifier = Modifier.padding(top = 8.dp),
-            )
-            Text(
-                text = stringResource(
-                    R.string.device_power_profile_current,
-                    power.profile ?: stringResource(R.string.device_power_profile_unknown),
-                ),
-                color = colors.muted,
-                style = AAText.caption,
-            )
             Row(
-                modifier = Modifier.padding(bottom = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp, bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = stringResource(R.string.device_power_profile_title),
+                    color = colors.ink,
+                    style = AAText.rowTitle,
+                )
+                Text(
+                    text = stringResource(
+                        R.string.device_power_profile_current,
+                        power.profile ?: stringResource(R.string.device_power_profile_unknown),
+                    ),
+                    color = colors.muted,
+                    style = AAText.caption,
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 ProfileButton(
@@ -147,14 +142,43 @@ internal fun DevicePowerSection(
         }
 
         when {
-            state.error != null -> Text(
-                text = state.error,
-                color = colors.errorText,
-                style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
-                modifier = Modifier.padding(vertical = 8.dp),
+            state.error != null -> Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = state.error,
+                    modifier = Modifier.weight(1f),
+                    color = colors.errorText,
+                    style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                SmallActionButton(
+                    icon = Lucide.RefreshCw,
+                    label = stringResource(R.string.common_retry),
+                    danger = false,
+                    enabled = !state.loading,
+                    onClick = { scope.launch { controller.refresh() } },
+                )
+            }
+
+            !online -> Text(
+                text = stringResource(R.string.devices_offline),
+                color = colors.muted,
+                style = AAText.caption,
+                modifier = Modifier.padding(vertical = 4.dp),
             )
 
-            !online -> EmptyText(stringResource(R.string.device_power_offline))
+            state.loading -> Text(
+                text = stringResource(R.string.device_loading_short),
+                color = colors.muted,
+                style = AAText.caption,
+                modifier = Modifier.padding(vertical = 4.dp),
+            )
         }
     }
     if (confirmDisplayOff && available) {
@@ -181,7 +205,6 @@ internal fun DevicePowerSection(
 @Composable
 private fun PowerToggleRow(
     title: String,
-    description: String,
     checked: Boolean,
     enabled: Boolean,
     onCheckedChange: (Boolean) -> Unit,
@@ -189,25 +212,17 @@ private fun PowerToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp),
+            .heightIn(min = AASpace.Touch)
+            .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Column(
+        Text(
+            text = title,
+            color = LocalAAColors.current.ink,
+            style = AAText.rowTitle,
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = title,
-                color = LocalAAColors.current.ink,
-                style = AAText.cardTitle,
-            )
-            Text(
-                text = description,
-                color = LocalAAColors.current.muted,
-                style = AAText.caption,
-            )
-        }
+        )
         AgentSwitch(checked = checked, enabled = enabled, onCheckedChange = onCheckedChange)
     }
 }
@@ -215,7 +230,6 @@ private fun PowerToggleRow(
 @Composable
 private fun PowerActionRow(
     title: String,
-    description: String,
     label: String,
     enabled: Boolean,
     onClick: () -> Unit,
@@ -223,25 +237,17 @@ private fun PowerActionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp),
+            .heightIn(min = AASpace.Touch)
+            .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Column(
+        Text(
+            text = title,
+            color = LocalAAColors.current.ink,
+            style = AAText.rowTitle,
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text(
-                text = title,
-                color = LocalAAColors.current.ink,
-                style = AAText.cardTitle,
-            )
-            Text(
-                text = description,
-                color = LocalAAColors.current.muted,
-                style = AAText.caption,
-            )
-        }
+        )
         SmallActionButton(
             icon = Lucide.MonitorOff,
             label = label,

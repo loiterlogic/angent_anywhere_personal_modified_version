@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="session_open_project_files">项目文件</string>
+    <string name="session_more_actions">更多操作</string>
+    <string name="session_composer_placeholder">输入消息</string>
+    <string name="session_queue_paused">已暂停</string>
     <string name="session_queue_item_actions">队列消息</string>
     <string name="session_queue_clear_confirm_title">清空队列？</string>
     <string name="session_queue_clear_confirm_body">将移除全部 %1$d 条排队消息。</string>
@@ -8,4 +11,6 @@
     <string name="session_queue_delete_confirm_body">这条消息将从队列中移除。</string>
     <string name="session_goal_clear_confirm_title">清除目标？</string>
     <string name="session_goal_clear_confirm_body">当前目标及其进度将被清除。</string>
+    <string name="markdown_code_copy">复制代码</string>
+    <string name="markdown_command_copy">复制命令</string>
 </resources>

@@ -15,6 +15,7 @@ import com.agentary.app.R
 import com.agentary.app.feature.devices.DeviceAgentBusyException
 import com.agentary.app.feature.devices.DeviceAgentOperations
 import com.agentary.app.feature.devices.DeviceAgentsController
+import com.agentary.app.feature.devices.DeviceDataCache
 import com.agentary.app.feature.devices.DeviceRuntime
 import com.agentary.app.feature.devices.DeviceRuntimeAddPlan
 import com.agentary.app.feature.devices.DeviceRuntimeAddRequest
@@ -51,8 +52,9 @@ internal fun rememberDeviceAgentsController(
     visible: Boolean = true,
     dashboardRuntimes: List<DeviceRuntime>? = null,
     refreshKey: Long = 0L,
+    cache: DeviceDataCache? = null,
 ): DeviceAgentsController {
-    val controller = remember(connectorId, operations) { DeviceAgentsController(connectorId, operations) }
+    val controller = remember(connectorId, operations, cache) { DeviceAgentsController(connectorId, operations, cache) }
     val state by controller.state.collectAsState()
     var initialReadFinished by remember(controller) { mutableStateOf(false) }
     var seenRefreshKey by remember(controller) { mutableStateOf(refreshKey) }
@@ -73,6 +75,8 @@ internal fun rememberDeviceAgentsController(
         }
         val result = controller.refresh(
             discover = discoverOnOpen && online,
+            // Cached inventory stays on screen while the page re-reads it.
+            quiet = controller.state.value.loaded && !forced && !discoverOnOpen,
             retryDelays = listOf(500L, 1_000L, 2_000L),
             dashboardRuntimes = dashboardRuntimes.takeUnless { forced || discoverOnOpen },
         )
@@ -104,6 +108,46 @@ private sealed interface AgentConfiguration {
         /** An instance an earlier failed attempt created, so the retry continues with it. */
         val runtimeId: String?,
     ) : AgentConfiguration
+}
+
+/**
+ * Device detail's Agent list: every wired Agent is shown directly with its status and a
+ * start/stop switch. There is no add, configure, rename or delete flow here.
+ */
+@Composable
+internal fun DeviceAgentsStatusPanel(
+    controller: DeviceAgentsController,
+    online: Boolean,
+    onMessage: (message: String, isError: Boolean) -> Unit,
+    scope: CoroutineScope = rememberCoroutineScope(),
+) {
+    val context = LocalContext.current
+    val state by controller.state.collectAsState()
+
+    fun setActive(runtime: DeviceRuntime, active: Boolean) {
+        scope.launch {
+            controller.setActive(runtime, active).onFailure { error ->
+                // A failed start records a new reason on the instance, which says more than the request error.
+                val reason = controller.state.value.inventory.runtimes
+                    .firstOrNull { it.id == runtime.id && it.error != null && it.error != runtime.error }
+                    ?.let { runtimeErrorText(context, it.errorCode, it.errorMessage) }
+                val fallback = when (error) {
+                    is DeviceAgentBusyException -> context.getString(R.string.device_agents_busy)
+                    is DeviceRuntimeMissingException -> context.getString(R.string.device_agents_instance_missing)
+                    is DeviceRuntimeTypeUnavailableException -> context.getString(R.string.device_agents_type_unavailable)
+                    else -> runtimeOperationErrorMessage(context, error, R.string.device_runtime_update_failed)
+                }
+                onMessage(reason ?: fallback, true)
+            }
+        }
+    }
+
+    DeviceAgentsStatusSection(
+        state = state,
+        online = online,
+        onRetry = { scope.launch { controller.refresh() } },
+        onSetActive = ::setActive,
+    )
 }
 
 /**

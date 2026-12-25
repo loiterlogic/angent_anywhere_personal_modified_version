@@ -15,6 +15,21 @@ class DeviceAgentsControllerTest {
     private val claude = runtimeType("claude", displayName = "Claude Code")
 
     @Test
+    fun aReopenedControllerShowsTheCachedAgentsWhileRefreshingQuietly() = runBlocking {
+        val server = FakeDeviceAgentOperations(runtimes = listOf(runtime("rti_1")), types = listOf(claude))
+        val cache = DeviceDataCache()
+        DeviceAgentsController("device", server, cache).refresh()
+
+        val reopened = DeviceAgentsController("device", server, cache)
+        assertTrue(reopened.state.value.loaded)
+        assertEquals(listOf("rti_1"), reopened.state.value.configuredRuntimes.map { it.id })
+
+        reopened.refresh(quiet = true)
+        assertTrue(reopened.state.value.loaded)
+        assertFalse(reopened.state.value.loading)
+    }
+
+    @Test
     fun aFirstLoadFailureCanBeRetried() = runBlocking {
         val server = FakeDeviceAgentOperations(types = listOf(claude)).apply { failList = IllegalStateException("offline") }
         val controller = DeviceAgentsController("device", server)

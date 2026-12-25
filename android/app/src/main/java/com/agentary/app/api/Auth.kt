@@ -2,6 +2,8 @@ package com.agentary.app.api
 
 import org.json.JSONObject
 
+const val MOBILE_OAUTH_CLIENT_ID = "agentary-mobile"
+
 class AuthApi(
     private val client: ApiClient = ApiClient(),
 ) {
@@ -45,128 +47,37 @@ class AuthApi(
             fields = linkedMapOf(
                 "grant_type" to "authorization_code",
                 "code" to code,
-                "client_id" to "agentary-mobile",
+                "client_id" to MOBILE_OAUTH_CLIENT_ID,
                 "redirect_uri" to "agentary://oauth/callback",
                 "code_verifier" to codeVerifier,
             ),
         ).toOAuthTokenResponse()
     }
 
-    fun requestMobileLogin(
+    fun refreshOAuthToken(
         serverUrl: String,
-        userId: String,
-        loginToken: String,
-        deviceName: String?,
-    ): MobileLoginStatusResponse {
-        val body = JSONObject()
-            .put("userId", userId)
-            .put("loginToken", loginToken)
-        if (!deviceName.isNullOrBlank()) {
-            body.put("deviceName", deviceName)
-        }
-        return try {
-            client.postJson(
-                serverUrl = serverUrl,
-                path = "/auth/mobile-login/request",
-                body = body,
-            ).toMobileLoginStatusResponse()
-        } catch (exc: ApiException) {
-            if (exc.statusCode == 401) {
-                throw ApiException("Invalid or expired QR code.", exc.statusCode, exc)
-            }
-            throw exc
-        }
-    }
-
-    fun mobileLoginStatus(
-        serverUrl: String,
-        loginToken: String,
-    ): MobileLoginStatusResponse {
-        return try {
-            client.postJson(
-                serverUrl = serverUrl,
-                path = "/auth/mobile-login/status",
-                body = JSONObject().put("loginToken", loginToken),
-            ).toMobileLoginStatusResponse()
-        } catch (exc: ApiException) {
-            if (exc.statusCode == 401 || exc.statusCode == 404) {
-                throw ApiException("Invalid or expired QR code.", exc.statusCode, exc)
-            }
-            throw exc
-        }
-    }
-
-    fun exchangeMobileLogin(
-        serverUrl: String,
-        userId: String,
-        loginToken: String,
-    ): MobileLoginExchangeResponse {
-        return try {
-            client.postJson(
-                serverUrl = serverUrl,
-                path = "/auth/mobile-login/exchange",
-                body = JSONObject()
-                    .put("userId", userId)
-                    .put("loginToken", loginToken),
-            ).toMobileLoginExchangeResponse()
-        } catch (exc: ApiException) {
-            if (exc.statusCode == 401) {
-                throw ApiException("Invalid or expired QR code.", exc.statusCode, exc)
-            }
-            throw exc
-        }
-    }
-
-    fun refreshMobileLogin(serverUrl: String, refreshToken: String): AuthResponse {
-        return client.postJson(
+        refreshToken: String,
+    ): OAuthTokenResponse {
+        return client.postForm(
             serverUrl = serverUrl,
-            path = "/auth/mobile-login/refresh",
-            body = JSONObject().put("refreshToken", refreshToken),
-        ).toAuthResponse()
+            path = "/oauth/token",
+            fields = linkedMapOf(
+                "grant_type" to "refresh_token",
+                "client_id" to MOBILE_OAUTH_CLIENT_ID,
+                "refresh_token" to refreshToken,
+            ),
+        ).toOAuthTokenResponse()
     }
 
-    fun updateAvatar(
-        serverUrl: String,
-        token: String,
-        avatar: String,
-    ): AuthMeResponse {
-        return client.putJson(
+    fun revokeOAuthToken(serverUrl: String, refreshToken: String) {
+        client.postForm(
             serverUrl = serverUrl,
-            path = "/auth/me/avatar",
-            body = JSONObject().put("avatar", avatar),
-            authorizationToken = token,
-        ).toAuthMeResponse()
-    }
-
-    fun clearAvatar(
-        serverUrl: String,
-        token: String,
-    ): AuthMeResponse {
-        return client.deleteJson(
-            serverUrl = serverUrl,
-            path = "/auth/me/avatar",
-            authorizationToken = token,
-        ).toAuthMeResponse()
-    }
-
-    fun updateDisplayName(serverUrl: String, token: String, displayName: String): AuthMeResponse {
-        return client.putJson(
-            serverUrl = serverUrl,
-            path = "/auth/me/profile",
-            body = JSONObject().put("displayName", displayName.trim()),
-            authorizationToken = token,
-        ).toAuthMeResponse()
-    }
-
-    fun bindEmail(serverUrl: String, token: String, email: String, code: String?): AuthMeResponse {
-        val body = JSONObject().put("email", email.trim())
-        if (!code.isNullOrBlank()) body.put("code", code.trim())
-        return client.putJson(
-            serverUrl = serverUrl,
-            path = "/auth/me/email",
-            body = body,
-            authorizationToken = token,
-        ).toAuthMeResponse()
+            path = "/oauth/revoke",
+            fields = linkedMapOf(
+                "client_id" to MOBILE_OAUTH_CLIENT_ID,
+                "token" to refreshToken,
+            ),
+        )
     }
 
     fun changePassword(
@@ -185,11 +96,6 @@ class AuthApi(
     private fun JSONObject.toAuthConfigResponse(): AuthConfigResponse {
         return AuthConfigResponse(
             needsBootstrap = optBoolean("needsBootstrap", false),
-            emailVerificationRequired = optBoolean("emailVerificationRequired", false),
-            registrationOpen = optBoolean("registrationOpen", false),
-            oauthRegistrationOpen = optBoolean("oauthRegistrationOpen", false),
-            oauthEnabled = optBoolean("oauthEnabled", false),
-            oauthProviderLabel = optNullableString("oauthProviderLabel"),
             setupTokenExpiresAt = optNullableString("setupTokenExpiresAt"),
             serverTime = getString("serverTime"),
         )
@@ -202,6 +108,11 @@ class AuthApi(
             expiresIn = getInt("expires_in"),
             scope = optString("scope"),
             refreshToken = optNullableString("refresh_token"),
+            refreshExpiresIn = if (has("refresh_expires_in")) {
+                optInt("refresh_expires_in").takeIf { it > 0 }
+            } else {
+                null
+            },
         )
     }
 
@@ -213,41 +124,6 @@ class AuthApi(
             emailVerified = optBoolean("emailVerified", false),
             role = getString("role"),
             disabled = optBoolean("disabled", false),
-            avatar = optNullableString("avatar"),
-            serverTime = getString("serverTime"),
-        )
-    }
-
-    private fun JSONObject.toAuthResponse(): AuthResponse {
-        return AuthResponse(
-            userId = getString("userId"),
-            email = optNullableString("email"),
-            displayName = optString("displayName", ""),
-            emailVerified = optBoolean("emailVerified", false),
-            role = getString("role"),
-            accessToken = getString("accessToken"),
-            tokenType = optString("tokenType", "bearer"),
-            serverTime = getString("serverTime"),
-        )
-    }
-
-    private fun JSONObject.toMobileLoginStatusResponse(): MobileLoginStatusResponse {
-        return MobileLoginStatusResponse(
-            status = getString("status"),
-            userId = optNullableString("userId"),
-            deviceName = optNullableString("deviceName"),
-            expiresAt = optNullableString("expiresAt"),
-            requestedAt = optNullableString("requestedAt"),
-            approvedAt = optNullableString("approvedAt"),
-            serverTime = getString("serverTime"),
-        )
-    }
-
-    private fun JSONObject.toMobileLoginExchangeResponse(): MobileLoginExchangeResponse {
-        return MobileLoginExchangeResponse(
-            auth = getJSONObject("auth").toAuthResponse(),
-            refreshToken = getString("refreshToken"),
-            expiresAt = getString("expiresAt"),
             serverTime = getString("serverTime"),
         )
     }

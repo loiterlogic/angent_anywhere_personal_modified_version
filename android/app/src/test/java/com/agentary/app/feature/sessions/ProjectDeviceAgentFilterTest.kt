@@ -60,7 +60,7 @@ class ProjectDeviceAgentFilterTest {
         assertFalse(projectHasVisibleSessions(project(), sessions, ProjectSessionStatusFilter.Archived, codex))
         assertTrue(projectHasVisibleSessions(project(), sessions, ProjectSessionStatusFilter.Archived, claude))
         assertFalse(projectHasVisibleSessions(project(), sessions, ProjectSessionStatusFilter.Active, claude))
-        assertFalse(projectHasVisibleSessions(project(), sessions, ProjectSessionStatusFilter.Active, ProjectDeviceAgentFilter(runtime = "dsh")))
+        assertTrue(projectHasVisibleSessions(project(), sessions, ProjectSessionStatusFilter.Active, ProjectDeviceAgentFilter(runtime = "dsh")))
         assertFalse(projectHasVisibleSessions(project(), sessions, ProjectSessionStatusFilter.All, ProjectDeviceAgentFilter(connectorId = "device-b")))
     }
 

@@ -39,8 +39,12 @@ data class DeviceMetricsState(
 class DeviceMetricsController(
     private val operations: DeviceMetricsOperations,
     private val pollIntervalMillis: Long = POLL_INTERVAL_MILLIS,
+    private val cache: DeviceDataCache? = null,
+    initialConnectorId: String? = null,
 ) {
-    var state by mutableStateOf(DeviceMetricsState())
+    var state by mutableStateOf(
+        initialConnectorId?.let { cache?.metrics(it) } ?: DeviceMetricsState(),
+    )
         private set
 
     private var pollJob: Job? = null
@@ -52,12 +56,14 @@ class DeviceMetricsController(
     fun start(scope: CoroutineScope, connectorId: String) {
         if (pollJob?.isActive == true && polledConnectorId == connectorId) return
         stop()
-        // A different device starts clean; the same one keeps its last sample while refreshing.
-        state = if (polledConnectorId == connectorId) {
-            state.copy(loading = true, error = null, errorStatus = null)
+        // The same device keeps its live sample; another one starts from its last cached
+        // sample so re-entering a page never flashes an empty card while it refreshes.
+        val previous = if (polledConnectorId == connectorId) {
+            state
         } else {
-            DeviceMetricsState(loading = true)
+            cache?.metrics(connectorId) ?: DeviceMetricsState()
         }
+        state = previous.copy(loading = true, error = null, errorStatus = null)
         polledConnectorId = connectorId
         val current = generation
         pollJob = scope.launch {
@@ -73,6 +79,7 @@ class DeviceMetricsController(
         pollJob?.cancel()
         pollJob = null
         if (state.loading) state = state.copy(loading = false)
+        polledConnectorId?.let { cache?.putMetrics(it, state) }
     }
 
     /** Reads one sample now, e.g. when the page is opened again. */
@@ -80,7 +87,7 @@ class DeviceMetricsController(
         if (pollJob?.isActive == true || requests.isLocked) return
         if (polledConnectorId != connectorId) {
             polledConnectorId = connectorId
-            state = DeviceMetricsState()
+            state = cache?.metrics(connectorId) ?: DeviceMetricsState()
         }
         fetch(connectorId, generation)
     }
@@ -116,6 +123,7 @@ class DeviceMetricsController(
                 )
             },
         )
+        cache?.putMetrics(connectorId, state)
     }
 
     companion object {

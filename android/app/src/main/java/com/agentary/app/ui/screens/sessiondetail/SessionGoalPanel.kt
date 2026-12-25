@@ -1,8 +1,10 @@
 package com.agentary.app.ui.screens.sessiondetail
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -14,6 +16,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentary.app.R
 import com.agentary.app.api.RemoteGoalState
@@ -24,6 +28,7 @@ import com.agentary.app.ui.designsystem.AAConfirmDialog
 import com.agentary.app.ui.designsystem.AAText
 import com.agentary.app.ui.designsystem.AATextField
 import com.agentary.app.ui.designsystem.LocalAAColors
+import com.agentary.app.ui.designsystem.noRippleClickable
 
 @Composable
 internal fun SessionGoalPanel(state: RemoteGoalState?, busy: Boolean, onAction: (String, String?) -> Unit) {
@@ -36,9 +41,10 @@ internal fun SessionGoalPanel(state: RemoteGoalState?, busy: Boolean, onAction: 
     LaunchedEffect(g?.objective, busy) { if (editing && !busy && g?.objective == draft.trim()) editing = false }
     if (g != null) {
         val actions = if (state.freshness == "fresh") state.actions else emptyList()
+        val canEdit = !busy && "edit" in actions
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -54,44 +60,31 @@ internal fun SessionGoalPanel(state: RemoteGoalState?, busy: Boolean, onAction: 
                 ),
                 style = AAText.label,
                 color = colors.muted,
+                maxLines = 1,
             )
-            AAButton(
-                label = g.objective,
-                onClick = { draft = g.objective; editing = true },
-                style = AAButtonStyle.Ghost,
-                enabled = !busy && "edit" in actions,
-                height = 44.dp,
-                modifier = Modifier.weight(1f),
+            Text(
+                text = g.objective,
+                modifier = Modifier
+                    .weight(1f)
+                    .then(
+                        if (canEdit) Modifier.noRippleClickable { draft = g.objective; editing = true } else Modifier,
+                    ),
+                style = AAText.secondary,
+                color = colors.inkSoft,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             if (g.budget != null && g.tokens != null && g.status in listOf("active", "budgetLimited")) {
-                Text(text = "${g.tokens ?: 0} / ${g.budget}", style = AAText.numeric, color = colors.muted)
+                Text(text = "${g.tokens ?: 0} / ${g.budget}", style = AAText.numeric, color = colors.muted, maxLines = 1)
             }
             if (g.status == "active" && "pause" in actions) {
-                AAButton(
-                    label = stringResource(R.string.goal_pause),
-                    onClick = { onAction("pause", null) },
-                    style = AAButtonStyle.Ghost,
-                    enabled = !busy,
-                    height = 44.dp,
-                )
+                GoalTextAction(label = stringResource(R.string.goal_pause), enabled = !busy) { onAction("pause", null) }
             }
             if (g.status in listOf("paused", "blocked", "usageLimited") && "resume" in actions) {
-                AAButton(
-                    label = stringResource(R.string.goal_resume),
-                    onClick = { resuming = true },
-                    style = AAButtonStyle.Ghost,
-                    enabled = !busy,
-                    height = 44.dp,
-                )
+                GoalTextAction(label = stringResource(R.string.goal_resume), enabled = !busy) { resuming = true }
             }
             if ("clear" in actions) {
-                AAButton(
-                    label = stringResource(R.string.goal_clear),
-                    onClick = { clearing = true },
-                    style = AAButtonStyle.Ghost,
-                    enabled = !busy,
-                    height = 44.dp,
-                )
+                GoalTextAction(label = stringResource(R.string.goal_clear), enabled = !busy) { clearing = true }
             }
         }
     }
@@ -147,5 +140,24 @@ internal fun SessionGoalPanel(state: RemoteGoalState?, busy: Boolean, onAction: 
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun GoalTextAction(label: String, enabled: Boolean, onClick: () -> Unit) {
+    val colors = LocalAAColors.current
+    Box(
+        modifier = Modifier
+            .heightIn(min = 44.dp)
+            .then(if (enabled) Modifier.noRippleClickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+            color = if (enabled) colors.inkSoft else colors.faint,
+            maxLines = 1,
+        )
     }
 }

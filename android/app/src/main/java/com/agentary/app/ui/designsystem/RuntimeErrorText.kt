@@ -30,11 +30,15 @@ fun runtimeErrorRes(code: String?): Int? = when (code) {
     "attachment_mismatch" -> R.string.runtime_error_attachment_mismatch
     "attachments_too_large" -> R.string.runtime_error_attachments_too_large
     "attachments_unsupported" -> R.string.runtime_error_attachments_unsupported
+    "auth_required" -> R.string.runtime_error_auth_required
+    "cancel_not_supported" -> R.string.runtime_error_cancel_not_supported
     "capability_unavailable" -> R.string.runtime_error_capability_unavailable
     "command_unavailable" -> R.string.runtime_error_command_unavailable
     "configuration_changed" -> R.string.runtime_error_configuration_changed
     "configuration_conflict" -> R.string.runtime_error_configuration_conflict
     "configuration_mapping_unavailable" -> R.string.runtime_error_configuration_mapping_unavailable
+    "conversation_not_found" -> R.string.runtime_error_conversation_not_found
+    "frame_too_large" -> R.string.runtime_error_frame_too_large
     "image_input_unsupported" -> R.string.runtime_error_image_input_unsupported
     "initialization_interrupted" -> R.string.runtime_error_initialization_interrupted
     "interaction_capacity" -> R.string.runtime_error_interaction_capacity
@@ -56,6 +60,7 @@ fun runtimeErrorRes(code: String?): Int? = when (code) {
     "invalid_selection" -> R.string.runtime_error_invalid_selection
     "message_identity_required" -> R.string.runtime_error_message_identity_required
     "message_rejected" -> R.string.runtime_error_message_rejected
+    "model_unavailable" -> R.string.runtime_error_model_unavailable
     "native_history_recovery_failed" -> R.string.runtime_error_native_history_recovery_failed
     "native_history_recovery_unconfirmed" -> R.string.runtime_error_native_history_recovery_unconfirmed
     "native_history_release_unconfirmed" -> R.string.runtime_error_native_history_release_unconfirmed
@@ -79,16 +84,23 @@ fun runtimeErrorRes(code: String?): Int? = when (code) {
     "preparation_consumed" -> R.string.runtime_error_preparation_consumed
     "preparation_not_reserved" -> R.string.runtime_error_preparation_not_reserved
     "preparation_stale" -> R.string.runtime_error_preparation_stale
+    "project_untrusted" -> R.string.runtime_error_project_untrusted
     "project_workspace_mismatch" -> R.string.runtime_error_project_workspace_mismatch
+    "question_required" -> R.string.runtime_error_question_required
+    "quota_exceeded" -> R.string.runtime_error_quota_exceeded
+    "rate_limit" -> R.string.runtime_error_rate_limit
     "recovery_required" -> R.string.runtime_error_recovery_required
     "response_input_conflict" -> R.string.runtime_error_response_input_conflict
+    "resume_failed" -> R.string.runtime_error_resume_failed
     "run_capacity" -> R.string.runtime_error_run_capacity
     "runtime_not_running" -> R.string.runtime_error_runtime_not_running
     "runtime_stopping" -> R.string.runtime_error_runtime_stopping
+    "session_busy" -> R.string.runtime_error_session_busy
     "session_not_ready" -> R.string.runtime_error_session_not_ready
     "sync_backpressure" -> R.string.runtime_error_sync_backpressure
     "unsupported_acp_version" -> R.string.runtime_error_unsupported_acp_version
     "unsupported_operation" -> R.string.runtime_error_unsupported_operation
+    "usage_limit" -> R.string.runtime_error_usage_limit
     "worker_capacity" -> R.string.runtime_error_worker_capacity
     "workflow_unsupported" -> R.string.runtime_error_workflow_unsupported
     else -> null

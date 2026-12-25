@@ -885,7 +885,7 @@ private fun PreviewCardHeader(
         Text(
             text = fileName,
             color = text,
-            style = AAText.pageTitle.copy(fontWeight = FontWeight.Bold),
+            style = AAText.cardTitle,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -1136,7 +1136,7 @@ private fun PathBar(
             Text(
                 text = path.ifBlank { "." },
                 color = textColor,
-                style = AAText.pageTitle.copy(fontWeight = FontWeight.Bold),
+                style = AAText.numericLarge.copy(fontWeight = FontWeight.SemiBold),
                 maxLines = 1,
                 overflow = TextOverflow.MiddleEllipsis,
                 softWrap = false,
@@ -1297,7 +1297,7 @@ private fun FileListRow(
             Text(
                 text = name,
                 color = textColor,
-                style = AAText.pageTitle,
+                style = AAText.sectionTitle,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),

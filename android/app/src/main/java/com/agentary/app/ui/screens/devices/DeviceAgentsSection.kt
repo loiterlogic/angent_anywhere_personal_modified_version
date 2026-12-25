@@ -44,6 +44,69 @@ import com.composables.icons.lucide.WifiOff
 /** Errors that mean "not running yet", not "something is broken". */
 private val notRunningErrorCodes = setOf("runtime_unavailable", "runtime_not_started", "runtime_not_configured", "connector_offline")
 
+/** Device detail lists the wired Agents directly: status and start/stop only. */
+@Composable
+internal fun DeviceAgentsStatusSection(
+    state: DeviceAgentsState,
+    online: Boolean,
+    onRetry: () -> Unit,
+    onSetActive: (DeviceRuntime, Boolean) -> Unit,
+) {
+    val colors = LocalAAColors.current
+    val idle = !state.busy && !state.loading && !state.discovering
+    SectionBlock(title = stringResource(R.string.device_detail_agents_section)) {
+        if (!online) AgentOfflineNotice()
+        when {
+            !state.loaded && state.loadFailed -> {
+                Text(
+                    text = state.loadErrorMessage ?: stringResource(R.string.device_runtime_load_failed),
+                    color = colors.errorText,
+                    style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+                    modifier = Modifier.padding(vertical = 8.dp),
+                )
+                SmallActionButton(
+                    icon = Lucide.RefreshCw,
+                    label = stringResource(R.string.common_retry),
+                    danger = false,
+                    enabled = !state.loading,
+                    onClick = onRetry,
+                )
+            }
+            !state.loaded -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(56.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), color = colors.ink, strokeWidth = 2.dp)
+                    EmptyText(
+                        stringResource(if (state.discovering) R.string.device_agents_discovering else R.string.device_runtime_loading),
+                    )
+                }
+            }
+            else -> {
+                val configured = state.configuredRuntimes
+                if (configured.isEmpty()) {
+                    EmptyText(stringResource(R.string.device_agents_empty))
+                } else {
+                    configured.forEachIndexed { index, runtime ->
+                        ConfiguredAgentRow(
+                            runtime = runtime,
+                            pending = state.busyId == runtime.id,
+                            enabled = idle,
+                            online = online,
+                            onConfigure = null,
+                            onMore = null,
+                            onSetActive = { active -> onSetActive(runtime, active) },
+                        )
+                        if (index != configured.lastIndex) DetailDivider()
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** Configured instances, then the types the device can still add. */
 @Composable
 internal fun DeviceAgentsSection(
@@ -167,8 +230,8 @@ private fun ConfiguredAgentRow(
     pending: Boolean,
     enabled: Boolean,
     online: Boolean,
-    onConfigure: () -> Unit,
-    onMore: () -> Unit,
+    onConfigure: (() -> Unit)?,
+    onMore: (() -> Unit)?,
     onSetActive: (Boolean) -> Unit,
 ) {
     val colors = LocalAAColors.current
@@ -182,7 +245,13 @@ private fun ConfiguredAgentRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 72.dp)
-            .noRippleClickable(enabled = enabled && online, onClick = onConfigure)
+            .then(
+                if (onConfigure != null) {
+                    Modifier.noRippleClickable(enabled = enabled && online, onClick = onConfigure)
+                } else {
+                    Modifier
+                },
+            )
             .padding(vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -196,7 +265,7 @@ private fun ConfiguredAgentRow(
                 Text(
                     text = runtime.labels.primary,
                     color = colors.ink,
-                    style = AAText.pageTitle,
+                    style = AAText.cardTitle,
                     modifier = Modifier.weight(1f, fill = false),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -234,7 +303,7 @@ private fun ConfiguredAgentRow(
                 // Starting needs the device; stopping is recorded even while it is offline.
                 enabled = !pending && enabled && (runtime.active || (runtime.canActivate && online)),
             )
-            Box(
+            if (onMore != null) Box(
                 modifier = Modifier
                     .size(44.dp)
                     .semantics { contentDescription = context.getString(R.string.device_agents_more_actions, runtime.labels.primary) }
@@ -274,7 +343,7 @@ private fun AddableAgentRow(
                 Text(
                     text = type.displayName,
                     color = colors.ink,
-                    style = AAText.pageTitle,
+                    style = AAText.cardTitle,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -291,15 +360,6 @@ private fun AddableAgentRow(
                             .padding(horizontal = 7.dp, vertical = 2.dp),
                     )
                 }
-            }
-            (type.reason ?: type.description)?.let { detail ->
-                Text(
-                    text = detail,
-                    color = colors.muted,
-                    style = AAText.caption,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
         }
         AgentPillButton(

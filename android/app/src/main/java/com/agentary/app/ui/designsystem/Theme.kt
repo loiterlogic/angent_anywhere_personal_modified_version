@@ -17,55 +17,71 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.core.view.WindowCompat
 
 /**
- * Design tokens mirror [DESIGN.md] §2 (Quiet Monochrome Editorial).
- * Values are kept 1:1 with the `--aa-*` CSS custom properties in `src/index.css`
- * so the Android client and the web prototype stay visually identical.
+ * Design tokens mirror DESIGN.md §1–3 (Warm Alabaster Parchment).
+ * Values are kept 1:1 with the `--*` CSS custom properties in
+ * `desktop/ui/style.css` so both clients share one visual language.
  */
 object AAColor {
-    // Surface ladder (§2.1)
-    val Canvas = Color(0xFFF7F7F5)
-    val Surface = Color(0xFFFFFFFF)
-    val SurfaceElevated = Color(0xFFFFFFFF)
-    val Subtle = Color(0xFFEEEEEA)
-    val Well = Color(0xFFF2F2EE)
-    val Border = Color(0x16111113)
-    val BorderStrong = Color(0x29111113)
+    // Surface ladder
+    val Canvas = Color(0xFFF4F1EA)
+    val Sidebar = Color(0xFFECE8DF)
+    val Surface = Color(0xFFFFFEFB)
+    val SurfaceElevated = Color(0xFFFFFEFB)
+    val SurfaceSubtle = Color(0xFFF7F4EE)
+    val Surface2 = Color(0xFFEAE5DB)
+    val SurfaceHover = Color(0xFFF1ECE3)
+    val ActiveNav = Color(0xFFFFFEFB)
+    val Input = Color(0xFFFFFEFB)
+    val Subtle = Surface2
+    val Well = SurfaceSubtle
+    val Border = Color(0x162D261C)
+    val BorderStrong = Color(0x292D261C)
+    val BorderSubtle = Color(0x0E2D261C)
 
-    // Text ladder (§2.2)
-    val Ink = Color(0xFF111113)
-    val InkSoft = Color(0xFF323238)
-    val Muted = Color(0xFF5A5A63)
-    val Faint = Color(0xFF6C6C75)
+    // Text ladder
+    val Ink = Color(0xFF1D1A16)
+    val InkSoft = Color(0xFF4A443C)
+    val Muted = Color(0xFF787166)
+    val Faint = Color(0xFFA79F93)
 
-    // Monochrome primary CTA (§2.3)
-    val Accent = Color(0xFF111113)
-    val AccentInk = Color(0xFFFFFFFF)
-    val AccentSoft = Color(0x11111113)
+    // Terracotta accent
+    val Accent = Color(0xFFC96442)
+    val AccentHover = Color(0xFFB55434)
+    val AccentInk = Color(0xFFFFFEFB)
+    val AccentSoft = Color(0x1AC96442)
+    val AccentBorder = Color(0x47C96442)
 
-    // Semantic signals (§2.4)
-    val SignalLive = Color(0xFF15803D)
-    val SignalLiveSoft = Color(0x1415803D)
-    val SignalWarm = Color(0xFFB45309)
-    val SignalWarmSoft = Color(0x10B45309)
-    val SignalWarmBorder = Color(0x3DB45309)
-    val SignalInfo = Color(0xFF3F3F46)
-    val SignalDanger = Color(0xFFB91C1C)
-    val SignalDangerSoft = Color(0x13B91C1C)
-    val SignalDangerBorder = Color(0x3DB91C1C)
+    // Semantic signals
+    val SignalLive = Color(0xFF2F7A52)
+    val SignalLiveSoft = Color(0x172F7A52)
+    val SignalWarm = Color(0xFFB86E1D)
+    val SignalWarmSoft = Color(0x1AB86E1D)
+    val SignalWarmBorder = Color(0x47B86E1D)
+    val SignalInfo = Color(0xFF787166)
+    val SignalDanger = Color(0xFFBD3E37)
+    val SignalDangerSoft = Color(0x17BD3E37)
+    val SignalDangerBorder = Color(0x47BD3E37)
+
+    // Tooltip
+    val TooltipBg = Color(0xFF221E1A)
+    val TooltipInk = Color(0xFFFAF7F2)
+    val TooltipMuted = Color(0xFFB1A79B)
 
     // Legacy aliases kept for existing call sites.
     val ToolSurface = Well
     val Done = Subtle
-    val UserBubble = Well
+    val UserBubble = Surface2
 }
 
 data class AgentaryColors(
     val isDark: Boolean,
     // Surface ladder
     val canvas: Color,
+    val sidebar: Color,
     val surface: Color,
     val well: Color,
     val borderStrong: Color,
+    val borderSubtle: Color,
     // Text ladder
     val ink: Color,
     val inkSoft: Color,
@@ -73,10 +89,18 @@ data class AgentaryColors(
     val faint: Color,
     val border: Color,
     val subtle: Color,
+    val surfaceHover: Color,
+    val activeNav: Color,
+    val input: Color,
     val raisedSurface: Color,
     val dialogSurface: Color,
     val onRaisedSurface: Color,
-    // Primary CTA
+    // Terracotta accent
+    val accent: Color,
+    val accentHover: Color,
+    val accentBorder: Color,
+    val accentInk: Color,
+    val onDanger: Color,
     val primaryAction: Color,
     val onPrimaryAction: Color,
     val accentSoft: Color,
@@ -93,6 +117,10 @@ data class AgentaryColors(
     val signalDanger: Color,
     val signalDangerSoft: Color,
     val signalDangerBorder: Color,
+    // Tooltip
+    val tooltipBg: Color,
+    val tooltipInk: Color,
+    val tooltipMuted: Color,
     // Error surfaces
     val errorSurface: Color,
     val errorBorder: Color,
@@ -118,116 +146,170 @@ data class AgentaryColors(
     val sessionStatusNeutralSurface: Color,
     val sessionStatusNeutralText: Color,
     val appShadow: Color,
+    // Agent + chart palette
+    val chart1: Color,
+    val chart2: Color,
+    val chart3: Color,
+    val chart4: Color,
+    val chart5: Color,
+    val claudeOrange: Color,
+    val splitInput: Color,
+    val splitCache: Color,
+    val splitOutput: Color,
 )
 
 private val LightAgentaryColors = AgentaryColors(
     isDark = false,
-    canvas = Color(0xFFF7F7F5),
-    surface = Color(0xFFFFFFFF),
-    well = Color(0xFFF2F2EE),
-    borderStrong = Color(0x29111113),
-    ink = Color(0xFF111113),
-    inkSoft = Color(0xFF323238),
-    muted = Color(0xFF5A5A63),
-    faint = Color(0xFF6C6C75),
-    border = Color(0x16111113),
-    subtle = Color(0xFFEEEEEA),
-    raisedSurface = Color(0xFFFFFFFF),
-    dialogSurface = Color(0xFFFFFFFF),
-    onRaisedSurface = Color(0xFF111113),
-    primaryAction = Color(0xFF111113),
-    onPrimaryAction = Color(0xFFFFFFFF),
-    accentSoft = Color(0x11111113),
-    secondaryActionSurface = Color(0xFFEEEEEA),
-    secondaryActionBorder = Color(0x29111113),
-    matchedAccountSurface = Color(0xFFF2F2EE),
-    signalLive = Color(0xFF15803D),
-    signalLiveSoft = Color(0x1415803D),
-    signalWarm = Color(0xFFB45309),
-    signalWarmSoft = Color(0x10B45309),
-    signalWarmBorder = Color(0x3DB45309),
-    signalInfo = Color(0xFF3F3F46),
-    signalDanger = Color(0xFFB91C1C),
-    signalDangerSoft = Color(0x13B91C1C),
-    signalDangerBorder = Color(0x3DB91C1C),
-    errorSurface = Color(0x13B91C1C),
-    errorBorder = Color(0x3DB91C1C),
-    errorText = Color(0xFFB91C1C),
-    errorIcon = Color(0xFFB91C1C),
-    runtimeRunning = Color(0xFF15803D),
-    runtimeTransitioning = Color(0xFF3F3F46),
-    runtimeActive = Color(0xFFB45309),
-    runtimeInactive = Color(0x996C6C75),
-    runtimeSwitchCheckedTrack = Color(0xFF111113),
-    runtimeSwitchUncheckedTrack = Color(0xFFEEEEEA),
-    runtimeSwitchCheckedThumb = Color(0xFFFFFFFF),
-    runtimeSwitchUncheckedThumb = Color(0xFFFFFFFF),
-    sessionStatusAccent = Color(0xFF15803D),
-    sessionStatusAccentText = Color(0xFF15803D),
-    noticeWarning = Color(0xFFB45309),
-    noticeSuccess = Color(0xFF15803D),
-    sessionMessageBubble = Color(0xFFF2F2EE),
-    sessionMessageText = Color(0xFF111113),
-    sessionTimelineActivitySurface = Color(0xFFF2F2EE),
-    sessionCodeSurface = Color(0xFFF2F2EE),
-    sessionStatusNeutralSurface = Color(0xFFEEEEEA),
-    sessionStatusNeutralText = Color(0xFF5A5A63),
-    appShadow = Color(0x0D111113),
+    canvas = Color(0xFFF4F1EA),
+    sidebar = Color(0xFFECE8DF),
+    surface = Color(0xFFFFFEFB),
+    well = Color(0xFFF7F4EE),
+    borderStrong = Color(0x292D261C),
+    borderSubtle = Color(0x0E2D261C),
+    ink = Color(0xFF1D1A16),
+    inkSoft = Color(0xFF4A443C),
+    muted = Color(0xFF787166),
+    faint = Color(0xFFA79F93),
+    border = Color(0x162D261C),
+    subtle = Color(0xFFEAE5DB),
+    surfaceHover = Color(0xFFF1ECE3),
+    activeNav = Color(0xFFFFFEFB),
+    input = Color(0xFFFFFEFB),
+    raisedSurface = Color(0xFFFFFEFB),
+    dialogSurface = Color(0xFFFFFEFB),
+    onRaisedSurface = Color(0xFF1D1A16),
+    accent = Color(0xFFC96442),
+    accentHover = Color(0xFFB55434),
+    accentBorder = Color(0x47C96442),
+    accentInk = Color(0xFFFFFEFB),
+    onDanger = Color(0xFFFFFEFB),
+    primaryAction = Color(0xFFC96442),
+    onPrimaryAction = Color(0xFFFFFEFB),
+    accentSoft = Color(0x1AC96442),
+    secondaryActionSurface = Color(0xFFFFFEFB),
+    secondaryActionBorder = Color(0x292D261C),
+    matchedAccountSurface = Color(0xFFF7F4EE),
+    signalLive = Color(0xFF2F7A52),
+    signalLiveSoft = Color(0x172F7A52),
+    signalWarm = Color(0xFFB86E1D),
+    signalWarmSoft = Color(0x1AB86E1D),
+    signalWarmBorder = Color(0x47B86E1D),
+    signalInfo = Color(0xFF787166),
+    signalDanger = Color(0xFFBD3E37),
+    signalDangerSoft = Color(0x17BD3E37),
+    signalDangerBorder = Color(0x47BD3E37),
+    tooltipBg = Color(0xFF221E1A),
+    tooltipInk = Color(0xFFFAF7F2),
+    tooltipMuted = Color(0xFFB1A79B),
+    errorSurface = Color(0x17BD3E37),
+    errorBorder = Color(0x47BD3E37),
+    errorText = Color(0xFFBD3E37),
+    errorIcon = Color(0xFFBD3E37),
+    runtimeRunning = Color(0xFF2F7A52),
+    runtimeTransitioning = Color(0xFF787166),
+    runtimeActive = Color(0xFFB86E1D),
+    runtimeInactive = Color(0xFFA79F93),
+    runtimeSwitchCheckedTrack = Color(0xFFC96442),
+    runtimeSwitchUncheckedTrack = Color(0xFFEAE5DB),
+    runtimeSwitchCheckedThumb = Color(0xFFFFFEFB),
+    runtimeSwitchUncheckedThumb = Color(0xFFFFFEFB),
+    sessionStatusAccent = Color(0xFF2F7A52),
+    sessionStatusAccentText = Color(0xFF2F7A52),
+    noticeWarning = Color(0xFFB86E1D),
+    noticeSuccess = Color(0xFF2F7A52),
+    sessionMessageBubble = Color(0xFFEAE5DB),
+    sessionMessageText = Color(0xFF1D1A16),
+    sessionTimelineActivitySurface = Color(0xFFF7F4EE),
+    sessionCodeSurface = Color(0xFFF7F4EE),
+    sessionStatusNeutralSurface = Color(0xFFEAE5DB),
+    sessionStatusNeutralText = Color(0xFF787166),
+    appShadow = Color(0x1A1D1912),
+    chart1 = Color(0xFF2B2521),
+    chart2 = Color(0xFF9279D8),
+    chart3 = Color(0xFF5FB6E2),
+    chart4 = Color(0xFF2D6D42),
+    chart5 = Color(0xFFD871A1),
+    claudeOrange = Color(0xFFD97757),
+    splitInput = Color(0xFFDA8663),
+    splitCache = Color(0xFF4CB2A8),
+    splitOutput = Color(0xFF8B77C7),
 )
 
 private val DarkAgentaryColors = AgentaryColors(
     isDark = true,
-    canvas = Color(0xFF0B0B0D),
-    surface = Color(0xFF131317),
-    well = Color(0xFF15151A),
-    borderStrong = Color(0x28FFFFFF),
-    ink = Color(0xFFF5F5F7),
-    inkSoft = Color(0xFFD4D4DC),
-    muted = Color(0xFF9C9CA8),
-    faint = Color(0xFF848492),
-    border = Color(0x16FFFFFF),
-    subtle = Color(0xFF1C1C22),
-    raisedSurface = Color(0xFF131317),
-    dialogSurface = Color(0xFF1A1A20),
-    onRaisedSurface = Color(0xFFF5F5F7),
-    primaryAction = Color(0xFFF5F5F7),
-    onPrimaryAction = Color(0xFF0B0B0D),
-    accentSoft = Color(0x17FFFFFF),
-    secondaryActionSurface = Color(0xFF1C1C22),
-    secondaryActionBorder = Color(0x28FFFFFF),
-    matchedAccountSurface = Color(0xFF15151A),
-    signalLive = Color(0xFF34D399),
-    signalLiveSoft = Color(0x1C34D399),
-    signalWarm = Color(0xFFFBBF24),
-    signalWarmSoft = Color(0x16FBBF24),
-    signalWarmBorder = Color(0x47FBBF24),
-    signalInfo = Color(0xFFA1A1AA),
-    signalDanger = Color(0xFFF87171),
-    signalDangerSoft = Color(0x1CF87171),
-    signalDangerBorder = Color(0x47F87171),
-    errorSurface = Color(0x1CF87171),
-    errorBorder = Color(0x47F87171),
-    errorText = Color(0xFFF87171),
-    errorIcon = Color(0xFFF87171),
-    runtimeRunning = Color(0xFF34D399),
-    runtimeTransitioning = Color(0xFFA1A1AA),
-    runtimeActive = Color(0xFFFBBF24),
-    runtimeInactive = Color(0x99848492),
-    runtimeSwitchCheckedTrack = Color(0xFFF5F5F7),
-    runtimeSwitchUncheckedTrack = Color(0xFF1C1C22),
-    runtimeSwitchCheckedThumb = Color(0xFF0B0B0D),
-    runtimeSwitchUncheckedThumb = Color(0xFF848492),
-    sessionStatusAccent = Color(0xFF34D399),
-    sessionStatusAccentText = Color(0xFF34D399),
-    noticeWarning = Color(0xFFFBBF24),
-    noticeSuccess = Color(0xFF34D399),
-    sessionMessageBubble = Color(0xFF15151A),
-    sessionMessageText = Color(0xFFF5F5F7),
-    sessionTimelineActivitySurface = Color(0xFF15151A),
-    sessionCodeSurface = Color(0xFF15151A),
-    sessionStatusNeutralSurface = Color(0xFF1C1C22),
-    sessionStatusNeutralText = Color(0xFF9C9CA8),
+    canvas = Color(0xFF181614),
+    sidebar = Color(0xFF13110F),
+    surface = Color(0xFF211E1B),
+    well = Color(0xFF1C1A17),
+    borderStrong = Color(0x29FFF4E6),
+    borderSubtle = Color(0x0DFFF4E6),
+    ink = Color(0xFFF4EFE7),
+    inkSoft = Color(0xFFC2B9AC),
+    muted = Color(0xFF8F877B),
+    faint = Color(0xFF605A51),
+    border = Color(0x16FFF4E6),
+    subtle = Color(0xFF2A2622),
+    surfaceHover = Color(0xFF2E2A25),
+    activeNav = Color(0xFF292521),
+    input = Color(0xFF1A1815),
+    raisedSurface = Color(0xFF211E1B),
+    dialogSurface = Color(0xFF211E1B),
+    onRaisedSurface = Color(0xFFF4EFE7),
+    accent = Color(0xFFDF7B57),
+    accentHover = Color(0xFFEA8E6C),
+    accentBorder = Color(0x5CDF7B57),
+    accentInk = Color(0xFF171310),
+    onDanger = Color(0xFF171310),
+    primaryAction = Color(0xFFDF7B57),
+    onPrimaryAction = Color(0xFF171310),
+    accentSoft = Color(0x26DF7B57),
+    secondaryActionSurface = Color(0xFF211E1B),
+    secondaryActionBorder = Color(0x29FFF4E6),
+    matchedAccountSurface = Color(0xFF1C1A17),
+    signalLive = Color(0xFF5CC48B),
+    signalLiveSoft = Color(0x215CC48B),
+    signalWarm = Color(0xFFEAB056),
+    signalWarmSoft = Color(0x24EAB056),
+    signalWarmBorder = Color(0x5CEAB056),
+    signalInfo = Color(0xFF8F877B),
+    signalDanger = Color(0xFFEB726B),
+    signalDangerSoft = Color(0x24EB726B),
+    signalDangerBorder = Color(0x5CEB726B),
+    tooltipBg = Color(0xFF2A2520),
+    tooltipInk = Color(0xFFF5F0E8),
+    tooltipMuted = Color(0xFFADA397),
+    errorSurface = Color(0x24EB726B),
+    errorBorder = Color(0x5CEB726B),
+    errorText = Color(0xFFEB726B),
+    errorIcon = Color(0xFFEB726B),
+    runtimeRunning = Color(0xFF5CC48B),
+    runtimeTransitioning = Color(0xFF8F877B),
+    runtimeActive = Color(0xFFEAB056),
+    runtimeInactive = Color(0xFF605A51),
+    runtimeSwitchCheckedTrack = Color(0xFFDF7B57),
+    runtimeSwitchUncheckedTrack = Color(0xFF2A2622),
+    runtimeSwitchCheckedThumb = Color(0xFFF4EFE7),
+    runtimeSwitchUncheckedThumb = Color(0xFF8F877B),
+    sessionStatusAccent = Color(0xFF5CC48B),
+    sessionStatusAccentText = Color(0xFF5CC48B),
+    noticeWarning = Color(0xFFEAB056),
+    noticeSuccess = Color(0xFF5CC48B),
+    sessionMessageBubble = Color(0xFF2A2622),
+    sessionMessageText = Color(0xFFF4EFE7),
+    sessionTimelineActivitySurface = Color(0xFF1C1A17),
+    sessionCodeSurface = Color(0xFF1C1A17),
+    sessionStatusNeutralSurface = Color(0xFF2A2622),
+    sessionStatusNeutralText = Color(0xFF8F877B),
     appShadow = Color(0x00000000),
+    chart1 = Color(0xFFDBD7D0),
+    chart2 = Color(0xFFA48CEC),
+    chart3 = Color(0xFF6CC3EF),
+    chart4 = Color(0xFF5A9E6E),
+    chart5 = Color(0xFFED83B4),
+    claudeOrange = Color(0xFFE08A6C),
+    splitInput = Color(0xFFDA8663),
+    splitCache = Color(0xFF4CB2A8),
+    splitOutput = Color(0xFF8B77C7),
 )
 
 val LocalAAColors = staticCompositionLocalOf { LightAgentaryColors }
@@ -240,34 +322,34 @@ object AAAppearanceMode {
 
 /**
  * Every Material role is mapped onto the AA palette. Leaving any of them at its
- * baseline default is what lets Material's purple-grey leak into a monochrome
- * app through `FilterChip`, `Switch`, `AlertDialog` and friends.
+ * baseline default is what lets Material's purple-grey leak into a warm app
+ * through `FilterChip`, `Switch`, `AlertDialog` and friends.
  */
 private val LightAgentaryColorScheme = lightColorScheme(
-    primary = AAColor.Ink,
+    primary = AAColor.Accent,
     onPrimary = AAColor.AccentInk,
-    primaryContainer = AAColor.Subtle,
+    primaryContainer = AAColor.AccentSoft.compositeOver(AAColor.Surface),
     onPrimaryContainer = AAColor.Ink,
-    inversePrimary = AAColor.Ink,
+    inversePrimary = AAColor.Accent,
     secondary = AAColor.InkSoft,
     onSecondary = AAColor.AccentInk,
     secondaryContainer = AAColor.AccentSoft.compositeOver(AAColor.Surface),
     onSecondaryContainer = AAColor.Ink,
     tertiary = AAColor.InkSoft,
     onTertiary = AAColor.AccentInk,
-    tertiaryContainer = AAColor.Subtle,
+    tertiaryContainer = AAColor.Surface2,
     onTertiaryContainer = AAColor.Ink,
     background = AAColor.Canvas,
     onBackground = AAColor.Ink,
     surface = AAColor.Surface,
     onSurface = AAColor.Ink,
-    surfaceVariant = AAColor.Subtle,
+    surfaceVariant = AAColor.Surface2,
     onSurfaceVariant = AAColor.Muted,
     surfaceTint = Color.Transparent,
-    inverseSurface = AAColor.Ink,
-    inverseOnSurface = AAColor.Canvas,
+    inverseSurface = AAColor.TooltipBg,
+    inverseOnSurface = AAColor.TooltipInk,
     error = AAColor.SignalDanger,
-    onError = Color.White,
+    onError = Color(0xFFFFFEFB),
     errorContainer = AAColor.SignalDangerSoft.compositeOver(AAColor.Surface),
     onErrorContainer = AAColor.SignalDanger,
     outline = AAColor.BorderStrong.compositeOver(AAColor.Surface),
@@ -276,24 +358,24 @@ private val LightAgentaryColorScheme = lightColorScheme(
     surfaceBright = AAColor.Surface,
     surfaceDim = AAColor.Canvas,
     surfaceContainer = AAColor.Surface,
-    surfaceContainerHigh = AAColor.SurfaceElevated,
-    surfaceContainerHighest = AAColor.Subtle,
+    surfaceContainerHigh = AAColor.Surface,
+    surfaceContainerHighest = AAColor.Surface2,
     surfaceContainerLow = AAColor.Surface,
     surfaceContainerLowest = AAColor.Surface,
 )
 
 private val DarkAgentaryColorScheme = darkColorScheme(
-    primary = DarkAgentaryColors.ink,
-    onPrimary = DarkAgentaryColors.onPrimaryAction,
-    primaryContainer = DarkAgentaryColors.subtle,
+    primary = DarkAgentaryColors.accent,
+    onPrimary = DarkAgentaryColors.accentInk,
+    primaryContainer = DarkAgentaryColors.accentSoft.compositeOver(DarkAgentaryColors.surface),
     onPrimaryContainer = DarkAgentaryColors.ink,
-    inversePrimary = DarkAgentaryColors.ink,
+    inversePrimary = DarkAgentaryColors.accent,
     secondary = DarkAgentaryColors.inkSoft,
-    onSecondary = DarkAgentaryColors.onPrimaryAction,
+    onSecondary = DarkAgentaryColors.accentInk,
     secondaryContainer = DarkAgentaryColors.accentSoft.compositeOver(DarkAgentaryColors.surface),
     onSecondaryContainer = DarkAgentaryColors.ink,
     tertiary = DarkAgentaryColors.inkSoft,
-    onTertiary = DarkAgentaryColors.onPrimaryAction,
+    onTertiary = DarkAgentaryColors.accentInk,
     tertiaryContainer = DarkAgentaryColors.subtle,
     onTertiaryContainer = DarkAgentaryColors.ink,
     background = DarkAgentaryColors.canvas,
@@ -303,10 +385,10 @@ private val DarkAgentaryColorScheme = darkColorScheme(
     surfaceVariant = DarkAgentaryColors.subtle,
     onSurfaceVariant = DarkAgentaryColors.muted,
     surfaceTint = Color.Transparent,
-    inverseSurface = DarkAgentaryColors.ink,
-    inverseOnSurface = DarkAgentaryColors.canvas,
+    inverseSurface = DarkAgentaryColors.tooltipBg,
+    inverseOnSurface = DarkAgentaryColors.tooltipInk,
     error = DarkAgentaryColors.signalDanger,
-    onError = DarkAgentaryColors.canvas,
+    onError = Color(0xFF171310),
     errorContainer = DarkAgentaryColors.signalDangerSoft.compositeOver(DarkAgentaryColors.surface),
     onErrorContainer = DarkAgentaryColors.signalDanger,
     outline = DarkAgentaryColors.borderStrong.compositeOver(DarkAgentaryColors.surface),
@@ -323,8 +405,8 @@ private val DarkAgentaryColorScheme = darkColorScheme(
 
 /**
  * Default Material typography is replaced wholesale with Plus Jakarta Sans
- * (DESIGN.md §3.1) so every `Text` that does not opt into mono picks up the
- * design-system family automatically.
+ * (DESIGN.md §1.4) so every `Text` that does not opt into serif/mono picks up
+ * the design-system family automatically.
  */
 private val AgentaryTypography = Typography().let { base ->
     Typography(

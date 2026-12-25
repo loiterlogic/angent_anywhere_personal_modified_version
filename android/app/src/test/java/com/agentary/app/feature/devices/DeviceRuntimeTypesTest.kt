@@ -28,9 +28,8 @@ class DeviceRuntimeTypesTest {
     }
 
     @Test
-    fun antigravityDesktopHasItsOwnLabelAndLegacyAntigravityIsKept() {
-        assertEquals("Antigravity Desktop (Bridge)", "antigravity-desktop".runtimeTypeLabel())
-        assertEquals("Google Antigravity", "antigravity".runtimeTypeLabel())
+    fun antigravityAcpHasItsOwnLabel() {
+        assertEquals("Antigravity", "antigravity-acp".runtimeTypeLabel())
     }
 
     @Test

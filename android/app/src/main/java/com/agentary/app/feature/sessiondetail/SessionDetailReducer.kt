@@ -12,6 +12,9 @@ private val LIVE_PROJECTION_EVENT_TYPES = setOf(
     "runtime.state.updated",
     "runtime.capability.updated",
     "runtime.catalog.updated",
+    "runtime.notice.updated",
+    "runtime.notice.snapshot",
+    "runtime.usage.updated",
 )
 
 private val SUPPORTED_EVENT_PROTOCOL_VERSIONS = setOf("1.0", "1.1", "3.0")
@@ -28,7 +31,9 @@ internal fun reduceRealtimeEvent(
         // The queue orders itself by revision. Its envelope borrows the session's
         // current sequence, so it neither advances the cursor nor deduplicates.
         val observed = event.payload.queue?.takeIf { it.sessionId == event.sessionId } ?: return current
-        return current.copy(queue = mergeQueueState(current.queue, observed))
+        return current
+            .copy(queue = mergeQueueState(current.queue, observed))
+            .reconcileQueueAcceptedOutbox()
     }
     // Live facts can return to an earlier value without advancing the durable
     // sequence, reusing that value's event ID even across cached visits.
@@ -92,6 +97,10 @@ internal fun reduceRealtimeEvent(
                 notices = observed.notices.copy(eventSequence = maxOf(next.notices.eventSequence, event.sequence)),
             )
         }
+        "runtime.usage.updated" -> event.payload.usage?.let { usage ->
+            // Not durable: a live snapshot can repeat the same value; the latest event wins.
+            next = next.copy(usage = usage.toSessionUsageSnapshot(event.payload.updatedAt ?: event.emittedAt))
+        }
         "runtime.capability.updated" -> event.payload.capabilitySet?.let { capabilitySet ->
             next = next.applyCapabilitiesObservation(
                 capabilitySet.toEffectiveCapabilities(
@@ -151,10 +160,12 @@ internal fun reduceRealtimeEvents(
         pendingTimeline.clear()
         if (accepted.isEmpty()) return
         var cursor = next.realtime.cursor
+        val acceptedIds = ArrayList<String>(accepted.size)
         accepted.forEach { event ->
             cursor = laterEventCursor(cursor, event.cursor)
-            next = next.copy(realtime = next.realtime.rememberEvent(event.eventId, event.cursor))
+            acceptedIds += event.eventId
         }
+        next = next.copy(realtime = next.realtime.rememberEvents(acceptedIds, cursor))
         next = next.applyTimelineRealtimeItems(
             incoming = accepted.mapNotNull { it.payload.item },
             replace = false,
@@ -194,6 +205,7 @@ internal fun reduceRuntimeLiveState(
     } else {
         current.notices
     }
+    val usage = if (current.usage == requestState.usage) refreshed.usage else current.usage
     val modelOwnerUnchanged = current.catalogs.model == requestState.catalogs.model &&
         current.catalogs.modelLoading == requestState.catalogs.modelLoading &&
         current.catalogs.modelStale == requestState.catalogs.modelStale &&
@@ -237,6 +249,7 @@ internal fun reduceRuntimeLiveState(
         runtime = runtime,
         capabilities = capabilities,
         notices = notices,
+        usage = usage,
         catalogs = catalogs,
         commands = current.commands,
     )
@@ -267,6 +280,7 @@ internal fun reduceSnapshotWithLiveState(
                 requestState.runtime.copy(isLoading = false, errorMessage = null)) live.runtime else snapshot.runtime,
             notices = if (live.notices.notices != requestState.notices.notices ||
                 live.notices.eventSequence != requestState.notices.eventSequence) live.notices else snapshot.notices,
+            usage = if (live.usage != requestState.usage) live.usage else snapshot.usage,
             catalogs = live.catalogs.copy(
                 model = if (live.catalogs.model != requestState.catalogs.model) live.catalogs.model else snapshot.catalogs.model,
                 permission = if (live.catalogs.permission != requestState.catalogs.permission) live.catalogs.permission else snapshot.catalogs.permission,
@@ -340,6 +354,7 @@ internal fun reduceSnapshotWithLiveState(
         runtime = runtime,
         capabilities = capabilities,
         notices = notices,
+        usage = live.usage ?: snapshot.usage,
         catalogs = catalogs,
         commands = live.commands,
         realtime = mergeRealtimeState(snapshot.realtime, live.realtime),
@@ -349,7 +364,7 @@ internal fun reduceSnapshotWithLiveState(
         selectionUpdating = live.selectionUpdating,
         commandExecuting = live.commandExecuting,
         respondingNoticeIds = live.respondingNoticeIds,
-    )
+    ).reconcileQueueAcceptedOutbox()
 }
 
 private fun mergeRealtimeState(
@@ -396,7 +411,7 @@ private fun SessionDetailState.applyTimelineRealtimeItems(
             isLoading = false,
             errorMessage = null,
         ),
-        sending = messages.hasPendingOptimisticSend(),
+        sending = if (hasOptimistic) messages.hasPendingOptimisticSend() else false,
     )
 }
 

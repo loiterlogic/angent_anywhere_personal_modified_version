@@ -15,15 +15,12 @@ import kotlinx.coroutines.launch
 
 sealed interface WebLoginState {
     data class HostChoice(
-        val officialServiceAvailable: Boolean,
         val serverUrl: String = "",
-        val selfHostExpanded: Boolean = false,
-        val openingOfficial: Boolean = false,
-        val checkingSelfHost: Boolean = false,
+        val editingServer: Boolean = false,
+        val connecting: Boolean = false,
         val errorMessage: String? = null,
-    ) : WebLoginState {
-        val isBusy: Boolean get() = openingOfficial || checkingSelfHost
-    }
+    ) : WebLoginState
+
     data class WebLogin(val session: WebLoginSession) : WebLoginState
     data class Exchanging(val session: WebLoginSession) : WebLoginState
     data object Success : WebLoginState
@@ -41,16 +38,10 @@ class WebLoginViewModel(application: Application) : AndroidViewModel(application
     var state: WebLoginState by mutableStateOf(hostChoice)
         private set
 
-    fun selectSelfHost() {
+    fun toggleServerEditor() {
         val current = state as? WebLoginState.HostChoice ?: return
-        if (current.isBusy) return
-        showHostChoice(current.copy(selfHostExpanded = true, errorMessage = null))
-    }
-
-    fun startOfficialLogin() {
-        val officialUrl = AppConfig.OFFICIAL_SERVER_URL.trim()
-        if (officialUrl.isBlank()) return
-        start(officialUrl, official = true)
+        if (current.connecting) return
+        showHostChoice(current.copy(editingServer = !current.editingServer, errorMessage = null))
     }
 
     fun returnToHostChoice() {
@@ -61,23 +52,18 @@ class WebLoginViewModel(application: Application) : AndroidViewModel(application
 
     fun updateServerUrl(serverUrl: String) {
         val current = state as? WebLoginState.HostChoice ?: return
-        if (current.isBusy) return
+        if (current.connecting) return
         showHostChoice(current.copy(serverUrl = serverUrl, errorMessage = null))
     }
 
     fun start(serverUrl: String) {
-        if (serverUrl.isNotBlank()) start(serverUrl, official = false)
-    }
-
-    private fun start(serverUrl: String, official: Boolean) {
+        if (serverUrl.isBlank()) return
         val current = state as? WebLoginState.HostChoice ?: return
-        if (current.isBusy) return
+        if (current.connecting) return
         operation?.cancel()
         savedWebViewState = null
-        hostChoice = current.copy(errorMessage = null).let { form ->
-            if (official) form else form.copy(serverUrl = serverUrl, selfHostExpanded = true)
-        }
-        state = hostChoice.copy(openingOfficial = official, checkingSelfHost = !official)
+        hostChoice = current.copy(serverUrl = serverUrl, errorMessage = null)
+        state = hostChoice.copy(connecting = true)
         operation = viewModelScope.launch {
             controller.createWebLoginSession(serverUrl)
                 .onSuccess { session -> state = WebLoginState.WebLogin(session) }
@@ -151,12 +137,11 @@ class WebLoginViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun hostChoiceState() = WebLoginState.HostChoice(
-        officialServiceAvailable = AppConfig.OFFICIAL_SERVER_URL.isNotBlank(),
-        serverUrl = controller.savedServerUrl(),
+        serverUrl = controller.savedServerUrl().ifBlank { AppConfig.DEFAULT_SERVER_URL.trim() },
     )
 
     private fun showHostChoice(form: WebLoginState.HostChoice) {
-        hostChoice = form.copy(openingOfficial = false, checkingSelfHost = false)
+        hostChoice = form.copy(connecting = false)
         state = hostChoice
     }
 }

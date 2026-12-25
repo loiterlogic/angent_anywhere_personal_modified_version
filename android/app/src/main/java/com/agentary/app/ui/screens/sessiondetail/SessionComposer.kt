@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -44,10 +45,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.gestures.detectTapGestures
+import com.agentary.app.feature.sessiondetail.ContextUsageLevel
 import com.agentary.app.feature.sessiondetail.MessageDelivery
+import com.agentary.app.feature.sessiondetail.SessionUsageSnapshot
+import com.agentary.app.feature.sessiondetail.contextUsageLevel
+import com.agentary.app.feature.sessiondetail.contextUsagePercent
+import com.agentary.app.feature.sessiondetail.formatContextTokens
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.TransformOrigin
@@ -112,6 +124,7 @@ internal fun MessageComposer(
     attachments: List<PendingAttachment>,
     modelCapsuleLabel: String,
     effortCapsuleLabel: String,
+    contextUsage: SessionUsageSnapshot? = null,
     onOpenRuntimeSettings: () -> Unit,
     onPickPhoto: () -> Unit,
     onPickFile: () -> Unit,
@@ -146,17 +159,17 @@ internal fun MessageComposer(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, bottom = 24.dp),
+            .padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 104.dp, max = 218.dp)
+                .heightIn(min = 84.dp, max = 200.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(surface)
                 .border(1.dp, border, RoundedCornerShape(16.dp))
-                .padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(start = 12.dp, top = 10.dp, end = 10.dp, bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (attachments.isNotEmpty()) {
                 PendingAttachmentStrip(
@@ -173,7 +186,7 @@ internal fun MessageComposer(
                 enabled = inputEnabled,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 28.dp, max = textFieldMaxHeight),
+                    .heightIn(min = 24.dp, max = textFieldMaxHeight),
                 textStyle = AAText.bubble.copy(color = input),
                 cursorBrush = SolidColor(input),
                 maxLines = 4,
@@ -200,6 +213,7 @@ internal fun MessageComposer(
                 darkMode = darkMode,
                 modelCapsuleLabel = modelCapsuleLabel,
                 effortCapsuleLabel = effortCapsuleLabel,
+                contextUsage = contextUsage,
                 attachmentsEnabled = attachmentsEnabled,
                 canSend = canSend,
                 sending = sending,
@@ -318,7 +332,7 @@ private fun PendingImageAttachmentCard(
         modifier = Modifier
             .width(116.dp)
             .height(92.dp)
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(LocalAAColors.current.raisedSurface)
             .noRippleClickable(onClick = onPreview),
     ) {
@@ -481,6 +495,7 @@ private fun ComposerActions(
     darkMode: Boolean,
     modelCapsuleLabel: String,
     effortCapsuleLabel: String,
+    contextUsage: SessionUsageSnapshot?,
     attachmentsEnabled: Boolean,
     canSend: Boolean,
     sending: Boolean,
@@ -496,8 +511,6 @@ private fun ComposerActions(
     var showDeliveryMenu by remember { mutableStateOf(false) }
     val offersAlternatives = !showInterrupt && canSend && alternativeDeliveries.isNotEmpty()
     val colors = LocalAAColors.current
-    val surface = colors.surface
-    val border = colors.border
     val icon = colors.inkSoft
     val capsuleText = colors.inkSoft
     val primaryActionEnabled = if (showInterrupt) !interrupting else canSend
@@ -523,22 +536,27 @@ private fun ComposerActions(
     ) {
         Row(
             modifier = Modifier.weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(9.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // One structure for both themes: hairline capsule on a 44dp touch target.
             Box(
                 modifier = Modifier
                     .size(44.dp)
-                    .clip(CircleShape)
-                    .background(surface)
-                    .border(1.dp, border, CircleShape)
-                    .then(
-                        if (attachmentsEnabled) Modifier.noRippleClickable(onClick = onOpenAttachMenu) else Modifier,
+                    .noRippleClickable(
+                        enabled = attachmentsEnabled,
+                        onClick = onOpenAttachMenu,
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                PlusMiniGlyph(icon)
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(colors.well),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    PlusMiniGlyph(icon)
+                }
             }
             Box(
                 modifier = Modifier
@@ -549,21 +567,23 @@ private fun ComposerActions(
             ) {
                 Row(
                     modifier = Modifier
-                        .height(36.dp)
+                        .height(30.dp)
                         .clip(CircleShape)
-                        .background(surface)
-                        .border(1.dp, border, CircleShape)
-                        .padding(horizontal = 12.dp),
+                        .background(colors.well)
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = "$modelCapsuleLabel · $effortCapsuleLabel",
-                        style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+                        style = AAText.caption.copy(fontWeight = FontWeight.SemiBold),
                         color = capsuleText,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+            contextUsage?.takeIf { it.hasContext }?.let { usage ->
+                ContextUsageCapsule(usage = usage)
             }
         }
         Box(
@@ -591,7 +611,7 @@ private fun ComposerActions(
                 expanded = showDeliveryMenu && offersAlternatives,
                 onDismissRequest = { showDeliveryMenu = false },
             ) {
-                DeliveryMenuItem(R.string.session_delivery_queue, R.string.session_delivery_queue_hint) {
+                DeliveryMenuItem(R.string.session_delivery_queue) {
                     showDeliveryMenu = false
                     onSend()
                 }
@@ -599,7 +619,6 @@ private fun ComposerActions(
                     val steer = delivery == MessageDelivery.Steer
                     DeliveryMenuItem(
                         if (steer) R.string.session_delivery_steer else R.string.session_delivery_interrupt,
-                        if (steer) R.string.session_delivery_steer_hint else R.string.session_delivery_interrupt_hint,
                     ) {
                         showDeliveryMenu = false
                         onSendWith(delivery)
@@ -637,14 +656,11 @@ private fun ComposerActions(
 }
 
 @Composable
-private fun DeliveryMenuItem(title: Int, hint: Int, onClick: () -> Unit) {
+private fun DeliveryMenuItem(title: Int, onClick: () -> Unit) {
     val colors = LocalAAColors.current
     DropdownMenuItem(
         text = {
-            Column {
-                Text(stringResource(title), style = AAText.body, color = colors.ink)
-                Text(stringResource(hint), style = AAText.secondary, color = colors.muted)
-            }
+            Text(stringResource(title), style = AAText.body, color = colors.ink)
         },
         onClick = onClick,
     )
@@ -737,6 +753,82 @@ private fun AttachmentSourceRow(
             color = text,
             style = AAText.readingCompact.copy(fontWeight = FontWeight.SemiBold),
             maxLines = 1,
+        )
+    }
+}
+
+/**
+ * Compact context-usage capsule next to the model selector:
+ * `45.2k · 23%` with a thin progress ring. Thresholds: <60% normal,
+ * 60-85% warning, >85% danger. Unknown context window shows tokens only;
+ * a null snapshot renders nothing.
+ */
+@Composable
+private fun ContextUsageCapsule(usage: SessionUsageSnapshot) {
+    val colors = LocalAAColors.current
+    val fraction = usage.fraction
+    val level = fraction?.let(::contextUsageLevel)
+    val accent = when (level) {
+        ContextUsageLevel.Danger -> colors.errorIcon
+        ContextUsageLevel.Warning -> colors.noticeWarning
+        ContextUsageLevel.Normal -> colors.inkSoft
+        null -> colors.inkSoft
+    }
+    val percent = fraction?.let(::contextUsagePercent)
+    val label = buildString {
+        append(formatContextTokens(usage.contextTokens))
+        if (percent != null) {
+            append(" · ")
+            append(percent)
+            append('%')
+        }
+    }
+    val description = if (percent != null) {
+        stringResource(R.string.session_context_usage_content_description, percent)
+    } else {
+        label
+    }
+    Row(
+        modifier = Modifier
+            .height(30.dp)
+            .semantics { contentDescription = description }
+            .clip(CircleShape)
+            .background(colors.well)
+            .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (fraction != null) {
+            Canvas(modifier = Modifier.size(12.dp)) {
+                val stroke = 2.dp.toPx()
+                val inset = stroke / 2f
+                val arcSize = Size(size.width - stroke, size.height - stroke)
+                drawArc(
+                    color = colors.border,
+                    startAngle = -90f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+                )
+                drawArc(
+                    color = accent,
+                    startAngle = -90f,
+                    sweepAngle = 360f * fraction.coerceIn(0f, 1f),
+                    useCenter = false,
+                    topLeft = Offset(inset, inset),
+                    size = arcSize,
+                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+                )
+            }
+        }
+        Text(
+            text = label,
+            style = AAText.caption.copy(fontWeight = FontWeight.SemiBold),
+            color = accent,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

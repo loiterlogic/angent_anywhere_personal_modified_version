@@ -3,6 +3,7 @@ package com.agentary.app.ui.screens.usage
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,18 +26,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.agentary.app.R
-import com.agentary.app.api.UsageDimension
-import com.agentary.app.api.UsageDisplay
-import com.agentary.app.api.UsageOption
 import com.agentary.app.api.UsagePeriod
 import com.agentary.app.api.UsageQuery
 import com.agentary.app.ui.designsystem.AABottomSheet
-import com.agentary.app.ui.designsystem.AABottomSheetItem
 import com.agentary.app.ui.designsystem.AAButton
-import com.agentary.app.ui.designsystem.AAButtonStyle
 import com.agentary.app.ui.designsystem.AAIconButton
 import com.agentary.app.ui.designsystem.AAText
-import com.agentary.app.ui.designsystem.AATextField
 import com.agentary.app.ui.designsystem.LocalAAColors
 import com.agentary.app.ui.designsystem.noRippleClickable
 import com.composables.icons.lucide.ChevronLeft
@@ -50,13 +45,13 @@ import java.time.ZoneId
 @Composable
 internal fun UsageDates(
     query: UsageQuery,
-    display: UsageDisplay,
+    timeZone: String,
     onClose: () -> Unit,
     onApply: (UsageQuery) -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val today = remember(display.timeZone) {
-        runCatching { LocalDate.now(ZoneId.of(display.timeZone)) }.getOrElse { LocalDate.now() }
+    val today = remember(timeZone) {
+        runCatching { LocalDate.now(ZoneId.of(timeZone)) }.getOrElse { LocalDate.now() }
     }
     var start by rememberSaveable { mutableStateOf(query.from ?: today.minusDays(6)) }
     var end by rememberSaveable { mutableStateOf(query.to ?: today) }
@@ -113,59 +108,61 @@ internal fun UsageDates(
                 }
             }
         }
-        val rows = (firstDayOffset + daysInMonth + 6) / 7
-        repeat(rows) { row ->
-            Row(modifier = Modifier.fillMaxWidth()) {
-                repeat(7) { column ->
-                    val dayNumber = row * 7 + column - firstDayOffset + 1
-                    if (dayNumber !in 1..daysInMonth) {
-                        Box(modifier = Modifier.weight(1f).height(44.dp))
-                    } else {
-                        val date = month.atDay(dayNumber)
-                        val edge = date == start || date == end
-                        val inRange = !date.isBefore(start) && !date.isAfter(end)
-                        val enabled = !date.isAfter(today)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp)
-                                .padding(2.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    when {
-                                        edge -> colors.ink
-                                        inRange -> colors.accentSoft
-                                        else -> Color.Transparent
+        Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
+            val rows = (firstDayOffset + daysInMonth + 6) / 7
+            repeat(rows) { row ->
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    repeat(7) { column ->
+                        val dayNumber = row * 7 + column - firstDayOffset + 1
+                        if (dayNumber !in 1..daysInMonth) {
+                            Box(modifier = Modifier.weight(1f).height(44.dp))
+                        } else {
+                            val date = month.atDay(dayNumber)
+                            val edge = date == start || date == end
+                            val inRange = !date.isBefore(start) && !date.isAfter(end)
+                            val enabled = !date.isAfter(today)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .padding(2.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            edge -> colors.ink
+                                            inRange -> colors.accentSoft
+                                            else -> Color.Transparent
+                                        },
+                                    )
+                                    .noRippleClickable(enabled = enabled) {
+                                        when {
+                                            !pickingEnd -> {
+                                                start = date
+                                                end = date
+                                                pickingEnd = true
+                                            }
+                                            date.isBefore(start) -> {
+                                                start = date
+                                                end = date
+                                            }
+                                            else -> {
+                                                end = date
+                                                pickingEnd = false
+                                            }
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = dayNumber.toString(),
+                                    style = AAText.numeric,
+                                    color = when {
+                                        edge -> colors.onPrimaryAction
+                                        !enabled -> colors.faint.copy(alpha = 0.5f)
+                                        else -> colors.ink
                                     },
                                 )
-                                .noRippleClickable(enabled = enabled) {
-                                    when {
-                                        !pickingEnd -> {
-                                            start = date
-                                            end = date
-                                            pickingEnd = true
-                                        }
-                                        date.isBefore(start) -> {
-                                            start = date
-                                            end = date
-                                        }
-                                        else -> {
-                                            end = date
-                                            pickingEnd = false
-                                        }
-                                    }
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = dayNumber.toString(),
-                                style = AAText.numeric,
-                                color = when {
-                                    edge -> colors.onPrimaryAction
-                                    !enabled -> colors.faint.copy(alpha = 0.5f)
-                                    else -> colors.ink
-                                },
-                            )
+                            }
                         }
                     }
                 }
@@ -175,97 +172,5 @@ internal fun UsageDates(
             text = stringResource(if (pickingEnd) R.string.usage_calendar_pick_end else R.string.usage_calendar_pick_start),
             modifier = Modifier.padding(top = 8.dp),
         )
-    }
-}
-
-/** Dimension list, then the options of one dimension with a search field and check rows. */
-@Composable
-internal fun UsageFilters(
-    options: Map<UsageDimension, List<UsageOption>>,
-    query: UsageQuery,
-    onClose: () -> Unit,
-    onApply: (UsageQuery) -> Unit,
-) {
-    var draft by remember(query) { mutableStateOf(query) }
-    var dimension by rememberSaveable { mutableStateOf<UsageDimension?>(null) }
-    var showDeleted by rememberSaveable(dimension) { mutableStateOf(false) }
-    var search by rememberSaveable(dimension) { mutableStateOf("") }
-    val current = dimension
-    AABottomSheet(
-        title = current?.label() ?: stringResource(R.string.usage_filters),
-        onDismissRequest = onClose,
-        onBack = if (current != null) ({ dimension = null }) else null,
-        bottomBar = if (current == null) ({
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                UsageButton(
-                    label = stringResource(R.string.usage_reset),
-                    onClick = { draft = draft.copy(filters = emptyMap()) },
-                    modifier = Modifier.weight(1f),
-                )
-                UsageButton(
-                    label = stringResource(R.string.usage_apply),
-                    onClick = { onApply(draft) },
-                    modifier = Modifier.weight(1f),
-                    style = AAButtonStyle.Primary,
-                )
-            }
-        }) else {
-            null
-        },
-    ) {
-        if (current == null) {
-            UsageDimension.entries.forEach { item ->
-                AABottomSheetItem(
-                    text = item.label(),
-                    onClick = { dimension = item },
-                    showChevron = true,
-                    supportingText = draft.filters[item]?.size?.let { stringResource(R.string.usage_selected, it) },
-                )
-            }
-        } else {
-            val selected = draft.filters[current].orEmpty()
-            val available = (options[current].orEmpty() + selected.map { UsageOption(it, false) }).distinctBy { it.key }
-            if (available.size > 8) {
-                AATextField(
-                    value = search,
-                    onValueChange = { search = it },
-                    placeholder = stringResource(R.string.usage_find_option),
-                    modifier = Modifier.padding(vertical = 4.dp),
-                )
-            }
-            val visible = available.filter { it.key.contains(search, ignoreCase = true) }
-            visible.filterNot { it.deleted }.forEach { option ->
-                UsageToggle(current.valueLabel(option.key), option.key in selected, onChange = {
-                    draft = draft.toggle(current, option.key)
-                })
-            }
-            val deleted = visible.filter { it.deleted }
-            if (deleted.isNotEmpty()) {
-                AABottomSheetItem(
-                    text = stringResource(R.string.usage_deleted),
-                    onClick = { showDeleted = !showDeleted },
-                    supportingText = stringResource(if (showDeleted) R.string.usage_hide else R.string.usage_show),
-                )
-                if (showDeleted) {
-                    deleted.forEach { option ->
-                        UsageToggle(current.valueLabel(option.key), option.key in selected, onChange = {
-                            draft = draft.toggle(current, option.key)
-                        })
-                    }
-                }
-            }
-            if (visible.isEmpty()) UsageHint(stringResource(R.string.usage_empty))
-            UsageButton(
-                label = stringResource(R.string.common_done),
-                onClick = { dimension = null },
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-            )
-        }
     }
 }

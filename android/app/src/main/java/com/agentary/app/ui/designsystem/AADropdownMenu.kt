@@ -52,7 +52,7 @@ import com.composables.icons.lucide.Check
 import com.composables.icons.lucide.Lucide
 import kotlin.math.roundToInt
 
-private val MenuShape = AARadius.Card
+private val MenuShape = RoundedCornerShape(13.dp)
 private val MenuWidth = 286.dp
 private val MenuMaxHeight = 328.dp
 private val MenuVerticalPadding = 14.dp
@@ -74,9 +74,9 @@ fun AADropdownMenu(
         onDismissRequest = onDismissRequest,
         offset = DpOffset(0.dp, MenuGap),
         shape = MenuShape,
-        containerColor = if (colors.isDark) colors.subtle else colors.raisedSurface,
+        containerColor = colors.raisedSurface,
         tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
+        shadowElevation = if (colors.isDark) 0.dp else 8.dp,
         modifier = modifier.width(width).heightIn(max = maxHeight).menuSurface(colors),
     ) {
         // Material's menu already contributes 8 dp of vertical content padding.
@@ -119,10 +119,10 @@ fun AADropdownMenuItem(
     val interactions = remember { MutableInteractionSource() }
     val pressed by interactions.collectIsPressedAsState()
     val focused by interactions.collectIsFocusedAsState()
-    val textColor = colors.ink.copy(alpha = if (enabled) 1f else 0.42f)
+    val textColor = (if (selected) colors.accent else colors.ink).copy(alpha = if (enabled) 1f else 0.42f)
     Row(
         modifier = modifier.fillMaxWidth().heightIn(min = 48.dp)
-            .background(if (enabled && (pressed || focused)) colors.ink.copy(alpha = 0.07f) else Color.Transparent)
+            .background(if (enabled && (pressed || focused)) colors.surfaceHover else Color.Transparent)
             .selectable(
                 selected = selected,
                 enabled = enabled,
@@ -154,7 +154,7 @@ fun AADropdownMenuItem(
                 )
             }
         }
-        if (selected) Icon(Lucide.Check, contentDescription = null, tint = textColor, modifier = Modifier.size(18.dp))
+        if (selected) Icon(Lucide.Check, contentDescription = null, tint = colors.accent, modifier = Modifier.size(18.dp))
         else Spacer(Modifier.size(18.dp))
     }
 }
@@ -164,14 +164,14 @@ fun AADropdownMenuLabel(text: String) {
     Text(
         text = text,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-        color = LocalAAColors.current.inkSoft.copy(alpha = 0.72f),
-        style = AAText.caption,
+        color = LocalAAColors.current.muted,
+        style = AAText.label,
     )
 }
 
 private fun Modifier.menuSurface(colors: AgentaryColors): Modifier =
     clip(MenuShape)
-        .background(if (colors.isDark) colors.subtle else colors.raisedSurface)
+        .background(colors.raisedSurface)
         .border(1.dp, colors.border, MenuShape)
 
 /** Window positioning shared with existing project action popups. */

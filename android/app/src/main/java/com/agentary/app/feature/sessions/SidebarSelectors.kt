@@ -44,9 +44,9 @@ data class ProjectDeviceAgentFilter(
 }
 
 fun projectSessionMatchesStatus(session: AgentSession, status: ProjectSessionStatusFilter): Boolean = when (status) {
-    ProjectSessionStatusFilter.Active -> !session.archived && !session.pinned
+    ProjectSessionStatusFilter.Active -> !session.archived
     ProjectSessionStatusFilter.Archived -> session.archived
-    ProjectSessionStatusFilter.All -> session.archived || !session.pinned
+    ProjectSessionStatusFilter.All -> true
 }
 
 fun projectHasVisibleSessions(

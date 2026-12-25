@@ -26,6 +26,19 @@ internal class DashboardReadFence {
     fun accessLost() { active++; projects++; devices++; socket++ }
 }
 
+/**
+ * Orders dashboard conversions that run off the main thread: every incoming
+ * snapshot takes a ticket, and only the newest ticket may be applied. An older
+ * conversion that finishes late is discarded instead of overwriting newer state.
+ */
+internal class DashboardSnapshotApplyGate {
+    private val latest = java.util.concurrent.atomic.AtomicLong(0L)
+
+    fun next(): Long = latest.incrementAndGet()
+
+    fun isLatest(ticket: Long): Boolean = latest.get() == ticket
+}
+
 internal data class DashboardFetchPage(
     val sessions: List<AgentSession>,
     val hasMore: Boolean,
@@ -35,20 +48,37 @@ internal data class DashboardFetchPage(
 /** Replace the first active page only; auxiliary slices and locally loaded pages are independent. */
 internal fun SessionsState.withActiveDashboardPage(page: DashboardFetchPage): SessionsState {
     val incoming = page.sessions.withoutSubagents()
+    val incomingActive = incoming.filterNot(AgentSession::archived)
+    val incomingArchived = incoming.filter(AgentSession::archived)
     val incomingById = incoming.associateBy(AgentSession::id)
-    val kept = if (page.hasMore) sessions.filterNot { it.id in activeFirstPageIds || it.id in incomingById } else emptyList()
+    val incomingActiveIds = incomingActive.mapTo(mutableSetOf(), AgentSession::id)
+    val archivedById = archivedSessions.associateBy(AgentSession::id).toMutableMap()
+    incomingArchived.forEach { row ->
+        val previous = archivedById[row.id]
+        archivedById[row.id] = if (previous != null && previous.updatedSeq > row.updatedSeq) previous else row
+    }
+    incomingActiveIds.forEach { id -> archivedById.remove(id) }
+    val archivedIds = archivedById.keys
+    val kept = if (page.hasMore) {
+        sessions.filterNot {
+            it.id in activeFirstPageIds || it.id in incomingById || it.archived || it.id in archivedIds
+        }
+    } else emptyList()
     val current = sessions.associateBy(AgentSession::id)
-    val newSessions = incoming.map { row ->
+    val newSessions = incomingActive.map { row ->
         val previous = current[row.id]
-        if (previous != null && previous.updatedSeq > row.updatedSeq) previous else row.copy(
+        if (previous != null && previous.updatedSeq > row.updatedSeq && !row.archived) previous else row.copy(
             optimisticTopUntil = maxOf(previous?.optimisticTopUntil ?: 0L, row.optimisticTopUntil),
         )
     }
     val keepTailCursor = page.hasMore && activeFirstPageCursor == page.cursor && activeFirstPageCursor != activeNextCursor
     return copy(
-        sessions = (kept + newSessions).sortedWith(sessionListComparator()),
-        archivedSessions = archivedSessions.filterNot { it.id in incomingById },
-        activeFirstPageIds = incomingById.keys,
+        sessions = (kept + newSessions)
+            .filterNot { it.archived || it.id in archivedIds }
+            .distinctBy(AgentSession::id)
+            .sortedWith(sessionListComparator()),
+        archivedSessions = archivedById.values.sortedWith(archivedSessionComparator()),
+        activeFirstPageIds = incomingActiveIds,
         activeFirstPageCursor = page.cursor,
         activeHasMore = if (keepTailCursor) activeHasMore else page.hasMore,
         activeNextCursor = if (keepTailCursor) activeNextCursor else page.cursor,

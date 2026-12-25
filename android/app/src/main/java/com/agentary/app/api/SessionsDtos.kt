@@ -62,19 +62,20 @@ data class RemoteSessionCreateAndStartRequest(
     val cwd: String?,
     val content: String,
     val selections: Map<String, String>,
-    val attachments: List<RemoteInlineAttachmentRef>,
+    val attachments: List<RemoteCreateAttachmentRef>,
     val clientMessageId: String?,
     val runtimeId: String = runtime,
     val runtimeType: String = runtime,
 )
 
-data class RemoteInlineAttachmentRef(
+data class RemoteCreateAttachmentRef(
+    val uploadId: String,
     val fileId: String,
-    val name: String,
-    val mediaType: String,
-    val size: Long,
-    val sha256: String,
-    val contentBase64: String,
+)
+
+data class RemoteAttachmentUpload(
+    val uploadId: String,
+    val attachments: List<RemoteUploadedAttachment>,
 )
 
 data class RemoteSessionCreateResponse(
@@ -94,6 +95,24 @@ data class RemoteSessionRuntimeStateResponse(
     val serverTime: String?,
 )
 
+/** `GET /api/v2/sessions/{id}/runtime/usage` — `usage: null` until the runtime reports one. */
+data class RemoteSessionUsageResponse(
+    val sessionId: String,
+    val usage: RemoteSessionUsage?,
+    val serverTime: String?,
+)
+
+data class RemoteSessionUsage(
+    val inputTokens: Long = 0,
+    val cacheCreationInputTokens: Long = 0,
+    val cacheReadInputTokens: Long = 0,
+    val outputTokens: Long = 0,
+    val contextTokens: Long = 0,
+    val contextWindow: Long? = null,
+    val model: String? = null,
+    val updatedAt: String? = null,
+)
+
 data class RemoteSessionRuntimeState(
     val sessionId: String,
     val runtime: String,
@@ -109,6 +128,7 @@ data class RemoteSessionRuntimeState(
     val runtimeId: String = runtime,
     val runtimeType: String = runtime,
     val runtimeName: String = runtimeType,
+    val runId: String? = null,
 )
 
 data class RemoteRuntimeNoticeListResponse(
@@ -131,6 +151,7 @@ data class RemoteRuntimeNotice(
     val actions: List<RemoteRuntimeNoticeAction>,
     val context: Map<String, Any?>,
     val metadata: Map<String, Any?>,
+    val kind: String? = null,
     val expiresAt: String?,
     val revision: Int,
     val updatedSeq: Int,
@@ -221,7 +242,23 @@ data class RemoteRpcResponse(
     /** False when the Runtime answered but declined, e.g. a steer after the turn ended. */
     val resultOk: Boolean? = null,
     val resultMessage: String? = null,
-)
+    val resultCode: String? = null,
+) {
+    /** The Server accepted the request and the Runtime did not decline it. */
+    val accepted: Boolean get() = ok && resultOk != false
+
+    /** Code from the outer error, or the inner Runtime result when it declined. */
+    val rejectionCode: String?
+        get() = errorCode?.takeIf(String::isNotBlank)
+            ?: resultCode?.takeIf(String::isNotBlank)
+
+    /** The most specific rejection message available. */
+    fun rejectionMessage(fallback: String): String =
+        errorMessage?.takeIf(String::isNotBlank)
+            ?: resultMessage?.takeIf(String::isNotBlank)
+            ?: rejectionCode
+            ?: fallback
+}
 
 data class RemoteSessionSelectionPatchResponse(
     val ok: Boolean,

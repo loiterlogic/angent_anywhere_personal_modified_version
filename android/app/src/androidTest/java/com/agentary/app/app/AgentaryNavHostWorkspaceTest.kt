@@ -65,7 +65,6 @@ import com.agentary.app.model.AgentDevice
 import com.agentary.app.model.AgentProject
 import com.agentary.app.navigation.AppDestination
 import com.agentary.app.ui.designsystem.AgentaryTheme
-import com.agentary.app.ui.screens.home.HomeTab
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -143,11 +142,9 @@ class AgentaryNavHostWorkspaceTest {
                     ?.isVisible(WindowInsetsCompat.Type.ime()) != true
             }
         }
-        compose.onNodeWithContentDescription(text(R.string.profile_settings)).performClick()
+        compose.onNodeWithContentDescription(text(R.string.nav_open)).performClick()
         val settings = text(R.string.profile_settings)
         compose.onNodeWithText(settings).assertIsDisplayed()
-        compose.onNode(hasScrollAction() and hasAnyDescendant(hasText(settings)))
-            .assertWidthIsAtLeast(700.dp)
         compose.runOnIdle { assertEquals(AppDestination.SessionDetail, destination) }
         pressBack()
         compose.onNodeWithText(settings).assertDoesNotExist()
@@ -268,30 +265,26 @@ class AgentaryNavHostWorkspaceTest {
             dashboardDevicesLoaded = true, dashboardShowingStale = false, dashboardReadOnly = false,
             isRefreshingSessions = false, selectedSessionId = selected, preparedSessionDraft = prepared,
             selectedDeviceId = null, deviceDetailReturnDestination = AppDestination.Sessions,
-            selectedHomeTab = HomeTab.Active,
             userId = "workspace-nav-test", role = "member", serverUrl = "https://workspace-test.invalid",
             appearanceMode = "light",
             projectSessionsById = emptyMap(), loadingProjectRequests = emptySet(), projectSessionErrors = emptyMap(),
             initialNewSessionProjectId = null, sessionDetailController = detail, sessionRealtimeController = realtime,
-            filesController = files, pendingMobileLoginQr = null,
+            filesController = files,
             webLoginViewModel = webLogin,
             navigate = { destination = it }, onRefreshSessions = {}, onLoadMoreSessions = {},
             onOpenSession = { selected = it.id; prepared = null; destination = AppDestination.SessionDetail; opened++ },
-            onOpenDevice = {}, onHomeTabSelected = {}, onAppearanceModeChange = {},
-            onLoadAccount = { Result.success(AuthMeResponse("workspace-nav-test", "member", false, null, "")) },
-            onUpdateDisplayName = { unavailable() },
-            onBindEmail = { _, _ -> unavailable() },
-            onUpdateAvatar = { unavailable() }, onClearAvatar = { unavailable() },
+            onOpenDevice = {}, onAppearanceModeChange = {},
+            onLoadAccount = { Result.success(AuthMeResponse("workspace-nav-test", "member", false, "")) },
             onChangePassword = { unavailable() }, onSignOut = {},
             onRenameDevice = { _, _ -> unavailable() }, onDeleteDevice = { unavailable() },
             onListDeviceRuntimes = { unavailable() }, deviceAgents = devices, deviceSettings = devices,
             deviceMetrics = devices, devicePower = devices,
             onBulkSetSessionsArchived = { _, _ -> unavailable() },
-            onArchiveAllDeviceSessions = { _, _, _ -> unavailable() },
             onRenameSession = { _, _ -> unavailable() }, onSetSessionPinned = { _, _ -> unavailable() },
             onSetSessionArchived = { _, _ -> unavailable() }, onLoadProjectSessions = { _, _ -> },
             onLoadProjects = { Result.success(emptyList()) }, onLoadArchivedPage = { _, _ -> unavailable() },
             onRestoreProject = { unavailable() }, onUpdateProject = { _, _, _ -> unavailable() },
+            onDeleteProject = { unavailable() },
             onArchiveProjectSessions = { unavailable() }, onCreateProject = { _, _, _ -> unavailable() },
             onNewSessionInProject = {},
             onCreateSession = { NewSessionCreateOutcome.Failed(UnsupportedOperationException("Not used")) },
@@ -300,7 +293,9 @@ class AgentaryNavHostWorkspaceTest {
             onLoadNewSessionRuntimeCapabilities = { _, _ -> unavailable() },
             onLoadNewSessionModelCatalog = { _, _ -> unavailable() },
             onLoadNewSessionPermissionCatalog = { _, _ -> unavailable() },
-            onSessionChanged = {}, onMobileLoginQrRequested = {}, onOpenSessionId = {},
+            onSessionChanged = {}, onOpenSessionId = {},
+            apiClient = com.agentary.app.api.ApiClient(),
+            sessionStore = noAuth,
         )
     }
 

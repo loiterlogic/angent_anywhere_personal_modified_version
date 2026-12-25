@@ -24,11 +24,15 @@
     <string name="runtime_error_attachment_mismatch">The attachment content does not match its upload record.</string>
     <string name="runtime_error_attachments_too_large">Attachments exceed the limit: up to 16 per message and 32 MiB in total.</string>
     <string name="runtime_error_attachments_unsupported">The current agent does not support attachments on the first message.</string>
+    <string name="runtime_error_auth_required">Sign in again or configure the agent\'s credentials on this device.</string>
+    <string name="runtime_error_cancel_not_supported">The current agent cannot interrupt a running turn.</string>
     <string name="runtime_error_capability_unavailable">This session cannot perform this action right now.</string>
     <string name="runtime_error_command_unavailable">The command list has changed. Refresh it.</string>
     <string name="runtime_error_configuration_changed">The configuration option is no longer available.</string>
     <string name="runtime_error_configuration_conflict">The selections conflict. Choose the model and reasoning effort again.</string>
     <string name="runtime_error_configuration_mapping_unavailable">This earlier selection has no exact agent configuration mapping.</string>
+    <string name="runtime_error_conversation_not_found">The conversation history was not found.</string>
+    <string name="runtime_error_frame_too_large">A frame from the agent exceeded the size limit and was truncated.</string>
     <string name="runtime_error_image_input_unsupported">The current model does not declare image input. Remove the image or switch to a model that supports images.</string>
     <string name="runtime_error_initialization_interrupted">The initializing agent exited before the first message was submitted. Prepare again.</string>
     <string name="runtime_error_interaction_capacity">Too many requests are waiting for an answer.</string>
@@ -50,6 +54,7 @@
     <string name="runtime_error_invalid_selection">The model and reasoning effort selection is invalid.</string>
     <string name="runtime_error_message_identity_required">The message needs a stable identity.</string>
     <string name="runtime_error_message_rejected">The current permissions or approvals do not allow this message.</string>
+    <string name="runtime_error_model_unavailable">The selected model is currently unavailable. Pick another model and try again.</string>
     <string name="runtime_error_native_history_recovery_failed">Recovery failed. Review the native history and try again.</string>
     <string name="runtime_error_native_history_recovery_unconfirmed">The recovery outcome is unconfirmed. Check the existing operation first.</string>
     <string name="runtime_error_native_history_release_unconfirmed">Releasing execution could not be confirmed. Refresh and try again.</string>
@@ -73,16 +78,23 @@
     <string name="runtime_error_preparation_consumed">The workspace preparation is already bound to another creation.</string>
     <string name="runtime_error_preparation_not_reserved">The workspace preparation has not been reserved for this creation.</string>
     <string name="runtime_error_preparation_stale">The workspace preparation is no longer valid. Prepare again.</string>
+    <string name="runtime_error_project_untrusted">This project directory is not trusted yet.</string>
     <string name="runtime_error_project_workspace_mismatch">The project does not belong to the selected device.</string>
+    <string name="runtime_error_question_required">The agent is waiting for your answer.</string>
+    <string name="runtime_error_quota_exceeded">Quota exceeded.</string>
+    <string name="runtime_error_rate_limit">The request was rate limited. Try again shortly.</string>
     <string name="runtime_error_recovery_required">The session needs to be recovered before it can continue.</string>
     <string name="runtime_error_response_input_conflict">The answer identity was already used for other content.</string>
+    <string name="runtime_error_resume_failed">The session could not be resumed.</string>
     <string name="runtime_error_run_capacity">Too many runs are in progress.</string>
     <string name="runtime_error_runtime_not_running">Start the runtime first.</string>
     <string name="runtime_error_runtime_stopping">The runtime is shutting down.</string>
+    <string name="runtime_error_session_busy">The session is busy. Wait for it to finish or interrupt it first.</string>
     <string name="runtime_error_session_not_ready">The session is not idle yet or needs to be recovered.</string>
     <string name="runtime_error_sync_backpressure">Too much sync work is pending. Restore the connection.</string>
     <string name="runtime_error_unsupported_acp_version">This executable only supports ACP v1.</string>
     <string name="runtime_error_unsupported_operation">The agent does not provide this operation yet.</string>
+    <string name="runtime_error_usage_limit">Usage limit reached. Try again after the limit resets.</string>
     <string name="runtime_error_worker_capacity">Too many agent processes are running.</string>
     <string name="runtime_error_workflow_unsupported">This runtime does not support workspace preparation.</string>
 </resources>

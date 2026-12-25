@@ -4,8 +4,7 @@ import com.agentary.app.feature.sessions.SessionLabels
 import com.agentary.app.api.ApiClient
 import com.agentary.app.api.ApiException
 import com.agentary.app.api.RealtimeTransport
-import com.agentary.app.api.RemoteDashboardSnapshot
-import com.agentary.app.api.RemoteEventRecoveryResponse
+import com.agentary.app.api.RemoteRealtimeFrame
 import com.agentary.app.api.RemoteRuntimeCapability
 import com.agentary.app.api.RemoteRuntimeCapabilitySet
 import com.agentary.app.api.RemoteRuntimeModelCatalog
@@ -280,6 +279,27 @@ class SessionCapabilityFreshnessTest {
         }
     }
 
+    @Test
+    fun realtimeDisconnectPreservesLiveOperationFacts() {
+        val live = openedSession().copy(
+            realtime = SessionRealtimeState(connected = true),
+            liveMetaConfirmed = true,
+            liveNoticesConfirmed = true,
+        )
+        val disconnected = live.applyRealtimeConnection(
+            connected = false,
+            recovering = false,
+            attempt = 2,
+            error = "network lost",
+        )
+        assertTrue(disconnected.liveMetaConfirmed)
+        assertTrue(disconnected.liveNoticesConfirmed)
+        assertTrue(disconnected.session!!.connectorOnline)
+        assertTrue(disconnected.composerEnabled())
+        assertEquals(2, disconnected.realtime.reconnectAttempt)
+        assertEquals("network lost", disconnected.realtime.lastErrorMessage)
+    }
+
     private fun recover(
         initial: SessionDetailState,
         recovered: List<RemoteSessionEventEnvelope>,
@@ -322,6 +342,10 @@ class SessionCapabilityFreshnessTest {
                         """{"state":{"sessionId":"$SESSION_ID","runtime":"codex","status":"idle","updatedSeq":5}}""",
                     )
                     path.endsWith("/runtime/notices") -> json(200, """{"notices":[]}""")
+                    path.endsWith("/runtime/usage") -> json(
+                        200,
+                        """{"sessionId":"$SESSION_ID","usage":null,"serverTime":"2026-01-01T00:00:00Z"}""",
+                    )
                     path.endsWith("/runtime/catalogs/model") -> json(
                         404, """{"detail":{"code":"runtime_not_found","message":"runtime not found"}}""",
                     )
@@ -348,47 +372,74 @@ class SessionCapabilityFreshnessTest {
         private val failure: Exception? = null,
         private val requiredSnapshotAfter: String? = null,
     ) : RealtimeTransport {
-        override fun createDashboardTicket(serverUrl: String, authorizationToken: String, clientId: String): RemoteWsTicket =
-            throw UnsupportedOperationException()
-
-        override fun createSessionTicket(
+        override fun createControlTicket(
             serverUrl: String,
             authorizationToken: String,
             clientId: String,
-            sessionId: String,
-        ) = RemoteWsTicket(ticket = "ticket", expiresAt = "", serverTime = "")
-
-        override fun dashboardWebSocketUrl(serverUrl: String, ticket: String): String =
-            throw UnsupportedOperationException()
-
-        override fun sessionWebSocketUrl(serverUrl: String, sessionId: String, ticket: String) = "ws://localhost/$sessionId"
-
-        override fun recoverSessionEvents(
-            serverUrl: String,
-            authorizationToken: String,
-            sessionId: String,
-            after: String,
-        ): RemoteEventRecoveryResponse {
+        ): RemoteWsTicket {
             failure?.let { throw it }
-            return RemoteEventRecoveryResponse(
-                events = recovered,
-                nextCursor = recovered.maxOfOrNull { it.sequence }?.let { "seq:$it" } ?: after,
-                snapshotRequired = after == requiredSnapshotAfter,
-                serverTime = null,
-            )
+            return RemoteWsTicket(ticket = "ticket", expiresAt = "", serverTime = "")
         }
 
-        override fun parseDashboardMessage(text: String): RemoteDashboardSnapshot? = null
+        override fun controlWebSocketUrl(serverUrl: String, ticket: String, clientId: String) =
+            "ws://localhost/realtime/v3"
 
-        override fun parseSessionMessage(text: String) = event(text, sequence = 5, RemoteSessionEventPayload())
+        override fun parseRealtimeFrame(text: String): RemoteRealtimeFrame? {
+            if (text == "ready") return RemoteRealtimeFrame.Ready
+            val parts = text.split(":")
+            return when (parts.first()) {
+                "subscribed" -> RemoteRealtimeFrame.SessionEvent(
+                    SESSION_ID,
+                    event("session.subscribed", parts.getOrNull(1)?.toLongOrNull() ?: 5, RemoteSessionEventPayload()),
+                )
+                "snapshotRequired" -> RemoteRealtimeFrame.SessionEvent(
+                    SESSION_ID,
+                    event("session.snapshotRequired", parts.getOrNull(1)?.toLongOrNull() ?: 5, RemoteSessionEventPayload()),
+                )
+                "event" -> RemoteRealtimeFrame.SessionEvent(
+                    SESSION_ID,
+                    replayEvents()[parts[1].toInt()],
+                )
+                else -> null
+            }
+        }
 
-        // Opens and subscribes at once, which starts recovery and a live read.
+        /** Mirrors the server: stored capability projections are not replayed while online. */
+        private fun replayEvents(): List<RemoteSessionEventEnvelope> {
+            val session = recovered.lastOrNull {
+                it.type == "session.meta.updated" && it.payload.session != null
+            }?.payload?.session
+            return if (session?.connectorStatus == "online") {
+                recovered.filterNot { it.type == "runtime.capability.updated" }
+            } else {
+                recovered
+            }
+        }
+
         override fun openWebSocket(url: String, listener: WebSocketListener): WebSocket {
             val socket = object : WebSocket by IdleSocket {
+                override fun send(text: String): Boolean {
+                    val message = runCatching { JSONObject(text) }.getOrNull()
+                    if (message?.optString("type") == "subscribe" &&
+                        message.optString("channel") == "session:$SESSION_ID"
+                    ) {
+                        val cursor = message.optString("cursor", "seq:0")
+                        val sequence = cursor.removePrefix("seq:").toLongOrNull() ?: 0L
+                        listener.onMessage(this, "ready")
+                        listener.onMessage(this, "subscribed:$sequence")
+                        when {
+                            requiredSnapshotAfter == cursor -> listener.onMessage(this, "snapshotRequired:$sequence")
+                            requiredSnapshotAfter == null -> replayEvents().forEachIndexed { index, _ ->
+                                listener.onMessage(this, "event:$index")
+                            }
+                        }
+                    }
+                    return true
+                }
+
                 override fun cancel() = listener.onClosed(this, 1000, "cancelled")
             }
             listener.onOpen(socket, handshake)
-            listener.onMessage(socket, "session.subscribed")
             return socket
         }
     }
@@ -417,6 +468,7 @@ class SessionCapabilityFreshnessTest {
             .build()
 
         fun auth(serverUrl: String) = object : AuthSessionReader {
+            override fun readAuthSessionId() = "auth-test"
             override fun readServerUrl() = serverUrl
             override fun readAccessToken() = "token"
         }

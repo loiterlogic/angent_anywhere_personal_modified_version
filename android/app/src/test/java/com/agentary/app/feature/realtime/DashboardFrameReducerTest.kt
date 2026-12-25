@@ -3,30 +3,31 @@ package com.agentary.app.feature.realtime
 import com.agentary.app.api.RealtimeApi
 import com.agentary.app.api.RemoteDashboardFrame
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DashboardFrameReducerTest {
     private val api = RealtimeApi()
 
-    private fun snapshot(revision: Int? = null) = api.parseDashboardFrame(
+    private fun snapshotOrNull(revision: Int? = null) = api.parseDashboardFrame(
         """{"type":"dashboard.snapshot","connectors":[],"projects":[],"runtimes":[],
             "sessions":[],"sessionPages":{"active":{"hasMore":false},"archived":{"hasMore":false}}
             ${if (revision == null) "" else ",\"dashboardProtocol\":\"delta-v1\",\"revision\":$revision"}}""",
-    )!!
+    )
+
+    private fun snapshot(revision: Int) = snapshotOrNull(revision)!!
 
     private fun delta(revision: Int, upserts: String = "[]", removals: String = "[]") = api.parseDashboardFrame(
         """{"type":"dashboard.delta","dashboardProtocol":"delta-v1","revision":$revision,
             "sessionsUpsert":$upserts,"sessionIdsRemoved":$removals}""",
     )
 
-    @Test fun legacySnapshotCannotAcquireDeltaBaseline() {
-        val reducer = DashboardFrameReducer()
-        assertEquals(emptyList<Any>(), reducer.apply(snapshot())?.sessions)
-        assertThrows(IllegalArgumentException::class.java) {
-            reducer.apply(delta(2, removals = """["old"]""")!!)
-        }
+    @Test fun snapshotWithoutDeltaRevisionIsRejected() {
+        assertNull(snapshotOrNull())
     }
 
     @Test fun deltaRequiresContiguousRevisionAndCannotCrossConnections() {
@@ -37,13 +38,29 @@ class DashboardFrameReducerTest {
         assertNull(reducer.apply(RemoteDashboardFrame.Keepalive))
         assertEquals(emptyList<Any>(), reducer.apply(valid)?.sessions)
         assertThrows(IllegalArgumentException::class.java) { reducer.apply(valid) }
-        assertThrows(IllegalArgumentException::class.java) { reducer.apply(snapshot(4)) }
-        assertEquals(emptyList<Any>(), reducer.apply(snapshot(3))?.sessions)
+        // A later full snapshot is authoritative and restarts the baseline at
+        // its own revision instead of leaving the reducer permanently broken.
+        assertEquals(emptyList<Any>(), reducer.apply(snapshot(4)!!)?.sessions)
+        assertEquals(emptyList<Any>(), reducer.apply(delta(5, removals = """["old"]""")!!)?.sessions)
         assertThrows(IllegalArgumentException::class.java) { DashboardFrameReducer().apply(valid) }
     }
 
+    @Test fun emptyDeltaAdvancesRevision() {
+        val reducer = DashboardFrameReducer()
+        val baseline = reducer.apply(snapshot(1))!!
+        assertFalse(baseline.incremental)
+        val next = reducer.apply(delta(2)!!)!!
+        assertEquals(emptyList<Any>(), next.sessions)
+        assertTrue(next.incremental)
+        assertTrue(next.changedSessions.isEmpty())
+        assertTrue(next.removedSessionIds.isEmpty())
+        val full = reducer.apply(snapshot(4)!!)!!
+        assertFalse(full.incremental)
+        assertEquals(emptyList<Any>(), reducer.apply(delta(5)!!)?.sessions)
+    }
+
     @Test fun malformedDeltaIsNotAValidNoop() {
-        assertNull(delta(2))
+        assertNotNull(delta(2))
         assertNull(delta(2, removals = """["dup","dup"]"""))
         assertNull(delta(2, upserts = """[null]"""))
         assertNull(delta(2, removals = """[true]"""))

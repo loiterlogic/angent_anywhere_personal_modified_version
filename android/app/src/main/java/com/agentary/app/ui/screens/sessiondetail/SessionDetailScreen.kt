@@ -25,14 +25,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material3.SnackbarDuration
@@ -51,7 +49,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -70,7 +67,6 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -99,8 +95,6 @@ import com.agentary.app.feature.sessiondetail.SessionMeta
 import com.agentary.app.feature.sessiondetail.SessionDetailState
 import com.agentary.app.feature.sessiondetail.SessionRuntimeStatus
 import com.agentary.app.feature.sessiondetail.SessionTimelineState
-import com.agentary.app.feature.sessiondetail.SessionUsageReader
-import com.agentary.app.feature.usage.UsageController
 import com.agentary.app.feature.sessiondetail.TimelineAttachment
 import com.agentary.app.feature.sessiondetail.TimelineMessage
 import com.agentary.app.feature.sessiondetail.beginSnapshotLoad
@@ -138,7 +132,6 @@ import com.agentary.app.feature.sessiondetail.SESSION_STEER_CAPABILITY
 import com.agentary.app.feature.sessiondetail.MessageDelivery
 import com.agentary.app.feature.sessiondetail.QUEUEABLE_RUNTIME_STATUSES
 import com.agentary.app.feature.sessiondetail.SteerRejected
-import com.agentary.app.feature.sessiondetail.mergeQueueState
 import com.agentary.app.feature.sessiondetail.messageMustWait
 import com.agentary.app.feature.sessiondetail.selectionOptions
 import com.agentary.app.feature.sessiondetail.modelSelectionOptions
@@ -162,6 +155,9 @@ import com.agentary.app.navigation.AppDestination
 import com.agentary.app.feature.sessiondetail.MessageAuthor
 import com.agentary.app.ui.designsystem.AABottomSheet
 import com.agentary.app.ui.designsystem.AABottomSheetItem
+import com.agentary.app.ui.designsystem.AAButton
+import com.agentary.app.ui.designsystem.AAButtonStyle
+import com.agentary.app.ui.designsystem.AARadius
 import com.agentary.app.ui.designsystem.AAToastHost
 import com.agentary.app.ui.designsystem.AAToastVisuals
 import com.agentary.app.ui.designsystem.LocalAAColors
@@ -170,14 +166,18 @@ import com.agentary.app.ui.designsystem.ScreenScaffold
 import com.agentary.app.ui.designsystem.noRippleClickable
 import com.agentary.app.ui.screens.devices.DeviceConfirmDialog
 import com.agentary.app.ui.screens.files.RemoteFilePreviewDialog
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.io.File
-import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -203,8 +203,6 @@ internal fun SessionDetailScreen(
     composerDraftStore: SessionComposerDraftStore,
     backHandlingEnabled: Boolean = true,
     onSessionChanged: (AgentSession) -> Unit = {},
-    usageController: UsageController? = null,
-    usageReader: SessionUsageReader = remember { SessionUsageReader() },
     wideLayout: Boolean = false,
     onOpenSessionId: (String) -> Unit = {},
 ) {
@@ -227,8 +225,6 @@ internal fun SessionDetailScreen(
                 realtimeController = realtimeController,
                 filesController = filesController,
                 composerDraftStore = composerDraftStore,
-                usageController = usageController,
-                usageReader = usageReader,
                 wideLayout = wideLayout,
                 backHandlingEnabled = backHandlingEnabled,
                 onSessionChanged = { if (active.get() && (visit == null || controller.isCurrentVisit(visit))) onSessionChanged(it) },
@@ -266,8 +262,6 @@ private fun SessionDetailVisit(
     onSessionChanged: (AgentSession) -> Unit = {},
     visit: com.agentary.app.feature.sessiondetail.SessionVisit?,
     isVisitActive: () -> Boolean,
-    usageController: UsageController? = null,
-    usageReader: SessionUsageReader = remember { SessionUsageReader() },
     wideLayout: Boolean = false,
     onOpenSessionId: (String) -> Unit = {},
 ) {
@@ -291,6 +285,7 @@ private fun SessionDetailVisit(
     val clipboard = LocalClipboardManager.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
+    val runtimeRefreshJob = remember(sessionId) { AtomicReference<Job?>(null) }
     val currentDevices by rememberUpdatedState(devices)
     val currentOnSessionChanged by rememberUpdatedState(onSessionChanged)
     val focusManager = LocalFocusManager.current
@@ -316,6 +311,11 @@ private fun SessionDetailVisit(
     var streamLatestRequest by remember(sessionId) { mutableStateOf(0) }
     var attachments by remember(composerDraftSessionId) { mutableStateOf(restoredComposerDraft.attachments) }
     var retryClientMessageId by remember(composerDraftSessionId) { mutableStateOf(restoredComposerDraft.clientMessageId) }
+    // Failed local sends stay retryable with their original attachments even
+    // after the composer moves on to a new draft.
+    var failedSendAttachments by remember(composerDraftSessionId) {
+        mutableStateOf(mapOf<String, List<PendingAttachment>>())
+    }
     var preparedSessionCreating by remember(preparedSession) { mutableStateOf(false) }
     var preparedSelections by remember(preparedSession) { mutableStateOf(preparedSession?.selections ?: NewSessionSelections()) }
     var preparedModelOptions by remember(preparedSession) {
@@ -340,6 +340,7 @@ private fun SessionDetailVisit(
     var permissionCatalogRefreshKey by remember(sessionId) { mutableStateOf<String?>(null) }
     val refetchInFlight = remember(sessionId) { AtomicBoolean(false) }
     val olderInFlight = remember(sessionId) { AtomicBoolean(false) }
+    val attachmentUploadSlots = remember { Semaphore(2) }
 
     var appVisible by remember(lifecycleOwner) {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
@@ -396,32 +397,12 @@ private fun SessionDetailVisit(
         }
     }
 
-    // Usage follows the platform session's native id and one read per settled turn.
-    var usageSession by remember(sessionId) { mutableStateOf(usageReader.read(sessionId.orEmpty(), null)) }
-    var usageSheetOpen by remember(sessionId) { mutableStateOf(false) }
-    val usageDisplay = usageSession?.display
-    LaunchedEffect(sessionId, state.runtime.status, usageController) {
-        val id = sessionId ?: return@LaunchedEffect
-        val nativeId = state.runtime.externalSessionId?.takeIf(String::isNotBlank) ?: return@LaunchedEffect
-        val settled = state.runtime.status !in setOf(
-            com.agentary.app.feature.sessiondetail.SessionRuntimeStatus.Running,
-            com.agentary.app.feature.sessiondetail.SessionRuntimeStatus.Pending,
-        )
-        if (!settled || !usageReader.isStale(id)) return@LaunchedEffect
-        val controller = usageController ?: return@LaunchedEffect
-        controller.session("dsh", nativeId).onSuccess { loaded ->
-            usageReader.store(id, loaded)
-            if (isVisitActive()) usageSession = loaded
-        }
-    }
-
     androidx.compose.runtime.SideEffect { if (visit?.active == true) visit.latestState = state }
     DisposableEffect(visit) {
         onDispose { if (visit != null) controller.closeVisit(visit, state) }
     }
 
-    fun hasLiveOperationFacts(): Boolean = appVisible && isVisitActive() && state.liveMetaConfirmed &&
-        state.realtime.connected && !state.realtime.recovering
+    fun hasLiveOperationFacts(): Boolean = appVisible && isVisitActive() && state.liveMetaConfirmed
 
     fun invalidateAccess(error: Throwable): Boolean {
         if (error !is com.agentary.app.api.ApiException || error.statusCode !in listOf(403, 404)) return false
@@ -438,16 +419,30 @@ private fun SessionDetailVisit(
     LaunchedEffect(sessionId, appVisible, state.liveMetaConfirmed) {
         val id = sessionId ?: return@LaunchedEffect
         if (!appVisible || !state.liveMetaConfirmed) return@LaunchedEffect
+        var failureBackoff = 3_000L
         while (isVisitActive()) {
+            var failed = false
             controller.loadGoal(id).onSuccess { observed ->
+                failureBackoff = 3_000L
                 if (isVisitActive() && observed.revision >= (goalState?.revision ?: -1)) goalState = observed
             }.onFailure { error ->
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                failed = true
                 // Older Servers may not expose goals; only a session-specific 404 revokes access.
                 if (error !is com.agentary.app.api.ApiException || error.statusCode != 404 ||
                     error.message.equals("session not found", ignoreCase = true)
                 ) invalidateAccess(error)
             }
-            delay(3000)
+            if (failed) {
+                // Back off transient read failures instead of retrying every 3s.
+                delay(failureBackoff)
+                failureBackoff = (failureBackoff * 2).coerceAtMost(30_000L)
+            } else {
+                // Goal events drive live changes; only an active goal needs the
+                // frequent calibration read. Idle sessions stay on a slow check.
+                val activeGoal = goalState?.goal?.status == "active" || goalState?.pendingOperationId != null
+                delay(if (activeGoal) 3_000L else 30_000L)
+            }
         }
     }
 
@@ -597,7 +592,7 @@ private fun SessionDetailVisit(
         clientMessageId: String? = retryClientMessageId,
     ) {
         if (!isVisitActive()) return
-        composerDraftStore.save(composerDraftSessionId, nextDraft, nextAttachments, clientMessageId)
+        composerDraftStore.update(composerDraftSessionId, nextDraft, nextAttachments, clientMessageId)
     }
 
     fun setComposerDraft(nextDraft: String) {
@@ -620,6 +615,23 @@ private fun SessionDetailVisit(
         retryClientMessageId = null
     }
 
+    data class ComposerSendSnapshot(
+        val text: String,
+        val attachments: List<PendingAttachment>,
+        val clientMessageId: String,
+    )
+
+    fun snapshotComposer(text: String, attachments: List<PendingAttachment>, clientMessageId: String) =
+        ComposerSendSnapshot(text, attachments, clientMessageId)
+
+    /** Success belongs to the submitted snapshot, not to whatever is typed now. */
+    fun clearComposerIfUnchanged(snapshot: ComposerSendSnapshot) {
+        if (!isVisitActive()) return
+        if (draft == snapshot.text && attachments == snapshot.attachments) {
+            clearComposerDraft()
+        }
+    }
+
     fun updateAttachment(id: String, transform: (PendingAttachment) -> PendingAttachment) {
         val nextAttachments = attachments.updateItemById(id, PendingAttachment::id, transform)
         setComposerAttachments(nextAttachments)
@@ -627,10 +639,11 @@ private fun SessionDetailVisit(
 
     fun uploadPendingAttachment(attachment: PendingAttachment) {
         val id = sessionId
-        if (id == null && preparedSession != null) {
-            scope.launch {
+        if (id == null && preparedSession == null) return
+        scope.launch {
+            attachmentUploadSlots.withPermit {
                 val uploadPart = try {
-                    withContext(Dispatchers.IO) { context.uploadPart(attachment) }
+                    withContext(Dispatchers.IO) { context.attachmentUploadPart(attachment) }
                 } catch (error: Exception) {
                     updateAttachment(attachment.id) {
                         it.copy(
@@ -638,63 +651,78 @@ private fun SessionDetailVisit(
                             errorMessage = error.message ?: context.getString(R.string.session_attachment_read_failed),
                         )
                     }
-                    return@launch
+                    return@withPermit
                 }
-                updateAttachment(attachment.id) {
-                    it.copy(
-                        uploadState = AttachmentUploadState.Uploaded,
-                        remote = uploadPart.toLocalTimelineAttachment(attachment.uri),
-                        errorMessage = null,
-                    )
+                if (id == null) {
+                    controller.uploadDraftAttachments(listOf(uploadPart))
+                        .onSuccess { uploaded ->
+                            val remote = uploaded.attachments.firstOrNull()
+                            updateAttachment(attachment.id) {
+                                if (remote == null) {
+                                    it.copy(
+                                        uploadState = AttachmentUploadState.Failed,
+                                        uploadId = null,
+                                        errorMessage = context.getString(R.string.session_attachment_upload_empty),
+                                    )
+                                } else {
+                                    it.copy(
+                                        uploadState = AttachmentUploadState.Uploaded,
+                                        remote = remote,
+                                        uploadId = uploaded.uploadId,
+                                        errorMessage = null,
+                                    )
+                                }
+                            }
+                        }
+                        .onFailure { error ->
+                            updateAttachment(attachment.id) {
+                                it.copy(
+                                    uploadState = AttachmentUploadState.Failed,
+                                    uploadId = null,
+                                    errorMessage = attachmentErrorMessage(error, R.string.session_attachment_upload_failed),
+                                )
+                            }
+                        }
+                    return@withPermit
                 }
-            }
-            return
-        }
-        if (id == null) return
-        scope.launch {
-            val uploadPart = try {
-                withContext(Dispatchers.IO) { context.uploadPart(attachment) }
-            } catch (error: Exception) {
-                updateAttachment(attachment.id) {
-                    it.copy(
-                        uploadState = AttachmentUploadState.Failed,
-                        errorMessage = error.message ?: context.getString(R.string.session_attachment_read_failed),
-                    )
-                }
-                return@launch
-            }
-            controller.uploadAttachments(id, listOf(uploadPart))
-                .onSuccess { uploaded ->
-                    val remote = uploaded.firstOrNull()
-                    updateAttachment(attachment.id) {
-                        if (remote == null) {
+                controller.uploadAttachments(id, listOf(uploadPart))
+                    .onSuccess { uploaded ->
+                        val remote = uploaded.firstOrNull()
+                        updateAttachment(attachment.id) {
+                            if (remote == null) {
+                                it.copy(
+                                    uploadState = AttachmentUploadState.Failed,
+                                    errorMessage = context.getString(R.string.session_attachment_upload_empty),
+                                )
+                            } else {
+                                it.copy(
+                                    uploadState = AttachmentUploadState.Uploaded,
+                                    remote = remote,
+                                    errorMessage = null,
+                                )
+                            }
+                        }
+                    }
+                    .onFailure { error ->
+                        updateAttachment(attachment.id) {
                             it.copy(
                                 uploadState = AttachmentUploadState.Failed,
-                                errorMessage = context.getString(R.string.session_attachment_upload_empty),
-                            )
-                        } else {
-                            it.copy(
-                                uploadState = AttachmentUploadState.Uploaded,
-                                remote = remote,
-                                errorMessage = null,
+                                errorMessage = attachmentErrorMessage(error, R.string.session_attachment_upload_failed),
                             )
                         }
                     }
-                }
-                .onFailure { error ->
-                    updateAttachment(attachment.id) {
-                        it.copy(
-                            uploadState = AttachmentUploadState.Failed,
-                            errorMessage = attachmentErrorMessage(error, R.string.session_attachment_upload_failed),
-                        )
-                    }
-                }
+            }
         }
     }
 
     fun retryPendingAttachment(attachment: PendingAttachment) {
         updateAttachment(attachment.id) {
-            it.copy(uploadState = AttachmentUploadState.Uploading, remote = null, errorMessage = null)
+            it.copy(
+                uploadState = AttachmentUploadState.Uploading,
+                remote = null,
+                uploadId = null,
+                errorMessage = null,
+            )
         }
         uploadPendingAttachment(attachment)
     }
@@ -727,6 +755,7 @@ private fun SessionDetailVisit(
                 it.copy(
                     uploadState = AttachmentUploadState.Uploading,
                     remote = null,
+                    uploadId = null,
                     errorMessage = null,
                 )
             }
@@ -811,8 +840,16 @@ private fun SessionDetailVisit(
                     } else {
                         // Persist the unmerged page, not a cursor advanced by in-flight WS events.
                         if (visit != null) controller.rememberOfflineHistory(visit, loaded)
-                        state = controller.mergeSnapshotWithLiveState(id, loaded, state, requestState, replaceHistory)
-                            .completeSnapshotLoad()
+                        val live = state
+                        val merged = withContext(Dispatchers.Default) {
+                            controller.mergeSnapshotWithLiveState(id, loaded, live, requestState, replaceHistory)
+                        }
+                        if (!isVisitActive()) return@fold false
+                        state = (if (state === live) {
+                            merged
+                        } else {
+                            controller.mergeSnapshotWithLiveState(id, loaded, state, requestState, replaceHistory)
+                        }).completeSnapshotLoad()
                         true
                     }
                 },
@@ -867,7 +904,16 @@ private fun SessionDetailVisit(
                 controller.loadOlder(id, beforeOrderSeq)
                     .onSuccess { older ->
                         if (!isVisitActive() || !appVisible) return@onSuccess
-                        state = controller.applyOlder(id, state, older, historyGeneration)
+                        val current = state
+                        val merged = withContext(Dispatchers.Default) {
+                            controller.applyOlder(id, current, older, historyGeneration)
+                        }
+                        if (!isVisitActive() || !appVisible) return@onSuccess
+                        state = if (state === current) {
+                            merged
+                        } else {
+                            controller.applyOlder(id, state, older, historyGeneration)
+                        }
                     }
                     .onFailure { error ->
                         if (!isVisitActive() || invalidateAccess(error)) return@onFailure
@@ -888,29 +934,45 @@ private fun SessionDetailVisit(
         }
     }
 
-    fun sendText(text: String, delivery: MessageDelivery = MessageDelivery.Send) {
+    fun sendText(
+        text: String,
+        delivery: MessageDelivery = MessageDelivery.Send,
+        explicitClientMessageId: String? = null,
+        explicitAttachments: List<PendingAttachment>? = null,
+    ) {
         val pending = preparedSession
         if (pending != null) {
             if (preparedSessionCreating) return
             val message = text.trim()
-            val pendingAttachments = attachments
+            val pendingAttachments = explicitAttachments ?: attachments
             if (message.isBlank() && pendingAttachments.isEmpty()) return
-            val clientMessageId = retryClientMessageId ?: "opt_${UUID.randomUUID()}"
+            val clientMessageId = explicitClientMessageId ?: retryClientMessageId ?: "opt_${UUID.randomUUID()}"
+            val sendSnapshot = snapshotComposer(text, pendingAttachments, clientMessageId)
             val localSessionId = pending.localSessionId
             preparedSessionCreating = true
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             unfocusComposer()
             forceLatestRequest += 1
             scope.launch {
-                val inlineAttachments = try {
-                    withContext(Dispatchers.IO) {
-                        pendingAttachments.map { attachment ->
-                            context.uploadPart(attachment).toNewSessionAttachmentPart()
-                        }
+                val inlineAttachments = pendingAttachments.mapNotNull { attachment ->
+                    val remote = attachment.remote
+                    val uploadId = attachment.uploadId
+                    if (remote == null || uploadId == null) {
+                        null
+                    } else {
+                        NewSessionAttachmentPart(
+                            uploadId = uploadId,
+                            fileId = remote.fileId,
+                            name = remote.name,
+                            mediaType = remote.mediaType,
+                            size = remote.size,
+                            sha256 = remote.sha256,
+                        )
                     }
-                } catch (error: Exception) {
+                }
+                if (inlineAttachments.size != pendingAttachments.size) {
                     preparedSessionCreating = false
-                    showError(error.message ?: context.getString(R.string.session_attachment_read_failed))
+                    showError(context.getString(R.string.session_attachment_upload_failed))
                     return@launch
                 }
                 val optimisticAttachments = pendingAttachments.mapNotNull { attachment ->
@@ -925,7 +987,7 @@ private fun SessionDetailVisit(
                     clientMessageId = clientMessageId,
                     attachments = optimisticAttachments,
                 )
-                clearComposerDraft()
+                clearComposerIfUnchanged(sendSnapshot)
                 when (
                     val outcome = onCreatePreparedSession(
                         pending.firstMessageRequest(
@@ -945,15 +1007,15 @@ private fun SessionDetailVisit(
                         )
                         if (com.agentary.app.feature.sessiondetail.PlanningCommand.parse(message)?.command == "enter_plan") controller.clearPlanningEntry(localSessionId)
                         controller.bindOptimisticSession(localSessionId, outcome.session.id)
-                        clearComposerDraft()
+                        clearComposerIfUnchanged(sendSnapshot)
+                        failedSendAttachments = failedSendAttachments - clientMessageId
                         onPreparedSessionCreated(outcome.session)
                     }
                     is NewSessionCreateOutcome.Failed -> {
                         preparedSessionCreating = false
-                        draft = message
-                        attachments = pendingAttachments
-                        retryClientMessageId = clientMessageId
-                        saveComposerDraft(message, pendingAttachments, clientMessageId)
+                        // Leave the composer alone: the failed bubble keeps the
+                        // original text, attachments and clientMessageId for retry.
+                        failedSendAttachments = failedSendAttachments + (clientMessageId to pendingAttachments)
                         val rawMessage = runtimeOperationErrorMessage(context, outcome.error, R.string.new_session_create_failed)
                         val errorMessage = rawMessage
                             .takeUnless(::isInternalRuntimeError)
@@ -985,8 +1047,9 @@ private fun SessionDetailVisit(
             showError(context.getString(R.string.session_send_unavailable))
             return
         }
-        val clientMessageId = retryClientMessageId ?: "opt_${UUID.randomUUID()}"
-        val pendingAttachments = attachments
+        val clientMessageId = explicitClientMessageId ?: retryClientMessageId ?: "opt_${UUID.randomUUID()}"
+        val pendingAttachments = explicitAttachments ?: attachments
+        val sendSnapshot = snapshotComposer(text, pendingAttachments, clientMessageId)
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         if (delivery == MessageDelivery.Queue || delivery == MessageDelivery.Interrupt) {
             // The Server keeps the message until the session can take it: the
@@ -1006,17 +1069,16 @@ private fun SessionDetailVisit(
                     delivery = delivery,
                 ).onSuccess { result ->
                     if (!isVisitActive()) return@onSuccess
-                    clearComposerDraft()
+                    clearComposerIfUnchanged(sendSnapshot)
                     if (result.queued) {
-                        state = state.copy(queue = mergeQueueState(state.queue, result.queue))
+                        state = controller.applyQueueObservation(id, state, result.queue)
                     } else {
                         // The session was idle after all; the message started a turn.
                         forceLatestRequest += 1
                     }
                 }.onFailure { error ->
                     if (!isVisitActive() || invalidateAccess(error)) return@onFailure
-                    retryClientMessageId = clientMessageId
-                    saveComposerDraft(text, pendingAttachments, clientMessageId)
+                    retryClientMessageId = if (draft == sendSnapshot.text && attachments == sendSnapshot.attachments) clientMessageId else null
                     showError(
                         error.message?.takeUnless(::isInternalRuntimeError)
                             ?: context.getString(R.string.session_send_failed),
@@ -1050,13 +1112,15 @@ private fun SessionDetailVisit(
             controller.sendMessage(id, text, clientMessageId, uploadedAttachments = uploadedAttachments, delivery = delivery)
                 .onSuccess { result ->
                     if (!isVisitActive()) return@onSuccess
-                    clearComposerDraft()
+                    clearComposerIfUnchanged(sendSnapshot)
+                    failedSendAttachments = failedSendAttachments - clientMessageId
                     state = controller.markOptimisticMessage(
                         sessionId = id,
                         state = state,
                         clientMessageId = clientMessageId,
                         status = if (result.outboxQueued) "pending" else "running",
                         attachments = optimisticAttachments.ifEmpty { result.attachments },
+                        localOutboxWaiting = result.outboxQueued,
                     )
                 }
                 .onFailure { error ->
@@ -1068,11 +1132,11 @@ private fun SessionDetailVisit(
                             if (error is SteerRejected) R.string.session_steer_failed else R.string.session_send_failed,
                         )
                     if (controller.hasServerEcho(state, clientMessageId)) {
-                        clearComposerDraft()
+                        clearComposerIfUnchanged(sendSnapshot)
                         return@onFailure
                     }
-                    retryClientMessageId = clientMessageId
-                    saveComposerDraft(text, pendingAttachments, clientMessageId)
+                    retryClientMessageId = if (draft == sendSnapshot.text && attachments == sendSnapshot.attachments) clientMessageId else null
+                    failedSendAttachments = failedSendAttachments + (clientMessageId to pendingAttachments)
                     state = controller.markOptimisticMessage(
                         sessionId = id,
                         state = state,
@@ -1087,7 +1151,19 @@ private fun SessionDetailVisit(
 
     LaunchedEffect(state.messages, retryClientMessageId) {
         val retryId = retryClientMessageId ?: return@LaunchedEffect
-        if (controller.hasServerEcho(state, retryId)) clearComposerDraft()
+        if (controller.hasServerEcho(state, retryId)) {
+            // The echo confirms an old retry; only clear input that still
+            // belongs to that retry, never a newer draft typed meanwhile.
+            val echoed = state.messages.firstOrNull {
+                !it.optimistic && it.author == MessageAuthor.User && it.clientMessageId == retryId
+            }
+            if (echoed != null && draft == echoed.text) {
+                clearComposerDraft()
+            } else {
+                retryClientMessageId = null
+                failedSendAttachments = failedSendAttachments - retryId
+            }
+        }
     }
 
     fun interrupt() {
@@ -1096,9 +1172,13 @@ private fun SessionDetailVisit(
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         state = state.copy(interrupting = true, actionError = null)
         scope.launch {
-            controller.interrupt(id)
-                .onSuccess {
+            controller.interrupt(id, state.runtime.runId)
+                .onSuccess { queued ->
                     state = state.copy(interrupting = false)
+                    if (queued) {
+                        val message = context.getString(R.string.session_interrupt_queued)
+                        showError(message)
+                    }
                 }
                 .onFailure { error ->
                     val message = error.message ?: context.getString(R.string.session_interrupt_failed)
@@ -1135,15 +1215,15 @@ private fun SessionDetailVisit(
         }
         val id = sessionId ?: return
         state = state.copy(catalogs = state.catalogs.beginModel(id))
-        val key = state.catalogs.requestKey ?: return
+        val key = state.catalogs.modelRequestKey ?: return
         scope.launch {
             controller.loadSessionModelCatalog(id)
                 .onSuccess { catalog ->
-                    if (sessionId != id || state.catalogs.requestKey != key) return@onSuccess
+                    if (sessionId != id || state.catalogs.modelRequestKey != key) return@onSuccess
                     state = state.copy(catalogs = state.catalogs.applyModel(key, catalog))
                 }
                 .onFailure { error ->
-                    if (sessionId != id || state.catalogs.requestKey != key) return@onFailure
+                    if (sessionId != id || state.catalogs.modelRequestKey != key) return@onFailure
                     state = state.copy(
                         catalogs = state.catalogs.failModel(
                             key,
@@ -1190,15 +1270,15 @@ private fun SessionDetailVisit(
         }
         val id = sessionId ?: return
         state = state.copy(catalogs = state.catalogs.beginPermission(id))
-        val key = state.catalogs.requestKey ?: return
+        val key = state.catalogs.permissionRequestKey ?: return
         scope.launch {
             controller.loadSessionPermissionCatalog(id)
                 .onSuccess { catalog ->
-                    if (sessionId != id || state.catalogs.requestKey != key) return@onSuccess
+                    if (sessionId != id || state.catalogs.permissionRequestKey != key) return@onSuccess
                     state = state.copy(catalogs = state.catalogs.applyPermission(key, catalog))
                 }
                 .onFailure { error ->
-                    if (sessionId != id || state.catalogs.requestKey != key) return@onFailure
+                    if (sessionId != id || state.catalogs.permissionRequestKey != key) return@onFailure
                     state = state.copy(
                         catalogs = state.catalogs.failPermission(
                             key,
@@ -1356,6 +1436,7 @@ private fun SessionDetailVisit(
                 Lifecycle.Event.ON_START -> appVisible = true
                 Lifecycle.Event.ON_STOP -> {
                     appVisible = false
+                    composerDraftStore.flush(composerDraftSessionId)
                     state = state.withoutLiveAuthority().copy(realtime = state.realtime.copy(connected = false))
                     goalState = null
                 }
@@ -1364,6 +1445,7 @@ private fun SessionDetailVisit(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            composerDraftStore.flush(composerDraftSessionId)
             refetchInFlight.set(false)
             olderInFlight.set(false)
             lifecycleOwner.lifecycle.removeObserver(observer)
@@ -1387,19 +1469,20 @@ private fun SessionDetailVisit(
         if (sessionId == null || !appVisible) return@LaunchedEffect
         if (!state.initialized) {
             // Disk and HTTP race. A slow decryption must not overwrite a network result.
-            var historyRequestFinished = false
             val disk = launch {
                 if (visit == null) return@launch
                 val restored = controller.readOfflineHistory(visit) ?: return@launch
                 if (isVisitActive() && appVisible && !state.initialized) {
                     val optimistic = state.messages.filter { it.optimistic }
-                    state = restored.copy(initialized = historyRequestFinished, sending = state.sending,
+                    // The cached page is immediately usable: mark the visit initialized
+                    // so the realtime subscription starts from its saved cursor without
+                    // waiting for the HTTP snapshot. The snapshot still runs and merges.
+                    state = restored.copy(initialized = true, sending = state.sending,
                         meta = restored.meta.copy(offlinePreview = true),
                         timeline = restored.timeline.copy(messages = restored.messages + optimistic))
                 }
             }
             if (loadInitialSnapshot()) disk.cancel()
-            historyRequestFinished = true
         }
     }
 
@@ -1412,18 +1495,39 @@ private fun SessionDetailVisit(
             cursor = { withContext(Dispatchers.Main.immediate) { state.realtime.cursor } },
             onEvents = { events ->
                 if (!isVisitActive() || sessionId != id || !appVisible) return@start
+                // Timeline item conversion/merging is the expensive part; it does not
+                // need the main thread. Compose state is still read and written there.
+                val hasTimeline = events.any { it.type.startsWith("timeline.") }
+                val observed = withContext(Dispatchers.Main.immediate) {
+                    if (!isVisitActive() || !appVisible) return@withContext null
+                    state to currentDevices
+                } ?: return@start
+                val (before, devices) = observed
+                val reduced = if (hasTimeline) {
+                    withContext(Dispatchers.Default) {
+                        controller.reduceRealtimeEvents(before, events, devices)
+                    }
+                } else {
+                    null
+                }
                 withContext(Dispatchers.Main.immediate) {
                     for(event in events) {
                         val observed=event.payload.goal
                         if(event.sessionId==id && observed!=null && (goalState==null || observed.revision>=goalState!!.revision))goalState=observed
                     }
                     if (!isVisitActive() || !appVisible) return@withContext
-                    val before = state
-                    state = controller.applyRealtimeEvents(state, events, currentDevices)
-                    if (latestTimelineItemChanged(before.messages, state.messages) || before.notices != state.notices) {
+                    val previous = state
+                    val next = if (reduced != null && previous === before) {
+                        reduced
+                    } else {
+                        controller.applyRealtimeEvents(previous, events, devices)
+                    }
+                    controller.rememberOptimisticMessages(id, next)
+                    state = next
+                    if (latestTimelineItemChanged(previous.messages, next.messages) || previous.notices != next.notices) {
                         streamLatestRequest += 1
                     }
-                    if (state.liveMetaConfirmed && state.session != before.session) state.session?.let(currentOnSessionChanged)
+                    if (next.liveMetaConfirmed && next.session != previous.session) next.session?.let(currentOnSessionChanged)
                 }
             },
             onCursorAdvanced = { cursor ->
@@ -1443,6 +1547,13 @@ private fun SessionDetailVisit(
             onSnapshotRequired = { _ ->
                 withContext(Dispatchers.Main.immediate) {
                     if (!isVisitActive() || !appVisible) throw kotlinx.coroutines.CancellationException()
+                    // The realtime subscription may start from a disk cursor while the
+                    // first snapshot is still in flight; that load will advance the
+                    // cursor, so wait for it instead of failing the subscription.
+                    while (refetchInFlight.get()) {
+                        kotlinx.coroutines.delay(20)
+                    }
+                    if (!isVisitActive() || !appVisible) throw kotlinx.coroutines.CancellationException()
                     check(loadInitialSnapshot(replaceHistory = true)) {
                         context.getString(R.string.session_load_messages_failed)
                     }
@@ -1450,24 +1561,30 @@ private fun SessionDetailVisit(
             },
             onRuntimeRefreshRequired = { connectionGeneration, refreshGeneration ->
                 if (isVisitActive() && sessionId == id && appVisible) {
-                    val requestState = withContext(Dispatchers.Main.immediate) { state }
-                    controller.observeRuntimeLiveDomains(id, currentDevices, requestState,
-                        onAccessRevoked = { error ->
-                            withContext(Dispatchers.Main.immediate) { invalidateAccess(error) }
-                        },
-                    ) { apply ->
-                        withContext(Dispatchers.Main.immediate) {
-                            if (isVisitActive() && sessionId == id && appVisible &&
-                                realtimeController.isCurrentRuntimeRefresh(connectionGeneration, refreshGeneration)
-                            ) {
-                                val before = state
-                                state = apply(state)
-                                if (state.liveMetaConfirmed && (!before.liveMetaConfirmed || state.session != before.session)) {
-                                    state.session?.let(currentOnSessionChanged)
+                    // Called inside the ordered event consumer: start the REST refresh
+                    // separately so its reads never hold up session event delivery.
+                    val job = scope.launch(start = CoroutineStart.LAZY) {
+                        val requestState = withContext(Dispatchers.Main.immediate) { state }
+                        controller.observeRuntimeLiveDomains(id, currentDevices, requestState,
+                            onAccessRevoked = { error ->
+                                withContext(Dispatchers.Main.immediate) { invalidateAccess(error) }
+                            },
+                        ) { apply ->
+                            withContext(Dispatchers.Main.immediate) {
+                                if (isVisitActive() && sessionId == id && appVisible &&
+                                    realtimeController.isCurrentRuntimeRefresh(connectionGeneration, refreshGeneration)
+                                ) {
+                                    val before = state
+                                    state = apply(state)
+                                    if (state.liveMetaConfirmed && (!before.liveMetaConfirmed || state.session != before.session)) {
+                                        state.session?.let(currentOnSessionChanged)
+                                    }
                                 }
                             }
                         }
                     }
+                    runtimeRefreshJob.getAndSet(job)?.cancel()
+                    job.start()
                 }
             },
             onAccessRevoked = { error ->
@@ -1476,18 +1593,9 @@ private fun SessionDetailVisit(
             onConnectionChanged = { connected, recovering, attempt, error ->
                 scope.launch {
                     if (!isVisitActive() || sessionId != id) return@launch
-                    if (!connected) {
-                        state = state.withoutLiveAuthority()
-                        goalState = null
-                    }
-                    state = state.copy(
-                        realtime = state.realtime.copy(
-                            connected = connected,
-                            recovering = recovering,
-                            reconnectAttempt = attempt,
-                            lastErrorMessage = error,
-                        ),
-                    )
+                    // A socket reconnect is not a device-offline event: keep the
+                    // live facts observed over HTTP so the composer stays usable.
+                    state = state.applyRealtimeConnection(connected, recovering, attempt, error)
                 }
             },
         ).join()
@@ -1543,6 +1651,11 @@ private fun SessionDetailVisit(
         SessionRuntimeStatus.Blocked,
         SessionRuntimeStatus.Disconnected,
     )
+    // Typing is always available so a draft can be composed while the network,
+    // runtime status or capability facts are still settling. Only the send
+    // action requires fresh runtime facts; a read-only subagent still keeps
+    // the composer hidden.
+    val textInputEnabled = isPreparedSession || state.session?.isSubagent != true
     val inputEnabled = if (isPreparedSession) {
         true
     } else {
@@ -1627,6 +1740,9 @@ private fun SessionDetailVisit(
     val modelSelection = modelOptions.validatedSelection(
         if (isPreparedSession) preparedSelections.model
         else optimisticSelections["model"] ?: state.runtime.selections["model"],
+        // Imported sessions (e.g. Claude Code) report no explicit model
+        // selection; show the catalog's default instead of "模型未同步".
+        defaultWhenMissing = !isPreparedSession,
     )
     val permissionSelection = permissionOptions.validatedSelection(
         if (isPreparedSession) preparedSelections.permission
@@ -1901,18 +2017,16 @@ private fun SessionDetailVisit(
     // `/plan` is parsed by AA, not run by the runtime; offer it wherever planning is usable.
     val planningUsable = connectorOnline && state.capabilities.isUsable("session.planning", runtimeId, runtimeType)
     val planCommandTitle = stringResource(R.string.planning_command_title)
-    val planCommandDescription = stringResource(R.string.planning_command_description)
     val planCommandHint = stringResource(R.string.planning_command_hint)
-    val planCommand = remember(planCommandTitle, planCommandDescription, planCommandHint) {
+    val planCommand = remember(planCommandTitle, planCommandHint) {
         RuntimeCommand(
-            id = "plan", title = planCommandTitle, description = planCommandDescription, aliases = emptyList(), category = null,
+            id = "plan", title = planCommandTitle, description = null, aliases = emptyList(), category = null,
             scope = "session", enabled = true, disabledReason = null, acceptsArgs = true, argsSchema = null,
             metadata = mapOf("ui" to mapOf("kind" to "execute", "argumentHint" to planCommandHint)),
         )
     }
-    val goalCommandDescription = stringResource(R.string.goal_command_description)
     val goalCommandHint = stringResource(R.string.goal_objective)
-    val goalCommand = remember(planCommand, goalCommandDescription, goalCommandHint) { planCommand.copy(id="goal", title="/goal", description=goalCommandDescription, metadata=mapOf("ui" to mapOf("kind" to "execute", "argumentHint" to goalCommandHint))) }
+    val goalCommand = remember(planCommand, goalCommandHint) { planCommand.copy(id="goal", title="/goal", description=null, metadata=mapOf("ui" to mapOf("kind" to "execute", "argumentHint" to goalCommandHint))) }
     val offeredCommands = remember(state.commands.commands, planningUsable, goalUsable, planCommand, goalCommand) {
         val base = if (planningUsable && state.commands.commands.none { it.id == "plan" }) listOf(planCommand) + state.commands.commands else state.commands.commands
         if(goalUsable) listOf(goalCommand) + base.filter { it.id != "goal" } else base
@@ -1998,40 +2112,39 @@ private fun SessionDetailVisit(
                 QueueAction.Clear -> controller.clearQueue(id)
             }
             if (planningSession != id) return@launch
-            result.onSuccess { state = state.copy(queue = mergeQueueState(state.queue, it)) }
+            result.onSuccess { state = controller.applyQueueObservation(id, state, it) }
                 .onFailure { error ->
                     showError(error.message?.takeIf(String::isNotBlank) ?: context.getString(R.string.session_queue_action_failed))
                     controller.loadQueue(id).onSuccess {
-                        if (planningSession == id) state = state.copy(queue = mergeQueueState(state.queue, it))
+                        if (planningSession == id) state =
+                            controller.applyQueueObservation(id, state, it)
                     }
                 }
             queueBusyId = null
         }
     }
 
-    val replyTarget = state.session?.runtimeLabel?.takeIf { it.isNotBlank() }
-        ?: stringResource(R.string.session_agent_fallback)
     val placeholder = when {
-        isPreparedSession -> stringResource(R.string.session_reply_to, replyTarget)
+        isPreparedSession -> stringResource(R.string.session_composer_placeholder)
         state.session != null && !connectorOnline -> stringResource(R.string.session_device_offline_placeholder)
-        blockingNotices.isNotEmpty() -> stringResource(R.string.session_waiting_approval_placeholder)
-        queueMode && runtimeStatus in QUEUEABLE_RUNTIME_STATUSES -> stringResource(R.string.session_queue_placeholder)
+        blockingNotices.isNotEmpty() -> stringResource(R.string.session_composer_placeholder)
+        queueMode && runtimeStatus in QUEUEABLE_RUNTIME_STATUSES -> stringResource(R.string.session_composer_placeholder)
         state.runtime.errorMessage != null -> state.runtime.errorMessage.orEmpty()
         state.runtime.error?.get("code") == "DSH_CONCURRENT_WRITER_DETECTED" ->
             stringResource(R.string.session_dsh_concurrent_writer)
         runtimeStatus == SessionRuntimeStatus.Unknown -> stringResource(R.string.session_runtime_state_unknown)
         runtimeStatus in setOf(SessionRuntimeStatus.Waiting, SessionRuntimeStatus.Pending) ->
-            stringResource(R.string.session_pending_placeholder)
+            stringResource(R.string.session_composer_placeholder)
         runtimeStatus in setOf(SessionRuntimeStatus.Running, SessionRuntimeStatus.Stopping) ->
-            stringResource(R.string.session_busy_placeholder)
+            stringResource(R.string.session_composer_placeholder)
         runtimeStatus in setOf(SessionRuntimeStatus.WaitingApproval, SessionRuntimeStatus.Blocked) ->
-            stringResource(R.string.session_waiting_approval_placeholder)
+            stringResource(R.string.session_composer_placeholder)
         runtimeStatus == SessionRuntimeStatus.Error ->
             runtimeErrorText(context, state.runtime.error?.get("code") as? String, null)
-                ?: stringResource(R.string.session_error_placeholder)
+                ?: stringResource(R.string.session_composer_placeholder)
         runtimeStatus == SessionRuntimeStatus.Disconnected -> stringResource(R.string.session_device_offline_placeholder)
         !canUseSendMessage && !canUseCommands -> stringResource(R.string.session_send_unavailable)
-        inputEnabled -> stringResource(R.string.session_reply_to, replyTarget)
+        inputEnabled -> stringResource(R.string.session_composer_placeholder)
         else -> stringResource(R.string.session_send_unavailable)
     }
     val density = LocalDensity.current
@@ -2085,6 +2198,27 @@ private fun SessionDetailVisit(
                         val planDocs = remember(planning) { planning?.planDocuments().orEmpty() }
                         val latestPlanRevisions = remember(planDocs) { com.agentary.app.feature.sessiondetail.latestPlanRevisions(planDocs) }
                         val hidePlanEcho = remember(planning, planDocs) { { message: TimelineMessage -> com.agentary.app.feature.sessiondetail.isPlanEcho(planning, planDocs, message) } }
+                        val goalOutcome = goalState?.lastOutcome?.takeIf { it.status == "complete" }
+                        val hasPlanningContent = planning != null && (
+                            planning.effectiveMode == "plan" ||
+                                planning.draft != null ||
+                                planning.proposal != null ||
+                                planning.documents.isNotEmpty()
+                            )
+                        val planningSlot: (@Composable () -> Unit)? = if (hasPlanningContent || goalOutcome != null) {
+                            {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    SessionPlanningPanel(state.planning, darkMode)
+                                    goalOutcome?.let { outcome ->
+                                        Text(
+                                            text = stringResource(R.string.goal_achieved, (outcome.seconds ?: 0).toString()),
+                                            style = AAText.caption,
+                                            color = LocalAAColors.current.muted,
+                                        )
+                                    }
+                                }
+                            }
+                        } else null
                         PlanReaderDialog(planReader, darkMode)
                         when {
                             sessionId == null && !isPreparedSession -> EmptyDetailMessage(stringResource(R.string.session_open_from_list))
@@ -2094,17 +2228,14 @@ private fun SessionDetailVisit(
                             state.timeline.errorMessage != null && state.messages.isEmpty() -> {
                                 EmptyDetailMessage(state.timeline.errorMessage.orEmpty())
                             }
-                            state.messages.isEmpty() && (state.planning == null || (state.planning?.effectiveMode != "plan" && state.planning?.draft == null && state.planning?.proposal == null && state.planning?.documents.isNullOrEmpty())) && openInteractions.isEmpty() && !hasOpenNotifications ->
-                                SessionWelcomeMessage()
+                            state.messages.isEmpty() && !hasPlanningContent && openInteractions.isEmpty() && !hasOpenNotifications -> Unit
                             else -> MessageList(
-                                planningContent = { SessionPlanningPanel(state.planning, darkMode)
-                            goalState?.lastOutcome?.takeIf{it.status=="complete"}?.let{outcome->androidx.compose.material3.Text(stringResource(R.string.goal_achieved,(outcome.seconds?:0).toString()),style=androidx.compose.material3.MaterialTheme.typography.labelSmall)} },
+                                planningContent = planningSlot,
                                 planDocuments = planDocs,
                                 planEntry = { document ->
                                     PlanTimelineEntry(planning, document, latestPlanRevisions[document.planId] ?: document.revision, darkMode, onRead = { planReader.value = it })
                                 },
                                 hideMessage = hidePlanEcho,
-                                usageSession = if (usageDisplay?.turnCost != false) usageSession else null,
                                 messages = state.messages,
                                 darkMode = darkMode,
                                 sessionId = sessionId.orEmpty(),
@@ -2140,7 +2271,7 @@ private fun SessionDetailVisit(
                                 respondingNoticeIds = state.respondingNoticeIds,
                                 noticeResponseErrors = noticeResponseErrors,
                                 bottomContentPadding = timelineBottomPadding,
-                                topContentPadding = 74.dp + if (subagentEntryCount != null) SUBAGENT_ENTRY_HEIGHT else 0.dp,
+                                topContentPadding = SessionDetailHeaderHeight + 10.dp + if (subagentEntryCount != null) SUBAGENT_ENTRY_HEIGHT else 0.dp,
                                 hasMore = state.hasMore,
                                 loadingOlder = state.timeline.loadingOlder,
                                 historyError = state.timeline.historyErrorMessage != null,
@@ -2241,7 +2372,7 @@ private fun SessionDetailVisit(
                                     darkMode = darkMode,
                                     draft = draft,
                                     onDraftChange = ::setComposerDraft,
-                                    inputEnabled = inputEnabled,
+                                    inputEnabled = textInputEnabled,
                                     attachmentsEnabled = inputEnabled && canUseAttachments && !commandMode,
                                     canSend = canSend,
                                     sending = state.sending || queueSubmitting,
@@ -2251,6 +2382,7 @@ private fun SessionDetailVisit(
                                     attachments = attachments,
                                     modelCapsuleLabel = modelCapsuleLabel,
                                     effortCapsuleLabel = effortCapsuleLabel,
+                                    contextUsage = state.usage,
                                     onOpenRuntimeSettings = ::openRuntimeSettings,
                                     onPickPhoto = ::openPhotoPicker,
                                     onPickFile = ::openFilePicker,
@@ -2265,14 +2397,6 @@ private fun SessionDetailVisit(
                                     alternativeDeliveries = alternativeDeliveries,
                                     onSendWith = { sendDraft(it) },
                                 )
-                                if (planTarget == null && usageDisplay?.composer != false) {
-                                    SessionComposerCost(
-                                        session = usageSession,
-                                        darkMode = darkMode,
-                                        onOpen = { usageSheetOpen = true },
-                                        modifier = Modifier.padding(top = 6.dp),
-                                    )
-                                }
                             }
                         }
                         SessionDetailHeader(
@@ -2296,7 +2420,7 @@ private fun SessionDetailVisit(
                             SessionSubagentEntry(
                                 count = subagentEntryCount,
                                 onClick = openSubagents,
-                                modifier = Modifier.align(Alignment.TopCenter).padding(top = 54.dp),
+                                modifier = Modifier.align(Alignment.TopCenter).padding(top = SessionDetailHeaderHeight),
                             )
                         }
                         if (previewImage == null) {
@@ -2305,7 +2429,7 @@ private fun SessionDetailVisit(
                                 modifier = Modifier
                                     .align(Alignment.TopCenter)
                                     .padding(
-                                        top = 76.dp + if (subagentEntryCount != null) SUBAGENT_ENTRY_HEIGHT else 0.dp,
+                                        top = SessionDetailHeaderHeight + 12.dp + if (subagentEntryCount != null) SUBAGENT_ENTRY_HEIGHT else 0.dp,
                                         start = 22.dp,
                                         end = 22.dp,
                                     ),
@@ -2334,13 +2458,6 @@ private fun SessionDetailVisit(
                                     )
                                 }
                             }
-                        }
-                        if (usageSheetOpen) {
-                            SessionUsageSheet(
-                                session = usageSession,
-                                darkMode = darkMode,
-                                onDismiss = { usageSheetOpen = false },
-                            )
                         }
                         if (showCamera) {
                             SessionCameraCapture(
@@ -2440,10 +2557,23 @@ private fun SessionDetailVisit(
                         ?: stringResource(R.string.session_send_failed),
                 ),
                 confirmLabel = stringResource(R.string.common_delete),
+                dismissLabel = stringResource(R.string.common_retry),
                 danger = true,
-                onDismiss = { failedMessageId = null },
+                onDismiss = {
+                    failedMessageId = null
+                    // Retry the failed bubble itself with its original
+                    // clientMessageId; the current composer draft is untouched.
+                    val retryId = message.clientMessageId ?: message.id
+                    sendText(
+                        text = message.text,
+                        delivery = MessageDelivery.Send,
+                        explicitClientMessageId = retryId,
+                        explicitAttachments = failedSendAttachments[retryId],
+                    )
+                },
                 onConfirm = {
                     failedMessageId = null
+                    failedSendAttachments = failedSendAttachments - (message.clientMessageId ?: message.id)
                     optimisticSessionId?.let { id ->
                         state = controller.discardFailedMessage(id, state, message.id)
                     }
@@ -2483,8 +2613,6 @@ private fun DeviceOfflineDialog(
     onDismiss: () -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val shape = RoundedCornerShape(26.dp)
-
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -2493,59 +2621,30 @@ private fun DeviceOfflineDialog(
             modifier = Modifier
                 .padding(horizontal = 22.dp)
                 .widthIn(max = 380.dp)
-                .shadow(34.dp, shape, ambientColor = colors.appShadow, spotColor = colors.appShadow)
-                .clip(shape)
+                .shadow(
+                    elevation = if (colors.isDark) 0.dp else 8.dp,
+                    shape = AARadius.Card,
+                    ambientColor = colors.appShadow,
+                    spotColor = colors.appShadow,
+                )
+                .clip(AARadius.Card)
                 .background(colors.dialogSurface)
-                .border(1.dp, colors.border, shape)
-                .padding(22.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+                .border(1.dp, colors.border, AARadius.Card)
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
                 text = stringResource(R.string.session_device_offline_title),
                 color = colors.ink,
-                style = AAText.display.copy(fontWeight = FontWeight.Bold),
+                style = AAText.sectionTitle,
             )
-            Text(
-                text = stringResource(R.string.session_device_offline_body),
-                color = colors.muted,
-                style = AAText.pageTitle.copy(fontWeight = FontWeight.Medium),
-            )
-            DialogActionButton(
+            AAButton(
                 label = stringResource(R.string.common_ok),
-                background = colors.primaryAction,
-                content = colors.onPrimaryAction,
-                enabled = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp),
                 onClick = onDismiss,
+                style = AAButtonStyle.Primary,
+                modifier = Modifier.fillMaxWidth(),
             )
         }
-    }
-}
-
-@Composable
-private fun DialogActionButton(
-    label: String,
-    background: Color,
-    content: Color,
-    enabled: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = modifier
-            .height(50.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(background)
-            .noRippleClickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = content.copy(alpha = if (enabled) 1f else 0.55f),
-            style = AAText.pageTitle.copy(fontWeight = FontWeight.Bold),
-        )
     }
 }
 
@@ -2581,43 +2680,23 @@ private fun Context.pendingAttachment(uri: Uri): PendingAttachment? {
     )
 }
 
-private fun Context.uploadPart(attachment: PendingAttachment): UploadFilePart {
-    val bytes = contentResolver.openInputStream(attachment.uri)?.use { input ->
-        input.readBytes()
-    } ?: throw IllegalStateException(getString(R.string.session_upload_file_read_failed, attachment.name))
-    if (bytes.isEmpty()) throw IllegalStateException(getString(R.string.session_upload_file_empty, attachment.name))
-    if (bytes.size > MAX_ATTACHMENT_BYTES) {
-        throw IllegalStateException(getString(R.string.session_attachment_file_too_large, attachment.name))
-    }
+private fun Context.attachmentUploadPart(attachment: PendingAttachment): UploadFilePart {
     val mediaType = attachment.mediaType.trim().lowercase()
     if (!isValidAttachmentMediaType(mediaType)) {
         throw IllegalStateException(getString(R.string.session_attachment_media_type_invalid, attachment.name))
     }
+    if (attachment.size > MAX_ATTACHMENT_BYTES) {
+        throw IllegalStateException(getString(R.string.session_attachment_file_too_large, attachment.name))
+    }
+    val resolver = contentResolver
     return UploadFilePart(
         name = attachment.name,
-        mediaType = mediaType,
-        bytes = bytes,
-    )
-}
-
-private fun UploadFilePart.toNewSessionAttachmentPart(): NewSessionAttachmentPart =
-    NewSessionAttachmentPart(
-        name = name,
-        mediaType = mediaType,
-        bytes = bytes,
-    )
-
-private fun UploadFilePart.toLocalTimelineAttachment(uri: Uri): TimelineAttachment {
-    val sha256 = MessageDigest.getInstance("SHA-256")
-        .digest(bytes)
-        .joinToString(separator = "") { byte -> "%02x".format(byte) }
-    return TimelineAttachment(
-        fileId = sha256,
-        name = name,
-        mediaType = mediaType,
-        size = bytes.size.toLong(),
-        sha256 = sha256,
-        localPreviewUri = uri.toString().takeIf { mediaType.startsWith("image/") },
+        mediaType = mediaType.ifBlank { "application/octet-stream" },
+        declaredSize = attachment.size.takeIf { it > 0L },
+        opener = {
+            resolver.openInputStream(attachment.uri)
+                ?: throw IllegalStateException(getString(R.string.session_upload_file_read_failed, attachment.name))
+        },
     )
 }
 

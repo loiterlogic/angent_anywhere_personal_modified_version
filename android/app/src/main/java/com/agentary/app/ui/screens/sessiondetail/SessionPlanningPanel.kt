@@ -63,7 +63,7 @@ internal fun SessionPlanningPanel(state: RemotePlanningState?, darkMode: Boolean
     val mode = if (state.effectiveMode == "plan") stringResource(R.string.planning_mode) else null
     // A started execution is shown on its plan card; only states that still need attention get a line.
     val execution = state.executionStatus?.takeIf { it != "started" }?.let { when (it) { "accepted" -> stringResource(R.string.planning_execution_accepted); "rejected" -> stringResource(R.string.planning_execution_rejected); else -> stringResource(R.string.planning_execution_uncertain) } }
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (mode != null || execution != null) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Lucide.ListChecks, contentDescription = null, tint = colors.muted, modifier = Modifier.size(14.dp))
             Text(listOfNotNull(mode, execution).joinToString(" · "), color = colors.muted, style = AAText.secondary)
@@ -86,7 +86,7 @@ internal fun PlanReaderDialog(reader: MutableState<PlanDocument?>, darkMode: Boo
         Dialog(onDismissRequest = { reader.value = null }, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)) {
             com.agentary.app.ui.designsystem.AASurfaceCard(modifier = Modifier.fillMaxSize(), color = colors.dialogSurface) {
                 Column(Modifier.systemBarsPadding().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(document.title, style = com.agentary.app.ui.designsystem.AAText.pageTitle, color = colors.ink)
+                    Text(document.title, style = com.agentary.app.ui.designsystem.AAText.sectionTitle, color = colors.ink)
                     Box(Modifier.weight(1f).verticalScroll(position)) { AgentMarkdownText(document.markdown, darkMode, onOpenFile = {}) }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         com.agentary.app.ui.designsystem.AAButton(
@@ -175,7 +175,7 @@ private fun planBody(document: PlanDocument): String {
 @Composable
 private fun PlanCard(entry: PlanningCard, darkMode: Boolean, status: String?, onRead: (PlanDocument) -> Unit) {
     val colors = LocalAAColors.current
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(12.dp)
     val document = entry.document
     val text = entry.draft?.content ?: document?.let(::planBody).orEmpty()
     var expanded by remember { mutableStateOf(false) }
@@ -183,8 +183,8 @@ private fun PlanCard(entry: PlanningCard, darkMode: Boolean, status: String?, on
     val collapsible = document != null && fullHeight > with(LocalDensity.current) { PlanPreviewHeight.roundToPx() }
     val clamped = collapsible && !expanded
     Column(
-        Modifier.fillMaxWidth().clip(shape).background(colors.canvas).border(1.dp, colors.border, shape).padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        Modifier.fillMaxWidth().clip(shape).background(colors.well).border(1.dp, colors.border, shape).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.Top) {
             Icon(Lucide.FileText, contentDescription = null, tint = colors.muted, modifier = Modifier.size(17.dp))
@@ -233,9 +233,9 @@ internal fun PlanningReviewPanel(target: RemotePlanningState, busy: Boolean, onR
     LaunchedEffect(editing) { if (editing) focus.requestFocus() }
     Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 4.dp)) {
         Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(colors.raisedSurface)
-                .heightIn(max = 320.dp).verticalScroll(rememberScrollState()).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.raisedSurface)
+                .heightIn(max = 320.dp).verticalScroll(rememberScrollState()).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.Top) {
                 Icon(Lucide.ListChecks, contentDescription = null, tint = colors.muted, modifier = Modifier.size(17.dp))

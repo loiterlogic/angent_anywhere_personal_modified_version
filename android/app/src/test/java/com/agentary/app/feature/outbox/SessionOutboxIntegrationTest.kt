@@ -3,10 +3,12 @@ package com.agentary.app.feature.outbox
 import android.content.Context
 import com.agentary.app.api.ApiClient
 import com.agentary.app.api.SessionsApi
+import com.agentary.app.api.UploadFilePart
 import com.agentary.app.feature.auth.AuthSessionReader
 import com.agentary.app.feature.cache.offlineAccountScope
 import com.agentary.app.feature.sessiondetail.SessionDetailController
 import com.agentary.app.feature.sessions.SessionLabels
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -46,7 +48,7 @@ class SessionOutboxIntegrationTest {
     }
 
     @Test
-    fun offlineSendIsPersistedAndRetriedWithTheSameClientMessageId() = runBlocking {
+    fun offlineSendIsPersistedAndRetriedWithTheSameClientMessageId() = runBlocking(Dispatchers.IO) {
         MockWebServer().use { server ->
             server.start()
             val origin = "http://127.0.0.1:${server.port}"
@@ -88,7 +90,7 @@ class SessionOutboxIntegrationTest {
     }
 
     @Test
-    fun pendingOutboxMessageIsRestoredIntoAnOpenedTimeline() = runBlocking {
+    fun pendingOutboxMessageIsRestoredIntoAnOpenedTimeline() = runBlocking(Dispatchers.IO) {
         MockWebServer().use { server ->
             server.start()
             val origin = "http://127.0.0.1:${server.port}"
@@ -126,7 +128,53 @@ class SessionOutboxIntegrationTest {
     }
 
     @Test
-    fun pageNoticeResponseClearsTheSameKeyQueuedByANotification() = runBlocking {
+    fun transientAttachmentFailureStoresFileReferenceInsteadOfBase64() = runBlocking(Dispatchers.IO) {
+        MockWebServer().use { server ->
+            server.start()
+            val origin = "http://127.0.0.1:${server.port}"
+            val attachmentDir = java.io.File(context.cacheDir, "outbox-it-${UUID.randomUUID()}").apply { mkdirs() }
+            val attachmentFiles = OutboxAttachmentFiles(attachmentDir)
+            val controller = SessionDetailController(
+                labels = testLabels,
+                sessionsApi = SessionsApi(ApiClient()),
+                sessionStore = object : AuthSessionReader {
+                    override fun readServerUrl(): String = origin
+                    override fun readAccessToken(): String = "token"
+                    override fun readUserId(): String = "owner"
+                },
+                outboxStore = store,
+                outboxAttachmentFiles = attachmentFiles,
+            )
+            try {
+                server.enqueue(MockResponse().setResponseCode(503).setBody("""{"detail":"unavailable"}"""))
+                val attachment = UploadFilePart("big.txt", "text/plain", ByteArray(1024) { 1 })
+                val result = controller.sendMessage(
+                    sessionId = "session-1",
+                    content = "with file",
+                    clientMessageId = "client-files",
+                    attachments = listOf(attachment),
+                ).getOrThrow()
+                assertTrue(result.outboxQueued)
+                val pending = store.pending(offlineAccountScope(origin, "owner")!!, "session-1").single()
+                val attachmentJson = JSONObject(pending.payload)
+                    .getJSONArray("attachments")
+                    .getJSONObject(0)
+                val localPath = attachmentJson.optString("localPath")
+                assertTrue(localPath.isNotBlank())
+                val saved = java.io.File(localPath)
+                assertTrue(saved.isFile)
+                assertEquals(1024L, saved.length())
+                assertTrue(attachmentJson.isNull("dataBase64"))
+                assertTrue(!pending.payload.contains("AQEBAQ"))
+            } finally {
+                controller.dispose()
+                attachmentDir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun pageNoticeResponseClearsTheSameKeyQueuedByANotification() = runBlocking(Dispatchers.IO) {
         MockWebServer().use { server ->
             server.start()
             val origin = "http://127.0.0.1:${server.port}"

@@ -4,11 +4,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
 /**
- * Hardware telemetry severity thresholds from DESIGN.md §2.5.
+ * Hardware telemetry severity thresholds.
  *
  * These decide when a reading switches to the amber `Warm` or red `Danger`
- * signal colour. Only live values that cross a threshold get colour — everything
- * else stays monochrome, which is the whole point of the design language.
+ * signal colour. Normal readings stay green (`signalLive`) so healthy hardware
+ * never reads like a warning.
  */
 enum class AAMetricSeverity { Normal, Warm, Danger }
 
@@ -43,9 +43,9 @@ object AAMetricSeverityRules {
     }
 }
 
-/** Maps a severity to its signal colour, keeping normal readings monochrome. */
+/** Maps a severity to its signal colour; normal readings use `signalLive`. */
 @Composable
-fun AAMetricSeverity.color(default: Color = LocalAAColors.current.muted): Color {
+fun AAMetricSeverity.color(default: Color = LocalAAColors.current.signalLive): Color {
     val colors = LocalAAColors.current
     return when (this) {
         AAMetricSeverity.Normal -> default

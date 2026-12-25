@@ -77,7 +77,7 @@ fun AAConfirmDialog(
                         modifier = Modifier.size(20.dp),
                     )
                 }
-                Text(text = title, style = AAText.pageTitle, color = colors.ink)
+                Text(text = title, style = AAText.sectionTitle, color = colors.ink)
             }
             Text(text = body, style = AAText.body, color = colors.muted)
             errorMessage?.takeIf(String::isNotBlank)?.let { message ->

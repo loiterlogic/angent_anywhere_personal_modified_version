@@ -36,6 +36,7 @@ internal fun runtimeOperationErrorMessage(context: android.content.Context, erro
             NewSessionDraftInvalid.Reason.AttachmentNameMissing -> context.getString(R.string.new_session_attachment_name_missing)
             NewSessionDraftInvalid.Reason.AttachmentEmpty -> context.getString(R.string.new_session_attachment_empty, error.argument)
             NewSessionDraftInvalid.Reason.AttachmentTooLarge -> context.getString(R.string.new_session_attachment_too_large, error.argument)
+            NewSessionDraftInvalid.Reason.AttachmentUploadMissing -> context.getString(R.string.session_attachment_upload_failed)
         }
     } else runtimeErrorText(context, runtimeErrorCode(error), error.message) ?: context.getString(fallback)
 

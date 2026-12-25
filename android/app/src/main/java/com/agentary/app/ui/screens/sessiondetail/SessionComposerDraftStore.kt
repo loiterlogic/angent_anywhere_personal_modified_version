@@ -1,10 +1,14 @@
 package com.agentary.app.ui.screens.sessiondetail
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import com.agentary.app.feature.sessiondetail.TimelineAttachment
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 
 internal data class SessionComposerDraft(
     val text: String = "",
@@ -15,12 +19,17 @@ internal data class SessionComposerDraft(
 class SessionComposerDraftStore(
     context: Context? = null,
     userId: String = "",
+    serverUrl: String = "",
 ) {
     private val drafts = mutableMapOf<String, SessionComposerDraft>()
-    private val preferences = context?.getSharedPreferences(
-        "session-composer-drafts-${userId.hashCode()}",
-        Context.MODE_PRIVATE,
-    )
+    private val preferences = context?.applicationContext?.let { appContext ->
+        val account = draftPreferencesName(serverUrl, userId)
+        val preferences = appContext.getSharedPreferences(account, Context.MODE_PRIVATE)
+        migrateLegacyDrafts(appContext, preferences, userId)
+        preferences
+    }
+    private val pendingWrites = mutableMapOf<String, Runnable>()
+    private val handler = Handler(Looper.getMainLooper())
 
     internal fun restore(sessionId: String?, uploadCancelledMessage: String): SessionComposerDraft {
         if (sessionId == null) return SessionComposerDraft()
@@ -48,6 +57,7 @@ class SessionComposerDraftStore(
         return normalized
     }
 
+    /** Persist immediately (restore, clear, explicit checkpoints). */
     internal fun save(
         sessionId: String?,
         text: String,
@@ -55,6 +65,7 @@ class SessionComposerDraftStore(
         clientMessageId: String? = null,
     ) {
         if (sessionId == null) return
+        pendingWrites.remove(sessionId)?.let(handler::removeCallbacks)
         if (text.isBlank() && attachments.isEmpty()) {
             clear(sessionId)
         } else {
@@ -68,9 +79,54 @@ class SessionComposerDraftStore(
         }
     }
 
+    /**
+     * Update the in-memory draft immediately and debounce the disk write so
+     * each keystroke does not rebuild the attachment JSON and touch SharedPreferences.
+     */
+    internal fun update(
+        sessionId: String?,
+        text: String,
+        attachments: List<PendingAttachment>,
+        clientMessageId: String? = null,
+    ) {
+        if (sessionId == null) return
+        if (text.isBlank() && attachments.isEmpty()) {
+            clear(sessionId)
+            return
+        }
+        drafts[sessionId] = SessionComposerDraft(
+            text = text,
+            attachments = attachments,
+            clientMessageId = clientMessageId?.takeIf(String::isNotBlank),
+        )
+        pendingWrites.remove(sessionId)?.let(handler::removeCallbacks)
+        val write = Runnable {
+            pendingWrites.remove(sessionId)
+            val latest = drafts[sessionId] ?: return@Runnable
+            preferences?.edit()?.putString(sessionId, encodeDraft(latest))?.apply()
+        }
+        pendingWrites[sessionId] = write
+        handler.postDelayed(write, DRAFT_DEBOUNCE_MS)
+    }
+
+    /** Flush a pending debounced write immediately (background, navigation). */
+    internal fun flush(sessionId: String?) {
+        if (sessionId == null) return
+        pendingWrites.remove(sessionId)?.let { write ->
+            handler.removeCallbacks(write)
+            val latest = drafts[sessionId] ?: return
+            preferences?.edit()?.putString(sessionId, encodeDraft(latest))?.apply()
+        }
+    }
+
+    internal fun flushAll() {
+        pendingWrites.keys.toList().forEach(::flush)
+    }
+
     internal fun clear(sessionId: String?) {
         if (sessionId == null) return
         drafts.remove(sessionId)
+        pendingWrites.remove(sessionId)?.let(handler::removeCallbacks)
         preferences?.edit()?.remove(sessionId)?.apply()
     }
 
@@ -88,6 +144,7 @@ class SessionComposerDraftStore(
                             .put("mediaType", attachment.mediaType)
                             .put("size", attachment.size)
                             .put("id", attachment.id)
+                            .put("uploadId", attachment.uploadId)
                             .put("uploadState", attachment.uploadState.name)
                             .put("errorMessage", attachment.errorMessage)
                             .put(
@@ -133,10 +190,47 @@ class SessionComposerDraftStore(
                         AttachmentUploadState.valueOf(attachment.optString("uploadState"))
                     }.getOrDefault(AttachmentUploadState.Failed),
                     remote = remote,
+                    uploadId = attachment.optString("uploadId", "").takeIf(String::isNotBlank),
                     errorMessage = attachment.optString("errorMessage", "").takeIf(String::isNotBlank),
                 )
             },
             clientMessageId = source.optString("clientMessageId", "").takeIf(String::isNotBlank),
         )
     }.getOrNull()
+
+    companion object {
+        const val DRAFT_DEBOUNCE_MS = 350L
+    }
+}
+
+/**
+ * Drafts are scoped by server + user so two servers that share a userId (or a
+ * hashCode collision) cannot read each other's drafts.
+ */
+private fun draftPreferencesName(serverUrl: String, userId: String): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest("$serverUrl\u0000$userId".toByteArray(Charsets.UTF_8))
+    val key = digest.joinToString("") { "%02x".format(it) }
+    return "session-composer-drafts-$key"
+}
+
+/** Copies drafts written under the old userId-hashCode file once, then drops them. */
+private fun migrateLegacyDrafts(
+    context: Context,
+    preferences: SharedPreferences,
+    userId: String,
+) {
+    if (preferences.all.isNotEmpty()) return
+    val legacy = context.getSharedPreferences(
+        "session-composer-drafts-${userId.hashCode()}",
+        Context.MODE_PRIVATE,
+    )
+    val entries = legacy.all
+    if (entries.isEmpty()) return
+    val editor = preferences.edit()
+    entries.forEach { (key, value) ->
+        if (value is String) editor.putString(key, value)
+    }
+    editor.apply()
+    legacy.edit().clear().apply()
 }

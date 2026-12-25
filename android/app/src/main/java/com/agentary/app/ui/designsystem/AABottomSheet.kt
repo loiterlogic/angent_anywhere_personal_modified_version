@@ -107,7 +107,7 @@ fun AABottomSheet(
         modifier = modifier,
         sheetState = sheetState,
         sheetMaxWidth = 560.dp,
-        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        shape = RoundedCornerShape(topStart = AARadius.Sheet, topEnd = AARadius.Sheet),
         containerColor = colors.container,
         contentColor = colors.content,
         tonalElevation = 0.dp,
@@ -159,7 +159,7 @@ internal fun AABottomSheetContent(
                 title,
                 modifier = Modifier.weight(1f).padding(vertical = 8.dp).semantics { heading() },
                 color = colors.content,
-                style = AAText.pageTitle,
+                style = AAText.sectionTitle,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )

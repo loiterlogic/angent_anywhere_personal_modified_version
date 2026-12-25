@@ -9,8 +9,7 @@ fun String.runtimeTypeLabel(): String {
     return when (this) {
         "codex" -> "Codex"
         "dsh" -> "DeepSeek Harness"
-        "antigravity" -> "Google Antigravity"
-        "antigravity-desktop" -> "Antigravity Desktop (Bridge)"
+        "antigravity-acp" -> "Antigravity"
         "raccoon" -> "商汤小浣熊"
         else -> replaceFirstChar { char ->
             if (char.isLowerCase()) char.titlecase() else char.toString()

@@ -80,12 +80,12 @@ internal fun RemoteSession.toAgentSession(labels: SessionLabels, devicesById: Ma
 
 private fun summaryText(labels: SessionLabels, status: SessionStatus, cwd: String?, connectorStatus: String): String {
     return when {
-        status == SessionStatus.WaitingApproval -> labels.text(R.string.session_summary_waiting_approval)
-        status in setOf(SessionStatus.Waiting, SessionStatus.Pending, SessionStatus.Running) -> labels.text(R.string.session_summary_running)
-        status == SessionStatus.Error -> labels.text(R.string.session_summary_error)
+        status == SessionStatus.WaitingApproval -> labels.text(R.string.session_status_waiting_approval)
+        status in setOf(SessionStatus.Waiting, SessionStatus.Pending, SessionStatus.Running) -> labels.text(R.string.session_status_running)
+        status == SessionStatus.Error -> labels.text(R.string.session_status_error)
         !cwd.isNullOrBlank() -> cwd
-        connectorStatus == "offline" -> labels.text(R.string.session_summary_offline)
-        else -> labels.text(R.string.session_summary_ready)
+        connectorStatus == "offline" -> labels.text(R.string.devices_offline)
+        else -> labels.text(R.string.session_status_idle)
     }
 }
 

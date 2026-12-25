@@ -74,8 +74,8 @@ internal fun NewSessionHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(58.dp)
-            .padding(horizontal = AASpace.Page),
+            .height(54.dp)
+            .padding(horizontal = AASpace.Header),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -136,10 +136,8 @@ internal fun NewSessionHeader(
                 contentDescription = if (editing) stringResource(R.string.common_done) else null,
                 onClick = onEditToggle,
                 size = AASpace.Touch,
-                iconSize = 20.dp,
-                tint = if (editing) colors.ink else colors.inkSoft,
-                background = colors.subtle,
-                border = colors.border,
+                iconSize = 18.dp,
+                tint = if (editing) colors.ink else colors.muted,
             )
         } else {
             Box(Modifier.size(AASpace.Touch))

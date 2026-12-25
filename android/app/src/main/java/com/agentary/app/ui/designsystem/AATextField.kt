@@ -54,7 +54,7 @@ fun AATextField(
     val focused by interactionSource.collectIsFocusedAsState()
     val borderColor = when {
         isError -> colors.signalDanger
-        focused -> colors.borderStrong
+        focused -> colors.accent
         else -> colors.border
     }
     val textStyle = (if (mono) AAText.code else AAText.body).copy(
@@ -65,7 +65,7 @@ fun AATextField(
             Text(
                 text = label,
                 style = AAText.caption,
-                color = if (isError) colors.signalDanger else colors.faint,
+                color = if (isError) colors.signalDanger else colors.muted,
             )
         }
         Row(
@@ -73,8 +73,8 @@ fun AATextField(
                 .fillMaxWidth()
                 .heightIn(min = 48.dp)
                 .clip(AARadius.Control)
-                .background(colors.surface)
-                .border(1.dp, borderColor, AARadius.Control)
+                .background(colors.input)
+                .border(if (focused) 1.5.dp else 1.dp, borderColor, AARadius.Control)
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -89,7 +89,7 @@ fun AATextField(
                     keyboardOptions = keyboardOptions,
                     keyboardActions = keyboardActions,
                     visualTransformation = visualTransformation,
-                    cursorBrush = SolidColor(colors.ink),
+                    cursorBrush = SolidColor(colors.accent),
                     interactionSource = interactionSource,
                     modifier = fieldModifier.fillMaxWidth(),
                     decorationBox = { inner ->
@@ -110,7 +110,7 @@ fun AATextField(
             Text(
                 text = hint,
                 style = AAText.caption,
-                color = if (isError) colors.signalDanger else colors.faint,
+                color = if (isError) colors.signalDanger else colors.muted,
             )
         }
     }

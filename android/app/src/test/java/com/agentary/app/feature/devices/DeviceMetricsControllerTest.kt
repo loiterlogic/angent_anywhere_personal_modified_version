@@ -74,6 +74,18 @@ class DeviceMetricsControllerTest {
     }
 
     @Test
+    fun aReopenedControllerShowsTheCachedSample() = runBlocking {
+        val operations = FakeDeviceMetricsOperations()
+        val cache = DeviceDataCache()
+        DeviceMetricsController(operations, cache = cache).refresh("conn_x")
+
+        val reopened = DeviceMetricsController(operations, cache = cache, initialConnectorId = "conn_x")
+
+        assertNotNull(reopened.state.metrics)
+        assertEquals(operations.lastConnectorId, reopened.state.metrics?.connectorId)
+    }
+
+    @Test
     fun failedPollKeepsTheLastSample() = runBlocking {
         val operations = FakeDeviceMetricsOperations()
         val controller = DeviceMetricsController(operations)

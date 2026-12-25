@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="aa_canvas">#FDFCFB</color>
-    <color name="aa_ink">#0A0A0B</color>
+    <color name="aa_canvas">#F4F1EA</color>
+    <color name="aa_ink">#1D1A16</color>
     <color name="ic_launcher_background">#F3EFE6</color>
 </resources>

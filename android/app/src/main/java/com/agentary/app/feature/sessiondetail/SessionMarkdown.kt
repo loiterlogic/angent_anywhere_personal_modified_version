@@ -77,6 +77,147 @@ internal fun parseSessionMarkdown(text: String): ParsedSessionMarkdown {
     return ParsedSessionMarkdown(mathSource, blocks)
 }
 
+private val MarkdownListMarkerRegex = Regex("^(?:[-+*]|\\d{1,9}[.)])(?:\\s|$)")
+private val MarkdownLinkDefinitionRegex = Regex("(?m)^ {0,3}\\[[^\\]\\n]+\\]:")
+
+/**
+ * Offset of the last top-level block boundary that can be parsed on its own.
+ * The boundary is the start of a line following a blank line outside a fenced
+ * code block, where the line cannot continue a preceding list, quote, HTML or
+ * indented-code block. Everything before it is unaffected by whatever streams in.
+ */
+internal fun stableMarkdownBoundary(text: String): Int {
+    var boundary = 0
+    var fenceOpen = false
+    var fenceChar = '`'
+    var fenceLength = 0
+    var lineStart = 0
+    var previousLineBlank = false
+    var sawContent = false
+    while (lineStart < text.length) {
+        val newline = text.indexOf('\n', lineStart)
+        val lineEnd = if (newline >= 0) newline else text.length
+        val line = text.substring(lineStart, lineEnd)
+        val nextLineStart = if (newline >= 0) newline + 1 else text.length
+        if (fenceOpen) {
+            if (isMarkdownFenceClose(line, fenceChar, fenceLength)) fenceOpen = false
+            previousLineBlank = false
+        } else {
+            val opening = markdownFenceOpening(line)
+            when {
+                opening != null -> {
+                    if (previousLineBlank && sawContent) boundary = lineStart
+                    fenceOpen = true
+                    fenceChar = opening.first
+                    fenceLength = opening.second
+                    previousLineBlank = false
+                    sawContent = true
+                }
+                line.isBlank() -> previousLineBlank = true
+                else -> {
+                    if (previousLineBlank && sawContent && isSafeMarkdownBlockStart(line)) {
+                        boundary = lineStart
+                    }
+                    previousLineBlank = false
+                    sawContent = true
+                }
+            }
+        }
+        lineStart = nextLineStart
+        if (newline < 0) break
+    }
+    return boundary
+}
+
+private fun isSafeMarkdownBlockStart(line: String): Boolean {
+    val first = line.firstOrNull() ?: return false
+    if (first == ' ' || first == '\t') return false
+    if (first == '>' || first == '<') return false
+    return !MarkdownListMarkerRegex.containsMatchIn(line)
+}
+
+private fun markdownFenceOpening(line: String): Pair<Char, Int>? {
+    var index = 0
+    while (index < line.length && index < 3 && line[index] == ' ') index++
+    if (index >= line.length) return null
+    val char = line[index]
+    if (char != '`' && char != '~') return null
+    var end = index
+    while (end < line.length && line[end] == char) end++
+    val length = end - index
+    if (length < 3) return null
+    if (char == '`' && line.indexOf('`', end) >= 0) return null
+    return char to length
+}
+
+private fun isMarkdownFenceClose(line: String, char: Char, minLength: Int): Boolean {
+    var index = 0
+    while (index < line.length && index < 3 && line[index] == ' ') index++
+    var end = index
+    while (end < line.length && line[end] == char) end++
+    if (end - index < minLength) return false
+    return line.substring(end).isBlank()
+}
+
+/**
+ * Parses a growing streaming reply once per completed top-level block:
+ * the parsed prefix is kept and only the tail block is re-parsed per token.
+ * Link reference definitions and non-append changes fall back to a full parse.
+ */
+internal class StreamingMarkdownParseCache {
+    private var text: String = ""
+    private var boundary: Int = 0
+    private var prefix: ParsedSessionMarkdown? = null
+    private var lastResult: ParsedSessionMarkdown? = null
+
+    fun parse(input: String): ParsedSessionMarkdown {
+        if (input == text) {
+            return lastResult ?: parseSessionMarkdown(input).also {
+                text = input
+                lastResult = it
+            }
+        }
+        if (text.isNotEmpty() && input.startsWith(text) &&
+            !MarkdownLinkDefinitionRegex.containsMatchIn(input)
+        ) {
+            text = input
+            val candidate = stableMarkdownBoundary(input)
+            if (candidate > boundary) {
+                val chunkText = input.substring(boundary, candidate)
+                if (chunkText.isNotBlank()) {
+                    val chunk = parseSessionMarkdown(chunkText)
+                    prefix = when (val existing = prefix) {
+                        null -> chunk
+                        else -> existing.combine(chunk)
+                    }
+                    boundary = candidate
+                }
+            }
+            val tailText = input.substring(boundary)
+            val result = when {
+                tailText.isBlank() -> prefix ?: parseSessionMarkdown(input)
+                prefix == null -> parseSessionMarkdown(tailText)
+                else -> prefix!!.combine(parseSessionMarkdown(tailText))
+            }
+            lastResult = result
+            return result
+        }
+        text = input
+        boundary = 0
+        prefix = null
+        return parseSessionMarkdown(input).also { lastResult = it }
+    }
+}
+
+/** Concatenates two independently parsed, block-boundary-aligned segments. */
+internal fun ParsedSessionMarkdown.combine(next: ParsedSessionMarkdown): ParsedSessionMarkdown {
+    if (next.blocks.isEmpty()) return this
+    return ParsedSessionMarkdown(
+        mathSource = MarkdownMathSource.combine(mathSource, next.mathSource),
+        blocks = blocks + next.blocks,
+    )
+}
+
 private fun normalizeMarkdownTables(markdown: String): String {
     if (!markdown.contains('|')) return markdown
 
@@ -252,6 +393,24 @@ internal class MarkdownMathSource private constructor(
 
         private fun mayContainMath(markdown: String): Boolean {
             return markdown.contains('$') || markdown.contains("\\(") || markdown.contains("\\[")
+        }
+
+        /** Combines token maps and regexes from two parsed segments (tokens carry distinct nonces). */
+        fun combine(first: MarkdownMathSource, second: MarkdownMathSource): MarkdownMathSource {
+            if (!first.hasMath && !second.hasMath) {
+                return MarkdownMathSource(first.markdown + second.markdown, emptyMap(), null)
+            }
+            val expressions = LinkedHashMap<String, MathExpression>(
+                first.expressionsByToken.size + second.expressionsByToken.size,
+            )
+            expressions.putAll(first.expressionsByToken)
+            expressions.putAll(second.expressionsByToken)
+            val patterns = listOfNotNull(first.tokenRegex?.pattern, second.tokenRegex?.pattern)
+            return MarkdownMathSource(
+                markdown = first.markdown + second.markdown,
+                expressionsByToken = expressions,
+                tokenRegex = if (patterns.isEmpty()) null else Regex(patterns.joinToString("|")),
+            )
         }
     }
 }

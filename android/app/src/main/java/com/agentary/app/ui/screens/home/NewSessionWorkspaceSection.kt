@@ -65,17 +65,18 @@ internal fun WorkspaceSection(
     val recent = remember(projectMode, connectorId, deviceOs, homePath, sessions, projects) {
         if (projectMode) emptyList() else recentWorkspacePaths(connectorId, deviceOs, homePath, sessions, projects)
     }
-    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             text = stringResource(if (projectMode) R.string.home_projects else R.string.new_session_workspace),
-            style = AAText.pageTitle,
-            color = colors.ink,
+            modifier = Modifier.padding(horizontal = 4.dp),
+            style = AAText.label,
+            color = colors.muted,
         )
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxWidth().weight(1f),
-            contentPadding = PaddingValues(bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            contentPadding = PaddingValues(bottom = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             item(key = if (projectMode) "create-project" else "browse") {
                 WorkspaceActionRow(
@@ -99,8 +100,8 @@ internal fun WorkspaceSection(
                 }
                 if (available.isEmpty()) item {
                     Text(
-                        stringResource(R.string.new_session_no_projects),
-                        modifier = Modifier.padding(vertical = 16.dp),
+                        stringResource(R.string.new_session_no_projects_short),
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 12.dp),
                         style = AAText.secondary,
                         color = colors.muted,
                     )
@@ -117,18 +118,19 @@ internal fun WorkspaceSection(
 @Composable
 private fun WorkspaceOptionRow(title: String, path: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
     val colors = LocalAAColors.current
+    val shape = RoundedCornerShape(10.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(shape)
             .background(if (selected) colors.raisedSurface else Color.Transparent)
-            .then(if (selected) Modifier.border(1.dp, colors.border, RoundedCornerShape(16.dp)) else Modifier)
+            .then(if (selected) Modifier.border(1.dp, colors.border, shape) else Modifier)
             .noRippleClickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 14.dp),
+            .padding(horizontal = 10.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(Lucide.Folder, null, tint = colors.muted, modifier = Modifier.size(20.dp))
-        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+        Icon(Lucide.Folder, null, tint = colors.muted, modifier = Modifier.size(18.dp))
+        Column(Modifier.weight(1f).padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(title, style = AAText.body, color = colors.ink, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             WorkspaceMarqueeText(
                 text = path.ifBlank { stringResource(R.string.workspace_resolving_home) },
@@ -136,27 +138,28 @@ private fun WorkspaceOptionRow(title: String, path: String, selected: Boolean, e
                 style = AAText.caption.copy(color = colors.muted),
             )
         }
-        if (selected) Icon(Lucide.Check, stringResource(R.string.workspace_selected), tint = colors.ink, modifier = Modifier.size(20.dp))
+        if (selected) Icon(Lucide.Check, stringResource(R.string.workspace_selected), tint = colors.accent, modifier = Modifier.size(18.dp))
     }
 }
 
 @Composable
 private fun WorkspaceActionRow(title: String, icon: ImageVector, enabled: Boolean, raised: Boolean = false, onClick: () -> Unit) {
     val colors = LocalAAColors.current
-    val tint = colors.inkSoft.copy(alpha = if (enabled) 1f else 0.45f)
+    val tint = colors.ink.copy(alpha = if (enabled) 0.86f else 0.4f)
+    val shape = RoundedCornerShape(10.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = if (raised) 6.dp else 0.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .padding(vertical = if (raised) 4.dp else 0.dp)
+            .clip(shape)
             .background(if (raised) colors.raisedSurface else Color.Transparent)
-            .then(if (raised) Modifier.border(1.dp, colors.border, RoundedCornerShape(16.dp)) else Modifier)
+            .then(if (raised) Modifier.border(1.dp, colors.border, shape) else Modifier)
             .noRippleClickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 10.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
-        Text(title, style = AAText.body, color = tint, fontWeight = FontWeight.SemiBold)
+        Icon(icon, contentDescription = null, tint = if (raised) colors.muted else tint, modifier = Modifier.size(18.dp))
+        Text(title, style = AAText.body, color = tint, fontWeight = FontWeight.Medium)
     }
 }

@@ -1,12 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="home_app_title">Agentary</string>
     <string name="home_session_row_pinned">Pinned</string>
     <string name="home_session_row_device_offline">Device offline</string>
     <string name="home_session_row_waiting_approval">Waiting approval</string>
     <string name="home_session_row_running">Running</string>
-    <string name="home_metrics_alert">Device metrics need attention</string>
     <string name="home_undo">Undo</string>
+    <string name="home_projects_empty">No projects</string>
     <string name="home_approval_title">Waiting for approval</string>
     <string name="home_approval_open">Open</string>
     <string name="home_approval_next">Next</string>

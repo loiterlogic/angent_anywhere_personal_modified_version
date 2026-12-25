@@ -336,6 +336,23 @@ data class NewSessionRuntimeSelectionState(
         )
     }
 
+    /** Marks only the requested catalogs loading for a cached-detail refresh. */
+    fun beginCatalogRefresh(loadModel: Boolean, loadPermission: Boolean): NewSessionRuntimeSelectionState {
+        if (requestKey == null) return this
+        return copy(
+            modelCatalog = if (loadModel && canUseModelCatalog) {
+                modelCatalog.copy(loading = true, errorMessage = null, unavailableReason = null)
+            } else {
+                modelCatalog
+            },
+            permissionCatalog = if (loadPermission && canUsePermissionCatalog) {
+                permissionCatalog.copy(loading = true, errorMessage = null, unavailableReason = null)
+            } else {
+                permissionCatalog
+            },
+        )
+    }
+
     fun applyCapabilities(
         key: NewSessionRuntimeRequestKey,
         value: NewSessionRuntimeCapabilities,
@@ -360,6 +377,28 @@ data class NewSessionRuntimeSelectionState(
             selectedReasoningId = if (modelCapability?.usable == true) selectedReasoningId else null,
             selectedPermissionId = if (permissionCapability?.usable == true) selectedPermissionId else null,
         )
+    }
+
+    /** Restores cached details for the selected runtime without waiting for the network. */
+    fun seedRuntimeDetails(
+        capabilities: NewSessionRuntimeCapabilities,
+        modelCatalog: NewSessionModelCatalog?,
+        permissionCatalog: NewSessionPermissionCatalog?,
+    ): NewSessionRuntimeSelectionState {
+        val connectorId = connectorId ?: return this
+        val runtimeId = selectedRuntimeId ?: return this
+        val key = NewSessionRuntimeRequestKey(connectorId, runtimeId, generation)
+        val withCapabilities = copy(requestKey = key).applyCapabilities(key, capabilities)
+        val withModels = if (modelCatalog != null && withCapabilities.canUseModelCatalog) {
+            withCapabilities.applyModelCatalog(key, modelCatalog)
+        } else {
+            withCapabilities
+        }
+        return if (permissionCatalog != null && withModels.canUsePermissionCatalog) {
+            withModels.applyPermissionCatalog(key, permissionCatalog)
+        } else {
+            withModels
+        }
     }
 
     fun failCapabilities(

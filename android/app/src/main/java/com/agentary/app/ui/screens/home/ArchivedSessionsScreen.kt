@@ -32,6 +32,14 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
+class ArchivedSessionsStore {
+    var projectId by mutableStateOf<String?>(null)
+    var state by mutableStateOf(ArchivedSessionsState())
+    var restoredIds by mutableStateOf<Set<String>>(emptySet())
+    var loadedProjectId: String? = null
+    var requestVersion = 0L
+}
+
 @Composable
 fun ArchivedSessionsScreen(
     projects: List<AgentProject>,
@@ -39,16 +47,16 @@ fun ArchivedSessionsScreen(
     onRestoreSession: suspend (String) -> Result<AgentSession>,
     onRestoreProject: suspend (String) -> Result<List<AgentSession>>,
     onBack: () -> Unit,
+    store: ArchivedSessionsStore? = null,
 ) {
     val colors = LocalAAColors.current
     val scope = rememberCoroutineScope()
     val toastHostState = remember { SnackbarHostState() }
-    var projectId by rememberSaveable { mutableStateOf<String?>(null) }
+    val sessionStore = remember(store) { store ?: ArchivedSessionsStore() }
+    val projectId = sessionStore.projectId
+    val state = sessionStore.state
     var filterOpen by remember { mutableStateOf(false) }
     var filterBounds by remember { mutableStateOf(Rect.Zero) }
-    var state by remember { mutableStateOf(ArchivedSessionsState()) }
-    var requestVersion by remember { mutableStateOf(0L) }
-    var restoredIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var restoringIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var restoringProjectId by remember { mutableStateOf<String?>(null) }
     val restoreSuccess = stringResource(R.string.archived_restored)
@@ -60,35 +68,52 @@ fun ArchivedSessionsScreen(
     val selectedProject = projects.firstOrNull { it.id == projectId }
     val groups = remember(state.sessions, projects) { groupArchivedSessions(state.sessions, projects) }
 
-    suspend fun load(reset: Boolean) {
-        if (!reset && (state.loading || state.loadingMore || !state.hasMore)) return
-        val filter = projectId
-        val cursor = if (reset) null else state.nextCursor ?: return
-        val version = if (reset) ++requestVersion else requestVersion
-        if (reset) restoredIds = emptySet()
-        state = if (reset) ArchivedSessionsState() else state.copy(loadingMore = true, error = null)
+    suspend fun load(reset: Boolean, quiet: Boolean = false) {
+        if (!reset && (sessionStore.state.loading || sessionStore.state.loadingMore || !sessionStore.state.hasMore)) return
+        val filter = sessionStore.projectId
+        val cursor = if (reset) null else sessionStore.state.nextCursor ?: return
+        val version = if (reset) ++sessionStore.requestVersion else sessionStore.requestVersion
+        if (reset) sessionStore.restoredIds = emptySet()
+        sessionStore.state = when {
+            reset && quiet -> sessionStore.state.copy(loading = false, loadingMore = false, error = null)
+            reset -> ArchivedSessionsState()
+            else -> sessionStore.state.copy(loadingMore = true, error = null)
+        }
         try {
             val result = onLoadPage(filter, cursor)
-            if (version != requestVersion || projectId != filter) return
-            result.onSuccess { page -> state = state.accept(page, reset, restoredIds) }
-                .onFailure { error ->
-                    if (error is CancellationException) throw error
-                    state = state.copy(loading = false, loadingMore = false, error = error.message ?: loadFailed)
-                }
+            if (version != sessionStore.requestVersion || sessionStore.projectId != filter) return
+            result.onSuccess { page ->
+                sessionStore.loadedProjectId = filter
+                sessionStore.state = sessionStore.state.accept(page, reset, sessionStore.restoredIds)
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                sessionStore.state = sessionStore.state.copy(
+                    loading = false,
+                    loadingMore = false,
+                    error = if (quiet && sessionStore.state.sessions.isNotEmpty()) null else (error.message ?: loadFailed),
+                )
+            }
         } catch (error: CancellationException) { throw error }
     }
 
-    LaunchedEffect(projectId) { load(reset = true) }
+    LaunchedEffect(sessionStore.projectId) {
+        val quiet = sessionStore.loadedProjectId == sessionStore.projectId && !sessionStore.state.loading
+        load(reset = true, quiet = quiet)
+    }
     LaunchedEffect(projects) {
-        if (projectId != null && projects.none { it.id == projectId }) projectId = null
+        if (sessionStore.projectId != null && projects.none { it.id == sessionStore.projectId }) {
+            sessionStore.projectId = null
+        }
     }
     suspend fun restoreProject(id: String) {
         val result = try {
             onRestoreProject(id)
         } finally { restoringProjectId = null }
         result.onSuccess { restored ->
-            restoredIds = restoredIds + restored.map { it.id }
-            state = state.copy(sessions = state.sessions.filterNot { it.id in restoredIds })
+            sessionStore.restoredIds = sessionStore.restoredIds + restored.map { it.id }
+            sessionStore.state = sessionStore.state.copy(
+                sessions = sessionStore.state.sessions.filterNot { it.id in sessionStore.restoredIds },
+            )
             toastHostState.showSnackbar(AAToastVisuals(message = restoreSuccess))
         }.onFailure { error ->
             if (error is CancellationException) throw error
@@ -106,8 +131,8 @@ fun ArchivedSessionsScreen(
             toastHostState.showSnackbar(AAToastVisuals(message = result.exceptionOrNull()?.message ?: restoreFailed, isError = true))
             return
         }
-        restoredIds = restoredIds + id
-        state = state.copy(sessions = state.sessions.filterNot { it.id == id })
+        sessionStore.restoredIds = sessionStore.restoredIds + id
+        sessionStore.state = sessionStore.state.copy(sessions = sessionStore.state.sessions.filterNot { it.id == id })
         toastHostState.showSnackbar(AAToastVisuals(message = restoreSuccess))
     }
     BackHandler(onBack = onBack)
@@ -115,10 +140,16 @@ fun ArchivedSessionsScreen(
     Scaffold(
         containerColor = colors.canvas,
         contentWindowInsets = WindowInsets(0),
-        topBar = { ArchivedPageHeader(onBack = onBack) },
+        topBar = {
+            ArchivedPageHeader(
+                onBack = onBack,
+                onRefresh = { scope.launch { load(reset = true) } },
+                refreshEnabled = !state.loading && !mutating,
+            )
+        },
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
-            Column(Modifier.fillMaxSize().navigationBarsPadding().padding(start = AASpace.Page, end = AASpace.Page, top = 12.dp)) {
+            Column(Modifier.fillMaxSize().navigationBarsPadding().padding(start = AASpace.Page, end = AASpace.Page, top = 8.dp)) {
                 ArchivedProjectSelector(
                     project = selectedProject,
                     expanded = filterOpen,
@@ -126,7 +157,7 @@ fun ArchivedSessionsScreen(
                     onClick = { filterOpen = true },
                     modifier = Modifier.onGloballyPositioned { filterBounds = it.boundsInWindow() },
                 )
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(8.dp))
                 when {
                     state.loading -> ArchivedStatusPanel(
                         title = stringResource(R.string.archive_loading),
@@ -134,27 +165,22 @@ fun ArchivedSessionsScreen(
                     )
                     state.sessions.isEmpty() && state.error != null -> ArchivedStatusPanel(
                         title = loadFailed,
-                        description = stringResource(R.string.archive_retry_hint),
-                        icon = Lucide.CircleAlert,
                         actionLabel = stringResource(R.string.archived_retry),
                         onAction = { scope.launch { load(reset = !state.hasMore) } },
                     )
                     state.sessions.isEmpty() && state.hasMore -> ArchivedStatusPanel(
                         title = stringResource(R.string.archive_page_empty),
-                        showEmptyIllustration = true,
-                        description = stringResource(R.string.archive_more_hint),
                         actionLabel = stringResource(R.string.archived_load_more),
                         actionLoading = state.loadingMore,
                         onAction = { scope.launch { load(false) } },
                     )
                     state.sessions.isEmpty() -> ArchivedStatusPanel(
                         title = stringResource(if (projectId == null) R.string.archived_empty else R.string.archive_project_empty),
-                        showEmptyIllustration = true,
                     )
                     else -> key(projectId) {
                         LazyColumn(
                             modifier = Modifier.fillMaxSize().clipToBounds(),
-                            contentPadding = PaddingValues(top = 4.dp, bottom = 24.dp),
+                            contentPadding = PaddingValues(top = 2.dp, bottom = 20.dp),
                         ) {
                             groups.forEach { group ->
                                 item("group:${group.projectId}", contentType = "project") {
@@ -211,6 +237,6 @@ fun ArchivedSessionsScreen(
         selectedId = projectId,
         anchorBounds = filterBounds,
         onDismiss = { filterOpen = false },
-        onSelect = { projectId = it; filterOpen = false },
+        onSelect = { sessionStore.projectId = it; filterOpen = false },
     )
 }

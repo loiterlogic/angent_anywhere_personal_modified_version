@@ -72,6 +72,8 @@ internal data class PendingAttachment(
     val id: String = uri.toString(),
     val uploadState: AttachmentUploadState = AttachmentUploadState.Uploading,
     val remote: TimelineAttachment? = null,
+    /** Server draft upload identifier for a new session not yet created. */
+    val uploadId: String? = null,
     val errorMessage: String? = null,
 ) {
     val isImage: Boolean

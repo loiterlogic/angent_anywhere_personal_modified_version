@@ -46,6 +46,8 @@ data class TimelineMessage(
     val input: String = "",
     val toolError: String = "",
     val fileChanges: List<TimelineFileChange> = emptyList(),
+    val planSteps: List<TimelinePlanStep> = emptyList(),
+    val planId: String = "",
     val agentCall: TimelineAgentCall? = null,
     val rawContent: String = "",
     val workspaceImages: List<String> = emptyList(),
@@ -58,6 +60,8 @@ data class TimelineMessage(
     val sourceItemType: String? = null,
     val sourceReplacedBy: String? = null,
     val optimistic: Boolean = false,
+    /** Stored in this device's durable Outbox, not yet accepted by the Server. */
+    val localOutboxWaiting: Boolean = false,
     val errorMessage: String? = null,
     val createdAt: String = "",
     val sourceRole: String? = null,
@@ -68,6 +72,35 @@ data class TimelineFileChange(
     val path: String,
     val diff: String,
 )
+
+/** One step of a plan timeline item (`content.kind = "plan"`). */
+data class TimelinePlanStep(
+    val id: String,
+    val title: String,
+    val status: String,
+)
+
+/** Live context usage snapshot (`GET /runtime/usage` and `runtime.usage.updated`). */
+data class SessionUsageSnapshot(
+    val inputTokens: Long = 0,
+    val cacheCreationInputTokens: Long = 0,
+    val cacheReadInputTokens: Long = 0,
+    val outputTokens: Long = 0,
+    val contextTokens: Long = 0,
+    val contextWindow: Long? = null,
+    val model: String? = null,
+    val updatedAt: String? = null,
+) {
+    val hasContext: Boolean
+        get() = contextTokens > 0 || contextWindow != null
+
+    /** 0f..1f; null when the provider did not report a context window. */
+    val fraction: Float?
+        get() {
+            val window = contextWindow?.takeIf { it > 0 } ?: return null
+            return (contextTokens.toDouble() / window.toDouble()).toFloat().coerceIn(0f, 1f)
+        }
+}
 
 data class TimelineAgentCall(
     val action: TimelineAgentCallAction,
@@ -126,6 +159,7 @@ enum class TimelineMessageKind {
     AgentCall,
     ToolCall,
     Artifact,
+    Plan,
     Marker,
     Error,
     Diagnostic,

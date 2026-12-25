@@ -169,33 +169,23 @@ internal fun HomeSessionHighlightRow(session: AgentSession, contextLabel: String
             .fillMaxSize()
             .padding(horizontal = 12.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.Top,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         SessionAgentIcon(
             runtime = session.runtime,
             runtimeType = session.runtimeType,
-            modifier = Modifier.padding(top = 2.dp),
         )
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Text(
                 text = session.title,
-                style = AAText.cardTitle,
+                style = AAText.rowTitle,
                 color = colors.ink,
-                maxLines = 2,
+                maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (session.summary.isNotBlank()) {
-                Text(
-                    text = session.summary,
-                    style = AAText.secondary,
-                    color = colors.muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
             Text(
                 text = contextLabel,
                 style = AAText.caption,

@@ -10,6 +10,7 @@ import com.agentary.app.api.SessionsApi
 import com.agentary.app.feature.auth.AuthSessionStore
 import com.agentary.app.feature.cache.offlineAccountScope
 import com.agentary.app.feature.outbox.OutboxDispatcher
+import com.agentary.app.feature.outbox.OutboxScheduler
 import com.agentary.app.feature.outbox.OutboxKind
 import com.agentary.app.feature.outbox.OutboxPayloads
 import com.agentary.app.feature.outbox.OutboxStore
@@ -64,7 +65,10 @@ class NotificationApproveReceiver : BroadcastReceiver() {
                     kind = OutboxKind.NoticeResponse,
                     idempotencyKey = key,
                     payload = OutboxPayloads.noticeResponse(notice.noticeId, action.actionId),
-                ) ?: return@launch
+                ).also {
+                    OutboxScheduler.notifyChanged()
+                    OutboxScheduler.wake(appContext)
+                } ?: return@launch
                 OutboxDispatcher(
                     store = store,
                     transport = SessionsOutboxTransport(api),

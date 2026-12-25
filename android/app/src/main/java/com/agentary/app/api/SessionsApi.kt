@@ -81,6 +81,18 @@ class SessionsApi(
         )
     }
 
+    fun deleteProject(
+        serverUrl: String,
+        authorizationToken: String,
+        projectId: String,
+    ) {
+        client.deleteJson(
+            serverUrl = serverUrl,
+            path = "/projects/${projectId.urlEncode()}",
+            authorizationToken = authorizationToken,
+        )
+    }
+
     fun listProjectSessions(
         serverUrl: String,
         authorizationToken: String,
@@ -182,12 +194,8 @@ class SessionsApi(
                     JSONArray(
                         attachments.map { attachment ->
                             JSONObject()
+                                .put("uploadId", attachment.uploadId)
                                 .put("fileId", attachment.fileId)
-                                .put("name", attachment.name)
-                                .put("mediaType", attachment.mediaType)
-                                .put("size", attachment.size)
-                                .put("sha256", attachment.sha256)
-                                .put("contentBase64", attachment.contentBase64)
                         },
                     ),
                 )
@@ -286,25 +294,6 @@ class SessionsApi(
         return RemoteSessionResponse(session = session, serverTime = response.serverTime)
     }
 
-    fun archiveAllDeviceSessions(
-        serverUrl: String,
-        authorizationToken: String,
-        deviceId: String,
-        archived: Boolean,
-        scope: String,
-    ): List<RemoteSession> {
-        val body = JSONObject().apply {
-            put("archived", archived)
-            put("scope", scope)
-        }
-        return client.postJson(
-            serverUrl = serverUrl,
-            path = "/connectors/${deviceId.urlEncode()}/sessions/archive-all",
-            body = body,
-            authorizationToken = authorizationToken,
-        ).optJSONArray("sessions").toObjectList { toRemoteSession() }
-    }
-
     fun getSessionTimelineHistory(
         serverUrl: String,
         authorizationToken: String,
@@ -395,6 +384,18 @@ class SessionsApi(
             path = "/sessions/${sessionId.urlEncode()}/runtime/capabilities",
             authorizationToken = authorizationToken,
         ).toRemoteRuntimeCapabilities()
+    }
+
+    fun getSessionRuntimeUsage(
+        serverUrl: String,
+        authorizationToken: String,
+        sessionId: String,
+    ): RemoteSessionUsageResponse {
+        return client.getJson(
+            serverUrl = serverUrl,
+            path = "/sessions/${sessionId.urlEncode()}/runtime/usage",
+            authorizationToken = authorizationToken,
+        ).toRemoteSessionUsageResponse()
     }
 
     fun getSessionRuntimeNotices(
@@ -508,6 +509,7 @@ class SessionsApi(
             path = "/sessions/${sessionId.urlEncode()}/runtime/messages",
             body = body,
             authorizationToken = authorizationToken,
+            readTimeoutSeconds = RUNTIME_WRITE_READ_TIMEOUT_SECONDS,
         ).toRemoteRpcResponse()
     }
 
@@ -524,6 +526,7 @@ class SessionsApi(
         path = "/sessions/${sessionId.urlEncode()}/runtime/steer",
         body = runtimeMessageBody(content, clientMessageId, attachments),
         authorizationToken = authorizationToken,
+        readTimeoutSeconds = RUNTIME_WRITE_READ_TIMEOUT_SECONDS,
     ).toRemoteRpcResponse()
 
     private fun runtimeMessageBody(
@@ -592,6 +595,24 @@ class SessionsApi(
         ).optJSONArray("attachments").toObjectList { toRemoteUploadedAttachment() }
     }
 
+    /** Upload attachments before the session exists; create-and-start claims the uploadId. */
+    fun uploadDraftAttachments(
+        serverUrl: String,
+        authorizationToken: String,
+        files: List<UploadFilePart>,
+    ): RemoteAttachmentUpload {
+        val response = client.postMultipart(
+            serverUrl = serverUrl,
+            path = "/attachment-uploads",
+            files = files,
+            authorizationToken = authorizationToken,
+        )
+        return RemoteAttachmentUpload(
+            uploadId = response.optString("uploadId"),
+            attachments = response.optJSONArray("attachments").toObjectList { toRemoteUploadedAttachment() },
+        )
+    }
+
     fun attachmentOpenUrl(
         serverUrl: String,
         sessionId: String,
@@ -653,12 +674,16 @@ class SessionsApi(
         serverUrl: String,
         authorizationToken: String,
         sessionId: String,
+        expectedRunId: String? = null,
     ): RemoteRpcResponse {
+        val body = JSONObject()
+        if (!expectedRunId.isNullOrBlank()) body.put("expectedRunId", expectedRunId)
         return client.postJson(
             serverUrl = serverUrl,
             path = "/sessions/${sessionId.urlEncode()}/runtime/interrupt",
-            body = JSONObject(),
+            body = body,
             authorizationToken = authorizationToken,
+            readTimeoutSeconds = RUNTIME_WRITE_READ_TIMEOUT_SECONDS,
         ).toRemoteRpcResponse()
     }
 
@@ -683,6 +708,10 @@ class SessionsApi(
     internal fun getWorkflowSession(server: String, token: String, id: String): RemoteSession = client.getJson(serverUrl = server, authorizationToken = token, path = "/sessions/${id.urlEncode()}/meta").getJSONObject("session").toRemoteSession()
 
     internal fun parseScopedModelCatalog(value: JSONObject): RemoteRuntimeModelCatalogResponse = RemoteRuntimeModelCatalogResponse(catalog = value.toRemoteRuntimeModelCatalog(), serverTime = null)
+
+    internal fun parseRuntimeNotices(value: JSONObject): RemoteRuntimeNoticeListResponse = value.toRemoteRuntimeNoticeListResponse()
+
+    internal fun parseRuntimeUsage(value: JSONObject): RemoteSessionUsageResponse = value.toRemoteSessionUsageResponse()
 
     internal fun parseSession(value: JSONObject): RemoteSession = value.toRemoteSession()
 
@@ -718,6 +747,11 @@ class SessionsApi(
                 queue = payload.optJSONObject("queue")
                     ?.takeIf { value.optString("type") == "runtime.queue.updated" }
                     ?.toSessionQueueState(),
+                usage = payload.optJSONObject("usage")
+                    ?.takeIf { value.optString("type") == "runtime.usage.updated" }
+                    ?.toRemoteSessionUsage(),
+                updatedAt = payload.optNullableString("updatedAt")
+                    ?.takeIf { value.optString("type") == "runtime.usage.updated" },
             ),
         )
     }
@@ -841,6 +875,27 @@ class SessionsApi(
         )
     }
 
+    private fun JSONObject.toRemoteSessionUsageResponse(): RemoteSessionUsageResponse {
+        return RemoteSessionUsageResponse(
+            sessionId = optString("sessionId", ""),
+            usage = optJSONObject("usage")?.toRemoteSessionUsage(),
+            serverTime = optNullableString("serverTime"),
+        )
+    }
+
+    private fun JSONObject.toRemoteSessionUsage(): RemoteSessionUsage {
+        return RemoteSessionUsage(
+            inputTokens = optLong("inputTokens", 0L),
+            cacheCreationInputTokens = optLong("cacheCreationInputTokens", 0L),
+            cacheReadInputTokens = optLong("cacheReadInputTokens", 0L),
+            outputTokens = optLong("outputTokens", 0L),
+            contextTokens = optLong("contextTokens", 0L),
+            contextWindow = if (isNull("contextWindow")) null else optLong("contextWindow", 0L).takeIf { it > 0L },
+            model = optNullableString("model"),
+            updatedAt = optNullableString("updatedAt"),
+        )
+    }
+
     private fun JSONObject.toRemoteSessionRuntimeStateResponse(): RemoteSessionRuntimeStateResponse {
         return RemoteSessionRuntimeStateResponse(
             state = getJSONObject("state").toRemoteSessionRuntimeState(),
@@ -874,6 +929,7 @@ class SessionsApi(
             runtimeId = runtimeId,
             runtimeType = runtimeType,
             runtimeName = runtimeName,
+            runId = optNullableString("runId"),
         )
     }
 
@@ -951,6 +1007,7 @@ class SessionsApi(
             actions = optJSONArray("actions").toObjectList { toRemoteRuntimeNoticeAction() },
             context = optJSONObject("context").toMap(),
             metadata = optJSONObject("metadata").toMap(),
+            kind = optNullableString("kind"),
             expiresAt = optNullableString("expiresAt"),
             revision = optInt("revision", 1),
             updatedSeq = optInt("updatedSeq", 0),
@@ -1055,6 +1112,7 @@ class SessionsApi(
                 ?.optJSONObject("queue")?.toSessionQueueState(),
             resultOk = result?.takeIf { it.has("ok") }?.optBoolean("ok"),
             resultMessage = result?.optNullableString("message"),
+            resultCode = result?.optNullableString("code"),
         )
     }
 
@@ -1070,6 +1128,14 @@ class SessionsApi(
 
     private companion object {
         const val CREATE_AND_START_READ_TIMEOUT_SECONDS = 75L
+
+        /**
+         * Read timeout for interactive runtime writes (send / steer / interrupt).
+         * It sits above the Server's 60s RPC budget and the Connector's 45s
+         * acknowledgement budget so a slow acknowledgement can still arrive
+         * before the client gives up and retries with the same clientMessageId.
+         */
+        const val RUNTIME_WRITE_READ_TIMEOUT_SECONDS = 75L
         const val MAX_ATTACHMENT_DOWNLOAD_BYTES = 25L * 1024L * 1024L
         const val MAX_ATTACHMENT_DOWNLOAD_BASE64_CHARS = 34_952_536
     }

@@ -12,6 +12,8 @@ data class SessionDetailState(
     val capabilities: EffectiveCapabilities = EffectiveCapabilities(),
     val runtimeCapabilities: RuntimeCapabilities = RuntimeCapabilities(),
     val notices: RuntimeNotices = RuntimeNotices(),
+    /** Latest live context usage (`GET /runtime/usage` + `runtime.usage.updated`). */
+    val usage: SessionUsageSnapshot? = null,
     val catalogs: RuntimeCatalogs = RuntimeCatalogs(),
     val commands: RuntimeCommands = RuntimeCommands(),
     val realtime: SessionRealtimeState = SessionRealtimeState(),
@@ -47,8 +49,28 @@ data class SessionDetailState(
         capabilities = EffectiveCapabilities(),
         runtimeCapabilities = RuntimeCapabilities(),
         notices = RuntimeNotices(),
+        usage = null,
         planning = null,
         queue = null,
+    )
+
+    /**
+     * A transient realtime socket disconnect only changes transport status.
+     * Live HTTP-observed facts stay authoritative: actions use HTTP and the
+     * session may still be online while the socket is reconnecting.
+     */
+    internal fun applyRealtimeConnection(
+        connected: Boolean,
+        recovering: Boolean,
+        attempt: Int,
+        error: String?,
+    ) = copy(
+        realtime = realtime.copy(
+            connected = connected,
+            recovering = recovering,
+            reconnectAttempt = attempt,
+            lastErrorMessage = error,
+        ),
     )
 }
 
@@ -65,6 +87,20 @@ data class SessionRealtimeState(
             if (ids.size <= MAX_PROCESSED_EVENTS) ids else ids.drop(ids.size - RETAINED_PROCESSED_EVENTS).toSet()
         }
         return copy(cursor = laterEventCursor(this.cursor, cursor), processedEventIds = remembered)
+    }
+
+    /** Batch form of [rememberEvent]: one set copy for a whole queued push. */
+    fun rememberEvents(eventIds: List<String>, cursor: String): SessionRealtimeState {
+        if (eventIds.isEmpty()) return copy(cursor = laterEventCursor(this.cursor, cursor))
+        val remembered = LinkedHashSet<String>(processedEventIds.size + eventIds.size)
+        remembered.addAll(processedEventIds)
+        remembered.addAll(eventIds)
+        val bounded = if (remembered.size <= MAX_PROCESSED_EVENTS) {
+            remembered
+        } else {
+            remembered.toList().takeLast(RETAINED_PROCESSED_EVENTS).toSet()
+        }
+        return copy(cursor = laterEventCursor(this.cursor, cursor), processedEventIds = bounded)
     }
 
     private companion object {

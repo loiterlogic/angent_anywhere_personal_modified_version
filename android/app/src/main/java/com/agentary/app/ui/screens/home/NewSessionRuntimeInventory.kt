@@ -23,7 +23,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
-internal class NewSessionRuntimeInventory {
+class NewSessionRuntimeInventory {
     var results by mutableStateOf<Map<String, DeviceRuntimeList>>(emptyMap())
     var errors by mutableStateOf<Map<String, String>>(emptyMap())
     var pendingInitial by mutableStateOf<Set<String>>(emptySet())
@@ -42,8 +42,9 @@ internal fun rememberNewSessionRuntimeInventory(
     connectorIds: List<String>,
     onLoad: suspend (String) -> Result<DeviceRuntimeList>,
     loadError: String,
+    existing: NewSessionRuntimeInventory? = null,
 ): NewSessionRuntimeInventory {
-    val inventory = remember { NewSessionRuntimeInventory() }
+    val inventory = remember(existing) { existing ?: NewSessionRuntimeInventory() }
     val load by rememberUpdatedState(onLoad)
     val fallbackError by rememberUpdatedState(loadError)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -56,10 +57,14 @@ internal fun rememberNewSessionRuntimeInventory(
     val ids = connectorIds.distinct().sorted()
     LaunchedEffect(ids, inventory.refreshVersion, visible) {
         if (!visible) return@LaunchedEffect
+        if (ids.isEmpty()) {
+            inventory.pendingInitial = emptySet()
+            inventory.hasLoaded = true
+            return@LaunchedEffect
+        }
         inventory.results = inventory.results.filterKeys { it in ids }
         inventory.errors = inventory.errors.filterKeys { it in ids }
         inventory.pendingInitial = ids.toSet()
-        if (ids.isEmpty()) inventory.hasLoaded = true
         coroutineScope {
             ids.forEach { id -> launch {
                 var attempt = 0

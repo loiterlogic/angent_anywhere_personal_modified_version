@@ -38,7 +38,7 @@ internal fun mergeRemoteTimelineItems(
 ): TimelineProjection {
     val latestIncoming = latestTimelineItemsById(incoming)
     if (!replace && latestIncoming.size == 1) {
-        mergeStreamedMessage(currentOrdering, currentMessages, latestIncoming.single())?.let { return it }
+        mergeSingleTimelineItem(currentOrdering, currentMessages, latestIncoming.single())?.let { return it }
     }
     val normalizedIncoming = normalizeTimelineOrderingItems(currentOrdering, latestIncoming)
     val orderingItems = if (replace) {
@@ -66,38 +66,101 @@ internal fun mergeRemoteTimelineItems(
     return TimelineProjection(orderingItems, messages)
 }
 
-/** Replace a stable assistant row without regrouping and sorting the history. */
-private fun mergeStreamedMessage(
+/**
+ * Fast path for one live timeline item: replaces a single row in place or
+ * inserts a new row at its sorted position instead of regrouping, reindexing
+ * and sorting the whole timeline. DSH assistant projections still take the
+ * full path because a completed row can supersede earlier rows.
+ */
+private fun mergeSingleTimelineItem(
     ordering: List<TimelineOrderingItem>,
     messages: List<TimelineMessage>,
     item: RemoteTimelineItem,
 ): TimelineProjection? {
-    if (item.type != "message" || item.role != "assistant") return null
-    // Streamed rows are normally at the end. Lists stay immutable for Compose.
-    val rowIndex = messages.indexOfLast { it.sourceItemId == item.id }
+    val dshAssistant = item.type == "message" && item.role == "assistant" &&
+        item.source.text("runtime") == "dsh"
+    if (dshAssistant) return null
     val orderIndex = ordering.indexOfLast { it.id == item.id }
-    if (rowIndex < 0 || orderIndex < 0) return null
+    val rowIndex = messages.indexOfLast { it.sourceItemId == item.id }
+    if (rowIndex >= 0 && messages.indexOfFirst { it.sourceItemId == item.id } != rowIndex) return null
+    if (orderIndex < 0 && rowIndex >= 0) return null
+    if (rowIndex < 0) {
+        // Unknown ordering entry with no row: let the full merge decide.
+        if (orderIndex >= 0) return null
+        return insertNewTimelineItem(ordering, messages, item)
+    }
+    if (orderIndex < 0) return null
     val old = messages[rowIndex]
+    if (old.optimistic) return null
     val oldOrder = ordering[orderIndex]
-    if (old.type != "message" || old.author != MessageAuthor.Agent || old.id != item.id || old.optimistic) return null
     if (old.revision != oldOrder.revision || old.updatedSeq != oldOrder.updatedSeq) return null
-    if (item.revision <= old.revision && item.updatedSeq < old.updatedSeq) return TimelineProjection(ordering, messages)
+    if (old.sourceRuntime == "dsh" || old.sourceReplacedBy != null) return null
     val orderSeq = item.orderSeq.takeIf { it.hasOrderSeq() } ?: oldOrder.orderSeq
     if (orderSeq != oldOrder.orderSeq || orderSeq != old.orderSeq) return null
+    if (item.revision <= old.revision && item.updatedSeq < old.updatedSeq) {
+        return TimelineProjection(ordering, messages)
+    }
     // Equal-order neighbours need the full updatedSeq/id tie breaker.
-    if (messages.getOrNull(rowIndex - 1)?.orderSeq == orderSeq || messages.getOrNull(rowIndex + 1)?.orderSeq == orderSeq) return null
-    val next = item.toMessageOrNull()?.copy(orderSeq = orderSeq) ?: return null
-    if (next.sourceRuntime != old.sourceRuntime || next.sourceItemType != old.sourceItemType ||
-        next.sourceReplacedBy != old.sourceReplacedBy
+    if (messages.getOrNull(rowIndex - 1)?.orderSeq == orderSeq ||
+        messages.getOrNull(rowIndex + 1)?.orderSeq == orderSeq
     ) return null
-    if (next.sourceRuntime == "dsh" && (next.status != old.status ||
-        (next.status == "done" && (next.contentHash != old.contentHash || (next.revision > 1) != (old.revision > 1))))
-    ) return null
+    val converted = item.toTimelineMessages()
+    if (converted.size != 1) return null
+    val next = converted.single().copy(orderSeq = orderSeq)
+    if (next.id != old.id || next.sourceRuntime == "dsh" || next.sourceReplacedBy != null) return null
     val nextMessages = messages.toMutableList()
     nextMessages[rowIndex] = next.inheritLocalAttachmentPreviews(listOf(old))
     val nextOrdering = ordering.toMutableList()
     nextOrdering[orderIndex] = oldOrder.copy(revision = item.revision, updatedSeq = item.updatedSeq)
     return TimelineProjection(nextOrdering, nextMessages)
+}
+
+private fun insertNewTimelineItem(
+    ordering: List<TimelineOrderingItem>,
+    messages: List<TimelineMessage>,
+    item: RemoteTimelineItem,
+): TimelineProjection? {
+    val converted = item.toTimelineMessages()
+    if (converted.isEmpty()) return TimelineProjection(ordering, messages)
+    if (converted.size != 1) return null
+    val orderSeq = if (item.orderSeq.hasOrderSeq()) {
+        item.orderSeq
+    } else {
+        maxOf(
+            ordering.maxOfOrNull { it.orderSeq } ?: 0,
+            messages.maxOfOrNull { it.orderSeq } ?: 0,
+        ) + 1
+    }
+    val message = converted.single().copy(orderSeq = orderSeq)
+    val orderingItem = TimelineOrderingItem(
+        id = item.id,
+        orderSeq = orderSeq,
+        revision = item.revision,
+        updatedSeq = item.updatedSeq,
+    )
+    val comparator = timelineMessageComparator(ordering)
+    var low = 0
+    var high = messages.size
+    while (low < high) {
+        val mid = (low + high) ushr 1
+        if (comparator.compare(messages[mid], message) <= 0) low = mid + 1 else high = mid
+    }
+    val nextMessages = ArrayList<TimelineMessage>(messages.size + 1)
+    nextMessages.addAll(messages.subList(0, low))
+    nextMessages.add(message)
+    nextMessages.addAll(messages.subList(low, messages.size))
+    return TimelineProjection(ordering + orderingItem, nextMessages)
+}
+
+private fun timelineMessageComparator(ordering: List<TimelineOrderingItem>): Comparator<TimelineMessage> {
+    val orderingById = ordering.associateBy { it.id }
+    return Comparator { left, right ->
+        val leftOrder = orderingById[left.sourceItemId]?.orderSeq ?: left.orderSeq
+        val rightOrder = orderingById[right.sourceItemId]?.orderSeq ?: right.orderSeq
+        compareValues(leftOrder, rightOrder).takeIf { it != 0 }
+            ?: compareValues(left.updatedSeq, right.updatedSeq).takeIf { it != 0 }
+            ?: left.id.compareTo(right.id)
+    }
 }
 
 private fun latestTimelineItemsById(incoming: List<RemoteTimelineItem>): List<RemoteTimelineItem> {
@@ -114,13 +177,23 @@ private fun latestTimelineItemsById(incoming: List<RemoteTimelineItem>): List<Re
 }
 
 private fun RemoteTimelineItem.toToolMessages(): List<TimelineMessage> {
+    // Shared tool envelope (aa-contract display.rs): content.kind is the
+    // normalized renderer category (tool/command/file_change/web_search/mcp/
+    // agent_call); content.toolKind keeps the provider's own category (ACP
+    // execute/read/edit, Claude tool_kind …). Both Claude, Codex and
+    // Antigravity emit this shape.
     return when (content.text("kind")) {
         "command" -> listOf(toCommandMessage())
         "file_change" -> toFileChangeMessages()
         "agent_call" -> listOf(toAgentCallMessage())
         "web_search" -> {
-            val query = content.text("query") ?: content.optJSONObject("input")?.text("query")
-            listOf(toToolCallMessage(title = query.orEmpty(), subtitle = query.orEmpty()))
+            val query = content.text("query")
+                ?: content.text("target")
+                ?: content.optJSONObject("input")?.firstText("query", "url", "command")
+            listOf(
+                toToolCallMessage(title = content.text("name") ?: "web_search", subtitle = query.orEmpty())
+                    .copy(kind = TimelineMessageKind.ToolCall, contentKind = "web_search"),
+            )
         }
         "mcp" -> {
             val input = content.optJSONObject("input")
@@ -129,12 +202,15 @@ private fun RemoteTimelineItem.toToolMessages(): List<TimelineMessage> {
                     title = "${content.text("server") ?: input?.text("server") ?: "mcp"} / ${
                         content.text("tool") ?: input?.text("tool") ?: "tool"
                     }",
-                    subtitle = "",
-                ),
+                    subtitle = content.text("target").orEmpty(),
+                ).copy(contentKind = "mcp"),
             )
         }
-        "tool_call", "tool_result", "permission", "input_request" -> listOf(
-            toToolCallMessage(title = shortToolTitle(), subtitle = content.toolTargetText().orEmpty()),
+        "tool", "tool_call", "tool_result", "permission", "input_request" -> listOf(
+            toToolCallMessage(
+                title = content.text("name") ?: content.text("tool") ?: shortToolTitle(),
+                subtitle = content.text("target") ?: content.toolTargetText().orEmpty(),
+            ),
         )
         else -> listOf(
             toToolCallMessage(title = shortToolTitle(), subtitle = content.toolTargetText().orEmpty()),
@@ -143,6 +219,12 @@ private fun RemoteTimelineItem.toToolMessages(): List<TimelineMessage> {
 }
 
 private fun RemoteTimelineItem.toMessageOrNull(): TimelineMessage? {
+    if (content.text("kind") == "thinking") {
+        return toThinkingMessage()
+    }
+    if (content.text("kind") == "reasoning") {
+        return toReasoningMessage()
+    }
     val nestedContent = content.optJSONObject("content")
     val attachments = (
         content.records("attachments") + nestedContent?.records("attachments").orEmpty()
@@ -197,32 +279,61 @@ private fun JSONObject.platformMessageText(): String? {
     }
 }
 
+private fun RemoteTimelineItem.toThinkingMessage(): TimelineMessage {
+    val body = content.text("text") ?: content.text("rawText").orEmpty()
+    return TimelineMessage(
+        id = id,
+        sourceItemId = id,
+        author = MessageAuthor.Agent,
+        text = body,
+        status = status,
+        type = type,
+        kind = TimelineMessageKind.Reasoning,
+        title = if (status in setOf("pending", "running")) "Thinking…" else "Thinking",
+        contentKind = "thinking",
+        reasoningSegments = listOf(body).filter(String::isNotBlank),
+        rawContent = content.toString(2),
+        badge = status.statusLabel(),
+        orderSeq = orderSeq,
+        revision = revision,
+        updatedSeq = updatedSeq,
+        clientMessageId = source.text("clientMessageId"),
+        sourceRuntime = source.text("runtime"),
+    )
+}
+
+private fun RemoteTimelineItem.toReasoningMessage(): TimelineMessage {
+    val summaries = content.records("summaries").mapNotNull { it.text("text") }
+    val rawText = content.text("rawText") ?: content.text("text")
+    val segments = if (summaries.isNotEmpty()) summaries else listOfNotNull(rawText)
+    val body = segments.joinToString("\n\n")
+    return TimelineMessage(
+        id = id,
+        sourceItemId = id,
+        author = MessageAuthor.Agent,
+        text = body,
+        status = status,
+        type = type,
+        kind = TimelineMessageKind.Reasoning,
+        title = if (status in setOf("pending", "running")) "Reasoning…" else "Reasoning",
+        contentKind = "reasoning",
+        reasoningSegments = segments,
+        rawContent = content.toString(2),
+        badge = status.statusLabel(),
+        orderSeq = orderSeq,
+        revision = revision,
+        updatedSeq = updatedSeq,
+        clientMessageId = source.text("clientMessageId"),
+        sourceRuntime = source.text("runtime"),
+    )
+}
+
 private fun RemoteTimelineItem.toSystemMessage(): TimelineMessage {
     val kind = content.text("kind") ?: "system"
     if (kind == "reasoning") {
-        val summaries = content.records("summaries").mapNotNull { it.text("text") }
-        val rawText = content.text("rawText") ?: content.text("text")
-        val segments = if (summaries.isNotEmpty()) summaries else listOfNotNull(rawText)
-        val body = segments.joinToString("\n\n")
-        return TimelineMessage(
-            id = id,
-            sourceItemId = id,
-            author = MessageAuthor.Agent,
-            text = body,
-            status = status,
-            type = type,
-            kind = TimelineMessageKind.Reasoning,
-            title = "Reasoning",
-            contentKind = kind,
-            reasoningSegments = segments,
-            rawContent = content.toString(2),
-            badge = status.statusLabel(),
-            orderSeq = orderSeq,
-            revision = revision,
-            updatedSeq = updatedSeq,
-            clientMessageId = source.text("clientMessageId"),
-        )
+        return toReasoningMessage()
     }
+    if (kind == "plan") return toPlanMessage()
     if (kind == "compact") return toCompactMessage()
     val message = content.firstText("message", "text", "rawText") ?: kind
     return TimelineMessage(
@@ -278,6 +389,7 @@ private fun RemoteTimelineItem.toArtifactMessages(): List<TimelineMessage> {
 private fun RemoteTimelineItem.toMarkerMessage(): TimelineMessage {
     val kind = content.text("kind") ?: "system"
     if (kind == "compact") return toCompactMessage()
+    if (kind == "plan") return toPlanMessage()
     val label = content.firstText("label", "title", "text", "message") ?: kind
     return baseInformationalMessage(
         kind = if (kind == "error" || status == "failed") TimelineMessageKind.Error else TimelineMessageKind.Marker,
@@ -298,6 +410,41 @@ private fun RemoteTimelineItem.toCompactMessage(): TimelineMessage {
             active -> "Compacting conversation"
             else -> "Conversation compacted"
         },
+    )
+}
+
+private fun RemoteTimelineItem.toPlanMessage(): TimelineMessage {
+    val steps = content.records("steps").mapIndexed { index, step ->
+        TimelinePlanStep(
+            id = step.text("id") ?: "step-${index + 1}",
+            title = step.firstText("title", "content", "step").orEmpty(),
+            status = when (step.text("status")?.lowercase()) {
+                "completed", "complete", "done" -> "completed"
+                "in_progress", "inprogress", "in-progress", "running", "active" -> "in_progress"
+                else -> "pending"
+            },
+        )
+    }
+    val completed = steps.count { it.status == "completed" }
+    return TimelineMessage(
+        id = id,
+        sourceItemId = id,
+        author = MessageAuthor.Tool,
+        text = steps.joinToString("\n") { "${it.status} ${it.title}" },
+        status = status,
+        type = type,
+        kind = TimelineMessageKind.Plan,
+        title = "Plan $completed/${steps.size}",
+        contentKind = "plan",
+        planId = content.text("planId").orEmpty(),
+        planSteps = steps,
+        badge = status.statusLabel(),
+        rawContent = content.toString(2),
+        orderSeq = orderSeq,
+        revision = revision,
+        updatedSeq = updatedSeq,
+        clientMessageId = source.text("clientMessageId"),
+        sourceRuntime = source.text("runtime"),
     )
 }
 
@@ -339,28 +486,33 @@ private fun RemoteTimelineItem.toCommandMessage(): TimelineMessage {
     val command = content.opt("command").commandText()
         .ifBlank { input?.opt("command").commandText() }
         .ifBlank { input?.opt("cmd").commandText() }
+        .ifBlank { content.text("target").orEmpty() }
     val description = content.text("description") ?: command
-    val output = content.firstText("output", "outputPreview", "outputText", "error").orEmpty()
-    val exit = content.text("exitCode")?.let { "exit code $it" }.orEmpty()
+    val output = content.firstText("output", "outputPreview", "outputText").orEmpty()
+    val error = content.opt("error").diagnosticSummary()
+    val exitCode = content.opt("exitCode")?.takeIf { it != JSONObject.NULL }?.toString()
+    val exit = exitCode?.let { "exit code $it" }.orEmpty()
+    val toolStatus = content.text("status")?.takeIf { it.isNotBlank() } ?: status
+    val failedExit = content.optInt("exitCode", 0) != 0
     return TimelineMessage(
         id = id,
         sourceItemId = id,
         author = MessageAuthor.Tool,
         text = description.ifBlank { "command" },
-        status = status,
+        status = if (failedExit && toolStatus == "done") "failed" else toolStatus,
         type = type,
         kind = TimelineMessageKind.Command,
         title = "Ran",
         subtitle = description.ifBlank { command.ifBlank { "command" } },
         contentKind = "command",
-        badge = status.statusLabel(),
+        badge = (if (failedExit && toolStatus == "done") "failed" else toolStatus).statusLabel(),
         detail = command,
-        body = listOf(output, exit).filter { it.isNotBlank() }.joinToString("\n"),
+        body = listOf(output, error, exit).filter { it.isNotBlank() }.joinToString("\n"),
         command = command,
-        output = listOf(output, exit).filter { it.isNotBlank() }.joinToString("\n"),
-        toolError = content.opt("error").diagnosticSummary(),
-        workspaceImages = workspaceImagePaths(),
+        output = listOf(output, error, exit).filter { it.isNotBlank() }.joinToString("\n"),
+        toolError = error,
         rawContent = content.toString(2),
+        workspaceImages = workspaceImagePaths(),
         orderSeq = orderSeq,
         revision = revision,
         updatedSeq = updatedSeq,
@@ -412,19 +564,20 @@ private fun RemoteTimelineItem.toFileChangeMessages(): List<TimelineMessage> {
     }
     val first = projectedChanges.first()
     val filename = first.path.substringAfterLast('/').ifBlank { first.path.ifBlank { "files" } }
+    val toolStatus = content.text("status")?.takeIf { it.isNotBlank() } ?: status
     return listOf(
         TimelineMessage(
             id = id,
             sourceItemId = id,
             author = MessageAuthor.Tool,
             text = "${first.action} $filename",
-            status = status,
+            status = toolStatus,
             type = type,
             kind = TimelineMessageKind.FileChange,
             title = first.action,
             subtitle = filename,
             contentKind = "file_change",
-            badge = status.statusLabel(),
+            badge = toolStatus.statusLabel(),
             detail = first.path,
             body = first.diff,
             fileChanges = projectedChanges,
@@ -440,22 +593,30 @@ private fun RemoteTimelineItem.toFileChangeMessages(): List<TimelineMessage> {
 private fun RemoteTimelineItem.toToolCallMessage(title: String, subtitle: String): TimelineMessage {
     val name = title.ifBlank { "tool" }
     val inputSummary = content.opt("input").diagnosticSummary()
-    val outputSummary = content.opt("output").diagnosticSummary()
-    val errorSummary = content.opt("error").diagnosticSummary()
+    val outputSummary = content.text("output") ?: content.opt("output").diagnosticSummary()
+    val errorSummary = content.text("error") ?: content.opt("error").diagnosticSummary()
+    val toolStatus = content.text("status")?.takeIf { it.isNotBlank() } ?: status
+    val exitCode = content.opt("exitCode")?.takeIf { it != JSONObject.NULL }?.toString()
+    val failedExit = content.optInt("exitCode", 0) != 0
+    val effectiveStatus = if (failedExit && toolStatus == "done") "failed" else toolStatus
     return TimelineMessage(
         id = id,
         sourceItemId = id,
         author = MessageAuthor.Tool,
         text = name,
-        status = status,
+        status = effectiveStatus,
         type = type,
         kind = TimelineMessageKind.ToolCall,
         title = name,
         subtitle = subtitle,
         contentKind = content.text("kind").orEmpty(),
-        badge = status.statusLabel(),
-        detail = inputSummary,
-        body = listOf(outputSummary, errorSummary).filter(String::isNotBlank).joinToString("\n"),
+        badge = effectiveStatus.statusLabel(),
+        detail = content.text("target") ?: inputSummary,
+        body = listOfNotNull(
+            outputSummary.takeIf(String::isNotBlank),
+            errorSummary.takeIf(String::isNotBlank),
+            exitCode?.let { "exit code $it" },
+        ).joinToString("\n"),
         input = inputSummary,
         output = outputSummary,
         toolError = errorSummary,
@@ -641,13 +802,19 @@ private fun normalizeTimelineOrderingItems(
     current: List<TimelineOrderingItem>,
     incoming: List<RemoteTimelineItem>,
 ): List<TimelineOrderingItem> {
-    val currentById = current.associateBy { it.id }
-    var maxOrderSeq = maxOf(
-        current.maxOfOrNull { it.orderSeq.takeIf { value -> value.hasOrderSeq() } ?: 0 } ?: 0,
-        incoming.maxOfOrNull { it.orderSeq.takeIf { value -> value.hasOrderSeq() } ?: 0 } ?: 0,
-    )
+    // Nearly every push carries its own orderSeq; skip the index and max scans then.
+    val needsExistingOrder = incoming.any { item -> !item.orderSeq.hasOrderSeq() }
+    val currentById = if (needsExistingOrder) current.associateBy { it.id } else null
+    var maxOrderSeq = if (needsExistingOrder) {
+        maxOf(
+            current.maxOfOrNull { it.orderSeq.takeIf { value -> value.hasOrderSeq() } ?: 0 } ?: 0,
+            incoming.maxOfOrNull { it.orderSeq.takeIf { value -> value.hasOrderSeq() } ?: 0 } ?: 0,
+        )
+    } else {
+        0
+    }
     return incoming.map { item ->
-        val existingOrder = currentById[item.id]?.orderSeq?.takeIf { it.hasOrderSeq() }
+        val existingOrder = currentById?.get(item.id)?.orderSeq?.takeIf { it.hasOrderSeq() }
         val normalizedOrder = item.orderSeq.takeIf { it.hasOrderSeq() }
             ?: existingOrder
             ?: (++maxOrderSeq)
@@ -770,28 +937,62 @@ internal fun mergeOptimisticTimelineMessages(
     storedMessages: List<TimelineMessage>,
     orderingItems: List<TimelineOrderingItem>,
 ): OptimisticTimelineMerge {
-    val real = realMessages.filterNot { it.optimistic }
-    val optimistic = (currentMessages.filter { it.optimistic } + storedMessages.filter { it.optimistic })
-        .associateBy { it.id }
-        .values
-        .toList()
-    val reconciledReal = real.map { realMessage ->
-        val optimisticMessage = optimistic.firstOrNull { candidate ->
-            realMessage.matchesClientMessage(candidate.id)
-        }
-        if (optimisticMessage == null) {
-            realMessage
+    val real = if (realMessages.any { it.optimistic }) realMessages.filterNot { it.optimistic } else realMessages
+    val optimistic = buildList {
+        currentMessages.forEach { if (it.optimistic) add(it) }
+        storedMessages.forEach { if (it.optimistic) add(it) }
+    }.let { if (it.size <= 1) it else it.associateBy(TimelineMessage::id).values.toList() }
+    if (optimistic.isEmpty()) {
+        // Real rows are already ordered by the caller; nothing local to reconcile.
+        return OptimisticTimelineMerge(messages = real, pending = emptyList())
+    }
+    val optimisticById = optimistic.associateBy(TimelineMessage::id)
+    val matched = HashSet<String>(optimistic.size)
+    val reconciledReal = ArrayList<TimelineMessage>(real.size)
+    for (realMessage in real) {
+        val optimisticMessage = if (realMessage.author == MessageAuthor.User) {
+            realMessage.clientMessageId?.let(optimisticById::get)
         } else {
-            realMessage.inheritLocalAttachmentPreviews(listOf(optimisticMessage))
+            null
+        }
+        if (optimisticMessage != null) {
+            matched += optimisticMessage.id
+            reconciledReal += realMessage.inheritLocalAttachmentPreviews(listOf(optimisticMessage))
+        } else {
+            reconciledReal += realMessage
         }
     }
-    val pending = optimistic.filter { optimisticMessage ->
-        real.none { realMessage -> realMessage.matchesClientMessage(optimisticMessage.id) }
+    val pending = optimistic.filter { it.id !in matched }
+    if (pending.isEmpty()) {
+        return OptimisticTimelineMerge(messages = reconciledReal, pending = emptyList())
     }
     return OptimisticTimelineMerge(
-        messages = sortTimelineMessages(reconciledReal + pending, orderingItems),
+        messages = insertPendingMessages(reconciledReal, pending, orderingItems),
         pending = pending,
     )
+}
+
+/** Merges the usually one or two local rows into the already ordered real list. */
+private fun insertPendingMessages(
+    sortedReal: List<TimelineMessage>,
+    pending: List<TimelineMessage>,
+    orderingItems: List<TimelineOrderingItem>,
+): List<TimelineMessage> {
+    if (pending.isEmpty()) return sortedReal
+    val comparator = timelineMessageComparator(orderingItems)
+    val orderedPending = pending.sortedWith(comparator)
+    val merged = ArrayList<TimelineMessage>(sortedReal.size + orderedPending.size)
+    var pendingIndex = 0
+    for (message in sortedReal) {
+        while (pendingIndex < orderedPending.size &&
+            comparator.compare(orderedPending[pendingIndex], message) < 0
+        ) {
+            merged += orderedPending[pendingIndex++]
+        }
+        merged += message
+    }
+    while (pendingIndex < orderedPending.size) merged += orderedPending[pendingIndex++]
+    return merged
 }
 
 private fun TimelineMessage.inheritLocalAttachmentPreviews(

@@ -7,7 +7,6 @@ import com.agentary.app.api.RemoteUploadedAttachment
 import com.agentary.app.api.SessionsApi
 import com.agentary.app.api.UploadFilePart
 import java.io.File
-import java.security.MessageDigest
 
 internal class SessionAttachmentTransfer(
     private val sessionsApi: SessionsApi,
@@ -20,6 +19,19 @@ internal class SessionAttachmentTransfer(
     ): List<TimelineAttachment> {
         val uploaded = sessionsApi.uploadSessionAttachments(serverUrl, accessToken, sessionId, attachments)
         return verifyUploadedAttachments(uploaded, attachments)
+    }
+
+    fun uploadDraft(
+        serverUrl: String,
+        accessToken: String,
+        attachments: List<UploadFilePart>,
+    ): DraftAttachmentUpload {
+        val uploaded = sessionsApi.uploadDraftAttachments(serverUrl, accessToken, attachments)
+        if (uploaded.uploadId.isBlank()) {
+            throw AttachmentTransferException(AttachmentTransferFailure.IncompleteUpload)
+        }
+        val verified = verifyUploadedAttachments(uploaded.attachments, attachments)
+        return DraftAttachmentUpload(uploaded.uploadId, verified)
     }
 
     fun imageRequest(
@@ -51,6 +63,11 @@ internal class SessionAttachmentTransfer(
     }
 }
 
+data class DraftAttachmentUpload(
+    val uploadId: String,
+    val attachments: List<TimelineAttachment>,
+)
+
 internal fun verifyUploadedAttachments(
     uploaded: List<RemoteUploadedAttachment>,
     localAttachments: List<UploadFilePart>,
@@ -59,8 +76,13 @@ internal fun verifyUploadedAttachments(
         throw AttachmentTransferException(AttachmentTransferFailure.IncompleteUpload)
     }
     return uploaded.zip(localAttachments).map { (remote, local) ->
-        val localSha256 = sha256(local.bytes)
-        if (remote.size != local.bytes.size.toLong()) {
+        val localSize = local.uploadedSize
+        val localSha256 = local.uploadedSha256
+            ?: throw AttachmentTransferException(AttachmentTransferFailure.Sha256Mismatch, local.name)
+        if (localSize < 0) {
+            throw AttachmentTransferException(AttachmentTransferFailure.SizeMismatch, local.name)
+        }
+        if (remote.size != localSize) {
             throw AttachmentTransferException(AttachmentTransferFailure.SizeMismatch, local.name)
         }
         if (remote.sha256?.lowercase() != localSha256) {
@@ -79,10 +101,6 @@ private fun RemoteUploadedAttachment.toTimelineAttachment(): TimelineAttachment 
     size = size,
     sha256 = sha256,
 )
-
-private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
-    .digest(bytes)
-    .joinToString("") { byte -> "%02x".format(byte) }
 
 private val ATTACHMENT_MEDIA_TYPE_PATTERN = Regex("^[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+$")
 

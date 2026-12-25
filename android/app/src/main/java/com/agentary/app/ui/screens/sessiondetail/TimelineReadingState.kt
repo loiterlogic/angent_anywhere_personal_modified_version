@@ -102,7 +102,6 @@ internal class TimelineReadingState {
                 val header = when (item) {
                     is TimelineRenderItem.ToolRun -> "group:tools:${item.messages.first().id}"
                     is TimelineRenderItem.Reconnect -> "group:reconnect:${item.messages.first().id}"
-                    is TimelineRenderItem.AgentCalls -> "group:agent-calls:${item.messages.first().id}"
                     is TimelineRenderItem.Single -> "message:${item.message.id}"
                 }
                 item.messages.forEach { put(it.id, (firstIndex + index) to header) }

@@ -2,11 +2,11 @@ package com.agentary.app.feature.auth
 
 import android.content.Context
 import com.agentary.app.api.AuthResponse
-import com.agentary.app.api.MobileLoginExchangeResponse
+import com.agentary.app.api.OAuthTokenResponse
 import com.agentary.app.api.normalizeServerOrigin
 import java.util.UUID
 
-class AuthSessionStore(context: Context) : AuthSessionReader, MobileAuthSessionStore {
+class AuthSessionStore(context: Context) : AuthSessionReader, AuthRefreshSessionStore {
     private val preferences = context.applicationContext.getSharedPreferences(
         "agentary_auth",
         Context.MODE_PRIVATE,
@@ -53,7 +53,11 @@ class AuthSessionStore(context: Context) : AuthSessionReader, MobileAuthSessionS
     }
 
     @Synchronized
-    fun saveAuthSession(serverUrl: String, auth: AuthResponse) {
+    fun saveAuthSession(
+        serverUrl: String,
+        auth: AuthResponse,
+        refreshToken: String? = null,
+    ) {
         preferences.edit()
             .putString(KEY_AUTH_SESSION_ID, UUID.randomUUID().toString())
             .putString(KEY_SERVER_URL, serverUrl.asServerOrigin())
@@ -61,28 +65,19 @@ class AuthSessionStore(context: Context) : AuthSessionReader, MobileAuthSessionS
             .putString(KEY_TOKEN_TYPE, auth.tokenType)
             .putString(KEY_USER_ID, auth.userId)
             .putString(KEY_ROLE, auth.role)
-            .remove(KEY_REFRESH_TOKEN)
-            .remove(KEY_REFRESH_EXPIRES_AT)
+            .apply {
+                if (!refreshToken.isNullOrBlank()) {
+                    putString(KEY_REFRESH_TOKEN, refreshToken)
+                } else {
+                    remove(KEY_REFRESH_TOKEN)
+                }
+            }
             .apply()
     }
 
     @Synchronized
-    fun saveMobileAuthSession(serverUrl: String, exchange: MobileLoginExchangeResponse) {
-        preferences.edit()
-            .putString(KEY_AUTH_SESSION_ID, UUID.randomUUID().toString())
-            .putString(KEY_SERVER_URL, serverUrl.asServerOrigin())
-            .putString(KEY_ACCESS_TOKEN, exchange.auth.accessToken)
-            .putString(KEY_TOKEN_TYPE, exchange.auth.tokenType)
-            .putString(KEY_USER_ID, exchange.auth.userId)
-            .putString(KEY_ROLE, exchange.auth.role)
-            .putString(KEY_REFRESH_TOKEN, exchange.refreshToken)
-            .putString(KEY_REFRESH_EXPIRES_AT, exchange.expiresAt)
-            .apply()
-    }
-
-    @Synchronized
-    override fun readMobileAuthSession(): MobileAuthSession {
-        return MobileAuthSession(
+    override fun readAuthRefreshSession(): AuthRefreshSession {
+        return AuthRefreshSession(
             serverUrl = readServerUrl(),
             accessToken = readAccessToken(),
             refreshToken = preferences.getString(KEY_REFRESH_TOKEN, "").orEmpty(),
@@ -90,12 +85,16 @@ class AuthSessionStore(context: Context) : AuthSessionReader, MobileAuthSessionS
     }
 
     @Synchronized
-    override fun saveRefreshedAuthSession(session: MobileAuthSession, auth: AuthResponse): Boolean {
-        if (readMobileAuthSession() != session || readUserId() != auth.userId) return false
+    override fun saveRefreshedAuthSession(session: AuthRefreshSession, token: OAuthTokenResponse): Boolean {
+        if (readAuthRefreshSession() != session || readUserId().isBlank()) return false
         preferences.edit()
-            .putString(KEY_ACCESS_TOKEN, auth.accessToken)
-            .putString(KEY_TOKEN_TYPE, auth.tokenType)
-            .putString(KEY_ROLE, auth.role)
+            .putString(KEY_ACCESS_TOKEN, token.accessToken)
+            .putString(KEY_TOKEN_TYPE, token.tokenType)
+            .apply {
+                if (!token.refreshToken.isNullOrBlank()) {
+                    putString(KEY_REFRESH_TOKEN, token.refreshToken)
+                }
+            }
             .apply()
         return true
     }
@@ -134,7 +133,6 @@ class AuthSessionStore(context: Context) : AuthSessionReader, MobileAuthSessionS
         private const val KEY_USER_ID = "user_id"
         private const val KEY_ROLE = "role"
         private const val KEY_REFRESH_TOKEN = "refresh_token"
-        private const val KEY_REFRESH_EXPIRES_AT = "refresh_expires_at"
     }
 }
 

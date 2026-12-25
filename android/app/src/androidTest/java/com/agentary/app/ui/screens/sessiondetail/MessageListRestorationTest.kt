@@ -39,13 +39,11 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import com.agentary.app.R
 import com.agentary.app.api.SessionsApi
 import com.agentary.app.feature.auth.AuthSessionReader
 import com.agentary.app.feature.sessiondetail.MessageAuthor
 import com.agentary.app.feature.sessiondetail.SessionDetailController
 import com.agentary.app.feature.sessiondetail.TimelineMessage
-import com.agentary.app.feature.sessiondetail.TimelineMessageKind
 import com.agentary.app.ui.designsystem.AAAppearanceMode
 import com.agentary.app.ui.designsystem.AgentaryTheme
 import java.util.Locale
@@ -69,7 +67,6 @@ class MessageListRestorationTest {
         override fun readServerUrl() = "https://example.invalid"
         override fun readAccessToken() = "test-token"
     })
-    private val title get() = context.getString(R.string.session_reasoning_summary, 1)
     private val readingText = ("A_READING_MARKER " + "A stable reading sentence that reflows with the actual pane width. ".repeat(24)).trimEnd()
 
     @Test
@@ -92,7 +89,7 @@ class MessageListRestorationTest {
         }
         compose.waitForIdle()
         assertEquals("B starts following latest, not A's saved numeric index", 0f, scrollValue(), .5f)
-        assertTrue("B must not inherit A's expanded reasoning", compose.onAllNodesWithText(readingText).fetchSemanticsNodes().isEmpty())
+        assertTrue("B must not show A's reading message", compose.onAllNodesWithText(readingText).fetchSemanticsNodes().isEmpty())
         compose.runOnIdle {
             host.id = "A"
             host.loading = true
@@ -277,10 +274,6 @@ class MessageListRestorationTest {
     private fun openReadingMessage() {
         // 40 messages, reverseLayout, plus bottom spacer => message A-12 is at index 28.
         jumpWhileTouching(28)
-        compose.onNodeWithText(title).performClick()
-        repeat(2) {
-            compose.onNode(hasScrollAction()).performTouchInput { swipeUp(startY = height * .8f, endY = height * .3f, durationMillis = 700) }
-        }
         compose.waitForIdle()
         compose.onNodeWithText(readingText).assertIsDisplayed()
     }
@@ -296,7 +289,7 @@ class MessageListRestorationTest {
     private fun readingLine(): Line {
         val textTop = compose.onNodeWithText(readingText).fetchSemanticsNode().positionInRoot.y
         val viewport = compose.onNode(hasScrollAction()).fetchSemanticsNode().boundsInRoot
-        val readingTop = viewport.top + 74f * context.resources.displayMetrics.density
+        val readingTop = viewport.top + 58f * context.resources.displayMetrics.density
         val layout = layout()
         val offset = layout.getLineStart(layout.getLineForVerticalPosition((readingTop - textTop).coerceAtLeast(0f)))
         assertTrue("The reading paragraph must cross the reading viewport top before saving", textTop <= readingTop)
@@ -329,8 +322,8 @@ class MessageListRestorationTest {
 
     private fun messages(prefix: String, start: Int, end: Int): List<TimelineMessage> = (start until end).map { index ->
         if (index == 12) TimelineMessage(
-            id = "$prefix-$index", author = MessageAuthor.Agent, text = "reasoning", orderSeq = index,
-            kind = TimelineMessageKind.Reasoning, status = "done", reasoningSegments = listOf(readingText),
+            id = "$prefix-$index", author = MessageAuthor.Agent, orderSeq = index,
+            text = if (prefix == "A") readingText else "$prefix reading placeholder $index.",
         ) else TimelineMessage(
             id = "$prefix-$index", author = if (index % 2 == 0) MessageAuthor.User else MessageAuthor.Agent,
             text = "$prefix message $index. " + "Stable history content. ".repeat(3), orderSeq = index,

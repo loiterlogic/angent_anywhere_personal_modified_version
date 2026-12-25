@@ -51,10 +51,7 @@ internal fun GeneratedFileCards(
 ) {
     val files = remember(markdown) { deliverableFileReferences(markdown) }
     if (files.isEmpty()) return
-    Column(
-        modifier = Modifier.padding(horizontal = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         files.forEach { path -> GeneratedFileCard(path = path, onClick = { onOpenFile(path) }) }
     }
 }

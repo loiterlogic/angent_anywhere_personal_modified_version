@@ -73,3 +73,31 @@ internal fun queuePause(status: SessionRuntimeStatus, queue: RemoteSessionQueueS
 }
 
 internal fun RemoteSessionQueueItem.editable(): Boolean = status != "sending"
+
+/**
+ * A Server-queued item now owns messages with the same clientMessageId. Drop
+ * the local Outbox placeholder so the queue panel is the single "queued" view
+ * and a local wait is never mistaken for Server acceptance (and vice versa).
+ */
+internal fun List<TimelineMessage>.withoutLocalWaitingInServerQueue(
+    queue: RemoteSessionQueueState?,
+): List<TimelineMessage> {
+    val accepted = queue?.items.orEmpty()
+        .mapNotNull { it.clientMessageId.takeIf(String::isNotBlank) }
+        .toSet()
+    if (accepted.isEmpty()) return this
+    return filterNot { message ->
+        message.optimistic && message.status == "pending" &&
+            message.localOutboxWaiting && message.clientMessageId in accepted
+    }
+}
+
+internal fun SessionDetailState.reconcileQueueAcceptedOutbox(): SessionDetailState {
+    val visible = timeline.messages.withoutLocalWaitingInServerQueue(queue)
+    val pending = visible.hasPendingOptimisticSend()
+    if (visible.size == timeline.messages.size && sending == pending) return this
+    return copy(
+        timeline = timeline.copy(messages = visible),
+        sending = pending,
+    )
+}

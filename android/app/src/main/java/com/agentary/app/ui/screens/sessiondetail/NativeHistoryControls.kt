@@ -30,10 +30,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.agentary.app.R
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import com.agentary.app.ui.designsystem.AABottomSheet
 import com.agentary.app.ui.designsystem.AAButton
 import com.agentary.app.ui.designsystem.AAButtonStyle
-import com.agentary.app.ui.designsystem.AASurfaceCard
 import com.agentary.app.ui.designsystem.AAText
 import com.agentary.app.ui.designsystem.AuthErrorNotice
 import com.agentary.app.ui.designsystem.LocalAAColors
@@ -87,35 +88,51 @@ internal fun NativeHistoryControls(
     }
     // 暂不展示 AA 持有会话时的状态卡片，保留判断及恢复、释放逻辑供后续使用。
     if (canRelease) return
+    if (!canContinue && pending == null && !busy && error == null && reason.isNullOrBlank()) return
 
-    AASurfaceCard(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val shape = RoundedCornerShape(12.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .clip(shape)
+            .background(colors.well)
+            .border(1.dp, colors.border, shape)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (busy) CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = colors.muted)
             Text(
                 text = stringResource(if (busy && releasing) R.string.native_history_releasing else if (busy) R.string.native_history_preparing else R.string.native_history_title),
-                style = AAText.cardTitle,
+                modifier = Modifier.weight(1f),
+                style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
                 color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            if (error != null) {
-                AuthErrorNotice(error!!)
-            } else {
-                Text(
-                    text = reason ?: stringResource(if (canRelease) R.string.native_history_release_hint else R.string.native_history_browse_hint),
-                    style = AAText.body,
-                    color = colors.muted,
-                )
-            }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (busy) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = colors.muted)
-                AAButton(
-                    label = stringResource(if (canRelease) R.string.native_history_release else if (pending != null) R.string.native_history_check else R.string.native_history_continue),
-                    onClick = {
-                        if (canRelease) execute(true) else if (pending != null) execute(false) else { cliExited = false; confirming = true }
-                    },
-                    style = AAButtonStyle.Secondary,
-                    enabled = !busy && (canContinue || canRelease || pending != null),
-                    height = 44.dp,
-                )
-            }
+            AAButton(
+                label = stringResource(if (canRelease) R.string.native_history_release else if (pending != null) R.string.native_history_check else R.string.native_history_continue),
+                onClick = {
+                    if (canRelease) execute(true) else if (pending != null) execute(false) else { cliExited = false; confirming = true }
+                },
+                style = AAButtonStyle.Secondary,
+                enabled = !busy && (canContinue || canRelease || pending != null),
+                height = 44.dp,
+            )
+        }
+        if (error != null) {
+            AuthErrorNotice(error!!)
+        } else if (!reason.isNullOrBlank()) {
+            Text(
+                text = reason!!,
+                style = AAText.caption,
+                color = colors.muted,
+            )
         }
     }
     if (confirming) {
@@ -123,11 +140,6 @@ internal fun NativeHistoryControls(
             title = stringResource(R.string.native_history_continue),
             onDismissRequest = { confirming = false },
         ) {
-            Text(
-                text = stringResource(R.string.native_history_confirm_hint),
-                style = AAText.body,
-                color = colors.muted,
-            )
             CliExitedCheckRow(checked = cliExited, onCheckedChange = { cliExited = it })
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -172,8 +184,8 @@ private fun CliExitedCheckRow(checked: Boolean, onCheckedChange: (Boolean) -> Un
             modifier = Modifier
                 .size(20.dp)
                 .clip(RoundedCornerShape(8.dp))
-                .background(if (checked) colors.ink else Color.Transparent)
-                .border(1.dp, if (checked) colors.ink else colors.borderStrong, RoundedCornerShape(8.dp)),
+                .background(if (checked) colors.accent else Color.Transparent)
+                .border(1.dp, if (checked) colors.accent else colors.borderStrong, RoundedCornerShape(8.dp)),
             contentAlignment = Alignment.Center,
         ) {
             if (checked) {

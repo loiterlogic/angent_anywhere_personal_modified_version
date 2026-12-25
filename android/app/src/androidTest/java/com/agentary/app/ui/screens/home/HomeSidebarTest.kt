@@ -51,28 +51,29 @@ class HomeSidebarTest {
     val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test
-    fun projectPinnedSessionAndBothProjectChildPathsPropagateSelection() {
+    fun projectChildPathsPropagateSelectionAndOrphanSessionsAreHidden() {
         val projects = listOf(project("Pinned project", pinned = true), project("Regular project"))
-        val sessions = listOf(
-            session("Pinned session", pinned = true),
+        val visibleSessions = listOf(
             session("Pinned project child", projectId = projects[0].id),
             session("Regular project child", projectId = projects[1].id),
         )
+        val orphan = session("Orphan pinned session", pinned = true)
         seedExpandedProjects(projects)
         val opened = mutableListOf<String>()
         compose.setContent {
             var selected by remember { mutableStateOf<String?>(null) }
-            home(sessions, selected, projects, onOpen = {
+            home(visibleSessions + orphan, selected, projects, onOpen = {
                 opened += it.id
                 selected = it.id
             })
         }
 
-        sessions.forEach {
+        compose.onAllNodes(hasText(orphan.title) and hasClickAction()).assertCountEquals(0)
+        visibleSessions.forEach {
             clickSession(it.title)
             sessionNode(it.title).assertIsSelected()
         }
-        assertEquals(sessions.map { it.id }, opened)
+        assertEquals(visibleSessions.map { it.id }, opened)
     }
 
     @Test
@@ -101,7 +102,7 @@ class HomeSidebarTest {
                         if (projectMenu.value) {
                             HomeProjectActionOverlay(
                                 menu = HomeProjectActionMenu(project("Project"), row),
-                                onDismiss = {}, onEdit = {}, onTogglePinned = {}, onArchive = {},
+                                onDismiss = {}, onEdit = {}, onTogglePinned = {}, onArchive = {}, onDelete = {},
                             )
                         } else {
                             HomeSessionActionOverlay(
@@ -156,19 +157,19 @@ class HomeSidebarTest {
                 HomeScreen(
                     navigate = navigate,
                     state = SessionsState(sessions = sessions, projects = projects, devices = listOf(AgentDevice("device", "Device", online = true)), hasLoaded = true),
-                    selectedTab = HomeTab.Active,
                     isRefreshing = false,
                     userId = USER,
                     serverUrl = SERVER,
                     projectSessionsById = sessions.filter { it.projectId != null }.groupBy { it.projectId!! },
                     loadingProjectRequests = emptySet(), projectSessionErrors = emptyMap(),
-                    onRefresh = {}, onLoadMore = {}, onTabSelected = {},
+                    onRefresh = {},
                     profileOpen = false, onProfileOpenChange = {},
                     onRenameSession = { _, _ -> Result.failure(UnsupportedOperationException()) },
                     onSetSessionPinned = { _, _ -> Result.failure(UnsupportedOperationException()) },
                     onSetSessionArchived = { _, _ -> Result.failure(UnsupportedOperationException()) },
                     onLoadProjects = { Result.success(projects) }, onLoadProjectSessions = { _, _ -> },
                     onUpdateProject = { _, _, _ -> Result.failure(UnsupportedOperationException()) },
+                    onDeleteProject = { Result.failure(UnsupportedOperationException()) },
                     onArchiveProjectSessions = { Result.success(emptyList()) },
                     onNewSessionInProject = {}, onOpenSession = onOpen, onOpenDevice = {},
                     deviceAgentPreviews = DeviceAgentPreviews(), onPairDevice = {},

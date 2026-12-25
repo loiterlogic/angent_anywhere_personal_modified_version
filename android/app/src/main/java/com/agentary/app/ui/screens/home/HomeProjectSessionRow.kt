@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -42,9 +43,8 @@ import com.agentary.app.ui.designsystem.aaSpec
 import com.agentary.app.ui.designsystem.noRippleCombinedClickable
 
 /**
- * Session row per DESIGN.md §5.2: frameless runtime glyph on the left, title on
- * top, one-line preview, then a metadata line with the semantic status dot on the
- * right.
+ * Session row per DESIGN.md §5.2: frameless runtime glyph on the left, a single
+ * title line, then one compact metadata line (Agent · time · status/pin/offline).
  */
 @Composable
 internal fun HomeProjectSessionRow(
@@ -55,11 +55,11 @@ internal fun HomeProjectSessionRow(
     selected: Boolean = false,
     deviceOnline: Boolean = true,
     showPresence: Boolean = true,
+    showDivider: Boolean = false,
 ) {
     val colors = LocalAAColors.current
     val haptic = LocalHapticFeedback.current
     var bounds by remember { mutableStateOf(Rect.Zero) }
-    val preview = session.summary.takeIf { it.isNotBlank() }
     val pinnedLabel = stringResource(R.string.home_session_row_pinned)
     val offlineLabel = stringResource(R.string.home_session_row_device_offline)
     val background by animateColorAsState(
@@ -68,77 +68,74 @@ internal fun HomeProjectSessionRow(
         label = "session-row-selection",
     )
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 44.dp)
-            .onGloballyPositioned { bounds = it.boundsInRoot() }
-            .clip(AARadius.Control)
-            .background(background)
-            .semantics { this.selected = selected }
-            .noRippleCombinedClickable(
-                onLongClick = onLongPress?.let { callback -> {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    callback(bounds)
-                } },
-                onClick = onClick,
-            )
-            .padding(
-                start = if (inset) 16.dp else 0.dp,
-                end = 12.dp,
-                top = 12.dp,
-                bottom = 12.dp,
-            ),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.Top,
-    ) {
-        SessionAgentIcon(
-            runtime = session.runtime,
-            runtimeType = session.runtimeType,
-            modifier = Modifier.padding(top = 2.dp),
-        )
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-            Text(
-                text = session.title,
-                style = AAText.cardTitle,
-                color = colors.ink,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (!preview.isNullOrBlank()) {
-                Text(
-                    text = preview,
-                    style = AAText.secondary,
-                    color = colors.muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+                .onGloballyPositioned { bounds = it.boundsInRoot() }
+                .clip(AARadius.Control)
+                .background(background)
+                .semantics { this.selected = selected }
+                .noRippleCombinedClickable(
+                    onLongClick = onLongPress?.let { callback -> {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        callback(bounds)
+                    } },
+                    onClick = onClick,
                 )
-            }
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 1.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                .padding(
+                    start = if (inset) 16.dp else 0.dp,
+                    end = 12.dp,
+                    top = 8.dp,
+                    bottom = 8.dp,
+                ),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SessionAgentIcon(
+                runtime = session.runtime,
+                runtimeType = session.runtimeType,
+            )
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    text = buildString {
-                        append(session.runtime.runtimeTypeLabel())
-                        session.updatedAtLabel.takeIf(String::isNotBlank)?.let { append(" · ").append(it) }
-                        if (session.pinned) append(" · ").append(pinnedLabel)
-                        if (showPresence && !deviceOnline) append(" · ").append(offlineLabel)
-                    },
-                    modifier = Modifier.weight(1f, fill = false),
-                    style = AAText.caption,
-                    color = colors.faint,
+                    text = session.title,
+                    style = AAText.rowTitle,
+                    color = colors.ink,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (showPresence) SessionStatusDot(session.listIndicator())
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = buildString {
+                            append(session.runtime.runtimeTypeLabel())
+                            session.updatedAtLabel.takeIf(String::isNotBlank)?.let { append(" · ").append(it) }
+                            if (session.pinned) append(" · ").append(pinnedLabel)
+                            if (showPresence && !deviceOnline) append(" · ").append(offlineLabel)
+                        },
+                        modifier = Modifier.weight(1f, fill = false),
+                        style = AAText.caption,
+                        color = colors.faint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (showPresence) SessionStatusDot(session.listIndicator())
+                }
             }
+        }
+        if (showDivider) {
+            HorizontalDivider(
+                modifier = Modifier.padding(start = if (inset) 44.dp else 28.dp, end = 12.dp),
+                thickness = 1.dp,
+                color = colors.borderSubtle,
+            )
         }
     }
 }

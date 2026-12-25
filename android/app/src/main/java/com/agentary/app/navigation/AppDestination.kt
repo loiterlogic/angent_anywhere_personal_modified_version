@@ -3,9 +3,8 @@ package com.agentary.app.navigation
 enum class AppDestination(val title: String) {
     LoginMethods("Login"),
     ServerSetup("Server"),
-    QrLogin("QR Login"),
-    QrWaiting("Waiting"),
     Sessions("Sessions"),
+    Projects("Projects"),
     NewSession("New Session"),
     NewProject("New Project"),
     Devices("Devices"),
@@ -13,4 +12,5 @@ enum class AppDestination(val title: String) {
     SessionDetail("Session"),
     ArchivedSessions("Archived Sessions"),
     Usage("Usage"),
+    Gateway("Gateway"),
 }

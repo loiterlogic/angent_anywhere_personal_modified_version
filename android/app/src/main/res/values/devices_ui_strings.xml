@@ -2,9 +2,13 @@
 <resources>
     <string name="runtime_config_group_fields">Configuration</string>
     <string name="device_power_display_confirm_title">Turn off the display?</string>
-    <string name="device_power_display_confirm_body">The screen blanks at once and the machine keeps running. Any local input brings it back.</string>
+    <string name="device_power_display_confirm_body">The screen turns off immediately.</string>
     <string name="device_power_display_sent_ago">Display-off command sent %1$d s ago</string>
-    <string name="device_pairing_step_progress">Step %1$d of %2$d</string>
-    <string name="device_pairing_waiting_elapsed">Waiting for the device · %1$d s</string>
-    <string name="device_pairing_device_online">Device is online</string>
+    <string name="device_loading_short">Loading…</string>
+    <string name="devices_empty_short">No devices yet</string>
+    <string name="device_refresh_short">Refresh</string>
+    <string name="device_sessions_empty_short">No sessions</string>
+    <string name="device_metrics_offline_short">Offline</string>
+    <string name="device_metrics_unavailable_short">No metrics</string>
+    <string name="device_metrics_unsupported_short">Unsupported</string>
 </resources>

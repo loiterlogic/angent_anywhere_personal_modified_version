@@ -92,128 +92,98 @@ class MessageListScrollFollowTest {
         it.createConfigurationContext(Configuration(it.resources.configuration).apply { setLocale(Locale.ENGLISH) })
     }
 
-    private val reasoningTitle: String
-        get() = context.getString(R.string.session_reasoning_summary, 4)
-
     private val groupTitle: String
-        get() = context.getString(R.string.session_tool_summary_reasoning, 1) + ", " +
-            context.getString(R.string.session_tool_summary_commands, 1)
+        get() = context.getString(R.string.session_tool_summary_combined, 1, 2)
 
     @Test
-    fun appendedToolsKeepReadingHeaderAtSamePixel() {
+    fun toolsAndReasoningCollapseIntoOneSummaryLine() {
         val session = TestSession(initialMessages())
         showMessageList(session)
-        expandRunningDetails()
-        val before = compose.onNodeWithText(reasoningTitle).fetchSemanticsNode().boundsInRoot.top
-        repeat(4) { index ->
-            compose.runOnIdle {
-                val tool = TimelineMessage(id = "append-$index", author = MessageAuthor.Tool,
-                    text = "read_file", kind = TimelineMessageKind.ToolCall, title = "read_file", input = "README.md")
-                session.messages = session.messages.dropLast(1) + tool + session.messages.last()
-                session.streamRequest += 1
-            }
-            compose.waitForIdle()
-            val after = compose.onNodeWithText(reasoningTitle).fetchSemanticsNode().boundsInRoot.top
-            assertEquals("Appending to an expanded run must preserve the reader's pixel position", before, after, 2f)
-        }
+        compose.onNodeWithText(groupTitle).assertIsDisplayed()
+        // No tool detail is rendered: reasoning segments, command output and file diffs stay hidden.
+        val reasoning = initialMessages().first { it.id == "reasoning-1" }
+        assertTrue(
+            compose.onAllNodesWithText(reasoning.reasoningSegments.first(), substring = true)
+                .fetchSemanticsNodes().isEmpty(),
+        )
+        assertTrue(compose.onAllNodesWithText("line 1: SessionMessages.kt scroll output", substring = true)
+            .fetchSemanticsNodes().isEmpty())
+        assertTrue(compose.onAllNodesWithText("Ran rg -n scroll", substring = true)
+            .fetchSemanticsNodes().isEmpty())
     }
 
     @Test
-    fun singletonDetailsSurviveBecomingAGroup() {
-        val reasoning = initialMessages().first { it.id == "reasoning-1" }
-        val session = TestSession(initialMessages().take(16) + reasoning)
+    fun appendingToolsUpdatesSummaryAndKeepsReaderPosition() {
+        val session = TestSession(initialMessages())
         showMessageList(session)
-        clickText(reasoningTitle, "expand standalone reasoning")
-        val text = reasoning.reasoningSegments.first()
-        compose.onNodeWithText(text).assertIsDisplayed()
+        compose.onNode(hasScrollAction()).performTouchInput {
+            swipeDown(startY = height * .3f, endY = height * .6f, durationMillis = 400)
+        }
+        compose.waitForIdle()
+        assertTrue(scrollValue() > 0f)
+        val before = compose.onNodeWithText(groupTitle).fetchSemanticsNode().boundsInRoot.top
         compose.runOnIdle {
-            session.messages = session.messages + TimelineMessage(id = "second-tool", author = MessageAuthor.Tool,
+            val tool = TimelineMessage(id = "append-0", author = MessageAuthor.Tool,
                 text = "read_file", kind = TimelineMessageKind.ToolCall, title = "read_file", input = "README.md")
+            session.messages = session.messages.dropLast(1) + tool + session.messages.last()
             session.streamRequest += 1
         }
         compose.waitForIdle()
-        compose.onNodeWithText(text).assertIsDisplayed()
-    }
-
-    @Test
-    fun growingReasoningPreservesAnExistingTextLine() {
-        val marker = "QA428_FIXED_LINE"
-        val session = TestSession(initialMessages().map {
-            if (it.id == "reasoning-1") it.copy(reasoningSegments = listOf(
-                "$marker a stable sentence with several words to measure. " + "Stable reading words that stay unchanged. ".repeat(100) + "\nA stable end.",
-                "Second paragraph.", "Third paragraph.", "Fourth paragraph.")) else it
-        })
-        showMessageList(session)
-        clickText(groupTitle, "expand run")
-        clickText(reasoningTitle, "expand reasoning")
-        compose.onNode(hasScrollAction()).performTouchInput {
-            swipeUp(startY = height * .7f, endY = height * .5f, durationMillis = 400)
-        }
-        compose.waitForIdle()
-        compose.onNodeWithText(marker, substring = true).assertIsDisplayed()
-        val initialLayout = textLayout(marker)
-        val textTop = compose.onNodeWithText(marker, substring = true).fetchSemanticsNode().positionInRoot.y
-        val readingOffset = initialLayout.getLineStart(initialLayout.getLineForVerticalPosition((600f - textTop).coerceAtLeast(0f)))
-        val before = textLineY(marker, readingOffset)
-        assertTrue("Measure a genuinely visible reading line", before >= 0f && before < 2800f)
-        repeat(3) { index ->
-            compose.runOnIdle {
-                session.messages = session.messages.map { message ->
-                    if (message.id == "reasoning-1") message.copy(reasoningSegments =
-                        listOf(message.reasoningSegments.first() + " More streamed words $index.".repeat(30)) +
-                            message.reasoningSegments.drop(1), revision = message.revision + 1) else message
-                }
-                session.streamRequest += 1
-            }
-            compose.waitForIdle()
-            assertEquals("An existing reasoning line must stay at its reading coordinate", before, textLineY(marker, readingOffset), 2f)
-        }
+        val updated = context.getString(R.string.session_tool_summary_combined, 1, 3)
+        compose.onNodeWithText(updated).assertExists()
+        val after = compose.onNodeWithText(updated).fetchSemanticsNode().boundsInRoot.top
+        assertEquals("Appending to a collapsed run must preserve the reader's pixel position", before, after, 2f)
     }
 
     @Test
     fun loadingHistoryAndReplacingSnapshotPreserveReadingCoordinate() {
         val session = TestSession(initialMessages())
         showMessageList(session)
-        expandRunningDetails()
-        val before = compose.onNodeWithText(reasoningTitle).fetchSemanticsNode().boundsInRoot.top
+        compose.onNode(hasScrollAction()).performTouchInput {
+            swipeDown(startY = height * .3f, endY = height * .6f, durationMillis = 400)
+        }
+        compose.waitForIdle()
+        val before = compose.onNodeWithText(groupTitle).fetchSemanticsNode().boundsInRoot.top
         compose.runOnIdle {
             val older = (1..30).map { TimelineMessage(id = "older-$it", author = MessageAuthor.User, text = "Older page $it") }
             session.messages = (older + session.messages).map { it.copy() }
         }
         compose.waitForIdle()
-        assertEquals(before, compose.onNodeWithText(reasoningTitle).fetchSemanticsNode().boundsInRoot.top, 2f)
-        compose.onAllNodesWithText("Ran rg -n scroll", substring = true)[0].assertIsDisplayed()
+        assertEquals(before, compose.onNodeWithText(groupTitle).fetchSemanticsNode().boundsInRoot.top, 2f)
     }
 
     @Test
-    fun targetedApprovalRegroupingPreservesExpandedReasoning() {
+    fun targetedApprovalRegroupingPreservesReadingPosition() {
         val session = TestSession(initialMessages())
         showMessageList(session)
-        clickText(groupTitle, "expand run")
-        clickText(reasoningTitle, "expand reasoning")
-        val before = compose.onNodeWithText(reasoningTitle).fetchSemanticsNode().boundsInRoot.top
+        compose.onNode(hasScrollAction()).performTouchInput {
+            swipeDown(startY = height * .3f, endY = height * .6f, durationMillis = 400)
+        }
+        compose.waitForIdle()
+        // A notice targeting tool-1 splits that item out of the collapsed run, so the
+        // anchor is a plain message above the run rather than the run's summary line.
+        val anchor = "Synthetic assistant reply 7."
+        val before = compose.onNodeWithText(anchor, substring = true).fetchSemanticsNode().boundsInRoot.top
         compose.runOnIdle { session.notices = listOf(targetedNotice()) }
         compose.waitForIdle()
-        assertEquals(before, compose.onNodeWithText(reasoningTitle).fetchSemanticsNode().boundsInRoot.top, 2f)
-        compose.onNodeWithText(initialMessages().first { it.id == "reasoning-1" }.reasoningSegments.first()).assertIsDisplayed()
+        assertEquals(before, compose.onNodeWithText(anchor, substring = true).fetchSemanticsNode().boundsInRoot.top, 2f)
         compose.runOnIdle { session.notices = emptyList() }
         compose.waitForIdle()
-        assertEquals(before, compose.onNodeWithText(reasoningTitle).fetchSemanticsNode().boundsInRoot.top, 2f)
+        assertEquals(before, compose.onNodeWithText(anchor, substring = true).fetchSemanticsNode().boundsInRoot.top, 2f)
     }
 
     @Test
-    fun lazyDisposalKeepsExpansionButAnotherSessionDoesNotInheritIt() {
+    fun anotherSessionDoesNotInheritThePreviousReadingPosition() {
         val session = TestSession(initialMessages())
         showMessageList(session)
-        expandRunningDetails()
-        compose.onNode(hasScrollAction()).performScrollToIndex(15)
+        compose.onNode(hasScrollAction()).performTouchInput {
+            swipeDown(startY = height * .3f, endY = height * .6f, durationMillis = 400)
+        }
         compose.waitForIdle()
-        compose.runOnIdle { session.forceLatestRequest += 1 }
-        compose.waitForIdle()
-        compose.onNodeWithText(reasoningTitle).assertExists()
+        assertTrue(scrollValue() > 0f)
         compose.runOnIdle { session.id = "another-session"; session.forceLatestRequest = 0; session.streamRequest = 0 }
         compose.waitForIdle()
-        assertTrue(compose.onAllNodesWithText(reasoningTitle).fetchSemanticsNodes().isEmpty())
+        assertEquals("A different session starts at latest", 0f, scrollValue(), 0.5f)
     }
 
     @Test
@@ -607,11 +577,8 @@ class MessageListScrollFollowTest {
     fun streamingUpdatesDoNotPullReaderBackToLatest() {
         val session = TestSession(initialMessages())
         showMessageList(session)
-        expandRunningDetails()
-
-        val readingPosition = scrollValue()
-        assertTrue("Expanding details should move the list away from latest", readingPosition > 0f)
-        assertReasoningVisible()
+        scrollAwayFromLatest()
+        assertTrue(scrollValue() > 0f)
 
         repeat(5) { appendReasoningLine(session, it) }
 
@@ -619,16 +586,15 @@ class MessageListScrollFollowTest {
             "Streaming updates must not re-anchor the list to the latest message",
             scrollValue() > 0f,
         )
-        assertReasoningVisible()
-        compose.onAllNodesWithText("Reasoned", substring = true)[0].assertIsDisplayed()
+        compose.onNodeWithText(groupTitle).assertIsDisplayed()
     }
 
     @Test
-    fun newToolCallKeepsExpandedDetailsOpen() {
+    fun newToolCallUpdatesTheSummaryWithoutJumpingToLatest() {
         val session = TestSession(initialMessages())
         showMessageList(session)
-        expandRunningDetails()
-        assertReasoningVisible()
+        scrollAwayFromLatest()
+        compose.onNodeWithText(groupTitle).assertIsDisplayed()
 
         val insertAt = session.messages.indexOfLast { it.id == "assistant-last" }.coerceAtLeast(0)
         session.messages = session.messages.toMutableList().apply {
@@ -654,8 +620,7 @@ class MessageListScrollFollowTest {
             "A new tool call in the run must not send the reader back to latest",
             scrollValue() > 0f,
         )
-        assertReasoningVisible()
-        compose.onAllNodesWithText("Ran rg -n scroll", substring = true)[0].assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.session_tool_summary_combined, 1, 3)).assertIsDisplayed()
     }
 
     @Test
@@ -684,28 +649,10 @@ class MessageListScrollFollowTest {
     }
 
     @Test
-    fun collapseHidesDetailsAgain() {
-        val session = TestSession(initialMessages())
-        showMessageList(session)
-
-        // Expand and collapse at the run header so the toggle target stays on screen.
-        clickText(groupTitle, "expand run")
-        assertReasoningVisible()
-
-        clickText(groupTitle, "collapse run")
-
-        assertTrue(
-            "Collapsing the run should hide the reasoning details",
-            compose.onAllNodesWithText("Reasoning ·", substring = true).fetchSemanticsNodes().isEmpty(),
-        )
-        compose.onAllNodesWithText("Reasoned", substring = true)[0].assertIsDisplayed()
-    }
-
-    @Test
     fun forceLatestRequestStillReturnsToLatest() {
         val session = TestSession(initialMessages())
         showMessageList(session)
-        expandRunningDetails()
+        scrollAwayFromLatest()
         assertTrue(scrollValue() > 0f)
 
         session.forceLatestRequest += 1
@@ -732,8 +679,8 @@ class MessageListScrollFollowTest {
         var activeSession by mutableStateOf(session)
         var visit by mutableStateOf(firstVisit)
         showMessageList(session = { activeSession }, visit = { visit })
-        expandRunningDetails()
-        val before = compose.onNodeWithText(reasoningTitle).fetchSemanticsNode().boundsInRoot.top
+        scrollAwayFromLatest()
+        val before = compose.onNodeWithText(groupTitle).fetchSemanticsNode().boundsInRoot.top
         compose.runOnIdle {
             activeSession = other
             visit = controller.openVisit(other.id)
@@ -748,9 +695,8 @@ class MessageListScrollFollowTest {
             activeSession = session
         }
         compose.waitForIdle()
-        assertEquals("Returning to a cached history must preserve the expanded reader",
-            before, compose.onNodeWithText(reasoningTitle).fetchSemanticsNode().boundsInRoot.top, 2f)
-        assertReasoningVisible()
+        assertEquals("Returning to a cached history must preserve the reader's position",
+            before, compose.onNodeWithText(groupTitle).fetchSemanticsNode().boundsInRoot.top, 2f)
 
         compose.runOnIdle {
             val nextTool = TimelineMessage(id = "after-return", author = MessageAuthor.Tool,
@@ -759,8 +705,8 @@ class MessageListScrollFollowTest {
             session.streamRequest += 1
         }
         compose.waitForIdle()
-        assertEquals(before, compose.onNodeWithText(reasoningTitle).fetchSemanticsNode().boundsInRoot.top, 2f)
-        assertReasoningVisible()
+        assertEquals(before, compose.onNodeWithText(context.getString(R.string.session_tool_summary_combined, 1, 3))
+            .fetchSemanticsNode().boundsInRoot.top, 2f)
     }
 
     private fun cacheState(session: TestSession): SessionDetailState {
@@ -816,10 +762,12 @@ class MessageListScrollFollowTest {
         compose.waitForIdle()
     }
 
-    private fun expandRunningDetails() {
-        clickText(groupTitle, "expand run")
-        clickText(reasoningTitle, "expand reasoning")
-        clickText("Ran rg -n scroll", "expand command")
+    /** Move the list away from latest so later assertions can check the reader is not pulled back. */
+    private fun scrollAwayFromLatest() {
+        compose.onNode(hasScrollAction()).performTouchInput {
+            swipeDown(startY = height * .3f, endY = height * .6f, durationMillis = 400)
+        }
+        compose.waitForIdle()
     }
 
     private fun appendReasoningLine(session: TestSession, index: Int) {
@@ -836,17 +784,6 @@ class MessageListScrollFollowTest {
             }
         }
         session.streamRequest += 1
-        compose.waitForIdle()
-    }
-
-    private fun assertReasoningVisible() {
-        compose.onAllNodesWithText("Reasoning ·", substring = true)[0].assertIsDisplayed()
-    }
-
-    private fun clickText(text: String, label: String) {
-        val nodes = compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes()
-        assertTrue("Could not find $label node for \"$text\"", nodes.isNotEmpty())
-        compose.onAllNodesWithText(text, substring = true)[0].performClick()
         compose.waitForIdle()
     }
 

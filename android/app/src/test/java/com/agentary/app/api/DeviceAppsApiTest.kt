@@ -71,4 +71,41 @@ class DeviceAppsApiTest {
         assertFalse(launch.launched)
         assertFalse(launch.alreadyRunning)
     }
+
+    @Test
+    fun parsesLaunchProxyState() {
+        val launch = DeviceAppsApi().parseLaunch(
+            JSONObject(
+                """{"appId":"FlClash","launched":true,"alreadyRunning":true,
+                   "proxy":{"enabled":true,"mode":"manual","host":"127.0.0.1","port":7890}}""",
+            ),
+            fallbackAppId = "FlClash",
+        )
+        assertTrue(launch.proxyEnabled)
+    }
+
+    @Test
+    fun launchWithoutProxyDefaultsToFalse() {
+        val launch = DeviceAppsApi().parseLaunch(JSONObject("""{"appId":"awesun","launched":true}"""), "awesun")
+        assertFalse(launch.proxyEnabled)
+    }
+
+    @Test
+    fun parsesStopResponse() {
+        val stop = DeviceAppsApi().parseStop(
+            JSONObject("""{"connectorId":"conn_x","appId":"FlClash","wasRunning":true,"stopped":true}"""),
+            fallbackAppId = "fallback",
+        )
+        assertEquals("FlClash", stop.appId)
+        assertTrue(stop.wasRunning)
+        assertTrue(stop.stopped)
+    }
+
+    @Test
+    fun stopResponseMissingFieldsFallBack() {
+        val stop = DeviceAppsApi().parseStop(JSONObject("{}"), fallbackAppId = "requested")
+        assertEquals("requested", stop.appId)
+        assertFalse(stop.wasRunning)
+        assertFalse(stop.stopped)
+    }
 }

@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="session_open_project_files">Project files</string>
+    <string name="session_more_actions">More actions</string>
+    <string name="session_composer_placeholder">Message</string>
+    <string name="session_queue_paused">Paused</string>
     <string name="session_queue_item_actions">Queued message</string>
     <string name="session_queue_clear_confirm_title">Clear the queue?</string>
     <string name="session_queue_clear_confirm_body">All %1$d queued messages will be removed.</string>

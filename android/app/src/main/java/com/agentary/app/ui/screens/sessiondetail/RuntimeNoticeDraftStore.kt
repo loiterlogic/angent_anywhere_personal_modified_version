@@ -63,6 +63,25 @@ internal class RuntimeNoticeDraftStore private constructor(context: Context, acc
         preferences.edit().remove(key).apply()
     }
 
+    /**
+     * Non-interactive notices (`usage_limit`, `compact`, …) have no respond RPC.
+     * "Close" only hides the card on this device; the Server keeps the notice
+     * open and a later revision (`updatedAt` change) shows it again.
+     */
+    fun isDismissed(sessionId: String, noticeId: String, revision: String): Boolean =
+        preferences.getStringSet(DISMISSED_KEY, emptySet())?.contains(dismissedValue(sessionId, noticeId, revision)) == true
+
+    fun dismiss(sessionId: String, noticeId: String, revision: String) {
+        val values = (preferences.getStringSet(DISMISSED_KEY, emptySet()) ?: emptySet()) +
+            dismissedValue(sessionId, noticeId, revision)
+        // Keep the set bounded: drop entries once it grows past a session's worth of cards.
+        val bounded = if (values.size <= MAX_DISMISSED) values else values.toList().takeLast(MAX_DISMISSED).toSet()
+        preferences.edit().putStringSet(DISMISSED_KEY, bounded).apply()
+    }
+
+    private fun dismissedValue(sessionId: String, noticeId: String, revision: String): String =
+        "$sessionId\u0000$noticeId\u0000$revision"
+
     private fun key(sessionId: String, noticeId: String): String =
         JSONArray(listOf(sessionId, noticeId)).toString()
 
@@ -99,6 +118,8 @@ internal class RuntimeNoticeDraftStore private constructor(context: Context, acc
     }.getOrNull()
 
     companion object {
+        private const val DISMISSED_KEY = "dismissed-notices"
+        private const val MAX_DISMISSED = 200
         private val accounts = mutableMapOf<String, RuntimeNoticeDraftStore>()
 
         fun forAccount(context: Context, serverUrl: String, userId: String): RuntimeNoticeDraftStore {

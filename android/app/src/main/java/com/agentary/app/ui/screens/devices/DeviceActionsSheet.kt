@@ -1,12 +1,14 @@
 package com.agentary.app.ui.screens.devices
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -23,10 +25,14 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.agentary.app.R
+import com.agentary.app.feature.devices.DevicePowerController
+import com.agentary.app.feature.devices.DeviceSettingsState
 import com.agentary.app.model.AgentDevice
 import com.agentary.app.ui.designsystem.AABottomSheet
 import com.agentary.app.ui.designsystem.AABottomSheetItem
+import com.agentary.app.ui.designsystem.AAText
 import com.agentary.app.ui.designsystem.AATextField
+import com.agentary.app.ui.designsystem.LocalAAColors
 import com.composables.icons.lucide.AppWindow
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Pencil
@@ -40,6 +46,12 @@ internal fun DeviceActionsSheet(
     onRenameDevice: suspend (String, String) -> Result<AgentDevice>,
     onDeleteDevice: () -> Unit,
     onOpenApps: (() -> Unit)? = null,
+    online: Boolean = false,
+    powerAvailable: Boolean = false,
+    powerController: DevicePowerController? = null,
+    settingsState: DeviceSettingsState? = null,
+    onConfirmQuitOnShutdownChange: (Boolean) -> Unit = {},
+    onRetryDeviceSettings: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val focusRequester = remember { FocusRequester() }
@@ -79,7 +91,7 @@ internal fun DeviceActionsSheet(
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             if (renaming) {
                 AATextField(
@@ -125,9 +137,45 @@ internal fun DeviceActionsSheet(
                 if (device.online && onOpenApps != null) {
                     AABottomSheetItem(icon = Lucide.AppWindow, text = stringResource(R.string.device_actions_open_apps), onClick = onOpenApps)
                 }
+                powerController?.let { controller ->
+                    SheetSectionLabel(stringResource(R.string.device_power_section))
+                    DevicePowerSection(
+                        online = online,
+                        available = powerAvailable,
+                        controller = controller,
+                    )
+                }
+                settingsState?.let { state ->
+                    SheetSectionLabel(stringResource(R.string.device_detail_settings_section))
+                    DeviceSettingsSection(
+                        state = state,
+                        onConfirmQuitOnShutdownChange = onConfirmQuitOnShutdownChange,
+                        onRetry = { onRetryDeviceSettings?.invoke() },
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                ) {
+                    DetailDivider()
+                }
                 AABottomSheetItem(icon = Lucide.Pencil, text = stringResource(R.string.device_actions_rename), onClick = { renaming = true })
                 AABottomSheetItem(icon = Lucide.Trash2, text = stringResource(R.string.common_delete), danger = true, onClick = onDeleteDevice)
             }
         }
     }
+}
+
+@Composable
+private fun SheetSectionLabel(text: String) {
+    Text(
+        text = text,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp, top = 8.dp, bottom = 2.dp),
+        color = LocalAAColors.current.muted,
+        style = AAText.label,
+        maxLines = 1,
+    )
 }

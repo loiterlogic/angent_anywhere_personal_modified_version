@@ -1,5 +1,7 @@
 package com.agentary.app.feature.sessions
 
+import com.agentary.app.api.RemoteDashboardSnapshot
+import com.agentary.app.api.RemoteSession
 import com.agentary.app.model.AgentDevice
 import com.agentary.app.model.AgentProject
 import com.agentary.app.model.AgentSession
@@ -70,6 +72,17 @@ fun SessionsState.withPatchedProject(project: AgentProject): SessionsState {
     )
 }
 
+fun SessionsState.withRemovedProject(projectId: String): SessionsState {
+    return copy(
+        projects = projects.filterNot { it.id == projectId },
+        sessions = sessions.map { if (it.projectId == projectId) it.copy(projectId = null) else it },
+        archivedSessions = archivedSessions.map { if (it.projectId == projectId) it.copy(projectId = null) else it },
+        isLoading = false,
+        errorMessage = null,
+        hasLoaded = true,
+    )
+}
+
 fun SessionsState.beginSessionRequest(ids: Collection<String> = emptyList()): SessionRequestStart {
     val generation = nextRequestGeneration
     val nextGenerations = if (ids.isEmpty()) {
@@ -93,8 +106,8 @@ fun mergeObservedSession(current: AgentSession?, incoming: AgentSession): AgentS
     return base.copy(
         title = current.title,
         pinned = current.pinned,
-        archived = current.archived,
-        archivedAt = current.archivedAt,
+        archived = incoming.archived,
+        archivedAt = incoming.archivedAt,
         optimisticTopUntil = maxOf(current.optimisticTopUntil, incoming.optimisticTopUntil),
         unread = lastReadSeq < base.updatedSeq,
         lastReadSeq = lastReadSeq,
@@ -234,7 +247,9 @@ fun SessionsState.replacedByDashboardSnapshot(loaded: SessionsState): SessionsSt
     }
     val accepted = preserved + (loaded.sessions + loaded.archivedSessions).map { incoming ->
         val current = currentById[incoming.id]
-        val merged = if (current != null && current.updatedSeq > incoming.updatedSeq) current
+        val merged = if (current != null && current.updatedSeq > incoming.updatedSeq &&
+            current.archived == incoming.archived
+        ) current
             else mergeAuthoritativeSessionMetadata(current, incoming)
         merged.copy(
             connectorOnline = incoming.connectorOnline,
@@ -253,6 +268,114 @@ fun SessionsState.replacedByDashboardSnapshot(loaded: SessionsState): SessionsSt
         nextRequestGeneration = nextRequestGeneration,
         removedSessionIds = ((removedSessionIds + absent) - acceptedIds).takeLastTombstones(),
     )
+}
+
+/** Row conversion for a dashboard delta; built off the main thread. */
+internal data class PreparedDashboardDelta(
+    val removedSessionIds: Set<String>,
+    val changedSessions: List<AgentSession>,
+)
+
+/** Converts the changed rows of a delta away from the main thread. */
+internal fun prepareDashboardSnapshotDelta(
+    devices: List<AgentDevice>,
+    snapshot: RemoteDashboardSnapshot,
+    labels: SessionLabels,
+): PreparedDashboardDelta {
+    val devicesById = devices.associateBy(AgentDevice::id)
+    val changedById = LinkedHashMap<String, AgentSession>()
+    snapshot.changedSessions.forEach { remote ->
+        if (remote.kind != "subagent") {
+            changedById[remote.id] = remote.toAgentSession(labels, devicesById)
+        }
+    }
+    return PreparedDashboardDelta(
+        removedSessionIds = snapshot.removedSessionIds,
+        changedSessions = changedById.values.toList(),
+    )
+}
+
+/**
+ * Patch the rows a dashboard delta touched. Unchanged sessions, devices and
+ * projects are reused instead of being re-created and re-sorted as a whole.
+ */
+internal fun SessionsState.applyingDashboardSnapshotDelta(
+    snapshot: RemoteDashboardSnapshot,
+    labels: SessionLabels,
+): SessionsState = applyingPreparedDashboardDelta(
+    prepareDashboardSnapshotDelta(devices, snapshot, labels),
+)
+
+internal fun SessionsState.applyingPreparedDashboardDelta(
+    prepared: PreparedDashboardDelta,
+): SessionsState {
+    val removed = prepared.removedSessionIds
+    var active = sessions
+    var archived = archivedSessions
+    if (removed.isNotEmpty()) {
+        active = active.filterNot { it.id in removed }
+        archived = archived.filterNot { it.id in removed }
+    }
+    val changedRows = prepared.changedSessions
+    if (changedRows.isNotEmpty()) {
+        val previousById = (sessions + archivedSessions).associateBy(AgentSession::id)
+        val changedIds = changedRows.mapTo(HashSet(changedRows.size)) { it.id }
+        val activeComparator = sessionListComparator()
+        val archivedComparator = archivedSessionComparator()
+        val activeNew = ArrayList<AgentSession>(changedRows.size)
+        val archivedNew = ArrayList<AgentSession>(changedRows.size)
+        changedRows.forEach { incoming ->
+            val previous = previousById[incoming.id]
+            val merged = if (previous != null && previous.updatedSeq > incoming.updatedSeq &&
+                previous.archived == incoming.archived
+            ) {
+                previous
+            } else {
+                mergeAuthoritativeSessionMetadata(previous, incoming)
+            }
+            val replacement = merged.copy(connectorOnline = incoming.connectorOnline)
+            if (replacement.archived) archivedNew += replacement else activeNew += replacement
+        }
+        active = mergeSortedSessions(
+            active.filterNot { it.id in changedIds },
+            activeNew.sortedWith(activeComparator),
+            activeComparator,
+        )
+        archived = mergeSortedSessions(
+            archived.filterNot { it.id in changedIds },
+            archivedNew.sortedWith(archivedComparator),
+            archivedComparator,
+        )
+    }
+    return copy(
+        sessions = active,
+        archivedSessions = archived,
+        activeFirstPageIds = activeFirstPageIds - removed,
+        archivedFirstPageIds = archivedFirstPageIds - removed,
+        sessionRequestGenerations = sessionRequestGenerations.filterKeys { it !in removed },
+        removedSessionIds = (removedSessionIds + removed).takeLastTombstones(),
+        hasLoaded = true,
+        isLoading = false,
+        errorMessage = null,
+    )
+}
+
+private fun mergeSortedSessions(
+    sorted: List<AgentSession>,
+    additions: List<AgentSession>,
+    comparator: Comparator<AgentSession>,
+): List<AgentSession> {
+    if (additions.isEmpty()) return sorted
+    val merged = ArrayList<AgentSession>(sorted.size + additions.size)
+    var addIndex = 0
+    for (session in sorted) {
+        while (addIndex < additions.size && comparator.compare(additions[addIndex], session) < 0) {
+            merged += additions[addIndex++]
+        }
+        merged += session
+    }
+    while (addIndex < additions.size) merged += additions[addIndex++]
+    return merged
 }
 
 /** Suppress late per-session responses; an authoritative list can explicitly reintroduce an ID. */

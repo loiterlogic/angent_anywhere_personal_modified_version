@@ -21,12 +21,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.shape.CircleShape
-import coil3.compose.AsyncImage
 import com.agentary.app.R
 import com.agentary.app.api.AuthMeResponse
 import com.agentary.app.ui.designsystem.AAText
@@ -36,8 +35,6 @@ import com.composables.icons.lucide.ChevronRight
 import com.composables.icons.lucide.KeyRound
 import com.composables.icons.lucide.LogOut
 import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.MailCheck
-import com.composables.icons.lucide.Pencil
 
 @Composable
 internal fun IdentityCard(
@@ -50,25 +47,25 @@ internal fun IdentityCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(72.dp)
+                .height(58.dp)
                 .then(if (onClick != null) Modifier.noRippleClickable(onClick = onClick) else Modifier)
-                .padding(start = 12.dp, end = 12.dp),
+                .padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(11.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            ProfileAvatar(account = account, size = 42)
+            ProfileAvatar(account = account, size = 34)
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 Text(
                     text = account.accountLabel.ifBlank { stringResource(R.string.profile_account_fallback) },
                     color = colors.ink,
-                    style = AAText.pageTitle,
+                    style = AAText.body.copy(fontWeight = FontWeight.SemiBold),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = serviceLabel,
                     color = colors.muted,
-                    style = AAText.secondary,
+                    style = AAText.caption,
                     maxLines = 1,
                 )
             }
@@ -77,7 +74,7 @@ internal fun IdentityCard(
                     imageVector = Lucide.ChevronRight,
                     contentDescription = null,
                     tint = colors.faint,
-                    modifier = Modifier.size(20.dp),
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }
@@ -87,10 +84,6 @@ internal fun IdentityCard(
 @Composable
 internal fun AccountDetailPage(
     account: AuthMeResponse,
-    avatarBusy: Boolean,
-    onChangeAvatar: () -> Unit,
-    onChangeNickname: () -> Unit,
-    onChangeEmail: () -> Unit,
     onChangePassword: () -> Unit,
     onSignOut: () -> Unit,
 ) {
@@ -99,27 +92,7 @@ internal fun AccountDetailPage(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Spacer(Modifier.height(24.dp))
-        Box(
-            modifier = Modifier.noRippleClickable(enabled = !avatarBusy, onClick = onChangeAvatar),
-        ) {
-            ProfileAvatar(account = account, size = 86)
-        }
-        Box(
-            modifier = Modifier
-                .padding(top = 4.dp)
-                .heightIn(min = 44.dp)
-                .noRippleClickable(enabled = !avatarBusy, onClick = onChangeAvatar),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                text = if (avatarBusy) stringResource(R.string.profile_avatar_updating) else stringResource(R.string.profile_avatar_change),
-                color = colors.muted,
-                style = AAText.body,
-                maxLines = 1,
-            )
-        }
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(16.dp))
         ProfileCard {
             AccountInfoRow(
                 label = stringResource(R.string.profile_nickname),
@@ -133,23 +106,11 @@ internal fun AccountDetailPage(
             ProfileDivider(start = 12.dp, end = 12.dp)
             AccountInfoRow(label = stringResource(R.string.profile_role), value = account.role.ifBlank { "member" }.prettyRole())
         }
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(14.dp))
         ProfileCard {
-            AccountActionRow(
-                icon = Lucide.Pencil,
-                text = stringResource(R.string.profile_edit_nickname),
-                onClick = onChangeNickname,
-            )
-            ProfileDivider(start = 12.dp, end = 12.dp)
-            AccountActionRow(
-                icon = Lucide.MailCheck,
-                text = stringResource(R.string.profile_bind_email),
-                onClick = onChangeEmail,
-            )
-            ProfileDivider(start = 12.dp, end = 12.dp)
             AccountActionRow(icon = Lucide.KeyRound, text = stringResource(R.string.profile_change_password), onClick = onChangePassword)
         }
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(12.dp))
         ProfileCard {
             AccountActionRow(icon = Lucide.LogOut, text = stringResource(R.string.profile_sign_out), tint = colors.errorText, onClick = onSignOut)
         }
@@ -166,27 +127,27 @@ private fun AccountInfoRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(56.dp)
-            .padding(start = 16.dp, end = 14.dp),
+            .height(48.dp)
+            .padding(start = 14.dp, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = label,
             modifier = Modifier.weight(1f),
-            color = colors.ink,
-            style = AAText.body,
+            color = colors.muted,
+            style = AAText.caption,
             maxLines = 1,
         )
         Text(
             text = value,
-            color = colors.muted,
-            style = AAText.secondary,
+            color = colors.ink,
+            style = AAText.body,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
         if (showChevron) {
             Spacer(Modifier.width(8.dp))
-            Icon(Lucide.ChevronRight, contentDescription = null, tint = colors.faint, modifier = Modifier.size(20.dp))
+            Icon(Lucide.ChevronRight, contentDescription = null, tint = colors.faint, modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -203,17 +164,17 @@ private fun AccountActionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(56.dp)
+            .height(48.dp)
             .noRippleClickable(onClick = onClick)
-            .padding(start = 12.dp, end = 16.dp),
+            .padding(start = 10.dp, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(11.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        SettingIcon(icon = icon, tint = contentColor)
+        SettingIcon(icon = icon, tint = if (tint == null) colors.muted else contentColor)
         Text(
             text = text,
             color = contentColor,
-            style = AAText.body,
+            style = AAText.body.copy(fontWeight = FontWeight.Medium),
             maxLines = 1,
         )
     }
@@ -230,20 +191,11 @@ private fun ProfileAvatar(account: AuthMeResponse, size: Int) {
             .background(colors.subtle),
         contentAlignment = Alignment.Center,
     ) {
-        if (!account.avatar.isNullOrBlank()) {
-            AsyncImage(
-                model = account.avatar,
-                contentDescription = null,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
-            )
-        } else {
-            Text(
-                text = letter,
-                color = colors.ink,
-                style = AAText.display,
-            )
-        }
+        Text(
+            text = letter,
+            color = colors.ink,
+            style = if (size >= 64) AAText.cardTitle else AAText.caption.copy(fontWeight = FontWeight.SemiBold),
+        )
         if (account.disabled) {
             Box(
                 modifier = Modifier

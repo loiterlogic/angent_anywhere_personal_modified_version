@@ -13,9 +13,11 @@ import com.agentary.app.api.toMap
 import com.agentary.app.feature.auth.AuthSessionReader
 import com.agentary.app.feature.cache.OfflineReadStore
 import com.agentary.app.feature.cache.offlineAccountScope
+import com.agentary.app.feature.outbox.OutboxAttachmentFiles
 import com.agentary.app.feature.outbox.OutboxKind
 import com.agentary.app.feature.outbox.OutboxPayloads
 import com.agentary.app.feature.outbox.OutboxStore
+import com.agentary.app.feature.outbox.OutboxScheduler
 import com.agentary.app.feature.outbox.isTransientOutboxFailure
 import com.agentary.app.feature.outbox.noticeResponseKey
 import com.agentary.app.feature.outbox.toOutboxAttachment
@@ -50,6 +52,7 @@ class SessionDetailController(
     private val offlineCache: OfflineReadStore? = null,
     val sessionCache: SessionStateCache = SessionStateCache(),
     private val outboxStore: OutboxStore? = null,
+    private val outboxAttachmentFiles: OutboxAttachmentFiles? = null,
 ) {
     private fun outboxScope(): String? =
         offlineAccountScope(sessionStore.readServerUrl(), sessionStore.readUserId())
@@ -72,6 +75,7 @@ class SessionDetailController(
      */
     fun clearAccountCache(accountScope: String) {
         if (sessionCache.clearScope(accountScope)) optimisticStore.clearAll()
+        liveDomainCache.clear()
     }
 
     fun visitKey(): String = cacheScope() + "\u0000" + sessionStore.readAccessToken()
@@ -84,6 +88,11 @@ class SessionDetailController(
 
     private val selectionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val selectionWrites = mutableMapOf<String, Deferred<Result<SessionRuntimeState?>>>()
+
+    /** Short-lived reuse of the six runtime domains across connection activations. */
+    internal val liveDomainCache = SessionLiveDomainCache()
+
+    private fun domainScope(): String = cacheScope()
 
     private val offlineMutex = Mutex()
     private val offlineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -126,11 +135,16 @@ class SessionDetailController(
     fun invalidateVisit(visit: SessionVisit) {
         if (!isCurrentVisit(visit)) return
         sessionCache.invalidate(visit)
+        liveDomainCache.invalidateSession(domainScope(), visit.sessionId)
         optimisticStore.clear(visit.sessionId)
-        outboxScope()?.let { outboxStore?.revokeSession(it, visit.sessionId) }
-        val store = offlineCache ?: return
-        val account = offlineAccountFor(visit) ?: return
+        val outbox = outboxScope()
+        val store = offlineCache
+        val account = offlineAccountFor(visit)
+        // Room rejects main-thread queries; revoking the session's outbox rows
+        // is a small transaction but must not run on the UI thread.
         offlineScope.launch {
+            if (outbox != null) runCatching { outboxStore?.revokeSession(outbox, visit.sessionId) }
+            if (store == null || account == null) return@launch
             offlineMutex.withLock {
                 if (offlineAccountFor(visit) != account || sessionCache.isOfflineAllowed(visit)) return@withLock
                 runCatching { store.remove(account, visit.sessionId) }
@@ -140,6 +154,7 @@ class SessionDetailController(
 
     fun dispose() {
         sessionCache.clear()
+        liveDomainCache.clear()
         selectionScope.cancel()
         offlineScope.cancel()
         synchronized(selectionWrites) { selectionWrites.clear() }
@@ -181,6 +196,7 @@ class SessionDetailController(
             if(objective!=null)request.put("objective",objective)
             request.put("attachments",org.json.JSONArray(attachments.map{JSONObject().put("fileId",it.fileId)}))
             var result=sessionsApi.executeGoal(auth.serverUrl,auth.accessToken,sessionId,request)
+            liveDomainCache.invalidate(domainScope(), sessionId, LiveDomainNames.RUNTIME)
             var tries=0
             while(result.optString("outcome") in listOf("pending","unknown") && tries++<10) {
                 kotlinx.coroutines.delay(300);result=sessionsApi.goalOperation(auth.serverUrl,auth.accessToken,sessionId,id)
@@ -198,6 +214,7 @@ class SessionDetailController(
         runCatching {
             val auth = authSession()
             val response = sessionsApi.executePlanning(auth.serverUrl, auth.accessToken, sessionId, request)
+            liveDomainCache.invalidate(domainScope(), sessionId, LiveDomainNames.PLANNING)
             if (!response.optBoolean("ok")) {
                 val message = response.optString("message").takeIf { it.isNotBlank() }
                 if (message != null) throw IllegalStateException(message)
@@ -281,6 +298,7 @@ class SessionDetailController(
                     realMessages = projection.messages,
                     currentMessages = currentState?.messages.orEmpty(),
                     orderingItems = projection.orderingItems,
+                    queue = currentState?.queue,
                 )
                 SessionDetailState(
                     planning = currentState?.planning,
@@ -326,6 +344,7 @@ class SessionDetailController(
         val next = reduceRealtimeEvent(labels, current, event, devices)
         current.session?.id?.let { sessionId ->
             optimisticStore.replace(sessionId, next.messages.filter { it.optimistic })
+            invalidateLiveDomainsForEvents(sessionId, listOf(event))
         }
         return next
     }
@@ -335,11 +354,45 @@ class SessionDetailController(
         events: List<RemoteSessionEventEnvelope>,
         devices: List<AgentDevice>,
     ): SessionDetailState {
-        val next = reduceRealtimeEvents(labels, current, events, devices)
+        val next = com.agentary.app.feature.sessiondetail.reduceRealtimeEvents(labels, current, events, devices)
         current.session?.id?.let { sessionId ->
             optimisticStore.replace(sessionId, next.messages.filter { it.optimistic })
+            invalidateLiveDomainsForEvents(sessionId, events)
         }
         return next
+    }
+
+    private fun invalidateLiveDomainsForEvents(sessionId: String, events: List<RemoteSessionEventEnvelope>) {
+        val scope = domainScope()
+        for (event in events) {
+            when (event.type) {
+                "session.meta.updated" -> liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.META)
+                "runtime.state.updated" -> liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.RUNTIME)
+                "runtime.capability.updated" -> liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.CAPABILITIES)
+                "runtime.notice.updated", "runtime.notice.snapshot" ->
+                    liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.NOTICES)
+                "runtime.usage.updated" -> liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.USAGE)
+                "planning.state.updated" -> liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.PLANNING)
+                "runtime.queue.updated" -> liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.QUEUE)
+            }
+        }
+    }
+
+    /** Pure event reduction; callers run it off the main thread and apply on it. */
+    fun reduceRealtimeEvents(
+        current: SessionDetailState,
+        events: List<RemoteSessionEventEnvelope>,
+        devices: List<AgentDevice>,
+    ): SessionDetailState = com.agentary.app.feature.sessiondetail.reduceRealtimeEvents(
+        labels,
+        current,
+        events,
+        devices,
+    )
+
+    /** Persists the optimistic rows of a state that was reduced off the main thread. */
+    fun rememberOptimisticMessages(sessionId: String?, state: SessionDetailState) {
+        sessionId?.let { optimisticStore.replace(it, state.messages.filter { it.optimistic }) }
     }
 
     fun mergeRuntimeLiveState(
@@ -398,9 +451,15 @@ class SessionDetailController(
             val noticesRequest = async {
                 runCatching { sessionsApi.getSessionRuntimeNotices(auth.serverUrl, auth.accessToken, sessionId) }
             }
+            val usageRequest = async {
+                runCatching { sessionsApi.getSessionRuntimeUsage(auth.serverUrl, auth.accessToken, sessionId) }
+            }
             var next = current
+            val domainScope = domainScope()
+            liveDomainCache.useScope(domainScope)
             metaRequest.await().fold(
                 onSuccess = { response ->
+                    liveDomainCache.put(domainScope, sessionId, LiveDomainNames.META, response)
                     next = next.applyMetaObservation(
                         response.session.toAgentSession(labels, devices.associateBy { it.id }),
                         response.serverTime,
@@ -427,6 +486,7 @@ class SessionDetailController(
                                 projection.messages,
                                 next.messages,
                                 projection.orderingItems,
+                                queue = next.queue,
                             ),
                             orderingItems = projection.orderingItems,
                             nextSeq = max(next.timeline.nextSeq, page.nextSeq),
@@ -444,6 +504,7 @@ class SessionDetailController(
             )
             runtimeRequest.await().fold(
                 onSuccess = { response ->
+                    liveDomainCache.put(domainScope, sessionId, LiveDomainNames.RUNTIME, response)
                     val observed = response.state.toSessionRuntimeState(response.serverTime)
                     next = next.applyRuntimeObservation(observed)
                 },
@@ -455,6 +516,7 @@ class SessionDetailController(
             )
             capabilitiesRequest.await().fold(
                 onSuccess = { response ->
+                    liveDomainCache.put(domainScope, sessionId, LiveDomainNames.CAPABILITIES, response)
                     val observed = response.capabilitySet.toEffectiveCapabilities(
                         connectorId = response.connectorId,
                         serverTime = response.serverTime,
@@ -469,6 +531,7 @@ class SessionDetailController(
             )
             noticesRequest.await().fold(
                 onSuccess = { response ->
+                    liveDomainCache.put(domainScope, sessionId, LiveDomainNames.NOTICES, response)
                     next = next.applyNoticeObservation(
                         incoming = response.notices,
                         serverTime = response.serverTime,
@@ -479,6 +542,15 @@ class SessionDetailController(
                     next = next.copy(
                         notices = next.notices.copy(isLoading = false, errorMessage = error.userMessage()),
                     )
+                },
+            )
+            usageRequest.await().fold(
+                onSuccess = { response ->
+                    liveDomainCache.put(domainScope, sessionId, LiveDomainNames.USAGE, response)
+                    next = next.copy(usage = response.usage?.toSessionUsageSnapshot(response.serverTime))
+                },
+                onFailure = { _ ->
+                    // Usage is a live projection; a read failure keeps the last snapshot.
                 },
             )
             next.copy(initialized = true)
@@ -513,8 +585,21 @@ class SessionDetailController(
             }
             publish { merge(it, value) }
         }
+        val scope = domainScope()
+        liveDomainCache.useScope(scope)
+        // All live domains are launched together: each publishes as soon as its
+        // own read returns, so a slow Connector RPC (runtime state/capabilities)
+        // no longer holds back notices, usage, planning and queue. The HTTP
+        // client's dispatcher has room for all of them in parallel.
+        // A domain observed moments ago with no live event since is replayed
+        // from memory instead of refetched on every quick reconnect.
         launch {
-            observe(read = { sessionsApi.getSessionMeta(auth.serverUrl, auth.accessToken, sessionId) }) { current, value ->
+            observe(read = {
+                liveDomainCache.meta(scope, sessionId)
+                    ?: sessionsApi.getSessionMeta(auth.serverUrl, auth.accessToken, sessionId).also {
+                        liveDomainCache.put(scope, sessionId, LiveDomainNames.META, it)
+                    }
+            }) { current, value ->
                 val observed = value.session.toAgentSession(labels, devices.associateBy { it.id })
                 val session = current.session
                 if (session != null && session.updatedSeq > observed.updatedSeq) current
@@ -522,13 +607,23 @@ class SessionDetailController(
             }
         }
         launch {
-            observe(read = { sessionsApi.getSessionRuntimeState(auth.serverUrl, auth.accessToken, sessionId) }) { current, value ->
+            observe(read = {
+                liveDomainCache.runtime(scope, sessionId)
+                    ?: sessionsApi.getSessionRuntimeState(auth.serverUrl, auth.accessToken, sessionId).also {
+                        liveDomainCache.put(scope, sessionId, LiveDomainNames.RUNTIME, it)
+                    }
+            }) { current, value ->
                 current.applyRuntimeObservation(value.state.toSessionRuntimeState(value.serverTime))
             }
         }
         launch {
             observe(
-                read = { sessionsApi.getSessionRuntimeCapabilities(auth.serverUrl, auth.accessToken, sessionId) },
+                read = {
+                    liveDomainCache.capabilities(scope, sessionId)
+                        ?: sessionsApi.getSessionRuntimeCapabilities(auth.serverUrl, auth.accessToken, sessionId).also {
+                            liveDomainCache.put(scope, sessionId, LiveDomainNames.CAPABILITIES, it)
+                        }
+                },
                 failure = { current, error ->
                     if (current.capabilities !== requestState.capabilities) current else
                         current.copy(capabilities = current.capabilities.afterReadFailure(error))
@@ -538,8 +633,14 @@ class SessionDetailController(
                 else current.applyCapabilitiesObservation(value.capabilitySet.toEffectiveCapabilities(value.connectorId, value.serverTime))
             }
         }
+        // Projections that do not gate the composer.
         launch {
-            observe(read = { sessionsApi.getSessionRuntimeNotices(auth.serverUrl, auth.accessToken, sessionId) }) { current, value ->
+            observe(read = {
+                liveDomainCache.notices(scope, sessionId)
+                    ?: sessionsApi.getSessionRuntimeNotices(auth.serverUrl, auth.accessToken, sessionId).also {
+                        liveDomainCache.put(scope, sessionId, LiveDomainNames.NOTICES, it)
+                    }
+            }) { current, value ->
                 if (current.notices !== requestState.notices && current.notices.isLoaded) {
                     current.copy(liveNoticesConfirmed = true)
                 } else {
@@ -549,13 +650,38 @@ class SessionDetailController(
             }
         }
         launch {
-            observe(optional = true, read = { sessionsApi.planning(auth.serverUrl, auth.accessToken, sessionId) }) { current, value ->
+            observe(optional = true, read = {
+                liveDomainCache.usage(scope, sessionId)
+                    ?: sessionsApi.getSessionRuntimeUsage(auth.serverUrl, auth.accessToken, sessionId).also {
+                        liveDomainCache.put(scope, sessionId, LiveDomainNames.USAGE, it)
+                    }
+            }) { current, value ->
+                if (current.usage !== requestState.usage) current
+                else current.copy(usage = value.usage?.toSessionUsageSnapshot(value.serverTime))
+            }
+        }
+        launch {
+            observe(optional = true, read = {
+                liveDomainCache.planning(scope, sessionId)
+                    ?: sessionsApi.planning(auth.serverUrl, auth.accessToken, sessionId).also {
+                        liveDomainCache.put(scope, sessionId, LiveDomainNames.PLANNING, it)
+                    }
+            }) { current, value ->
                 if (current.planning !== requestState.planning) current else current.copy(planning = value)
             }
         }
         launch {
-            observe(optional = true, read = { sessionsApi.getSessionQueue(auth.serverUrl, auth.accessToken, sessionId) }) { current, value ->
-                current.copy(queue = mergeQueueState(current.queue, value))
+            observe(optional = true, read = {
+                liveDomainCache.queue(scope, sessionId)
+                    ?: sessionsApi.getSessionQueue(auth.serverUrl, auth.accessToken, sessionId).also {
+                        liveDomainCache.put(scope, sessionId, LiveDomainNames.QUEUE, it)
+                    }
+            }) { current, value ->
+                applyQueueObservation(sessionId, current, value).also {
+                    // applyQueueObservation invalidates the live cache because a
+                    // local queue action changed it; a REST read is fresh again.
+                    liveDomainCache.put(scope, sessionId, LiveDomainNames.QUEUE, value)
+                }
             }
         }
     }
@@ -578,6 +704,9 @@ class SessionDetailController(
             }
             val noticesRequest = async {
                 runCatching { sessionsApi.getSessionRuntimeNotices(auth.serverUrl, auth.accessToken, sessionId) }
+            }
+            val usageRequest = async {
+                runCatching { sessionsApi.getSessionRuntimeUsage(auth.serverUrl, auth.accessToken, sessionId) }
             }
             val modelCatalogRequest = current.catalogs.model?.let {
                 async {
@@ -606,8 +735,13 @@ class SessionDetailController(
                 }
             }
             var next = current
+            val domainScope = domainScope()
+            liveDomainCache.useScope(domainScope)
             planningRequest.await().fold(
-                onSuccess = { next = next.copy(planning = it) },
+                onSuccess = {
+                    liveDomainCache.put(domainScope, sessionId, LiveDomainNames.PLANNING, it)
+                    next = next.copy(planning = it)
+                },
                 onFailure = { error ->
                     if (error is kotlinx.coroutines.CancellationException ||
                         error is ApiException && error.statusCode in listOf(403, 404)) throw error
@@ -616,6 +750,7 @@ class SessionDetailController(
             )
             runtimeRequest.await().fold(
                 onSuccess = { response ->
+                    liveDomainCache.put(domainScope, sessionId, LiveDomainNames.RUNTIME, response)
                     next = next.applyRuntimeObservation(response.state.toSessionRuntimeState(response.serverTime))
                 },
                 onFailure = { error ->
@@ -626,6 +761,7 @@ class SessionDetailController(
             )
             capabilitiesRequest.await().fold(
                 onSuccess = { response ->
+                    liveDomainCache.put(domainScope, sessionId, LiveDomainNames.CAPABILITIES, response)
                     next = next.applyCapabilitiesObservation(
                         response.capabilitySet.toEffectiveCapabilities(response.connectorId, response.serverTime),
                     )
@@ -638,12 +774,24 @@ class SessionDetailController(
             )
             noticesRequest.await().fold(
                 onSuccess = { response ->
+                    liveDomainCache.put(domainScope, sessionId, LiveDomainNames.NOTICES, response)
                     next = next.applyNoticeObservation(response.notices, response.serverTime, replace = true)
                 },
                 onFailure = { error ->
                     if (error is kotlinx.coroutines.CancellationException ||
                         error is ApiException && error.statusCode in listOf(403, 404)) throw error
                     next = next.copy(notices = next.notices.copy(errorMessage = error.userMessage()))
+                },
+            )
+            usageRequest.await().fold(
+                onSuccess = { response ->
+                    liveDomainCache.put(domainScope, sessionId, LiveDomainNames.USAGE, response)
+                    next = next.copy(usage = response.usage?.toSessionUsageSnapshot(response.serverTime))
+                },
+                onFailure = { error ->
+                    if (error is kotlinx.coroutines.CancellationException ||
+                        error is ApiException && error.statusCode in listOf(403, 404)) throw error
+                    // Keep the last snapshot on a transient read failure.
                 },
             )
             modelCatalogRequest?.await()?.fold(
@@ -763,10 +911,13 @@ class SessionDetailController(
                             attachments = refs,
                         )
                         // The turn may end just before the message reaches it.
-                        if (!response.ok || response.resultOk == false) {
-                            throw SteerRejected(response.resultMessage ?: response.errorMessage)
+                        if (!response.accepted) {
+                            throw SteerRejected(response.rejectionMessage("Runtime rejected the message."))
                         }
                         completeOutboxMessage(auth.serverUrl, clientMessageId)
+                        val scope = domainScope()
+                        liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.RUNTIME)
+                        liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.CAPABILITIES)
                         return@runCatching SendMessageResult(attachments = uploaded)
                     }
                     val response = sessionsApi.sendSessionMessage(
@@ -778,10 +929,13 @@ class SessionDetailController(
                         attachments = refs,
                         queue = delivery.queueField,
                     )
-                    if (!response.ok) {
-                        throw IllegalStateException(response.failureMessage("Runtime rejected the message."))
+                    if (!response.accepted) {
+                        throw IllegalStateException(response.rejectionMessage("Runtime rejected the message."))
                     }
                     completeOutboxMessage(auth.serverUrl, clientMessageId)
+                    val scope = domainScope()
+                    liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.RUNTIME)
+                    liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.CAPABILITIES)
                     SendMessageResult(
                         attachments = uploaded,
                         queued = response.delivery == "queued",
@@ -833,12 +987,14 @@ class SessionDetailController(
             return false
         }
         val pendingAttachments = pending.map { part ->
+            val savedPath = outboxAttachmentFiles?.save(part) ?: return false
             com.agentary.app.feature.outbox.OutboxAttachment(
                 fileId = "",
                 name = part.name,
                 mediaType = part.mediaType,
-                size = part.bytes.size.toLong(),
-                dataBase64 = java.util.Base64.getEncoder().encodeToString(part.bytes),
+                size = part.uploadedSize.takeIf { it >= 0 } ?: part.declaredSize ?: 0L,
+                sha256 = part.uploadedSha256,
+                localPath = savedPath,
             )
         }
         val payload = OutboxPayloads.message(
@@ -848,7 +1004,9 @@ class SessionDetailController(
             queue = delivery.queueField,
             attachments = uploaded.map { it.toOutboxAttachment() } + pendingAttachments,
         )
-        return store.enqueue(scope, sessionId, OutboxKind.Message, clientMessageId, payload) != null
+        return store.enqueue(scope, sessionId, OutboxKind.Message, clientMessageId, payload)?.also {
+            OutboxScheduler.notifyChanged()
+        } != null
     }
 
     private fun restoreOutboxOptimisticMessages(sessionId: String, serverUrl: String, baseOrder: Int) {
@@ -877,6 +1035,7 @@ class SessionDetailController(
                     updatedSeq = order,
                     clientMessageId = payloadClientId,
                     optimistic = true,
+                    localOutboxWaiting = true,
                 )
                 optimisticStore.upsert(sessionId, message)
             }
@@ -884,6 +1043,23 @@ class SessionDetailController(
 
     suspend fun loadQueue(sessionId: String): Result<RemoteSessionQueueState> = queueAction { auth ->
         sessionsApi.getSessionQueue(auth.serverUrl, auth.accessToken, sessionId)
+    }
+
+    /**
+     * Apply one queue projection and immediately drop local Outbox bubbles
+     * that the Server has now accepted into its queue. The queue panel is the
+     * single accepted-queue view; the local bubble never pretends to be sent.
+     */
+    fun applyQueueObservation(
+        sessionId: String,
+        current: SessionDetailState,
+        observed: RemoteSessionQueueState?,
+    ): SessionDetailState {
+        liveDomainCache.invalidate(domainScope(), sessionId, LiveDomainNames.QUEUE)
+        val next = current.copy(queue = mergeQueueState(current.queue, observed))
+            .reconcileQueueAcceptedOutbox()
+        optimisticStore.replace(sessionId, next.messages.filter { it.optimistic })
+        return next
     }
 
     /** The parent's direct subagent conversations; a Server without the route hides the entry. */
@@ -938,6 +1114,17 @@ class SessionDetailController(
         }
     }
 
+    suspend fun uploadDraftAttachments(
+        attachments: List<UploadFilePart>,
+    ): Result<DraftAttachmentUpload> {
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val auth = authSession()
+                attachmentTransfer.uploadDraft(auth.serverUrl, auth.accessToken, attachments)
+            }
+        }
+    }
+
     fun attachmentImageRequest(
         sessionId: String,
         attachment: TimelineAttachment,
@@ -960,15 +1147,35 @@ class SessionDetailController(
         }
     }
 
-    suspend fun interrupt(sessionId: String): Result<Unit> {
+    /** Returns true when a transient failure was durably queued (with its run target). */
+    suspend fun interrupt(sessionId: String, observedRunId: String? = null): Result<Boolean> {
         return withContext(Dispatchers.IO) {
             runCatching {
                 val auth = authSession()
-                try {
-                    val response = sessionsApi.interruptSession(auth.serverUrl, auth.accessToken, sessionId)
-                    if (!response.ok) {
-                        throw IllegalStateException(response.failureMessage("Runtime rejected the interrupt."))
-                    }
+                // Prefer a fresh read at action time. If only the read fails
+                // transiently (offline), the last observed id is still safe:
+                // the request is bound to it, expires in five minutes, and is
+                // rejected by both Server and Connector if another run began.
+                val runId = try {
+                    sessionsApi.getSessionRuntimeState(
+                        auth.serverUrl,
+                        auth.accessToken,
+                        sessionId,
+                    ).state.runId?.takeIf { it.isNotBlank() }
+                        ?: throw IllegalStateException("The current run is not confirmed; the stop request was not sent.")
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    if ((error as? ApiException)?.isTransientOutboxFailure() != true) throw error
+                    observedRunId?.takeIf { it.isNotBlank() }
+                        ?: throw error
+                }
+                val response = try {
+                    sessionsApi.interruptSession(
+                        auth.serverUrl,
+                        auth.accessToken,
+                        sessionId,
+                        expectedRunId = runId,
+                    )
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
                     val store = outboxStore
@@ -976,18 +1183,31 @@ class SessionDetailController(
                     if (store != null && scope != null &&
                         (error as? ApiException)?.isTransientOutboxFailure() == true
                     ) {
+                        val now = System.currentTimeMillis()
                         store.enqueue(
                             scope = scope,
                             sessionId = sessionId,
                             kind = OutboxKind.Interrupt,
-                            idempotencyKey = "interrupt:$sessionId",
-                            payload = OutboxPayloads.interrupt(),
+                            idempotencyKey = "interrupt:$sessionId:$runId",
+                            payload = OutboxPayloads.interrupt(runId),
+                            createdAt = now,
+                            expiresAt = now + OutboxStore.INTERRUPT_TTL_MILLIS,
                         )
-                    } else {
-                        throw error
+                        OutboxScheduler.notifyChanged()
+                        return@runCatching true
                     }
+                    throw error
                 }
-                Unit
+                if (!response.accepted) {
+                    if (response.rejectionCode == "run_mismatch") {
+                        throw IllegalStateException("The task has already changed or finished; the stop request expired.")
+                    }
+                    throw IllegalStateException(response.rejectionMessage("Runtime rejected the interrupt."))
+                }
+                val scope = domainScope()
+                liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.RUNTIME)
+                liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.CAPABILITIES)
+                false
             }
         }
     }
@@ -1032,6 +1252,9 @@ class SessionDetailController(
                         auth.serverUrl, auth.accessToken, sessionId, selections,
                     )
                     if (!response.ok) throw IllegalStateException("Runtime rejected the selection update.")
+                    val scope = domainScope()
+                    liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.RUNTIME)
+                    liveDomainCache.invalidate(scope, sessionId, LiveDomainNames.CAPABILITIES)
                     response.state?.toSessionRuntimeState(response.serverTime)
                 }
             }.also { selectionWrites[sessionId] = it }
@@ -1100,25 +1323,20 @@ class SessionDetailController(
                     actionId,
                     input,
                 )
-                if (!response.ok) {
+                if (!response.accepted) {
                     throw RuntimeNoticeResponseException(
-                        code = response.errorCode,
-                        message = response.failureMessage("Runtime rejected the response."),
+                        code = response.rejectionCode,
+                        message = response.rejectionMessage("Runtime rejected the response."),
                     )
                 }
                 val scope = offlineAccountScope(auth.serverUrl, sessionStore.readUserId())
                 if (scope != null) {
                     outboxStore?.completeByKey(scope, OutboxKind.NoticeResponse, noticeResponseKey(noticeId, actionId))
                 }
+                liveDomainCache.invalidate(domainScope(), sessionId, LiveDomainNames.NOTICES)
                 Unit
             }
         }
-    }
-
-    private fun RemoteRpcResponse.failureMessage(fallback: String): String {
-        return errorMessage?.takeIf(String::isNotBlank)
-            ?: errorCode?.takeIf(String::isNotBlank)
-            ?: fallback
     }
 
     fun applyOlder(
@@ -1142,6 +1360,7 @@ class SessionDetailController(
             realMessages = realMessages,
             currentMessages = current.messages,
             orderingItems = orderingItems,
+            queue = current.queue,
         )
         return current.copy(
             timeline = current.timeline.copy(
@@ -1188,6 +1407,7 @@ class SessionDetailController(
                     realMessages = state.messages,
                     currentMessages = state.messages + message,
                     orderingItems = state.timeline.orderingItems,
+                    queue = state.queue,
                 ),
             ),
             sending = true,
@@ -1202,6 +1422,7 @@ class SessionDetailController(
         status: String,
         attachments: List<TimelineAttachment> = emptyList(),
         errorMessage: String? = null,
+        localOutboxWaiting: Boolean = false,
     ): SessionDetailState {
         val updatedMessages = state.messages.map { message ->
             if (message.id == clientMessageId && message.optimistic) {
@@ -1210,6 +1431,7 @@ class SessionDetailController(
                     badge = status.statusLabel(),
                     attachments = attachments.ifEmpty { message.attachments },
                     errorMessage = errorMessage,
+                    localOutboxWaiting = localOutboxWaiting && status == "pending",
                 )
             } else {
                 message
@@ -1226,6 +1448,7 @@ class SessionDetailController(
                     realMessages = state.messages,
                     currentMessages = updatedMessages,
                     orderingItems = state.timeline.orderingItems,
+                    queue = state.queue,
                 ),
             ),
             sending = status == "pending",
@@ -1286,6 +1509,7 @@ class SessionDetailController(
         realMessages: List<TimelineMessage>,
         currentMessages: List<TimelineMessage>,
         orderingItems: List<TimelineOrderingItem>,
+        queue: RemoteSessionQueueState? = null,
     ): List<TimelineMessage> {
         val merged = mergeOptimisticTimelineMessages(
             realMessages = realMessages,
@@ -1294,8 +1518,8 @@ class SessionDetailController(
             storedMessages = optimisticStore.read(sessionId),
             orderingItems = orderingItems,
         )
-        optimisticStore.replace(sessionId, merged.pending)
-        return merged.messages
+        optimisticStore.replace(sessionId, merged.pending.withoutLocalWaitingInServerQueue(queue))
+        return merged.messages.withoutLocalWaitingInServerQueue(queue)
     }
 
     private data class ApiAuth(

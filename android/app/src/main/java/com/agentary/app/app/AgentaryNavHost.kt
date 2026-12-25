@@ -17,14 +17,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.ui.res.stringResource
 import com.agentary.app.R
-import com.agentary.app.ui.screens.devices.DeviceConfirmDialog
-import kotlinx.coroutines.CancellationException
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -39,9 +35,9 @@ import androidx.compose.ui.unit.dp
 import com.agentary.app.feature.auth.WebLoginViewModel
 import com.agentary.app.feature.devices.DeviceAgentOperations
 import com.agentary.app.feature.devices.DeviceAppsOperations
+import com.agentary.app.feature.devices.DeviceDataCache
 import com.agentary.app.feature.devices.DeviceMetricsOperations
 import com.agentary.app.feature.devices.DevicePowerOperations
-import com.agentary.app.feature.devices.hasConfiguredDeviceAgents
 import com.agentary.app.feature.devices.observingDeviceChanges
 import com.agentary.app.feature.devices.DeviceRuntime
 import com.agentary.app.feature.devices.DeviceRuntimeList
@@ -63,25 +59,26 @@ import com.agentary.app.feature.sessions.SessionsState
 import com.agentary.app.model.AgentDevice
 import com.agentary.app.model.AgentProject
 import com.agentary.app.model.AgentSession
-import com.agentary.app.model.MobileLoginQrPayload
 import com.agentary.app.navigation.AppDestination
 import com.agentary.app.ui.designsystem.AAMotion
 import com.agentary.app.ui.designsystem.AAToastHost
 import com.agentary.app.ui.designsystem.AAToastVisuals
 import com.agentary.app.ui.designsystem.LocalAAColors
 import com.agentary.app.ui.designsystem.rememberReducedMotion
+import com.agentary.app.api.ApiClient
+import com.agentary.app.feature.auth.AuthSessionReader
 import com.agentary.app.ui.screens.auth.LoginMethodsScreen
-import com.agentary.app.ui.screens.auth.QrLoginScreen
-import com.agentary.app.ui.screens.auth.QrWaitingScreen
 import com.agentary.app.ui.screens.auth.WebLoginHostScreen
-import com.agentary.app.ui.screens.devices.DeviceAgentSetupSheet
 import com.agentary.app.ui.screens.devices.DeviceDetailScreen
 import com.agentary.app.ui.screens.devices.DevicesScreen
 import com.agentary.app.ui.screens.devices.rememberDeviceAgentPreviews
 import com.agentary.app.ui.screens.home.ArchivedSessionsScreen
+import com.agentary.app.ui.screens.home.ArchivedSessionsStore
 import com.agentary.app.ui.screens.home.HomeScreen
-import com.agentary.app.ui.screens.home.HomeTab
+import com.agentary.app.ui.screens.home.NewSessionDataCache
+import com.agentary.app.ui.screens.home.NewSessionRuntimeInventory
 import com.agentary.app.ui.screens.home.NewSessionScreen
+import com.agentary.app.ui.screens.home.ProjectsScreen
 import com.agentary.app.ui.screens.profile.ProfileSettingsDrawer
 import com.agentary.app.ui.screens.sessiondetail.SessionComposerDraftStore
 import com.agentary.app.ui.screens.sessiondetail.SessionDetailScreen
@@ -102,7 +99,6 @@ internal fun AgentaryNavHost(
     preparedSessionDraft: NewSessionDraft?,
     selectedDeviceId: String?,
     deviceDetailReturnDestination: AppDestination,
-    selectedHomeTab: HomeTab,
     userId: String,
     role: String,
     serverUrl: String,
@@ -114,7 +110,6 @@ internal fun AgentaryNavHost(
     sessionDetailController: SessionDetailController,
     sessionRealtimeController: SessionRealtimeController,
     filesController: FilesController,
-    pendingMobileLoginQr: MobileLoginQrPayload?,
     webLoginViewModel: WebLoginViewModel,
     navigate: (AppDestination) -> Unit,
     onRefreshSessions: () -> Unit,
@@ -122,15 +117,10 @@ internal fun AgentaryNavHost(
     onOpenSession: (AgentSession) -> Unit,
     onOpenSessionId: (String) -> Unit,
     onOpenDevice: (AgentDevice) -> Unit,
-    onHomeTabSelected: (HomeTab) -> Unit,
     onAppearanceModeChange: (String) -> Unit,
     notificationsEnabled: Boolean = true,
     onNotificationsEnabledChange: (Boolean) -> Unit = {},
     onLoadAccount: suspend () -> Result<com.agentary.app.api.AuthMeResponse>,
-    onUpdateDisplayName: suspend (String) -> Result<com.agentary.app.api.AuthMeResponse>,
-    onBindEmail: suspend (String, String?) -> Result<com.agentary.app.api.AuthMeResponse>,
-    onUpdateAvatar: suspend (String) -> Result<com.agentary.app.api.AuthMeResponse>,
-    onClearAvatar: suspend () -> Result<com.agentary.app.api.AuthMeResponse>,
     onChangePassword: suspend (String) -> Result<Unit>,
     onSignOut: () -> Unit,
     onRenameDevice: suspend (String, String) -> Result<AgentDevice>,
@@ -142,7 +132,6 @@ internal fun AgentaryNavHost(
     deviceMetrics: DeviceMetricsOperations,
     devicePower: DevicePowerOperations,
     onBulkSetSessionsArchived: suspend (List<String>, Boolean) -> Result<SessionBatchUpdate>,
-    onArchiveAllDeviceSessions: suspend (String, Boolean, String) -> Result<List<AgentSession>>,
     onRenameSession: suspend (String, String) -> Result<AgentSession>,
     onSetSessionPinned: suspend (String, Boolean) -> Result<AgentSession>,
     onSetSessionArchived: suspend (String, Boolean) -> Result<AgentSession>,
@@ -151,6 +140,7 @@ internal fun AgentaryNavHost(
     onLoadArchivedPage: suspend (String?, String?) -> Result<com.agentary.app.feature.sessions.SessionPageAppend>,
     onRestoreProject: suspend (String) -> Result<List<AgentSession>>,
     onUpdateProject: suspend (String, String?, Boolean?) -> Result<AgentProject>,
+    onDeleteProject: suspend (String) -> Result<Unit>,
     onArchiveProjectSessions: suspend (String) -> Result<List<AgentSession>>,
     onCreateProject: suspend (String, String, String) -> Result<AgentProject>,
     onNewSessionInProject: (AgentProject) -> Unit,
@@ -163,10 +153,12 @@ internal fun AgentaryNavHost(
     onLoadNewSessionModelCatalog: suspend (String, String) -> Result<NewSessionModelCatalog>,
     onLoadNewSessionPermissionCatalog: suspend (String, String) -> Result<NewSessionPermissionCatalog>,
     onSessionChanged: (AgentSession) -> Unit,
-    onMobileLoginQrRequested: (MobileLoginQrPayload) -> Unit,
     usageController: com.agentary.app.feature.usage.UsageController? = null,
+    apiClient: ApiClient,
+    sessionStore: AuthSessionReader,
     appVisible: Boolean = true,
     dashboardInventory: Map<String, List<DeviceRuntime>>? = null,
+    deviceDataCache: DeviceDataCache? = null,
 ) {
     val context = LocalContext.current
     val colors = LocalAAColors.current
@@ -188,64 +180,16 @@ internal fun AgentaryNavHost(
             deviceAgentRefreshKeys = deviceAgentRefreshKeys + (id to ((deviceAgentRefreshKeys[id] ?: 0L) + 1L))
         }
     }
-    val checkAgents: suspend () -> Result<Boolean> = {
-        runCatching { hasConfiguredDeviceAgents(sessionsState.devices, onListDeviceRuntimes) }
-    }
-    var agentSetupDeviceIds by remember(serverUrl, userId) { mutableStateOf(emptyList<String>()) }
-    // A device page under the setup sheet reads its Agents again once the sheet closes.
-    var agentSetupFinishedCount by remember(serverUrl, userId) { mutableLongStateOf(0L) }
-    val showsWorkspace = currentDestination in workspaceDestinations
-    var agentReminderChecked by remember(serverUrl, userId) { mutableStateOf(false) }
-    var agentReminderOpen by remember(serverUrl, userId) { mutableStateOf(false) }
-    LaunchedEffect(currentDestination, sessionsState.hasLoaded, sessionsState.devices, isRefreshingSessions, serverUrl, userId) {
-        if (currentDestination != AppDestination.Sessions || !sessionsState.hasLoaded ||
-            sessionsState.isLoading || isRefreshingSessions || sessionsState.errorMessage != null || agentReminderChecked) return@LaunchedEffect
-        try {
-            val configured = hasConfiguredDeviceAgents(sessionsState.devices, onListDeviceRuntimes)
-            agentReminderChecked = true
-            agentReminderOpen = !configured
-        } catch (error: CancellationException) { throw error }
-        catch (_: Exception) { /* Unknown inventory must not be treated as empty. */ }
-    }
-    if (agentReminderOpen && currentDestination == AppDestination.Sessions && !profileOpen && agentSetupDeviceIds.isEmpty()) {
-        DeviceConfirmDialog(
-            title = stringResource(R.string.agent_reminder_title),
-            body = stringResource(R.string.agent_reminder_description),
-            confirmLabel = stringResource(R.string.agent_reminder_add),
-            dismissLabel = stringResource(R.string.agent_reminder_later),
-            onDismiss = { agentReminderOpen = false },
-            onConfirm = {
-                agentReminderOpen = false
-                val online = sessionsState.devices.filter { it.online }
-                when {
-                    online.isNotEmpty() -> agentSetupDeviceIds = online.map { it.id }
-                    sessionsState.devices.isNotEmpty() -> onOpenDevice(sessionsState.devices.first())
-                    else -> Unit
-                }
-            },
-        )
-    }
-    val agentSetupDevices = agentSetupDeviceIds.mapNotNull { id -> sessionsState.devices.firstOrNull { it.id == id } }
-    if (agentSetupDevices.isNotEmpty() && showsWorkspace) {
-        DeviceAgentSetupSheet(
-            devices = agentSetupDevices,
-            operations = agentOperations,
-            onCheckAgents = checkAgents,
-            onFinish = {
-                agentSetupDeviceIds = emptyList()
-                agentSetupFinishedCount += 1L
-            },
-        )
-    } else if (agentSetupDeviceIds.isNotEmpty() && agentSetupDevices.isEmpty()) {
-        // The devices were deleted or the account changed while the setup was pending.
-        LaunchedEffect(Unit) { agentSetupDeviceIds = emptyList() }
-    }
-    val sessionComposerDraftStore = remember(context, userId) {
-        SessionComposerDraftStore(context.applicationContext, userId)
+    val sessionComposerDraftStore = remember(context, userId, serverUrl) {
+        SessionComposerDraftStore(context.applicationContext, userId, serverUrl)
     }
 
     key(serverUrl, userId) {
         val workspaceStateHolder = rememberSaveableStateHolder()
+        val usageStateHolder = rememberSaveableStateHolder()
+        val archivedSessionsStore = remember { ArchivedSessionsStore() }
+        val newSessionRuntimeInventory = remember { NewSessionRuntimeInventory() }
+        val newSessionDataCache = remember { NewSessionDataCache() }
         var sidebarCollapsed by rememberSaveable { mutableStateOf(false) }
         val profileNotices = remember { SnackbarHostState() }
         val profileScope = rememberCoroutineScope()
@@ -286,14 +230,6 @@ internal fun AgentaryNavHost(
                     when (destination) {
                         AppDestination.LoginMethods -> LoginMethodsScreen(navigate)
                         AppDestination.ServerSetup -> WebLoginHostScreen(webLoginViewModel, navigate)
-                        AppDestination.QrLogin -> QrLoginScreen(
-                            navigate = navigate,
-                            onMobileLoginQrRequested = onMobileLoginQrRequested,
-                        )
-                        AppDestination.QrWaiting -> QrWaitingScreen(
-                            navigate = navigate,
-                            mobileLoginQr = pendingMobileLoginQr,
-                        )
                         AppDestination.Sessions, AppDestination.SessionDetail -> SessionWorkspace(
                             showDetail = currentDestination == AppDestination.SessionDetail,
                             detailKey = (selectedSessionId ?: preparedSessionDraft?.localSessionId)?.let { "session:$it" },
@@ -311,7 +247,6 @@ internal fun AgentaryNavHost(
                                     readOnly = dashboardReadOnly,
                                     devicesLoaded = dashboardDevicesLoaded,
                                     projectsLoaded = dashboardProjectsLoaded,
-                                    selectedTab = selectedHomeTab,
                                     onLoadProjects = onLoadProjects,
                                     isRefreshing = isRefreshingSessions,
                                     userId = userId,
@@ -320,8 +255,6 @@ internal fun AgentaryNavHost(
                                     loadingProjectRequests = loadingProjectRequests,
                                     projectSessionErrors = projectSessionErrors,
                                     onRefresh = onRefreshSessions,
-                                    onLoadMore = { tab -> onLoadMoreSessions(tab == HomeTab.Archived) },
-                                    onTabSelected = onHomeTabSelected,
                                     profileOpen = profileOpen,
                                     onProfileOpenChange = { profileOpen = it },
                                     onRenameSession = onRenameSession,
@@ -329,12 +262,14 @@ internal fun AgentaryNavHost(
                                     onSetSessionArchived = onSetSessionArchived,
                                     onLoadProjectSessions = onLoadProjectSessions,
                                     onUpdateProject = onUpdateProject,
+                                    onDeleteProject = onDeleteProject,
                                     onArchiveProjectSessions = onArchiveProjectSessions,
                                     onNewSessionInProject = onNewSessionInProject,
                                     onOpenSession = onOpenSession,
                                     onOpenDevice = onOpenDevice,
                                     deviceAgentPreviews = deviceAgentPreviews,
                                     metricsOperations = deviceMetrics,
+                                    deviceDataCache = deviceDataCache,
                                     selectedSessionId = selectedSessionId.takeIf { currentDestination == AppDestination.SessionDetail },
                                     compact = compact,
                                     onCollapseSidebar = onCollapse,
@@ -362,10 +297,20 @@ internal fun AgentaryNavHost(
                                     composerDraftStore = sessionComposerDraftStore,
                                     backHandlingEnabled = !profileOpen,
                                     onSessionChanged = onSessionChanged,
-                                    usageController = usageController,
                                     onOpenSessionId = onOpenSessionId,
                                 )
                             },
+                        )
+                        AppDestination.Projects -> ProjectsScreen(
+                            state = sessionsState,
+                            isRefreshing = isRefreshingSessions,
+                            onRefresh = onRefreshSessions,
+                            onOpenNavigation = { profileOpen = true },
+                            onCreateProject = { navigate(AppDestination.NewProject) },
+                            onNewSessionInProject = onNewSessionInProject,
+                            onUpdateProject = onUpdateProject,
+                            onDeleteProject = onDeleteProject,
+                            onArchiveProjectSessions = onArchiveProjectSessions,
                         )
                         AppDestination.NewSession, AppDestination.NewProject -> androidx.compose.runtime.key(serverUrl, userId, destination) { NewSessionScreen(
                             navigate = navigate,
@@ -385,13 +330,14 @@ internal fun AgentaryNavHost(
                             projectOnly = destination == AppDestination.NewProject,
                             onLoadProjects = onLoadProjects,
                             onCreateProject = onCreateProject,
+                            runtimeInventory = newSessionRuntimeInventory,
+                            dataCache = newSessionDataCache,
                         ) }
                         AppDestination.DeviceDetail -> DeviceDetailScreen(
                             navigate = navigate,
                             state = sessionsState,
                             selectedDeviceId = selectedDeviceId,
                             backDestination = deviceDetailReturnDestination,
-                            onOpenSession = onOpenSession,
                             onRenameDevice = onRenameDevice,
                             onDeleteDevice = onDeleteDevice,
                             agentOperations = agentOperations,
@@ -399,11 +345,9 @@ internal fun AgentaryNavHost(
                             appsOperations = deviceApps,
                             metricsOperations = deviceMetrics,
                             powerOperations = devicePower,
-                            agentsRefreshKey = agentSetupFinishedCount,
                             appVisible = appVisible,
                             dashboardRuntimes = selectedDeviceId?.let { dashboardInventory?.get(it) },
-                            onBulkSetSessionsArchived = onBulkSetSessionsArchived,
-                            onArchiveAllDeviceSessions = onArchiveAllDeviceSessions,
+                            deviceDataCache = deviceDataCache,
                         )
                         AppDestination.Devices -> DevicesScreen(
                             state = sessionsState,
@@ -411,15 +355,28 @@ internal fun AgentaryNavHost(
                             onRefresh = onRefreshSessions,
                             onOpenDevice = onOpenDevice,
                             onBack = { navigate(AppDestination.Sessions) },
+                            onOpenNavigation = { profileOpen = true },
                             agentPreviews = deviceAgentPreviews,
                         )
+                        AppDestination.Gateway -> {
+                            com.agentary.app.ui.screens.gateway.GatewayScreen(
+                                apiClient = apiClient,
+                                auth = sessionStore,
+                                onBack = { navigate(AppDestination.Usage) },
+                            )
+                        }
                         AppDestination.Usage -> {
                             val closeUsage = {
                                 navigate(AppDestination.valueOf(usageReturnDestination))
-                                profileOpen = true
                             }
                             if (usageController != null) {
-                                com.agentary.app.ui.screens.usage.UsageScreen(usageController, onBack = closeUsage)
+                                usageStateHolder.SaveableStateProvider("usage") {
+                                    com.agentary.app.ui.screens.usage.UsageScreen(
+                                        controller = usageController,
+                                        onBack = closeUsage,
+                                        onOpenNavigation = { profileOpen = true },
+                                    )
+                                }
                             }
                         }
                         AppDestination.ArchivedSessions -> androidx.compose.runtime.key(serverUrl, userId) {
@@ -429,12 +386,22 @@ internal fun AgentaryNavHost(
                                 onRestoreSession = { onSetSessionArchived(it, false) },
                                 onRestoreProject = onRestoreProject,
                                 onBack = { navigate(AppDestination.Sessions) },
+                                store = archivedSessionsStore,
                             )
                         }
                     }
                 }
                 ProfileSettingsDrawer(
                     open = profileOpen,
+                    currentDestination = currentDestination,
+                    onNavigate = { destination ->
+                        if (destination != currentDestination) {
+                            if (destination == AppDestination.Usage) {
+                                usageReturnDestination = currentDestination.name
+                            }
+                            navigate(destination)
+                        }
+                    },
                     userId = userId,
                     role = role,
                     serverUrl = serverUrl,
@@ -443,16 +410,8 @@ internal fun AgentaryNavHost(
                     notificationsEnabled = notificationsEnabled,
                     onNotificationsEnabledChange = onNotificationsEnabledChange,
                     onLoadAccount = onLoadAccount,
-                    onUpdateDisplayName = onUpdateDisplayName,
-                    onBindEmail = onBindEmail,
-                    onUpdateAvatar = onUpdateAvatar,
-                    onClearAvatar = onClearAvatar,
                     onChangePassword = onChangePassword,
-                    onOpenUsage = if (usageController != null) ({
-                        usageReturnDestination = currentDestination.name
-                        profileOpen = false
-                        navigate(AppDestination.Usage)
-                    }) else null,
+                    canOpenUsage = usageController != null,
                     onOpenArchivedSessions = {
                         profileOpen = false
                         navigate(AppDestination.ArchivedSessions)
@@ -481,10 +440,3 @@ internal fun AgentaryNavHost(
     }
 }
 
-/** Destinations of a signed-in workspace, where Agent setup can be offered over the page. */
-private val workspaceDestinations = AppDestination.entries.toSet() - setOf(
-    AppDestination.LoginMethods,
-    AppDestination.ServerSetup,
-    AppDestination.QrLogin,
-    AppDestination.QrWaiting,
-)

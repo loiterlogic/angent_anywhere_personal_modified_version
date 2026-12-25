@@ -65,12 +65,13 @@ import com.agentary.app.api.RealtimeApi
 import com.agentary.app.api.SessionsApi
 import com.agentary.app.feature.auth.AuthController
 import com.agentary.app.feature.auth.AuthSessionStore
-import com.agentary.app.feature.auth.MobileAuthSessionRefresher
+import com.agentary.app.feature.auth.AuthSessionRefresher
 import com.agentary.app.feature.auth.WebLoginState
 import com.agentary.app.feature.auth.WebLoginViewModel
 import com.agentary.app.feature.cache.OfflineReadCache
 import com.agentary.app.feature.cache.offlineAccountScope
 import com.agentary.app.feature.devices.DevicesController
+import com.agentary.app.feature.devices.DeviceDataCache
 import com.agentary.app.feature.devices.DeviceRuntime
 import com.agentary.app.feature.devices.deviceRuntimeInventory
 import com.agentary.app.feature.files.FilesController
@@ -79,6 +80,7 @@ import com.agentary.app.feature.notifications.SessionMonitorService
 import com.agentary.app.feature.notifications.SessionNotificationPreferences
 import com.agentary.app.feature.notifications.SessionNotifier
 import com.agentary.app.feature.outbox.OutboxDispatcher
+import com.agentary.app.feature.outbox.OutboxScheduler
 import com.agentary.app.feature.outbox.OutboxStore
 import com.agentary.app.feature.outbox.SessionsOutboxTransport
 import com.agentary.app.feature.realtime.RealtimeClientIdStore
@@ -91,6 +93,7 @@ import com.agentary.app.feature.sessions.NewSessionPreferenceStore
 import com.agentary.app.feature.sessions.DashboardPreview
 import com.agentary.app.feature.sessions.DashboardPreviewStore
 import com.agentary.app.feature.sessions.DashboardReadFence
+import com.agentary.app.feature.sessions.DashboardSnapshotApplyGate
 import com.agentary.app.feature.sessions.withActiveDashboardPage
 import com.agentary.app.feature.sessions.withDashboardDevices
 import com.agentary.app.feature.sessions.withDashboardProjects
@@ -101,22 +104,22 @@ import com.agentary.app.feature.sessions.replacedByDashboardSnapshot
 import com.agentary.app.feature.sessions.withDeletedDevice
 import com.agentary.app.feature.sessions.withPatchedDevice
 import com.agentary.app.feature.sessions.withPatchedProject
+import com.agentary.app.feature.sessions.withRemovedProject
 import com.agentary.app.feature.sessions.withPatchedSession
 import com.agentary.app.feature.sessions.withPatchedSessions
 import com.agentary.app.feature.sessions.withMissingSessionsRemoved
 import com.agentary.app.feature.sessions.withAppendedSessionPage
 import com.agentary.app.feature.sessions.withSessionPageLoading
 import com.agentary.app.feature.sessiondetail.SessionDetailController
-import com.agentary.app.model.MobileLoginQrPayload
 import com.agentary.app.model.AgentSession
 import com.agentary.app.model.AgentProject
 import com.agentary.app.navigation.AppDestination
 import com.agentary.app.ui.designsystem.AgentaryTheme
 import com.agentary.app.ui.designsystem.noRippleClickable
 import com.agentary.app.ui.designsystem.rememberReducedMotion
-import com.agentary.app.ui.screens.home.HomeTab
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -150,7 +153,6 @@ fun AgentaryApp(
             },
         )
     }
-    var pendingMobileLoginQr by remember { mutableStateOf<MobileLoginQrPayload?>(null) }
     var selectedSessionId by rememberSaveable { mutableStateOf<String?>(null) }
     var initialNewSessionProjectId by rememberSaveable { mutableStateOf<String?>(null) }
     var preparedSessionDraft by rememberSaveable(stateSaver = NewSessionDraftSaver) {
@@ -158,18 +160,33 @@ fun AgentaryApp(
     }
     var selectedDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
     var deviceDetailReturnDestinationName by rememberSaveable { mutableStateOf(AppDestination.Devices.name) }
-    var selectedHomeTabName by rememberSaveable { mutableStateOf(HomeTab.Active.name) }
     val unauthorizedTokens = remember { Channel<String>(capacity = Channel.UNLIMITED) }
-    val sessionRefresher = remember(sessionStore) { MobileAuthSessionRefresher(sessionStore) }
+    val sessionRefresher = remember(sessionStore) { AuthSessionRefresher(sessionStore) }
     val apiClient = remember(unauthorizedTokens, sessionRefresher) {
         ApiClient(
             onUnauthorized = { accessToken -> unauthorizedTokens.trySend(accessToken) },
             refreshAccessToken = sessionRefresher::refreshAccessToken,
         )
     }
-    val outboxStore = remember(context.applicationContext) { OutboxStore(context.applicationContext) }
+    val outboxStore = remember(context.applicationContext) {
+        val appContext = context.applicationContext
+        OutboxStore(
+            appContext,
+            onPendingChanged = { scope, next ->
+                OutboxScheduler.notifyChanged()
+                if (next != null) {
+                    OutboxScheduler.scheduleAt(appContext, scope, next)
+                }
+            },
+        )
+    }
     val outboxDispatcher = remember(outboxStore, apiClient, sessionStore) {
         OutboxDispatcher(outboxStore, SessionsOutboxTransport(SessionsApi(apiClient)), sessionStore)
+    }
+    val outboxAttachmentFiles = remember(context.applicationContext) {
+        com.agentary.app.feature.outbox.OutboxAttachmentFiles(
+            java.io.File(context.applicationContext.filesDir, "outbox-attachments"),
+        )
     }
     val dashboardPreviewStore = remember(context) {
         DashboardPreviewStore(OfflineReadCache(context, "dashboard", 4, 384 * 1024, 768 * 1024L, 7 * 24 * 60 * 60 * 1000L))
@@ -215,7 +232,7 @@ fun AgentaryApp(
             sessionStore = sessionStore,
         )
     }
-    val sessionDetailController = remember(context, sessionStore, apiClient, sessionStore.readAuthSessionId(), outboxStore) {
+    val sessionDetailController = remember(context, sessionStore, apiClient, sessionStore.readAuthSessionId(), outboxStore, outboxAttachmentFiles) {
         SessionDetailController(
             labels = SessionLabels.of(context),
             sessionsApi = SessionsApi(apiClient),
@@ -223,6 +240,7 @@ fun AgentaryApp(
             offlineCache = sessionHistoryCache,
             sessionCache = com.agentary.app.feature.sessiondetail.createAndroidSessionCache(context.applicationContext),
             outboxStore = outboxStore,
+            outboxAttachmentFiles = outboxAttachmentFiles,
         )
     }
     val sessionCacheLifecycle = LocalLifecycleOwner.current.lifecycle
@@ -262,6 +280,7 @@ fun AgentaryApp(
     val hasAuthSession = authSessionId != null
     val accountCacheScope = if (hasAuthSession) offlineAccountScope(sessionStore.readServerUrl(), sessionStore.readUserId()) else null
     fun dashboardAccountIsCurrent(): Boolean = authSessionId != null && sessionStore.readAuthSessionId() == authSessionId
+    val deviceDataCache = remember(authSessionId) { DeviceDataCache() }
     val usageController = remember(apiClient, sessionStore.readServerUrl(), sessionStore.readUserId(), sessionStore.readAuthSessionId()) {
         if (hasAuthSession) com.agentary.app.feature.usage.UsageController(
             com.agentary.app.api.UsageApi(apiClient),
@@ -346,6 +365,7 @@ fun AgentaryApp(
     val dashboardStartAt = remember(authSessionId) { SystemClock.elapsedRealtime() }
     val dashboardFirstActiveLogged = remember(authSessionId) { AtomicBoolean(false) }
     val dashboardFence = remember(authSessionId) { DashboardReadFence() }
+    val dashboardApplyGate = remember(authSessionId) { DashboardSnapshotApplyGate() }
     var projectSessionsById by remember(authSessionId) { mutableStateOf<Map<String, List<AgentSession>>>(emptyMap()) }
     var loadingProjectRequests by remember(authSessionId) { mutableStateOf<Set<ProjectSessionLoadKey>>(emptySet()) }
     var projectSessionErrors by remember(authSessionId) { mutableStateOf<Map<ProjectSessionLoadKey, String>>(emptyMap()) }
@@ -367,8 +387,19 @@ fun AgentaryApp(
     }
     LaunchedEffect(hasAuthSession, authSessionId, accountCacheScope) {
         if (hasAuthSession && accountCacheScope != null) {
+            OutboxScheduler.wake(context.applicationContext)
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                outboxDispatcher.flushCurrentAccount()
+                while (true) {
+                    val scope = outboxDispatcher.currentScope() ?: break
+                    outboxDispatcher.flushCurrentAccount()
+                    val next = outboxStore.nextDueAt(scope)
+                    if (next != null) {
+                        OutboxScheduler.scheduleAt(context.applicationContext, scope, next)
+                    }
+                    // With no queued row this waits for the next enqueue signal
+                    // rather than ending the loop for the rest of the session.
+                    OutboxScheduler.awaitDue(outboxStore, scope)
+                }
             }
         }
     }
@@ -430,6 +461,8 @@ fun AgentaryApp(
     }
     fun clearSessionAndReturnToLogin(expectedToken: String? = null) {
         val leavingScope = offlineAccountScope(sessionStore.readServerUrl(), sessionStore.readUserId())
+        val revokeServerUrl = sessionStore.readServerUrl()
+        val revokeRefreshToken = sessionStore.readAuthRefreshSession().refreshToken
         val didClearSession = if (expectedToken == null) {
             authController.signOut()
             true
@@ -437,6 +470,11 @@ fun AgentaryApp(
             sessionStore.clearAuthSessionIfTokenMatches(expectedToken)
         }
         if (!didClearSession) return
+        if (expectedToken == null && revokeRefreshToken.isNotBlank()) {
+            scope.launch(Dispatchers.IO) {
+                runCatching { com.agentary.app.api.AuthApi(apiClient).revokeOAuthToken(revokeServerUrl, revokeRefreshToken) }
+            }
+        }
         previousCacheScope = null
         if (leavingScope != null) {
             scope.launch(start = CoroutineStart.UNDISPATCHED) { clearAccountReadCaches(leavingScope) }
@@ -456,7 +494,6 @@ fun AgentaryApp(
         initialNewSessionProjectId = null
         preparedSessionDraft = null
         selectedDeviceId = null
-        pendingMobileLoginQr = null
         webLoginViewModel.resetForSignedOutEntry()
         destinationName = AppDestination.LoginMethods.name
     }
@@ -542,7 +579,11 @@ fun AgentaryApp(
         return request.await()
     }
 
-    fun refreshSessions(showRefreshIndicator: Boolean = false, forceProjects: Boolean = false) {
+    fun refreshSessions(
+        showRefreshIndicator: Boolean = false,
+        forceProjects: Boolean = false,
+        forceActive: Boolean = false,
+    ) {
         if (!dashboardAccountIsCurrent()) return
         if (showRefreshIndicator) isRefreshingSessions = true
         if (dashboardRefreshJob?.isActive == true) return
@@ -551,7 +592,7 @@ fun AgentaryApp(
             try {
                 coroutineScope {
                     // A complete WS inventory is authoritative; a 100-row HTTP page cannot replace it.
-                    if (!dashboardSocketHasSnapshot || sessionsState.activeHasMore) launch {
+                    if (forceActive || !dashboardSocketHasSnapshot || sessionsState.activeHasMore) launch {
                         sessionsController.loadDashboardActivePage(sessionsState.devices).onSuccess { page ->
                             if (!dashboardAccountIsCurrent() || !dashboardFence.acceptsSessions(stamp)) return@onSuccess
                             dashboardFence.sessionsChanged()
@@ -665,9 +706,6 @@ fun AgentaryApp(
     }
 
     val navigate: (AppDestination) -> Unit = { destination ->
-        if (destination == AppDestination.QrLogin) {
-            pendingMobileLoginQr = null
-        }
         if (destination == AppDestination.LoginMethods) {
             webLoginViewModel.returnToHostChoice()
         }
@@ -697,12 +735,26 @@ fun AgentaryApp(
     }
     LaunchedEffect(authSessionId, appVisible) {
         if (!dashboardAccountIsCurrent() || !appVisible) return@LaunchedEffect
-        // The existing socket is authoritative when it arrives; active HTTP never waits for it.
-        refreshSessions()
+        // Returning to the foreground re-reads the active page so native
+        // archives cannot linger from a stale cache. While the realtime
+        // snapshot is healthy, the periodic pass stays quiet.
+        invalidateProjectReads()
+        refreshSessions(forceActive = true)
+        while (true) {
+            delay(60_000L)
+            if (!dashboardAccountIsCurrent()) break
+            if (dashboardSocketHasSnapshot && !dashboardStale) continue
+            invalidateProjectReads()
+            refreshSessions(forceActive = true)
+        }
     }
     LaunchedEffect(authSessionId, dashboardAccessDenied, dashboardProjectsLoaded, dashboardActiveLoaded, sessionsState.sessions, sessionsState.projects) {
         val cacheScope = accountCacheScope ?: return@LaunchedEffect
         if (!dashboardActiveLoaded || !dashboardProjectsLoaded || dashboardAccessDenied) return@LaunchedEffect
+        // Restarting on every list change debounces high-frequency streaming
+        // updates instead of writing the preview cache once per token.
+        delay(1_200L)
+        if (!dashboardAccountIsCurrent() || dashboardAccessDenied) return@LaunchedEffect
         val projection = sessionsState
         dashboardPreviewStore.write(cacheScope, projection) { dashboardAccountIsCurrent() && !dashboardAccessDenied }
     }
@@ -718,11 +770,27 @@ fun AgentaryApp(
         dashboardRealtimeController.start(
             scope = this,
             onSnapshot = { snapshot ->
-                val loaded = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                    sessionsController.dashboardSnapshotState(snapshot)
+                // Both conversions run off the main thread; a ticket keeps an older
+                // result from being applied after a newer snapshot has started.
+                val ticket = dashboardApplyGate.next()
+                val devices = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                    sessionsState.devices
+                }
+                val prepared = if (snapshot.incremental) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        sessionsController.prepareDashboardDelta(devices, snapshot)
+                    }
+                } else {
+                    null
+                }
+                val loaded = if (snapshot.incremental) null else {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        sessionsController.dashboardSnapshotState(snapshot)
+                    }
                 }
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
                     if (!dashboardAccountIsCurrent()) return@withContext
+                    if (!dashboardApplyGate.isLatest(ticket)) return@withContext
                     dashboardFence.snapshotAccepted()
                     dashboardSocketHasSnapshot = true
                     dashboardDeviceInventory = snapshot.deviceRuntimeInventory()
@@ -733,14 +801,19 @@ fun AgentaryApp(
                     dashboardProjectsLoaded = true
                     dashboardDevicesLoaded = true
                     projectLastSuccessAt = SystemClock.elapsedRealtime()
-                    sessionsState = sessionsState.replacedByDashboardSnapshot(loaded)
-                    // The current wire sends the full inventory. Do not retain a project-only
-                    // list that could resurrect a deleted or no-longer-visible session.
-                    if (!loaded.activeHasMore && !loaded.archivedHasMore) {
+                    sessionsState = if (snapshot.incremental) {
+                        // A delta patches the rows it touched; pages loaded through
+                        // HTTP and unchanged sessions stay intact.
+                        sessionsController.applyPreparedDashboardDelta(sessionsState, checkNotNull(prepared))
+                    } else {
+                        sessionsState.replacedByDashboardSnapshot(checkNotNull(loaded))
+                    }
+                    if (!sessionsState.activeHasMore && !sessionsState.archivedHasMore) {
+                        // A full inventory authoritatively says nothing else exists.
                         projectSessionsById = emptyMap()
                         projectSessionErrors = emptyMap()
                     } else {
-                        val projects = loaded.projects.mapTo(mutableSetOf(), AgentProject::id)
+                        val projects = sessionsState.projects.mapTo(mutableSetOf(), AgentProject::id)
                         projectSessionsById = projectSessionsById.filterKeys { it in projects }
                     }
                     reportFirstActive("ws")
@@ -885,7 +958,6 @@ fun AgentaryApp(
         preparedSessionDraft = preparedSessionDraft,
         selectedDeviceId = selectedDeviceId,
         deviceDetailReturnDestination = AppDestination.valueOf(deviceDetailReturnDestinationName),
-        selectedHomeTab = HomeTab.valueOf(selectedHomeTabName),
         userId = authController.savedUserId(),
         role = authController.savedRole(),
         serverUrl = authController.savedServerUrl(),
@@ -897,11 +969,13 @@ fun AgentaryApp(
         sessionDetailController = sessionDetailController,
         sessionRealtimeController = sessionRealtimeController,
         filesController = filesController,
-        pendingMobileLoginQr = pendingMobileLoginQr,
         webLoginViewModel = webLoginViewModel,
         usageController = usageController,
+        apiClient = apiClient,
+        sessionStore = sessionStore,
         appVisible = appVisible,
         dashboardInventory = dashboardDeviceInventory.takeIf { dashboardSocketHasSnapshot && dashboardAccountIsCurrent() },
+        deviceDataCache = deviceDataCache,
         navigate = navigate,
         dashboardPreview = dashboardPreview,
         dashboardActiveLoaded = dashboardActiveLoaded,
@@ -913,7 +987,7 @@ fun AgentaryApp(
             if (!dashboardAccountIsCurrent()) return@AgentaryNavHost
             if (!dashboardSocketHasSnapshot) dashboardRealtimeController.requestImmediateReconnect()
             invalidateProjectReads()
-            refreshSessions(showRefreshIndicator = true, forceProjects = true)
+            refreshSessions(showRefreshIndicator = true, forceProjects = true, forceActive = true)
         },
         onLoadMoreSessions = ::loadMoreSessions,
         onOpenSessionId = { id ->
@@ -951,9 +1025,6 @@ fun AgentaryApp(
             selectedDeviceId = device.id
             destinationName = AppDestination.DeviceDetail.name
         },
-        onHomeTabSelected = { tab ->
-            selectedHomeTabName = tab.name
-        },
         onAppearanceModeChange = onAppearanceModeChange,
         notificationsEnabled = notificationsEnabled,
         onNotificationsEnabledChange = { enabled ->
@@ -961,10 +1032,6 @@ fun AgentaryApp(
             notificationPreferences.setEnabled(enabled)
         },
         onLoadAccount = { authController.me() },
-        onUpdateDisplayName = { displayName -> authController.updateDisplayName(displayName) },
-        onBindEmail = { email, code -> authController.bindEmail(email, code) },
-        onUpdateAvatar = { avatar -> authController.updateAvatar(avatar) },
-        onClearAvatar = { authController.clearAvatar() },
         onChangePassword = { password -> authController.changePassword(password) },
         onSignOut = {
             clearSessionAndReturnToLogin()
@@ -1021,28 +1088,6 @@ fun AgentaryApp(
                 sessionsController.bulkSetSessionsArchived(ids, archived, sessionsState.devices)
                     .onSuccess { update ->
                         applySessionChange { it.withPatchedSessions(update.sessions, request.generation).withMissingSessionsRemoved(update.notFound, request.generation) }
-                        reloadProjects()
-                    }
-            }
-        },
-        onArchiveAllDeviceSessions = { connectorId, archived, scope ->
-            if (!hasAuthSession) {
-                Result.failure(IllegalStateException("Sign in again to update sessions."))
-            } else {
-                val targetIds = (sessionsState.sessions + sessionsState.archivedSessions)
-                    .filter { session ->
-                        session.connectorId == connectorId && when (scope) {
-                            "active" -> !session.archived
-                            "archived" -> session.archived
-                            else -> true
-                        }
-                    }
-                    .map { it.id }
-                val request = sessionsState.beginSessionRequest(targetIds)
-                sessionsState = request.state
-                sessionsController.archiveAllDeviceSessions(connectorId, archived, scope, sessionsState.devices)
-                    .onSuccess { sessions ->
-                        applySessionChange { it.withPatchedSessions(sessions, request.generation) }
                         reloadProjects()
                     }
             }
@@ -1116,6 +1161,21 @@ fun AgentaryApp(
                         projectLastSuccessAt = null
                         if (!dashboardAccountIsCurrent()) return@onSuccess
                         sessionsState = sessionsState.withPatchedProject(project)
+                    }
+            }
+        },
+        onDeleteProject = { projectId ->
+            if (!hasAuthSession) {
+                Result.failure(IllegalStateException("Sign in again to delete this project."))
+            } else {
+                sessionsController.deleteProject(projectId)
+                    .onSuccess {
+                        dashboardFence.projectsChanged()
+                        projectLastSuccessAt = null
+                        if (!dashboardAccountIsCurrent()) return@onSuccess
+                        sessionsState = sessionsState.withRemovedProject(projectId)
+                        projectSessionsById = projectSessionsById - projectId
+                        projectSessionsLoadedAt = projectSessionsLoadedAt.filterKeys { it.projectId != projectId }
                     }
             }
         },
@@ -1226,10 +1286,6 @@ fun AgentaryApp(
         },
         onSessionChanged = { session ->
             applySessionChange { it.withPatchedSession(session) }
-        },
-        onMobileLoginQrRequested = { payload ->
-            pendingMobileLoginQr = payload
-            destinationName = AppDestination.QrWaiting.name
         },
     )
 

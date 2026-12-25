@@ -2,6 +2,7 @@ package com.agentary.app.ui.screens.auth
 
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,12 +22,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentary.app.R
 import com.agentary.app.navigation.AppDestination
 import com.agentary.app.ui.designsystem.AAButton
 import com.agentary.app.ui.designsystem.AAButtonStyle
 import com.agentary.app.ui.designsystem.AAText
+import com.agentary.app.ui.designsystem.AASurfacePanel
 import com.agentary.app.ui.designsystem.AATextField
 import com.agentary.app.ui.designsystem.AAWordmark
 import com.agentary.app.ui.designsystem.AgentaryTheme
@@ -34,50 +35,49 @@ import com.agentary.app.ui.designsystem.LocalAAColors
 import com.agentary.app.ui.designsystem.ScreenScaffold
 import com.composables.icons.lucide.KeyRound
 import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.QrCode
 
 @Composable
 fun LoginMethodsScreen(navigate: (AppDestination) -> Unit) {
     val colors = LocalAAColors.current
 
     ScreenScaffold {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 32.dp)
-                .padding(top = 104.dp, bottom = 30.dp),
-            verticalArrangement = Arrangement.spacedBy(30.dp),
+                .padding(horizontal = 20.dp)
+                .padding(top = 64.dp, bottom = 30.dp),
         ) {
-            Column(
+            AASurfacePanel(
+                glow = true,
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = stringResource(R.string.auth_continue_to),
-                    color = colors.ink,
-                    style = AAText.display,
-                )
-                AAWordmark(color = colors.ink, fontSize = 42.sp, lineHeight = 44.sp)
-                Text(
-                    text = stringResource(R.string.auth_choose_login),
-                    color = colors.muted,
-                    style = AAText.body,
-                )
-            }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(22.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        AAWordmark(color = colors.ink)
+                        Text(
+                            text = stringResource(R.string.auth_continue_to),
+                            color = colors.ink,
+                            style = AAText.display,
+                        )
+                    }
 
-            Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                LoginMethodButton(
-                    label = stringResource(R.string.auth_continue_qr),
-                    icon = Lucide.QrCode,
-                    primary = true,
-                    onClick = { navigate(AppDestination.QrLogin) },
-                )
-                LoginMethodButton(
-                    label = stringResource(R.string.auth_password_login),
-                    icon = Lucide.KeyRound,
-                    primary = false,
-                    onClick = { navigate(AppDestination.ServerSetup) },
-                )
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        LoginMethodButton(
+                            label = stringResource(R.string.auth_password_login),
+                            icon = Lucide.KeyRound,
+                            primary = true,
+                            onClick = { navigate(AppDestination.ServerSetup) },
+                        )
+                    }
+                }
             }
         }
     }
@@ -98,7 +98,7 @@ internal fun LoginMethodButton(
         style = if (primary) AAButtonStyle.Primary else AAButtonStyle.Secondary,
         enabled = enabled,
         icon = icon,
-        height = 56.dp,
+        height = 48.dp,
     )
 }
 

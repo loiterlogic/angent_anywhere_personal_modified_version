@@ -1,5 +1,7 @@
 package com.agentary.app.feature.outbox
 
+import kotlinx.coroutines.Dispatchers
+
 import android.content.Context
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -45,7 +47,7 @@ class OutboxStoreTest {
         OutboxPayloads.message(content, "client-1", "send", null, emptyList())
 
     @Test
-    fun enqueueDeduplicatesByScopeAndIdempotencyKey() {
+    fun enqueueDeduplicatesByScopeAndIdempotencyKey() = runOutboxTest {
         val store = store()
         try {
             val first = store.enqueue("account-a", "session-1", OutboxKind.Message, "client-1", payload())
@@ -63,7 +65,7 @@ class OutboxStoreTest {
     }
 
     @Test
-    fun claimLeasePreventsDoubleDispatchAndRecoversAfterExpiry() {
+    fun claimLeasePreventsDoubleDispatchAndRecoversAfterExpiry() = runOutboxTest {
         val store = store()
         try {
             store.enqueue("account-a", "session-1", OutboxKind.Message, "client-1", payload(), createdAt = 1_000L)
@@ -73,7 +75,7 @@ class OutboxStoreTest {
             assertTrue(store.claimDue("account-a", now = 1_050L, leaseMillis = 100L).isEmpty())
             val recovered = store.claimDue("account-a", now = 1_200L, leaseMillis = 100L)
             assertEquals(1, recovered.size)
-            store.complete(recovered.single().id)
+            store.complete(recovered.single().id, recovered.single().leaseToken!!)
             assertTrue(store.pending("account-a").isEmpty())
             assertEquals(0, store.counts("account-a").pending)
         } finally {
@@ -82,22 +84,25 @@ class OutboxStoreTest {
     }
 
     @Test
-    fun retryBackoffAndPermanentFailure() {
+    fun retryBackoffAndPermanentFailure() = runOutboxTest {
         val store = store()
         try {
-            val action = store.enqueue("account-a", "session-1", OutboxKind.Message, "client-1", payload(), createdAt = 0L)!!
-            store.fail(action.id, retryable = true, error = "offline", at = 1_000L)
+            store.enqueue("account-a", "session-1", OutboxKind.Message, "client-1", payload(), createdAt = 0L)
+            val first = store.claimDue("account-a", now = 0L).single()
+            store.fail(first.id, first.leaseToken!!, retryable = true, error = "offline", at = 1_000L)
             var pending = store.pending("account-a").single()
             assertEquals(1, pending.attempts)
             assertEquals(3_000L, pending.nextAttemptAt)
             assertTrue(store.claimDue("account-a", now = 2_999L).isEmpty())
 
-            store.fail(action.id, retryable = true, error = "offline", at = 3_000L)
+            val second = store.claimDue("account-a", now = 3_000L).single()
+            store.fail(second.id, second.leaseToken!!, retryable = true, error = "offline", at = 3_000L)
             pending = store.pending("account-a").single()
             assertEquals(2, pending.attempts)
             assertEquals(7_000L, pending.nextAttemptAt)
 
-            store.fail(action.id, retryable = false, error = "rejected", at = 7_000L)
+            val third = store.claimDue("account-a", now = 7_000L).single()
+            store.fail(third.id, third.leaseToken!!, retryable = false, error = "rejected", at = 7_000L)
             assertTrue(store.pending("account-a").isEmpty())
             assertEquals(OutboxCounts(pending = 0, failed = 1), store.counts("account-a"))
             assertEquals("rejected", store.find("account-a", OutboxKind.Message, "client-1")?.lastError)
@@ -107,7 +112,91 @@ class OutboxStoreTest {
     }
 
     @Test
-    fun revokeSessionDeletesPendingAndRejectsLateEnqueueAcrossRestart() {
+    fun staleLeaseTokenCannotCompleteRenewReleaseOrFailAnAction() = runOutboxTest {
+        val store = store()
+        try {
+            store.enqueue("account-a", "session-1", OutboxKind.Message, "client-1", payload(), createdAt = 1_000L)
+            val old = store.claimDue("account-a", now = 1_000L, leaseMillis = 100L).single()
+            val new = store.claimDue("account-a", now = 1_200L, leaseMillis = 100L).single()
+            assertTrue(old.leaseToken != new.leaseToken)
+            assertFalse(store.complete(old.id, old.leaseToken!!))
+            assertFalse(store.renew(old.id, old.leaseToken!!, now = 1_250L, leaseMillis = 100L))
+            store.fail(old.id, old.leaseToken!!, retryable = false, error = "old", at = 1_250L)
+            val stillPending = store.pending("account-a").single()
+            assertEquals(OutboxKind.Message, stillPending.kind)
+            assertEquals(0, stillPending.attempts)
+            assertEquals(1_300L, stillPending.leaseUntil)
+            store.release(old.id, old.leaseToken!!)
+            assertEquals(1_300L, store.pending("account-a").single().leaseUntil)
+            assertTrue(store.complete(new.id, new.leaseToken!!))
+            assertTrue(store.pending("account-a").isEmpty())
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun renewalExtendsLeaseOnlyForCurrentHolder() = runOutboxTest {
+        val store = store()
+        try {
+            store.enqueue("account-a", "session-1", OutboxKind.Message, "client-1", payload(), createdAt = 1_000L)
+            val claimed = store.claimDue("account-a", now = 1_000L, leaseMillis = 100L).single()
+            assertTrue(store.renew(claimed.id, claimed.leaseToken!!, now = 1_050L, leaseMillis = 100L))
+            assertTrue(store.claimDue("account-a", now = 1_120L).isEmpty())
+            assertFalse(store.renew(claimed.id, "wrong", now = 1_150L, leaseMillis = 100L))
+            assertTrue(store.renew(claimed.id, claimed.leaseToken!!, now = 1_150L, leaseMillis = 100L))
+            assertTrue(store.complete(claimed.id, claimed.leaseToken!!))
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun messageCannotOvertakeAnEarlierPendingMessageInTheSameSession() = runOutboxTest {
+        val store = store()
+        try {
+            store.enqueue("account-a", "session-1", OutboxKind.Message, "client-1", payload("first"), createdAt = 1_000L)
+            store.enqueue("account-a", "session-1", OutboxKind.Message, "client-2", payload("second"), createdAt = 1_001L)
+            store.enqueue("account-a", "session-2", OutboxKind.Message, "client-3", payload("other"), createdAt = 1_002L)
+            val claimed = store.claimDue("account-a", now = 1_010L, leaseMillis = 100L, limit = 8)
+            assertEquals(setOf("client-1", "client-3"), claimed.map { it.idempotencyKey }.toSet())
+            // Only the head of session-1 and session-2's message are due.
+            assertTrue(store.claimDue("account-a", now = 1_011L, limit = 8).isEmpty())
+            val first = claimed.single { it.idempotencyKey == "client-1" }
+            store.fail(first.id, first.leaseToken!!, retryable = true, error = "offline", at = 1_010L)
+            // session-1's first message is backing off; its second must wait too.
+            assertTrue(store.claimDue("account-a", now = 1_025L, limit = 8).isEmpty())
+            val dueAt = store.nextDueAt("account-a", now = 1_025L)!!
+            val next = store.claimDue("account-a", now = dueAt, limit = 8)
+            val retriedFirst = next.single { it.idempotencyKey == "client-1" }
+            assertTrue(next.none { it.idempotencyKey == "client-2" })
+            store.complete(retriedFirst.id, retriedFirst.leaseToken!!)
+            val after = store.claimDue("account-a", now = dueAt, limit = 8)
+            assertTrue(after.any { it.idempotencyKey == "client-2" })
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun expiredInterruptIsNeverClaimedButMessagesRemain() = runOutboxTest {
+        val store = store()
+        try {
+            store.enqueue("account-a", "session-1", OutboxKind.Interrupt, "interrupt:s:run-a",
+                OutboxPayloads.interrupt("run-a"), createdAt = 1_000L, expiresAt = 1_050L)
+            store.enqueue("account-a", "session-1", OutboxKind.Message, "client-1", payload("hello"), createdAt = 1_000L)
+            val claimed = store.claimDue("account-a", now = 1_050L)
+            assertEquals(listOf(OutboxKind.Message), claimed.map { it.kind })
+            store.complete(claimed.single().id, claimed.single().leaseToken!!)
+            assertTrue(store.claimDue("account-a", now = 1_200L).isEmpty())
+            assertEquals(0, store.counts("account-a").pending)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun revokeSessionDeletesPendingAndRejectsLateEnqueueAcrossRestart() = runOutboxTest {
         val store = store()
         try {
             store.enqueue("account-a", "revoked", OutboxKind.Message, "client-1", payload())
@@ -130,7 +219,7 @@ class OutboxStoreTest {
     }
 
     @Test
-    fun clearScopeIsIsolatedAndPendingRowsSurviveReopen() {
+    fun clearScopeIsIsolatedAndPendingRowsSurviveReopen() = runOutboxTest {
         val store = store()
         try {
             store.enqueue("account-a", "session-a", OutboxKind.Message, "client-a", payload())
@@ -151,7 +240,7 @@ class OutboxStoreTest {
     }
 
     @Test
-    fun legacySqliteOutboxIsImportedOnceIntoRoom() {
+    fun legacySqliteOutboxIsImportedOnceIntoRoom() = runOutboxTest {
         val legacyName = "legacy-outbox-${UUID.randomUUID()}.db"
         val context = RuntimeEnvironment.getApplication()
         val path = context.getDatabasePath(legacyName)

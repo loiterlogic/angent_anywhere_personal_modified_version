@@ -56,7 +56,7 @@ fun workspaceProjectName(path: String): String {
     val windows = windowsPath(path, null)
     val normalized = (if (windows) path.trim().replace('\\', '/') else path.trim()).trimEnd('/')
     if (windows && (Regex("^[a-zA-Z]:$").matches(normalized) || Regex("^//[^/]+/[^/]+$").matches(normalized))) return "Workspace"
-    return normalized.substringAfterLast('/').ifBlank { "Workspace" }
+    return normalized.ifBlank { "Workspace" }
 }
 
 fun availableProjectName(name: String, projects: List<AgentProject>, ignoreId: String? = null, reservedNames: Set<String> = emptySet()): String {

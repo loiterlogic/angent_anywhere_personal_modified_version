@@ -21,13 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.agentary.app.R
-import com.agentary.app.api.RemoteDeviceBatteryMetrics
-import com.agentary.app.api.RemoteDeviceCpuMetrics
-import com.agentary.app.api.RemoteDeviceFanMetrics
-import com.agentary.app.api.RemoteDeviceMemoryMetrics
-import com.agentary.app.api.RemoteDeviceTemperatureMetrics
 import com.agentary.app.feature.devices.DeviceMetricsController
 import com.agentary.app.feature.devices.DeviceMetricsFormat
 import com.agentary.app.ui.designsystem.AAMetricCard
@@ -39,8 +33,8 @@ import kotlinx.coroutines.delay
 
 /**
  * Live health of the working device. The Connector samples on demand, so the
- * card polls only while the page is on screen; every section and field is
- * optional, and a missing value is left out rather than shown as zero.
+ * cards poll only while the page is on screen; every field is optional, and a
+ * missing value is left out rather than shown as zero.
  */
 @Composable
 internal fun DeviceMetricsSection(
@@ -76,13 +70,6 @@ internal fun DeviceMetricsSection(
         nowMillis = nowMillis,
     )
 
-    // Rolling in-memory window for the sparklines: the prototype keeps a short
-    // recent series so the trend line is locally normalised rather than 0..100.
-    val history = remember { DeviceMetricsHistory() }
-    LaunchedEffect(metrics) {
-        metrics?.let { history.record(it) }
-    }
-
     SectionBlock(
         title = stringResource(R.string.device_metrics_section),
         action = {
@@ -98,78 +85,62 @@ internal fun DeviceMetricsSection(
     ) {
         when {
             metrics != null -> {
-                // DESIGN.md §5.2: compact two-column cockpit of metric cards with
-                // large mono readouts, local-domain sparklines and thin health bars.
-                // Ring gauges are explicitly avoided.
-                val cpuPercent = metrics.cpu?.percent
-                val memPercent = metrics.memory?.percent
-                val batteryPercent = metrics.battery?.percent
-                val tempCelsius = metrics.temperature?.cpuCelsius ?: metrics.temperature?.celsius
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    AAMetricCard(
-                        label = stringResource(R.string.device_metrics_cpu),
-                        value = DeviceMetricsFormat.percent(cpuPercent) ?: "—",
-                        detail = metrics.cpu?.cores?.let { stringResource(R.string.device_metrics_cores, it) },
-                        fraction = cpuPercent?.let { (it / 100.0).toFloat() },
-                        samples = history.cpu,
-                        severity = AAMetricSeverityRules.cpu(cpuPercent),
-                        modifier = Modifier.weight(1f),
-                    )
-                    AAMetricCard(
-                        label = stringResource(R.string.device_metrics_memory),
-                        value = DeviceMetricsFormat.percent(memPercent) ?: "—",
-                        detail = DeviceMetricsFormat.memoryUsage(
-                            metrics.memory?.totalBytes,
-                            metrics.memory?.usedBytes,
-                        ),
-                        fraction = memPercent?.let { (it / 100.0).toFloat() },
-                        samples = history.memory,
-                        severity = AAMetricSeverityRules.memory(memPercent),
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    AAMetricCard(
-                        label = stringResource(R.string.device_metrics_temperature),
-                        value = DeviceMetricsFormat.celsius(tempCelsius) ?: "—",
-                        detail = DeviceMetricsFormat.celsius(metrics.temperature?.gpuCelsius)
-                            ?.let { stringResource(R.string.device_metrics_temperature_gpu, it) },
-                        fraction = tempCelsius?.let { (it / 100.0).toFloat() },
-                        samples = history.temperature,
-                        severity = AAMetricSeverityRules.temperature(tempCelsius),
-                        modifier = Modifier.weight(1f),
-                    )
-                    AAMetricCard(
-                        label = stringResource(R.string.device_metrics_battery),
-                        value = DeviceMetricsFormat.percent(batteryPercent) ?: "—",
-                        detail = when (metrics.battery?.plugged) {
-                            true -> stringResource(R.string.device_metrics_battery_charging)
-                            false -> stringResource(R.string.device_metrics_battery_on_battery)
-                            null -> null
-                        },
-                        fraction = batteryPercent?.let { (it / 100.0).toFloat() },
-                        samples = history.battery,
-                        severity = AAMetricSeverityRules.battery(batteryPercent, metrics.battery?.plugged),
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                metrics.fans?.let { fans ->
-                    AAMetricCard(
-                        label = stringResource(R.string.device_metrics_fans),
-                        value = DeviceMetricsFormat.rpm(fans.rpm ?: fans.perFanRpm.maxOrNull()) ?: "—",
-                        samples = history.fans,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
                 if (metrics.isEmpty) {
-                    EmptyText(stringResource(R.string.device_metrics_unavailable))
+                    EmptyText(stringResource(R.string.device_metrics_unavailable_short))
+                } else {
+                    val memPercent = metrics.memory?.percent
+                    val batteryPercent = metrics.battery?.percent
+                    val tempCelsius = metrics.temperature?.cpuCelsius ?: metrics.temperature?.celsius
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            AAMetricCard(
+                                label = stringResource(R.string.device_metrics_fan),
+                                value = DeviceMetricsFormat.rpm(metrics.fans?.rpm) ?: "—",
+                                modifier = Modifier.weight(1f),
+                            )
+                            AAMetricCard(
+                                label = stringResource(R.string.device_metrics_memory),
+                                value = DeviceMetricsFormat.percent(memPercent) ?: "—",
+                                detail = DeviceMetricsFormat.memoryUsage(
+                                    metrics.memory?.totalBytes,
+                                    metrics.memory?.usedBytes,
+                                ),
+                                severity = AAMetricSeverityRules.memory(memPercent),
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            AAMetricCard(
+                                label = stringResource(R.string.device_metrics_temperature),
+                                value = DeviceMetricsFormat.celsius(tempCelsius) ?: "—",
+                                detail = DeviceMetricsFormat.celsius(metrics.temperature?.gpuCelsius)
+                                    ?.let { stringResource(R.string.device_metrics_temperature_gpu, it) },
+                                severity = AAMetricSeverityRules.temperature(tempCelsius),
+                                modifier = Modifier.weight(1f),
+                            )
+                            AAMetricCard(
+                                label = stringResource(R.string.device_metrics_battery),
+                                value = DeviceMetricsFormat.percent(batteryPercent) ?: "—",
+                                detail = when (metrics.battery?.plugged) {
+                                    true -> stringResource(R.string.device_metrics_battery_charging)
+                                    false -> stringResource(R.string.device_metrics_battery_on_battery)
+                                    null -> null
+                                },
+                                severity = AAMetricSeverityRules.battery(batteryPercent, metrics.battery?.plugged),
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
                 }
             }
             state.error != null -> {
@@ -180,26 +151,17 @@ internal fun DeviceMetricsSection(
                     modifier = Modifier.padding(vertical = 8.dp),
                 )
             }
-            !online -> EmptyText(stringResource(R.string.device_metrics_offline))
+            !online -> EmptyText(stringResource(R.string.device_metrics_offline_short))
             else -> LoadingRow()
         }
-    }
-
-    if (metrics != null && state.error != null) {
-        // The rows stay usable; the stale age above is what tells the user the poll is failing.
-        Text(
-            text = stringResource(R.string.device_metrics_stale),
-            color = colors.muted,
-            style = AAText.caption,
-        )
     }
 }
 
 @Composable
 private fun metricsErrorText(status: Int?, message: String): String {
     return when (status) {
-        409 -> stringResource(R.string.device_metrics_offline)
-        501 -> stringResource(R.string.device_metrics_unsupported)
+        409 -> stringResource(R.string.device_metrics_offline_short)
+        501 -> stringResource(R.string.device_metrics_unsupported_short)
         502 -> stringResource(R.string.device_metrics_invalid_payload)
         401 -> stringResource(R.string.device_metrics_sign_in_again)
         else -> message.ifBlank { stringResource(R.string.device_metrics_load_failed) }
@@ -215,13 +177,6 @@ private fun metricsAgeLabel(seconds: Long?): String? {
         else -> stringResource(R.string.device_metrics_age_hours, seconds / 3_600L)
     }
 }
-
-
-
-
-
-
-/** One metric: label on the left, the reading and its detail on the right. */
 
 @Composable
 private fun LoadingRow() {
@@ -241,7 +196,7 @@ private fun LoadingRow() {
             modifier = Modifier.size(14.dp),
         )
         Text(
-            text = stringResource(R.string.device_metrics_loading),
+            text = stringResource(R.string.device_loading_short),
             color = colors.muted,
             style = AAText.body.copy(fontWeight = FontWeight.Medium),
         )

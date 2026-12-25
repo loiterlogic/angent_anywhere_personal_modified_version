@@ -3,6 +3,7 @@ package com.agentary.app.ui.screens.devices
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -25,15 +26,18 @@ import androidx.compose.ui.unit.dp
 import com.agentary.app.R
 import com.agentary.app.api.RemoteDeviceApp
 import com.agentary.app.feature.devices.DeviceAppsOperations
+import com.agentary.app.feature.devices.DeviceDataCache
 import com.agentary.app.model.AgentDevice
 import com.agentary.app.ui.designsystem.AABottomSheet
 import com.agentary.app.ui.designsystem.AABottomSheetItem
+import com.agentary.app.ui.designsystem.AAIconButton
 import com.agentary.app.ui.designsystem.AAText
 import com.agentary.app.ui.designsystem.AAToastHost
 import com.agentary.app.ui.designsystem.AAToastVisuals
 import com.agentary.app.ui.designsystem.LocalAAColors
 import com.composables.icons.lucide.AppWindow
 import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.X
 import kotlinx.coroutines.launch
 
 /**
@@ -45,22 +49,30 @@ internal fun DeviceAppsSheet(
     device: AgentDevice,
     appsOperations: DeviceAppsOperations,
     onDismiss: () -> Unit,
+    cache: DeviceDataCache? = null,
 ) {
     val context = LocalContext.current
     val colors = LocalAAColors.current
     val scope = rememberCoroutineScope()
     val toastHostState = remember { SnackbarHostState() }
-    var apps by remember(device.id) { mutableStateOf<List<RemoteDeviceApp>?>(null) }
+    var apps by remember(device.id, cache) { mutableStateOf(cache?.apps(device.id)) }
     var loadError by remember(device.id) { mutableStateOf<String?>(null) }
     var launchingId by remember(device.id) { mutableStateOf<String?>(null) }
+    var stoppingId by remember(device.id) { mutableStateOf<String?>(null) }
     var launchError by remember(device.id) { mutableStateOf<String?>(null) }
+    var stopError by remember(device.id) { mutableStateOf<String?>(null) }
     var launchedMessage by remember(device.id) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(device.id) {
         appsOperations.listDeviceApps(device.id)
-            .onSuccess { apps = it }
+            .onSuccess {
+                apps = it
+                cache?.putApps(device.id, it)
+            }
             .onFailure { error ->
-                loadError = error.message ?: context.getString(R.string.device_apps_load_failed)
+                if (apps == null) {
+                    loadError = error.message ?: context.getString(R.string.device_apps_load_failed)
+                }
             }
     }
 
@@ -72,19 +84,38 @@ internal fun DeviceAppsSheet(
         scope.launch {
             appsOperations.launchDeviceApp(device.id, app.appId)
                 .onSuccess { result ->
-                    launchedMessage = if (result.alreadyRunning) {
-                        context.getString(R.string.device_apps_already_running, app.name)
-                    } else {
-                        context.getString(R.string.device_apps_launched, app.name)
+                    launchedMessage = when {
+                        result.proxyEnabled -> context.getString(R.string.device_apps_launched_with_proxy, app.name)
+                        result.alreadyRunning -> context.getString(R.string.device_apps_already_running, app.name)
+                        else -> context.getString(R.string.device_apps_launched, app.name)
                     }
                     apps = apps?.map {
                         if (it.appId == app.appId) it.copy(running = true) else it
-                    }
+                    }?.also { cache?.putApps(device.id, it) }
                 }
                 .onFailure { error ->
                     launchError = error.message ?: context.getString(R.string.device_apps_launch_failed)
                 }
             launchingId = null
+        }
+    }
+
+    fun stop(app: RemoteDeviceApp) {
+        if (stoppingId != null || launchingId != null) return
+        stoppingId = app.appId
+        stopError = null
+        scope.launch {
+            appsOperations.stopDeviceApp(device.id, app.appId)
+                .onSuccess {
+                    launchedMessage = context.getString(R.string.device_apps_stopped, app.name)
+                    apps = apps?.map {
+                        if (it.appId == app.appId) it.copy(running = false) else it
+                    }?.also { cache?.putApps(device.id, it) }
+                }
+                .onFailure { error ->
+                    stopError = error.message ?: context.getString(R.string.device_apps_stop_failed)
+                }
+            stoppingId = null
         }
     }
 
@@ -125,21 +156,36 @@ internal fun DeviceAppsSheet(
                         modifier = Modifier.padding(vertical = 12.dp),
                     )
                     else -> currentApps.forEach { app ->
-                        AABottomSheetItem(
-                            icon = Lucide.AppWindow,
-                            text = app.name,
-                            supportingText = if (app.running) {
-                                stringResource(R.string.device_apps_running)
-                            } else {
-                                null
-                            },
-                            enabled = launchingId == null,
-                            loading = launchingId == app.appId,
-                            onClick = { launch(app) },
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                AABottomSheetItem(
+                                    icon = Lucide.AppWindow,
+                                    text = app.name,
+                                    supportingText = if (app.running) {
+                                        stringResource(R.string.device_apps_running)
+                                    } else {
+                                        null
+                                    },
+                                    enabled = launchingId == null && stoppingId == null,
+                                    loading = launchingId == app.appId || stoppingId == app.appId,
+                                    onClick = { launch(app) },
+                                )
+                            }
+                            if (app.running) {
+                                AAIconButton(
+                                    icon = Lucide.X,
+                                    contentDescription = stringResource(R.string.device_apps_stop),
+                                    onClick = { stop(app) },
+                                    enabled = launchingId == null && stoppingId == null,
+                                )
+                            }
+                        }
                     }
                 }
-                launchError?.let { message ->
+                (stopError ?: launchError)?.let { message ->
                     Text(
                         text = message,
                         color = colors.errorText,

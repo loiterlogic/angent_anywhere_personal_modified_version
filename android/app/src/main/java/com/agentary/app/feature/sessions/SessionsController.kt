@@ -4,7 +4,7 @@ import com.agentary.app.api.ApiException
 import com.agentary.app.feature.sessiondetail.PlanningFailure
 import com.agentary.app.api.DevicesApi
 import com.agentary.app.api.FilesApi
-import com.agentary.app.api.RemoteInlineAttachmentRef
+import com.agentary.app.api.RemoteCreateAttachmentRef
 import com.agentary.app.api.RemoteProject
 import com.agentary.app.api.SessionsApi
 import com.agentary.app.api.RemoteDevice
@@ -26,8 +26,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import java.io.IOException
-import java.security.MessageDigest
-import java.util.Base64
 
 class SessionsController(
     private val labels: SessionLabels,
@@ -46,13 +44,23 @@ class SessionsController(
             archivedPage = snapshot.archivedPage,
         )
     }
+
+    fun applyDashboardDelta(current: SessionsState, snapshot: RemoteDashboardSnapshot): SessionsState =
+        current.applyingDashboardSnapshotDelta(snapshot, labels)
+
+    /** Converts changed delta rows off the main thread; apply on it with [applyPreparedDashboardDelta]. */
+    internal fun prepareDashboardDelta(devices: List<AgentDevice>, snapshot: RemoteDashboardSnapshot): PreparedDashboardDelta =
+        prepareDashboardSnapshotDelta(devices, snapshot, labels)
+
+    internal fun applyPreparedDashboardDelta(current: SessionsState, prepared: PreparedDashboardDelta): SessionsState =
+        current.applyingPreparedDashboardDelta(prepared)
     internal suspend fun loadDashboardActivePage(devices: List<AgentDevice>): Result<DashboardFetchPage> {
         val auth = newSessionAuth() ?: return Result.failure(IllegalStateException("Sign in again to load sessions."))
         return withContext(Dispatchers.IO) {
             runCatching {
                 val page = sessionsApi.listSessions(auth.serverUrl, auth.accessToken, archived = false)
                 val devicesById = devices.associateBy(AgentDevice::id)
-                DashboardFetchPage(page.sessions.withoutSubagents().map { it.toAgentSession(labels, devicesById) }, page.hasMore, page.nextCursor)
+                DashboardFetchPage(page.sessions.withoutSubagents().filterNot { it.archived }.map { it.toAgentSession(labels, devicesById) }, page.hasMore, page.nextCursor)
             }.wrapNewSessionFailure("Could not load sessions.")
         }
     }
@@ -85,8 +93,9 @@ class SessionsController(
                     cursor = cursor,
                 )
                 val devicesById = devices.associateBy { it.id }
+                val pageSessions = if (archived) page.sessions.filter { it.archived } else page.sessions.filterNot { it.archived }
                 SessionPageAppend(
-                    sessions = page.sessions.withoutSubagents().map { it.toAgentSession(labels, devicesById) },
+                    sessions = pageSessions.withoutSubagents().map { it.toAgentSession(labels, devicesById) },
                     archived = archived,
                     hasMore = page.hasMore,
                     nextCursor = page.nextCursor,
@@ -159,7 +168,7 @@ class SessionsController(
                         goalIntent = goal,
                         planningIntent = planning != null,
                         selections = draft.selections.toMap(),
-                        attachments = draft.attachments.map(NewSessionAttachmentPart::toInlineAttachmentRef),
+                        attachments = draft.attachments.map(NewSessionAttachmentPart::toCreateAttachmentRef),
                         clientMessageId = draft.clientMessageId,
                         runtimeId = draft.runtimeId,
                         runtimeType = draft.runtimeType,
@@ -371,7 +380,7 @@ class SessionsController(
             runCatching {
                 val page = if (projectId == null) sessionsApi.listSessions(auth.serverUrl, auth.accessToken, archived = true, limit = 100, cursor = cursor)
                     else sessionsApi.listProjectSessions(auth.serverUrl, auth.accessToken, projectId, archived = true, limit = 100, cursor = cursor)
-                SessionPageAppend(page.sessions.withoutSubagents().map { it.toAgentSession(labels, devices.associateBy(AgentDevice::id)) }, true, page.hasMore, page.nextCursor)
+                SessionPageAppend(page.sessions.filter { it.archived }.withoutSubagents().map { it.toAgentSession(labels, devices.associateBy(AgentDevice::id)) }, true, page.hasMore, page.nextCursor)
             }.wrapNewSessionFailure("Could not load archived sessions.")
         }
     }
@@ -416,7 +425,8 @@ class SessionsController(
                     cursor = nextCursor
                 } while (shouldContinue)
                 val devicesById = devices.associateBy { it.id }
-                sessions.distinctBy { it.id }.withoutSubagents().map { it.toAgentSession(labels, devicesById) }
+                val filtered = if (archived) sessions.filter { it.archived } else sessions.filterNot { it.archived }
+                filtered.distinctBy { it.id }.withoutSubagents().map { it.toAgentSession(labels, devicesById) }
             }.wrapNewSessionFailure("Could not load project sessions.")
         }
     }
@@ -471,6 +481,17 @@ class SessionsController(
                     pinned = pinned,
                 ).project.toAgentProject()
             }.wrapNewSessionFailure("Could not update this project.")
+        }
+    }
+
+    suspend fun deleteProject(projectId: String): Result<Unit> {
+        if (projectId.isBlank()) return Result.failure(IllegalArgumentException("Project ID is required."))
+        val auth = newSessionAuth()
+            ?: return Result.failure(IllegalStateException("Sign in again to delete this project."))
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                sessionsApi.deleteProject(auth.serverUrl, auth.accessToken, projectId)
+            }.wrapNewSessionFailure("Could not delete this project.")
         }
     }
 
@@ -569,34 +590,6 @@ class SessionsController(
                 sessionsApi.archiveSessions(serverUrl, accessToken, normalized)
             } else {
                 sessionsApi.unarchiveSessions(serverUrl, accessToken, normalized)
-            }
-        }
-    }
-
-    suspend fun archiveAllDeviceSessions(
-        connectorId: String,
-        archived: Boolean,
-        scope: String,
-        devices: List<AgentDevice>,
-    ): Result<List<AgentSession>> {
-        val serverUrl = sessionStore.readServerUrl()
-        val accessToken = sessionStore.readAccessToken()
-        if (serverUrl.isBlank() || accessToken.isBlank()) {
-            return Result.failure(IllegalStateException("Sign in again to update sessions."))
-        }
-
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                sessionsApi.archiveAllDeviceSessions(
-                    serverUrl = serverUrl,
-                    authorizationToken = accessToken,
-                    deviceId = connectorId,
-                    archived = archived,
-                    scope = scope,
-                ).withoutSubagents().map { it.toAgentSession(labels, devices.associateBy { device -> device.id }) }
-            }.recoverCatching { error ->
-                if (error is CancellationException || error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not update sessions.", error)
             }
         }
     }
@@ -737,6 +730,7 @@ class NewSessionDraftInvalid(val reason: Reason, val argument: Any? = null, mess
     enum class Reason {
         ConnectorRequired, WorkspaceRequired, RuntimeTypeInvalid, RuntimeInstanceInvalid, ContentRequired,
         ClientMessageMissing, ImageInputUnsupported, AttachmentLimit, AttachmentNameMissing, AttachmentEmpty, AttachmentTooLarge,
+        AttachmentUploadMissing,
     }
 }
 
@@ -754,25 +748,14 @@ internal fun validateNewSessionDraft(draft: NewSessionCreateDraft): NewSessionDr
     if (draft.clientMessageId.isBlank()) return invalid(NewSessionDraftInvalid.Reason.ClientMessageMissing, "The client message ID is missing.")
     if (draft.attachments.size > MAX_CREATE_ATTACHMENTS) return invalid(NewSessionDraftInvalid.Reason.AttachmentLimit, "You can attach up to $MAX_CREATE_ATTACHMENTS files.", MAX_CREATE_ATTACHMENTS)
     draft.attachments.firstOrNull { it.name.isBlank() }?.let { return invalid(NewSessionDraftInvalid.Reason.AttachmentNameMissing, "An attachment name is missing.") }
-    draft.attachments.firstOrNull { it.bytes.isEmpty() }?.let { return invalid(NewSessionDraftInvalid.Reason.AttachmentEmpty, "${it.name} is empty.", it.name) }
-    draft.attachments.firstOrNull { it.bytes.size > MAX_CREATE_ATTACHMENT_BYTES }?.let {
-        return invalid(NewSessionDraftInvalid.Reason.AttachmentTooLarge, "Attachment ${it.name} is too large.", it.name)
+    draft.attachments.firstOrNull { it.uploadId.isBlank() || it.fileId.isBlank() }?.let {
+        return invalid(NewSessionDraftInvalid.Reason.AttachmentUploadMissing, "Upload ${it.name} before starting.", it.name)
     }
     return null
 }
 
-internal fun NewSessionAttachmentPart.toInlineAttachmentRef(): RemoteInlineAttachmentRef {
-    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-    val sha256 = digest.joinToString(separator = "") { byte -> "%02x".format(byte) }
-    return RemoteInlineAttachmentRef(
-        fileId = sha256,
-        name = name,
-        mediaType = mediaType.ifBlank { "application/octet-stream" },
-        size = bytes.size.toLong(),
-        sha256 = sha256,
-        contentBase64 = Base64.getEncoder().encodeToString(bytes),
-    )
-}
+internal fun NewSessionAttachmentPart.toCreateAttachmentRef(): RemoteCreateAttachmentRef =
+    RemoteCreateAttachmentRef(uploadId = uploadId, fileId = fileId)
 
 private fun Throwable.mayHaveUnknownCreateOutcome(): Boolean {
     if (this !is ApiException || statusCode != null) return false
@@ -786,7 +769,6 @@ private fun Throwable.asCreateFailure(): Throwable {
 }
 
 private const val MAX_CREATE_ATTACHMENTS = 10
-private const val MAX_CREATE_ATTACHMENT_BYTES = 25 * 1024 * 1024
 
 /** Subagents are read inside their parent conversation; they never belong to a session list. */
 internal fun List<RemoteSession>.withoutSubagents(): List<RemoteSession> = filterNot { it.kind == "subagent" }

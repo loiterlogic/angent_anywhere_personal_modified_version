@@ -13,6 +13,4 @@ class RuntimeWorkflowApi(private val client: ApiClient = ApiClient()) {
         client.getJson(serverUrl = server, authorizationToken = token, path = "/runtime-workflows/sessions/${sessionId.urlEncode()}/configuration")
     fun updateConfiguration(server: String, token: String, sessionId: String, body: JSONObject): JSONObject =
         client.postJson(serverUrl = server, authorizationToken = token, path = "/runtime-workflows/sessions/${sessionId.urlEncode()}/configuration", body = body)
-    fun components(server: String, token: String, connectorId: String, runtimeId: String, body: JSONObject): JSONObject =
-        client.postJson(serverUrl = server, authorizationToken = token, path = "/connectors/${connectorId.urlEncode()}/runtimes/${runtimeId.urlEncode()}/components", body = body)
 }

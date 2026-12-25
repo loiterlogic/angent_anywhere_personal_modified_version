@@ -120,8 +120,6 @@ class RealtimeV3BrokerTest {
             listener?.onMessage(socket!!, frame.toString())
         }
 
-        override val supportsRealtimeV3: Boolean = true
-
         override fun createControlTicket(
             serverUrl: String,
             authorizationToken: String,
@@ -169,34 +167,6 @@ class RealtimeV3BrokerTest {
             return socket
         }
 
-        override fun createDashboardTicket(
-            serverUrl: String,
-            authorizationToken: String,
-            clientId: String,
-        ): RemoteWsTicket = throw UnsupportedOperationException()
-
-        override fun createSessionTicket(
-            serverUrl: String,
-            authorizationToken: String,
-            clientId: String,
-            sessionId: String,
-        ): RemoteWsTicket = throw UnsupportedOperationException()
-
-        override fun dashboardWebSocketUrl(serverUrl: String, ticket: String): String =
-            throw UnsupportedOperationException()
-
-        override fun sessionWebSocketUrl(serverUrl: String, sessionId: String, ticket: String): String =
-            throw UnsupportedOperationException()
-
-        override fun recoverSessionEvents(
-            serverUrl: String,
-            authorizationToken: String,
-            sessionId: String,
-            after: String,
-        ): RemoteEventRecoveryResponse = throw UnsupportedOperationException()
-
-        override fun parseDashboardMessage(text: String): RemoteDashboardSnapshot? = null
-        override fun parseSessionMessage(text: String) = null
     }
 
     private class FakeSocket(

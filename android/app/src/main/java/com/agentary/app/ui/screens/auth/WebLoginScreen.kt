@@ -62,13 +62,13 @@ import com.agentary.app.feature.auth.registerWebLoginScripts
 import com.agentary.app.navigation.AppDestination
 import com.agentary.app.ui.designsystem.AABottomSheetDefaults
 import com.agentary.app.ui.designsystem.AAMotion
+import com.agentary.app.ui.designsystem.AASurfacePanel
 import com.agentary.app.ui.designsystem.AAText
 import com.agentary.app.ui.designsystem.AuthErrorNotice
 import com.agentary.app.ui.designsystem.BackPill
 import com.agentary.app.ui.designsystem.LocalAAColors
 import com.agentary.app.ui.designsystem.ScreenScaffold
 import com.agentary.app.ui.designsystem.aaSpec
-import com.composables.icons.lucide.Info
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Server
 
@@ -99,8 +99,7 @@ fun WebLoginHostScreen(
     when (state) {
         is WebLoginState.HostChoice -> HostChoiceScreen(
             state = state,
-            onSelfHost = viewModel::selectSelfHost,
-            onOfficial = viewModel::startOfficialLogin,
+            onToggleServerEditor = viewModel::toggleServerEditor,
             onServerUrlChanged = viewModel::updateServerUrl,
             onConnect = viewModel::start,
             onBack = { navigate(AppDestination.LoginMethods) },
@@ -113,8 +112,7 @@ fun WebLoginHostScreen(
 @Composable
 private fun HostChoiceScreen(
     state: WebLoginState.HostChoice,
-    onSelfHost: () -> Unit,
-    onOfficial: () -> Unit,
+    onToggleServerEditor: () -> Unit,
     onServerUrlChanged: (String) -> Unit,
     onConnect: (String) -> Unit,
     onBack: () -> Unit,
@@ -127,68 +125,54 @@ private fun HostChoiceScreen(
                 .fillMaxSize()
                 .imePadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 32.dp)
-                .padding(top = 74.dp, bottom = 30.dp),
+                .padding(horizontal = 20.dp)
+                .padding(top = 64.dp, bottom = 30.dp),
         ) {
             BackPill(label = stringResource(R.string.common_back), onClick = onBack)
-            Spacer(Modifier.height(30.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = stringResource(R.string.auth_host_choice_title),
-                    color = colors.ink,
-                    style = AAText.display,
-                )
-                Row(verticalAlignment = Alignment.Top) {
-                    Icon(
-                        imageVector = Lucide.Info,
-                        contentDescription = null,
-                        tint = colors.faint,
-                        modifier = Modifier.size(16.dp),
-                    )
+            Spacer(Modifier.height(22.dp))
+            AASurfacePanel(
+                glow = true,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(22.dp),
+                    verticalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
                     Text(
-                        modifier = Modifier.padding(start = 9.dp),
-                        text = stringResource(R.string.auth_host_choice_hint),
+                        text = stringResource(R.string.auth_host_choice_title),
+                        color = colors.ink,
+                        style = AAText.display,
+                    )
+                    state.errorMessage?.let { AuthErrorNotice(message = it) }
+                    Text(
+                        text = state.serverUrl,
                         color = colors.muted,
                         style = AAText.secondary,
+                        maxLines = 2,
                     )
-                }
-            }
-            Spacer(Modifier.height(30.dp))
-            state.errorMessage?.let {
-                AuthErrorNotice(message = it)
-                Spacer(Modifier.height(18.dp))
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                LoginMethodButton(
-                    label = stringResource(
-                        if (state.openingOfficial) R.string.auth_opening_web_login else R.string.auth_official_service,
-                    ),
-                    primary = true,
-                    enabled = state.officialServiceAvailable && !state.isBusy,
-                    onClick = onOfficial,
-                )
-                if (!state.selfHostExpanded) {
-                    LoginMethodButton(
-                        label = stringResource(R.string.auth_self_host_service),
-                        primary = false,
-                        enabled = !state.isBusy,
-                        onClick = onSelfHost,
-                    )
-                }
-                AnimatedVisibility(
-                    visible = state.selfHostExpanded,
-                    enter = expandVertically(animationSpec = aaSpec(AAMotion.accordion())) + fadeIn(),
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                        LoginMethodButton(
+                            label = stringResource(
+                                if (state.connecting) R.string.auth_opening_web_login else R.string.auth_official_service,
+                            ),
+                            primary = true,
+                            enabled = state.serverUrl.isNotBlank() && !state.connecting,
+                            onClick = { onConnect(state.serverUrl) },
+                        )
+                        LoginMethodButton(
+                            label = stringResource(R.string.auth_switch_server),
+                            primary = false,
+                            enabled = !state.connecting,
+                            onClick = onToggleServerEditor,
+                        )
+                        AnimatedVisibility(
+                            visible = state.editingServer,
+                            enter = expandVertically(animationSpec = aaSpec(AAMotion.accordion())) + fadeIn(),
                         ) {
-                            HorizontalDivider(Modifier.weight(1f), color = colors.border)
-                            Text(stringResource(R.string.auth_or), color = colors.muted, style = AAText.body)
-                            HorizontalDivider(Modifier.weight(1f), color = colors.border)
+                            SelfHostLoginForm(state, onServerUrlChanged, onConnect)
                         }
-                        SelfHostLoginForm(state, onServerUrlChanged, onConnect)
                     }
                 }
             }
@@ -204,29 +188,29 @@ private fun SelfHostLoginForm(
 ) {
     val colors = LocalAAColors.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val canConnect = state.serverUrl.isNotBlank() && !state.isBusy
+    val canConnect = state.serverUrl.isNotBlank() && !state.connecting
     val connect = {
         if (canConnect) {
             keyboard?.hide()
             onConnect(state.serverUrl)
         }
     }
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
-            text = stringResource(R.string.auth_self_host_service),
+            text = stringResource(R.string.auth_backend_url),
             color = colors.ink,
-            style = AAText.cardTitle,
+            style = AAText.sectionTitle,
         )
         AuthInputRow(
             value = state.serverUrl,
             onValueChange = onServerUrlChanged,
             placeholder = stringResource(R.string.auth_backend_url),
             icon = Lucide.Server,
-            enabled = !state.isBusy,
+            enabled = !state.connecting,
             onSubmit = connect,
         )
         LoginMethodButton(
-            label = stringResource(if (state.checkingSelfHost) R.string.common_checking else R.string.auth_connect_server),
+            label = stringResource(if (state.connecting) R.string.common_checking else R.string.auth_connect_server),
             primary = true,
             enabled = canConnect,
             onClick = connect,

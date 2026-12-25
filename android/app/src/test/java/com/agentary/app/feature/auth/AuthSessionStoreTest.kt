@@ -1,7 +1,7 @@
 package com.agentary.app.feature.auth
 
 import com.agentary.app.api.AuthResponse
-import com.agentary.app.api.MobileLoginExchangeResponse
+import com.agentary.app.api.OAuthTokenResponse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -17,57 +17,61 @@ import org.robolectric.annotation.Config
 class AuthSessionStoreTest {
     private val serverUrl = "https://example.test"
     private val auth = AuthResponse("user", "member", "old", "bearer", "now")
-    private val exchange = MobileLoginExchangeResponse(auth, "refresh", "expires", "now")
+    private val refreshed = OAuthTokenResponse(
+        accessToken = "new",
+        tokenType = "Bearer",
+        expiresIn = 604_800,
+        scope = "profile",
+        refreshToken = "refresh",
+        refreshExpiresIn = 2_592_000,
+    )
     private lateinit var store: AuthSessionStore
-    private lateinit var original: MobileAuthSession
+    private lateinit var original: AuthRefreshSession
 
     @Before
     fun setUp() {
         store = AuthSessionStore(RuntimeEnvironment.getApplication())
         store.clearAuthSession()
-        store.saveMobileAuthSession(serverUrl, exchange)
-        original = store.readMobileAuthSession()
+        store.saveAuthSession(serverUrl, auth, "refresh")
+        original = store.readAuthRefreshSession()
     }
 
     @Test
-    fun refreshUpdatesAccessTokenAndRoleWithoutReplacingRefreshToken() {
-        assertTrue(store.saveRefreshedAuthSession(original, auth.copy(accessToken = "new", role = "admin")))
-        assertEquals(original.copy(accessToken = "new"), store.readMobileAuthSession())
-        assertEquals("admin", store.readRole())
+    fun refreshUpdatesAccessTokenWithoutReplacingRefreshToken() {
+        assertTrue(store.saveRefreshedAuthSession(original, refreshed))
+        assertEquals(original.copy(accessToken = "new"), store.readAuthRefreshSession())
         assertEquals("user", store.readUserId())
+        assertEquals("member", store.readRole())
     }
 
     @Test
     fun refreshCannotRestoreSignedOutSession() {
         store.clearAuthSession()
-        assertFalse(store.saveRefreshedAuthSession(original, auth.copy(accessToken = "new")))
+        assertFalse(store.saveRefreshedAuthSession(original, refreshed))
         assertFalse(store.hasAuthSession())
-        assertEquals("", store.readMobileAuthSession().refreshToken)
+        assertEquals("", store.readAuthRefreshSession().refreshToken)
     }
 
     @Test
     fun refreshCannotOverwriteNewLogin() {
         for (userId in listOf(auth.userId, "other-user")) {
-            store.saveMobileAuthSession(serverUrl, exchange.copy(auth = auth.copy(userId = userId, accessToken = "other"), refreshToken = "other-refresh"))
-            val newLogin = store.readMobileAuthSession()
-            assertFalse(store.saveRefreshedAuthSession(original, auth.copy(accessToken = "new")))
-            assertEquals(newLogin, store.readMobileAuthSession())
-            store.saveMobileAuthSession(serverUrl, exchange)
+            store.saveAuthSession(
+                serverUrl,
+                auth.copy(userId = userId, accessToken = "other"),
+                "other-refresh",
+            )
+            val newLogin = store.readAuthRefreshSession()
+            assertFalse(store.saveRefreshedAuthSession(original, refreshed))
+            assertEquals(newLogin, store.readAuthRefreshSession())
+            store.saveAuthSession(serverUrl, auth, "refresh")
         }
     }
 
     @Test
     fun refreshCannotOverwriteChangedServer() {
         store.saveServerUrl("https://other.test")
-        val newSession = store.readMobileAuthSession()
-        assertFalse(store.saveRefreshedAuthSession(original, auth.copy(accessToken = "new")))
-        assertEquals(newSession, store.readMobileAuthSession())
-    }
-
-    @Test
-    fun refreshRejectsResponseForDifferentUser() {
-        assertFalse(store.saveRefreshedAuthSession(original, auth.copy(userId = "other-user", accessToken = "new")))
-        assertEquals("user", store.readUserId())
-        assertEquals(original, store.readMobileAuthSession())
+        val newSession = store.readAuthRefreshSession()
+        assertFalse(store.saveRefreshedAuthSession(original, refreshed))
+        assertEquals(newSession, store.readAuthRefreshSession())
     }
 }

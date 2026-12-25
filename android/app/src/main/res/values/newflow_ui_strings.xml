@@ -2,7 +2,12 @@
 <resources>
     <string name="newflow_file_preview_empty_source">This file is empty.</string>
     <string name="new_session_first_task">First task (optional)</string>
-    <string name="new_session_first_task_hint">What should the agent do first?</string>
+    <string name="new_session_first_task_placeholder">Describe the task</string>
     <string name="new_session_model_and_permissions">Model and permissions</string>
     <string name="new_session_adjust">Adjust</string>
+    <string name="new_session_no_projects_short">No projects</string>
+    <string name="new_session_no_online_agent_short">No online device</string>
+    <string name="new_session_no_attached_agents_short">No available Agent</string>
+    <string name="new_session_no_available_agents_short">No online Agent</string>
+    <string name="new_session_catalog_stale_short">Options stale</string>
 </resources>

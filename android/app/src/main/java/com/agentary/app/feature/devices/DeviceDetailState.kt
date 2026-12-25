@@ -38,8 +38,8 @@ fun SessionsState.deviceDetailState(deviceId: String?): DeviceDetailState {
                 )
             }
             .sortedWith(compareByDescending<DeviceDetailWorkspace> { it.sortKey }.thenBy { it.title.lowercase() }),
-        activeSessions = sessions.filter { it.connectorId == device?.id },
-        archivedSessions = archivedSessions.filter { it.connectorId == device?.id },
+        activeSessions = sessions.filter { it.connectorId == device?.id && !it.archived },
+        archivedSessions = archivedSessions.filter { it.connectorId == device?.id && it.archived },
     )
 }
 

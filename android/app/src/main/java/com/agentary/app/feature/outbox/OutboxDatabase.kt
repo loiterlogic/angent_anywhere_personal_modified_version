@@ -42,6 +42,8 @@ data class OutboxActionEntity(
     @ColumnInfo(name = "created_at") val createdAt: Long,
     @ColumnInfo(name = "updated_at") val updatedAt: Long,
     @ColumnInfo(name = "last_error") val lastError: String?,
+    @ColumnInfo(name = "lease_token") val leaseToken: String? = null,
+    @ColumnInfo(name = "expires_at") val expiresAt: Long? = null,
 )
 
 @Entity(
@@ -66,8 +68,16 @@ interface OutboxDao {
     fun findById(id: String): OutboxActionEntity?
 
     @Query(
-        "SELECT id FROM outbox_actions WHERE scope = :scope AND state = :state " +
-            "AND next_attempt_at <= :now AND lease_until <= :now ORDER BY created_at, id LIMIT :limit",
+        "SELECT a.id FROM outbox_actions a WHERE a.scope = :scope AND a.state = :state " +
+            "AND a.next_attempt_at <= :now AND a.lease_until <= :now " +
+            "AND (a.expires_at IS NULL OR a.expires_at > :now) " +
+            "AND (a.kind != 'message' OR NOT EXISTS (" +
+            "SELECT 1 FROM outbox_actions earlier WHERE earlier.scope = a.scope " +
+            "AND earlier.session_id = a.session_id AND earlier.kind = 'message' " +
+            "AND earlier.state = :state AND (" +
+            "earlier.created_at < a.created_at OR " +
+            "(earlier.created_at = a.created_at AND earlier.id < a.id)))) " +
+            "ORDER BY a.created_at, a.id LIMIT :limit",
     )
     fun dueIds(scope: String, state: String, now: Long, limit: Int): List<String>
 
@@ -77,30 +87,62 @@ interface OutboxDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     fun replaceRevoked(revoked: OutboxRevokedEntity)
 
-    @Query("UPDATE outbox_actions SET lease_until = :leaseUntil, updated_at = :now WHERE id = :id")
-    fun lease(id: String, now: Long, leaseUntil: Long)
-
-    @Query("UPDATE outbox_actions SET lease_until = 0, updated_at = :now WHERE id = :id")
-    fun release(id: String, now: Long)
+    @Query(
+        "UPDATE outbox_actions SET lease_until = :leaseUntil, lease_token = :token, " +
+            "updated_at = :now WHERE id = :id AND state = :state " +
+            "AND lease_until <= :now AND next_attempt_at <= :now",
+    )
+    fun lease(id: String, state: String, token: String, now: Long, leaseUntil: Long): Int
 
     @Query(
-        "UPDATE outbox_actions SET attempts = :attempts, lease_until = 0, updated_at = :at, " +
-            "last_error = :error, state = :state, next_attempt_at = :nextAttemptAt WHERE id = :id",
+        "UPDATE outbox_actions SET lease_until = :leaseUntil, updated_at = :now " +
+            "WHERE id = :id AND lease_token = :token AND state = 'pending'",
+    )
+    fun renew(id: String, token: String, now: Long, leaseUntil: Long): Int
+
+    @Query("UPDATE outbox_actions SET lease_until = 0, lease_token = NULL, updated_at = :now " +
+        "WHERE id = :id AND lease_token = :token")
+    fun release(id: String, token: String, now: Long): Int
+
+    @Query(
+        "UPDATE outbox_actions SET attempts = :attempts, lease_until = 0, lease_token = NULL, " +
+            "updated_at = :at, last_error = :error, state = :state, next_attempt_at = :nextAttemptAt " +
+            "WHERE id = :id AND lease_token = :token",
     )
     fun fail(
         id: String,
+        token: String,
         attempts: Int,
         at: Long,
         error: String?,
         state: String,
         nextAttemptAt: Long,
-    )
+    ): Int
+
+    @Query("DELETE FROM outbox_actions WHERE id = :id AND lease_token = :token")
+    fun delete(id: String, token: String): Int
+
+    @Query("DELETE FROM outbox_actions WHERE scope = :scope AND expires_at IS NOT NULL AND expires_at <= :now")
+    fun deleteExpired(scope: String, now: Long): Int
 
     @Query("DELETE FROM outbox_actions WHERE id = :id")
-    fun delete(id: String)
+    fun deleteById(id: String): Int
 
     @Query("DELETE FROM outbox_actions WHERE scope = :scope AND kind = :kind AND idempotency_key = :key")
     fun deleteByKey(scope: String, kind: String, key: String): Int
+
+    @Query(
+        "SELECT MIN(a.next_attempt_at) FROM outbox_actions a " +
+            "WHERE a.scope = :scope AND a.state = :state AND a.lease_until <= :now " +
+            "AND (a.expires_at IS NULL OR a.expires_at > :now) " +
+            "AND (a.kind != 'message' OR NOT EXISTS (" +
+            "SELECT 1 FROM outbox_actions earlier WHERE earlier.scope = a.scope " +
+            "AND earlier.session_id = a.session_id AND earlier.kind = 'message' " +
+            "AND earlier.state = :state AND (" +
+            "earlier.created_at < a.created_at OR " +
+            "(earlier.created_at = a.created_at AND earlier.id < a.id))))",
+    )
+    fun nextDueAt(scope: String, state: String, now: Long): Long?
 
     @Query("SELECT * FROM outbox_actions WHERE scope = :scope AND state = :state ORDER BY created_at, id")
     fun pending(scope: String, state: String): List<OutboxActionEntity>
@@ -116,6 +158,12 @@ interface OutboxDao {
 
     @Query("SELECT 1 FROM outbox_revoked WHERE scope = :scope AND session_id = :sessionId LIMIT 1")
     fun isRevoked(scope: String, sessionId: String): Int?
+
+    @Query("SELECT * FROM outbox_actions WHERE scope = :scope AND session_id = :sessionId")
+    fun actionsForSession(scope: String, sessionId: String): List<OutboxActionEntity>
+
+    @Query("SELECT * FROM outbox_actions WHERE scope = :scope")
+    fun actionsForScope(scope: String): List<OutboxActionEntity>
 
     @Query("DELETE FROM outbox_actions WHERE scope = :scope AND session_id = :sessionId")
     fun deleteSession(scope: String, sessionId: String)
@@ -134,7 +182,7 @@ data class OutboxStateCount(val state: String, val count: Int)
 
 @Database(
     entities = [OutboxActionEntity::class, OutboxRevokedEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class OutboxDatabase : RoomDatabase() {
@@ -151,9 +199,9 @@ abstract class OutboxDatabase : RoomDatabase() {
             val legacy = readLegacyOutbox(app.getDatabasePath(name))
             if (legacy != null) deleteDatabaseFiles(app.getDatabasePath(name))
             val database = Room.databaseBuilder(app, OutboxDatabase::class.java, name)
-                // The store API is synchronous by design; callers already move it
-                // off the main thread where needed (dispatchers/receivers/workers).
-                .allowMainThreadQueries()
+                // Main-thread queries are rejected: clearing, revoking and flushing
+                // all move to Dispatchers.IO so a large outbox cannot stall the UI.
+                .addMigrations(MIGRATION_1_2)
                 .build()
             if (legacy != null && (legacy.actions.isNotEmpty() || legacy.revoked.isNotEmpty())) {
                 transaction(database) {
@@ -163,6 +211,13 @@ abstract class OutboxDatabase : RoomDatabase() {
                 }
             }
             return database
+        }
+
+        val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE outbox_actions ADD COLUMN lease_token TEXT")
+                db.execSQL("ALTER TABLE outbox_actions ADD COLUMN expires_at INTEGER")
+            }
         }
 
         private fun deleteDatabaseFiles(path: File) {
@@ -227,6 +282,8 @@ internal fun readLegacyOutbox(path: File): LegacyOutbox? {
                         lastError = cursor.getColumnIndexOrThrow("last_error").let { index ->
                             if (cursor.isNull(index)) null else cursor.getString(index)
                         },
+                        leaseToken = null,
+                        expiresAt = null,
                     )
                 }
             }

@@ -100,6 +100,7 @@ import com.agentary.app.feature.sessiondetail.MathDisplayStyle
 import com.agentary.app.feature.sessiondetail.MathExpression
 import com.agentary.app.feature.sessiondetail.SessionStateCache
 import com.agentary.app.feature.sessiondetail.SessionVisit
+import com.agentary.app.feature.sessiondetail.StreamingMarkdownParseCache
 import com.agentary.app.feature.sessiondetail.parseSessionMarkdown
 import com.agentary.app.ui.designsystem.AAFont
 import com.agentary.app.ui.designsystem.AAText
@@ -176,9 +177,13 @@ internal fun AgentMarkdownText(
     }
     val uriHandler = LocalUriHandler.current
     val visit = LocalSessionMarkdownVisit.current
+    val streamingParse = remember { StreamingMarkdownParseCache() }
     val (mathSource, blocks) = remember(text, visit, settledCache) {
-        if (settledCache != null && visit != null) settledCache.markdown(visit, text)
-        else parseSessionMarkdown(text)
+        when {
+            settledCache != null && visit != null -> settledCache.markdown(visit, text)
+            visit != null -> streamingParse.parse(text)
+            else -> parseSessionMarkdown(text)
+        }
     }
     val styles = markdownStyles(darkMode, compact)
     val openUrl: (String) -> Unit = { url ->
@@ -186,10 +191,8 @@ internal fun AgentMarkdownText(
     }
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 8.dp),
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 6.dp),
     ) {
         MarkdownBlocks(
             nodes = blocks,
@@ -324,7 +327,7 @@ private fun MarkdownList(
     onOpenUrl: (String) -> Unit,
 ) {
     val parentPart = LocalReadingPart.current
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         items.filterIsInstance<ListItem>().forEachIndexed { index, item ->
             val marker = item.children().filterIsInstance<TaskListItemMarker>().firstOrNull()
             val markerText = when {
@@ -334,15 +337,15 @@ private fun MarkdownList(
                 else -> "-"
             }
             CompositionLocalProvider(LocalReadingPart provides "$parentPart/list:$index") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                     Text(
                         text = markerText,
                         color = styles.muted,
-                        style = if (marker != null) AAText.numericLarge else AAText.pageTitle,
+                        style = if (marker != null) AAText.numericLarge else AAText.body,
                     )
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         MarkdownBlocks(
                             nodes = item.children().filterNot { it is TaskListItemMarker },
@@ -382,8 +385,8 @@ private fun MarkdownQuote(
                     size = Size(ruleWidth, size.height),
                 )
             }
-            .padding(start = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(start = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         MarkdownBlocks(nodes, mathSource, darkMode, styles.copy(bodyColor = styles.muted), onOpenFile, onOpenUrl)
     }
@@ -408,7 +411,7 @@ private fun MarkdownTable(
     }
     val columnCount = rows.maxOfOrNull { it.size } ?: 0
     val scrollHorizontally = columnCount > 2
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(10.dp)
     var fullscreen by remember { mutableStateOf(false) }
     var phoneSheet by remember { mutableStateOf<String?>(null) }
     val title = stringResource(R.string.markdown_table_title)
@@ -540,7 +543,7 @@ private fun MarkdownTable(
                             Box(
                                 modifier = cellModifier
                                     .clipToBounds()
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
                             ) {
                                 val cellText = plainRows[rowIndex][columnIndex]
                                 MarkdownInlineText(
@@ -597,13 +600,13 @@ private fun MarkdownTable(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(styles.codeBackground)
-                    .padding(start = 14.dp, end = 6.dp, top = 2.dp, bottom = 2.dp),
+                    .padding(start = 10.dp, end = 4.dp, top = 1.dp, bottom = 1.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = title,
                     color = styles.muted,
-                    style = AAText.secondary,
+                    style = AAText.label,
                     modifier = Modifier.weight(1f),
                 )
                 MarkdownTableButton(
@@ -909,7 +912,7 @@ private fun TableSheetAction(label: String, textColor: Color, onClick: () -> Uni
             .padding(vertical = 17.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = label, color = textColor, style = AAText.pageTitle)
+        Text(text = label, color = textColor, style = AAText.body.copy(fontWeight = FontWeight.SemiBold))
     }
 }
 
@@ -1323,7 +1326,7 @@ private fun selectionCodeToken(label: String, code: String): String {
 
 private fun markdownCodePanelHeight(code: String): Dp {
     val lineCount = code.lineSequence().count().coerceAtLeast(1)
-    return (lineCount * 15 + 73).dp.coerceAtLeast(112.dp)
+    return (lineCount * 15 + 65).dp.coerceAtLeast(112.dp)
 }
 
 @Composable
@@ -1331,8 +1334,8 @@ private fun MarkdownCodePanelContent(label: String, code: String, darkMode: Bool
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var copied by remember(code) { mutableStateOf(false) }
-    val panelShape = RoundedCornerShape(16.dp)
-    val panelBackground = if (darkMode) LocalAAColors.current.raisedSurface else LocalAAColors.current.subtle
+    val panelShape = RoundedCornerShape(12.dp)
+    val panelBackground = LocalAAColors.current.well
     val labelColor = LocalAAColors.current.ink
     val copyIcon = if (darkMode) R.drawable.ic_copy_bash_command_light else R.drawable.ic_copy_bash_command_dark
     val codeHeight = (code.lineSequence().count().coerceAtLeast(1) * 15 + 12).dp
@@ -1343,8 +1346,7 @@ private fun MarkdownCodePanelContent(label: String, code: String, darkMode: Bool
             .heightIn(min = 112.dp)
             .clip(panelShape)
             .background(panelBackground)
-            .border(1.dp, LocalAAColors.current.border, panelShape)
-            .padding(start = 18.dp, top = 17.dp, end = 18.dp, bottom = 12.dp),
+            .padding(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 10.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1354,7 +1356,7 @@ private fun MarkdownCodePanelContent(label: String, code: String, darkMode: Bool
             Text(
                 text = label,
                 color = labelColor,
-                style = AAText.cardTitle.copy(fontWeight = FontWeight.Bold),
+                style = AAText.label,
             )
             Box(
                 modifier = Modifier
@@ -1377,7 +1379,7 @@ private fun MarkdownCodePanelContent(label: String, code: String, darkMode: Bool
                 )
             }
         }
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(8.dp))
         SoraCodeBlock(
             text = code,
             languageHint = label,
@@ -1397,9 +1399,9 @@ private fun BashCommandCard(label: String, code: String, darkMode: Boolean, styl
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var copied by remember(code) { mutableStateOf(false) }
-    val shape = RoundedCornerShape(16.dp)
-    val cardBackground = if (darkMode) LocalAAColors.current.raisedSurface else LocalAAColors.current.subtle
-    val labelColor = LocalAAColors.current.ink
+    val shape = RoundedCornerShape(12.dp)
+    val cardBackground = LocalAAColors.current.well
+    val labelColor = LocalAAColors.current.inkSoft
     val copyIcon = if (darkMode) R.drawable.ic_copy_bash_command_light else R.drawable.ic_copy_bash_command_dark
 
     Column(
@@ -1408,8 +1410,7 @@ private fun BashCommandCard(label: String, code: String, darkMode: Boolean, styl
             .heightIn(min = 112.dp)
             .clip(shape)
             .background(cardBackground)
-            .border(1.dp, LocalAAColors.current.border, shape)
-            .padding(start = 18.dp, top = 17.dp, end = 18.dp, bottom = 18.dp),
+            .padding(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 12.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1419,7 +1420,7 @@ private fun BashCommandCard(label: String, code: String, darkMode: Boolean, styl
             Text(
                 text = label,
                 color = labelColor,
-                style = AAText.cardTitle.copy(fontWeight = FontWeight.Bold),
+                style = AAText.label,
             )
             Box(
                 modifier = Modifier
@@ -1442,7 +1443,7 @@ private fun BashCommandCard(label: String, code: String, darkMode: Boolean, styl
                 )
             }
         }
-        Spacer(Modifier.height(31.dp))
+        Spacer(Modifier.height(10.dp))
         Column(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1550,17 +1551,18 @@ private data class MarkdownStyles(
     val compact: Boolean,
 ) {
     fun heading(level: Int): TextStyle = body.copy(
+        fontFamily = AAFont.Sans,
         fontSize = when (level) {
-            1 -> if (compact) 17.sp else 22.sp
-            2 -> if (compact) 16.sp else 20.sp
-            else -> if (compact) 15.sp else 18.sp
+            1 -> if (compact) 15.sp else 16.sp
+            2 -> if (compact) 14.5.sp else 15.sp
+            else -> if (compact) 14.sp else 14.5.sp
         },
         lineHeight = when (level) {
-            1 -> if (compact) 24.sp else 30.sp
-            2 -> if (compact) 23.sp else 28.sp
-            else -> if (compact) 22.sp else 26.sp
+            1 -> if (compact) 21.sp else 22.sp
+            2 -> if (compact) 20.sp else 21.sp
+            else -> if (compact) 19.sp else 20.sp
         },
-        fontWeight = if (compact) FontWeight.SemiBold else FontWeight.Bold,
+        fontWeight = if (level == 1) FontWeight.Bold else FontWeight.SemiBold,
     )
 
     fun tableCell(header: Boolean, alignment: TableCell.Alignment?): TextStyle = body.copy(
@@ -1894,7 +1896,7 @@ private fun MarkdownMathBlock(
     styles: MarkdownStyles,
 ) {
     val density = LocalDensity.current
-    val baseFontSize = if (styles.body.fontSize != TextUnit.Unspecified) styles.body.fontSize else 17.sp
+    val baseFontSize = if (styles.body.fontSize != TextUnit.Unspecified) styles.body.fontSize else 14.5.sp
     val textSizePx = with(density) { (baseFontSize * 1.15f).toPx() }
     val colorArgb = styles.bodyColor.toArgb()
     val drawable = remember(latex, textSizePx, colorArgb) {

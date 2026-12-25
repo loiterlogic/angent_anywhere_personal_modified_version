@@ -4,15 +4,12 @@ import com.agentary.app.api.ApiException
 import com.agentary.app.api.AuthApi
 import com.agentary.app.api.AuthMeResponse
 import com.agentary.app.api.AuthResponse
-import com.agentary.app.api.MobileLoginStatusResponse
 import com.agentary.app.api.normalizeServerOrigin
-import com.agentary.app.model.MobileLoginQrPayload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 
 class AuthController(
     private val api: AuthApi,
@@ -54,46 +51,8 @@ class AuthController(
         }
     }
 
-    suspend fun updateAvatar(avatar: String): Result<AuthMeResponse> {
-        val serverUrl = sessionStore.readServerUrl()
-        val token = sessionStore.readAccessToken()
-        if (serverUrl.isBlank() || token.isBlank()) {
-            return Result.failure(IllegalStateException("Sign in again to update avatar."))
-        }
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                api.updateAvatar(serverUrl = serverUrl, token = token, avatar = avatar)
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not update avatar.", error)
-            }
-        }
-    }
-
-    suspend fun clearAvatar(): Result<AuthMeResponse> {
-        val serverUrl = sessionStore.readServerUrl()
-        val token = sessionStore.readAccessToken()
-        if (serverUrl.isBlank() || token.isBlank()) {
-            return Result.failure(IllegalStateException("Sign in again to clear avatar."))
-        }
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                api.clearAvatar(serverUrl = serverUrl, token = token)
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not clear avatar.", error)
-            }
-        }
-    }
-
     suspend fun accountAuthConfig(): Result<com.agentary.app.api.AuthConfigResponse> =
         withAccountCredentials { serverUrl, _ -> api.authConfig(serverUrl) }
-
-    suspend fun updateDisplayName(displayName: String): Result<AuthMeResponse> =
-        withAccountCredentials { serverUrl, token -> api.updateDisplayName(serverUrl, token, displayName) }
-
-    suspend fun bindEmail(email: String, code: String?): Result<AuthMeResponse> =
-        withAccountCredentials { serverUrl, token -> api.bindEmail(serverUrl, token, email, code) }
 
     private suspend fun <T> withAccountCredentials(action: (String, String) -> T): Result<T> {
         val serverUrl = sessionStore.readServerUrl()
@@ -177,9 +136,9 @@ class AuthController(
                     loadMe = { accessToken ->
                         api.me(serverUrl = session.serverUrl, token = accessToken)
                     },
-                    saveSession = { auth ->
+                    saveSession = { auth, refreshToken ->
                         operationContext.ensureActive()
-                        sessionStore.saveAuthSession(session.serverUrl, auth)
+                        sessionStore.saveAuthSession(session.serverUrl, auth, refreshToken)
                     },
                 )
             }.recoverCatching { error ->
@@ -188,83 +147,6 @@ class AuthController(
                 throw IllegalStateException(error.message ?: "Could not complete web sign-in.", error)
             }
         }
-    }
-
-    suspend fun requestMobileLoginFromQr(
-        qrValue: String,
-        deviceName: String,
-    ): Result<MobileLoginQrPayload> {
-        val payload = parseMobileLoginQrPayload(qrValue)
-            ?: return Result.failure(IllegalArgumentException("Scan a valid Agentary QR code."))
-
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                sessionStore.saveServerUrl(payload.serverUrl)
-                api.requestMobileLogin(
-                    serverUrl = payload.serverUrl,
-                    userId = payload.userId,
-                    loginToken = payload.loginToken,
-                    deviceName = deviceName,
-                )
-                payload
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "QR sign-in request failed.", error)
-            }
-        }
-    }
-
-    suspend fun mobileLoginStatus(
-        payload: MobileLoginQrPayload,
-    ): Result<MobileLoginStatusResponse> {
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                api.mobileLoginStatus(
-                    serverUrl = payload.serverUrl,
-                    loginToken = payload.loginToken,
-                )
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not check QR sign-in status.", error)
-            }
-        }
-    }
-
-    suspend fun exchangeMobileLogin(
-        payload: MobileLoginQrPayload,
-    ): Result<Unit> {
-        return withContext(Dispatchers.IO) {
-            runCatching {
-                val exchange = api.exchangeMobileLogin(
-                    serverUrl = payload.serverUrl,
-                    userId = payload.userId,
-                    loginToken = payload.loginToken,
-                )
-                sessionStore.saveMobileAuthSession(payload.serverUrl, exchange)
-            }.recoverCatching { error ->
-                if (error is ApiException) throw error
-                throw IllegalStateException(error.message ?: "Could not complete QR sign-in.", error)
-            }
-        }
-    }
-
-    private fun parseMobileLoginQrPayload(qrValue: String): MobileLoginQrPayload? {
-        return runCatching {
-            val json = JSONObject(qrValue)
-            if (json.optString("type") != "agentary.mobile-login") return null
-            val serverUrl = json.optString("serverUrl")
-                .ifBlank { json.optString("webUrl") }
-                .let { normalizeServerUrl(it) }
-                ?: return null
-            val userId = json.optString("userId").takeIf { it.isNotBlank() } ?: return null
-            val loginToken = json.optString("loginToken").takeIf { it.isNotBlank() } ?: return null
-            MobileLoginQrPayload(
-                serverUrl = serverUrl,
-                userId = userId,
-                loginToken = loginToken,
-                expiresAt = json.optString("expiresAt").takeIf { it.isNotBlank() },
-            )
-        }.getOrNull()
     }
 
     private fun normalizeServerUrl(serverUrl: String): String? {
@@ -276,7 +158,7 @@ class AuthController(
 internal fun completeWebLoginSession(
     token: com.agentary.app.api.OAuthTokenResponse,
     loadMe: (String) -> AuthMeResponse,
-    saveSession: (AuthResponse) -> Unit,
+    saveSession: (AuthResponse, String?) -> Unit,
 ) {
     val me = loadMe(token.accessToken)
     saveSession(
@@ -290,5 +172,6 @@ internal fun completeWebLoginSession(
             tokenType = token.tokenType,
             serverTime = me.serverTime,
         ),
+        token.refreshToken,
     )
 }

@@ -22,9 +22,12 @@ data class NewSessionDirectory(
 )
 
 data class NewSessionAttachmentPart(
+    val uploadId: String,
+    val fileId: String,
     val name: String,
     val mediaType: String,
-    val bytes: ByteArray,
+    val size: Long,
+    val sha256: String? = null,
 )
 
 data class NewSessionCreateDraft(

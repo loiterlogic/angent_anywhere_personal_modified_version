@@ -200,6 +200,25 @@ class ApiClient(
         files: List<UploadFilePart>,
         authorizationToken: String? = null,
     ): JSONObject {
+        if (files.isEmpty()) {
+            throw ApiException("No files were selected for upload.", statusCode = 422)
+        }
+        if (files.size > MULTIPART_FILE_LIMIT) {
+            throw ApiException(
+                "At most $MULTIPART_FILE_LIMIT files can be uploaded at once.",
+                statusCode = 422,
+                errorCode = "attachment_limit",
+            )
+        }
+        files.forEach { file ->
+            if ((file.declaredSize ?: 0L) > MAX_UPLOAD_FILE_BYTES) {
+                throw ApiException(
+                    "file '${file.name}' exceeds ${MAX_UPLOAD_FILE_BYTES / (1024 * 1024)} MB",
+                    statusCode = 413,
+                    errorCode = "attachment_too_large",
+                )
+            }
+        }
         return withTokenRefresh(serverUrl, authorizationToken) { token ->
             postMultipartOnce(serverUrl, path, files, token)
         }
@@ -217,8 +236,9 @@ class ApiClient(
             val connection = (endpoint.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10_000
-                readTimeout = 60_000
+                readTimeout = 120_000
                 doOutput = true
+                setChunkedStreamingMode(MULTIPART_CHUNK_BYTES)
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
                 setRequestProperty("ngrok-skip-browser-warning", "true")
@@ -235,7 +255,35 @@ class ApiClient(
                                 .toByteArray(Charsets.UTF_8),
                         )
                         output.write("Content-Type: ${file.mediaType.ifBlank { "application/octet-stream" }}\r\n\r\n".toByteArray(Charsets.UTF_8))
-                        output.write(file.bytes)
+                        val digest = java.security.MessageDigest.getInstance("SHA-256")
+                        var total = 0L
+                        file.open().use { input ->
+                            val buffer = ByteArray(MULTIPART_CHUNK_BYTES)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                if (read == 0) continue
+                                total += read
+                                if (total > MAX_UPLOAD_FILE_BYTES) {
+                                    throw ApiException(
+                                        "file '${file.name}' exceeds ${MAX_UPLOAD_FILE_BYTES / (1024 * 1024)} MB",
+                                        statusCode = 413,
+                                        errorCode = "attachment_too_large",
+                                    )
+                                }
+                                digest.update(buffer, 0, read)
+                                output.write(buffer, 0, read)
+                            }
+                        }
+                        if (total == 0L) {
+                            throw ApiException(
+                                "file '${file.name}' is empty",
+                                statusCode = 422,
+                                errorCode = "attachment_empty",
+                            )
+                        }
+                        file.uploadedSize = total
+                        file.uploadedSha256 = digest.digest().joinToString("") { "%02x".format(it) }
                         output.write("\r\n".toByteArray(Charsets.UTF_8))
                     }
                     output.write("--$boundary--\r\n".toByteArray(Charsets.UTF_8))
@@ -428,7 +476,15 @@ class ApiClient(
     private companion object {
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         val EMPTY_JSON_BODY = ByteArray(0).toRequestBody(JSON_MEDIA_TYPE)
+        // The session screen fires several parallel reads (snapshot, live
+        // domains, realtime recovery) plus a WebSocket on the same host; the
+        // OkHttp default of 5 per host queued the snapshot behind them.
+        val JSON_DISPATCHER = okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 16
+        }
         val JSON_HTTP_CLIENT: OkHttpClient = OkHttpClient.Builder()
+            .dispatcher(JSON_DISPATCHER)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .build()
@@ -498,11 +554,51 @@ internal fun shouldNotifyUnauthorized(statusCode: Int, authorizationToken: Strin
     return statusCode == 401 && !authorizationToken.isNullOrBlank()
 }
 
-data class UploadFilePart(
+class UploadFilePart(
     val name: String,
     val mediaType: String,
-    val bytes: ByteArray,
-)
+    val declaredSize: Long? = null,
+    private val opener: () -> InputStream,
+) {
+    constructor(name: String, mediaType: String, bytes: ByteArray) : this(
+        name = name,
+        mediaType = mediaType,
+        declaredSize = bytes.size.toLong(),
+        opener = { java.io.ByteArrayInputStream(bytes) },
+    )
+
+    /** Actual byte count and SHA-256 measured while streaming this part. */
+    @Volatile
+    var uploadedSize: Long = -1L
+        internal set
+
+    @Volatile
+    var uploadedSha256: String? = null
+        internal set
+
+    internal fun open(): InputStream = opener()
+
+    companion object {
+        const val MULTIPART_FILE_LIMIT = 6
+        const val MAX_UPLOAD_FILE_BYTES = 25L * 1024L * 1024L
+        private const val MULTIPART_CHUNK_BYTES = 64 * 1024
+
+        fun fromFile(
+            file: java.io.File,
+            name: String,
+            mediaType: String,
+        ): UploadFilePart = UploadFilePart(
+            name = name,
+            mediaType = mediaType,
+            declaredSize = file.length(),
+            opener = { file.inputStream() },
+        )
+    }
+}
+
+private const val MULTIPART_FILE_LIMIT = UploadFilePart.MULTIPART_FILE_LIMIT
+private const val MAX_UPLOAD_FILE_BYTES = UploadFilePart.MAX_UPLOAD_FILE_BYTES
+private const val MULTIPART_CHUNK_BYTES = 64 * 1024
 
 class ApiException(
     override val message: String,

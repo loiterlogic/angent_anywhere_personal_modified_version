@@ -1,57 +1,67 @@
 package com.agentary.app.ui.screens.usage
 
+import android.content.Context
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentary.app.R
-import com.agentary.app.api.UsageDimension
 import com.agentary.app.api.UsagePeriod
 import com.agentary.app.ui.designsystem.AAButton
 import com.agentary.app.ui.designsystem.AAButtonStyle
+import com.agentary.app.ui.designsystem.AADropdownMenu
 import com.agentary.app.ui.designsystem.AAMotion
 import com.agentary.app.ui.designsystem.AARadius
+import com.agentary.app.ui.designsystem.AASpace
 import com.agentary.app.ui.designsystem.AASurfaceCard
 import com.agentary.app.ui.designsystem.AASwitch
 import com.agentary.app.ui.designsystem.AAText
 import com.agentary.app.ui.designsystem.LocalAAColors
 import com.agentary.app.ui.designsystem.aaSpec
-import com.composables.icons.lucide.Check
+import com.agentary.app.ui.designsystem.noRippleClickable
+import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.Lucide
 
-/** `.aa-surface-card`: 16dp card, hairline border, 14dp inset. */
+/** `.aa-surface-card`: 16dp card, hairline border, 16dp inset. */
 @Composable
-internal fun UsageCard(content: @Composable ColumnScope.() -> Unit) {
-    AASurfaceCard {
+internal fun UsageCard(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    AASurfaceCard(modifier = modifier) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(AASpace.CardInset),
             verticalArrangement = Arrangement.spacedBy(10.dp),
             content = content,
         )
@@ -59,7 +69,11 @@ internal fun UsageCard(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-internal fun UsageHeading(text: String, modifier: Modifier = Modifier, trailing: String? = null) {
+internal fun UsageHeading(
+    text: String,
+    modifier: Modifier = Modifier,
+    trailing: String? = null,
+) {
     val colors = LocalAAColors.current
     Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(
@@ -67,8 +81,35 @@ internal fun UsageHeading(text: String, modifier: Modifier = Modifier, trailing:
             modifier = Modifier.weight(1f).semantics { heading() },
             style = AAText.cardTitle,
             color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         trailing?.let { Text(text = it, style = AAText.caption, color = colors.faint) }
+    }
+}
+
+/** Card title with an optional action slot on the right, matching the desktop ChartCard/Widget header. */
+@Composable
+internal fun UsageCardHeader(
+    title: String,
+    modifier: Modifier = Modifier,
+    actions: (@Composable () -> Unit)? = null,
+) {
+    val colors = LocalAAColors.current
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(
+            text = title,
+            modifier = Modifier.weight(1f).semantics { heading() },
+            style = AAText.cardTitle,
+            color = colors.ink,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        actions?.invoke()
     }
 }
 
@@ -139,109 +180,154 @@ internal fun UsageSwitch(
     }
 }
 
-/** 48dp check row with a 20dp box, in place of Material's Checkbox. */
-@Composable
-internal fun UsageToggle(
-    label: String,
-    checked: Boolean,
-    onChange: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = LocalAAColors.current
-    val fill by animateColorAsState(
-        targetValue = if (checked) colors.ink else Color.Transparent,
-        animationSpec = aaSpec(AAMotion.snappy()),
-        label = "usage-toggle",
-    )
-    val boxShape = RoundedCornerShape(6.dp)
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .clip(AARadius.Control)
-            .toggleable(
-                value = checked,
-                role = Role.Checkbox,
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onValueChange = { onChange() },
-            )
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .size(20.dp)
-                .clip(boxShape)
-                .background(fill)
-                .border(1.5.dp, if (checked) colors.ink else colors.borderStrong, boxShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (checked) {
-                Icon(
-                    imageVector = Lucide.Check,
-                    contentDescription = null,
-                    tint = colors.onPrimaryAction,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-        }
-        Text(
-            text = label,
-            style = AAText.body,
-            color = colors.ink,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@Composable
-internal fun UsagePeriod.label() = stringResource(when (this) {
+private fun UsagePeriod.labelRes(): Int = when (this) {
     UsagePeriod.Today -> R.string.usage_today
     UsagePeriod.Week -> R.string.usage_week
     UsagePeriod.Month -> R.string.usage_month
     UsagePeriod.NinetyDays -> R.string.usage_quarter
     UsagePeriod.All -> R.string.usage_all
     UsagePeriod.Custom -> R.string.usage_custom
-})
+}
 
 @Composable
-internal fun UsageDimension.label() = stringResource(when (this) {
-    UsageDimension.Tool -> R.string.usage_tools
-    UsageDimension.Model -> R.string.usage_models
-    UsageDimension.Project -> R.string.usage_projects
-    UsageDimension.Channel -> R.string.usage_channels
-    UsageDimension.Group -> R.string.usage_groups
-})
+internal fun UsagePeriod.label(): String = stringResource(labelRes())
 
+/** Horizontally scrollable desktop-style segmented control for the report period. */
 @Composable
-internal fun UsageDimension.valueLabel(key: String): String = if (this == UsageDimension.Tool) when (key) {
-    "codex" -> stringResource(R.string.usage_tool_codex)
-    "antigravity" -> stringResource(R.string.usage_tool_antigravity)
-    "dsh" -> stringResource(R.string.usage_tool_dsh)
-    "raccoon" -> stringResource(R.string.usage_tool_raccoon)
-    "trae" -> stringResource(R.string.usage_tool_trae)
+internal fun UsagePeriodTabs(
+    period: UsagePeriod,
+    onSelect: (UsagePeriod) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalAAColors.current
+    val scrollState = rememberScrollState()
+    val shape = RoundedCornerShape(8.dp)
+    Box(modifier = modifier.fillMaxWidth().height(AASpace.Touch)) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .padding(vertical = 4.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(colors.subtle),
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(AASpace.Touch)
+                .horizontalScroll(scrollState)
+                .padding(horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            UsagePeriod.entries.forEach { item ->
+                val selected = item == period
+                Box(
+                    modifier = Modifier
+                        .height(AASpace.Touch)
+                        .padding(vertical = 4.dp, horizontal = 1.dp)
+                        .clip(shape)
+                        .then(
+                            if (selected) {
+                                Modifier
+                                    .shadow(
+                                        elevation = if (colors.isDark) 0.dp else 1.dp,
+                                        shape = shape,
+                                        ambientColor = colors.appShadow,
+                                        spotColor = colors.appShadow,
+                                    )
+                                    .background(colors.surface)
+                                    .border(1.dp, colors.border, shape)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .noRippleClickable(role = Role.Tab) { onSelect(item) }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = stringResource(item.labelRes()),
+                        style = AAText.secondary.copy(
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = if (selected) colors.ink else colors.muted,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Desktop `DropdownSelect` trigger on a 44dp touch target: input background,
+ * hairline border, terracotta ring while open, and an ivory [AADropdownMenu].
+ */
+@Composable
+internal fun UsageFilterDropdown(
+    label: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable (close: () -> Unit) -> Unit,
+) {
+    val colors = LocalAAColors.current
+    var expanded by remember { mutableStateOf(false) }
+    val borderColor by animateColorAsState(
+        targetValue = if (expanded) colors.accent else colors.border,
+        animationSpec = aaSpec(AAMotion.fade()),
+        label = "usage-dropdown-border",
+    )
+    Box(modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = AASpace.Touch)
+                .clip(AARadius.Control)
+                .background(colors.input)
+                .border(1.dp, borderColor, AARadius.Control)
+                .noRippleClickable(enabled = enabled, role = Role.Button) {
+                    if (enabled) expanded = !expanded
+                }
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = label,
+                modifier = Modifier.weight(1f),
+                style = AAText.body.copy(fontWeight = FontWeight.Medium),
+                color = if (enabled) colors.ink else colors.muted.copy(alpha = 0.55f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Icon(
+                imageVector = Lucide.ChevronDown,
+                contentDescription = null,
+                tint = colors.muted.copy(alpha = if (enabled) 1f else 0.45f),
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        AADropdownMenu(
+            expanded = expanded && enabled,
+            onDismissRequest = { expanded = false },
+        ) {
+            content { expanded = false }
+        }
+    }
+}
+
+/** Localized agent name without needing a composable context (safe inside list transforms). */
+internal fun toolLabelFor(context: Context, key: String): String = when (key) {
+    "codex" -> context.getString(R.string.usage_tool_codex)
+    "antigravity" -> context.getString(R.string.usage_tool_antigravity)
+    "dsh" -> context.getString(R.string.usage_tool_dsh)
+    "claude" -> context.getString(R.string.usage_tool_claude)
     else -> key
-} else key
+}
 
 @Composable
-internal fun usageWidgetLabel(key: String) = stringResource(when (key) {
-    "today" -> R.string.usage_overview
-    "models" -> R.string.usage_models
-    else -> R.string.usage_peak_status
-})
-
-@Composable
-internal fun usageLayoutLabel(layout: String) = stringResource(when (layout) {
-    "icons" -> R.string.usage_layout_icons
-    "combined" -> R.string.usage_layout_combined
-    "simple" -> R.string.usage_layout_simple
-    "compact" -> R.string.usage_layout_compact
-    else -> R.string.usage_layout_standard
-})
-
-@Composable
-internal fun weekdays(): List<String> = listOf(R.string.usage_mon, R.string.usage_tue, R.string.usage_wed, R.string.usage_thu,
-    R.string.usage_fri, R.string.usage_sat, R.string.usage_sun).map { stringResource(it) }
+internal fun weekdays(): List<String> = listOf(
+    R.string.usage_mon, R.string.usage_tue, R.string.usage_wed, R.string.usage_thu,
+    R.string.usage_fri, R.string.usage_sat, R.string.usage_sun,
+).map { stringResource(it) }

@@ -35,11 +35,6 @@ import com.agentary.app.ui.designsystem.ScreenScaffold
 /** Full-page project editor shared by the home shortcut and the new-session picker. */
 @Composable
 internal fun NewProjectScreen(
-    deviceField: NewSessionConfigurationField,
-    deviceMenuExpanded: Boolean,
-    onToggleDevice: () -> Unit,
-    onDismissDevice: () -> Unit,
-    onSelectDevice: (String) -> Unit,
     name: String,
     onNameChange: (String) -> Unit,
     creating: Boolean,
@@ -61,7 +56,7 @@ internal fun NewProjectScreen(
                 })
             },
         ) {
-            Box(Modifier.fillMaxWidth().height(58.dp).padding(horizontal = AASpace.Page)) {
+            Box(Modifier.fillMaxWidth().height(54.dp).padding(horizontal = AASpace.Header)) {
                 Text(
                     text = stringResource(R.string.new_session_create_project),
                     modifier = Modifier.align(Alignment.Center),
@@ -75,41 +70,28 @@ internal fun NewProjectScreen(
                 )
             }
             Column(
-                modifier = Modifier.fillMaxWidth().weight(1f).padding(start = AASpace.Page, top = 12.dp, end = AASpace.Page),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
+                modifier = Modifier.fillMaxWidth().weight(1f).padding(start = AASpace.Page, top = 8.dp, end = AASpace.Page),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                NewSessionConfigurationCard(
-                    fields = listOf(deviceField),
-                    expanded = NewSessionConfigurationKey.Device.takeIf { deviceMenuExpanded },
-                    onToggle = { onToggleDevice() },
-                    onDismiss = onDismissDevice,
-                    onSelect = { _, id -> onSelectDevice(id) },
+                AATextField(
+                    value = name,
+                    onValueChange = onNameChange,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = stringResource(R.string.new_session_project_name),
+                    enabled = !creating,
+                    singleLine = true,
+                    placeholder = stringResource(R.string.new_session_project_name_placeholder),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = {
+                        focus.clearFocus()
+                        keyboard?.hide()
+                    }),
                 )
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        stringResource(R.string.new_session_project_name),
-                        style = AAText.secondary,
-                        color = colors.inkSoft,
-                    )
-                    AATextField(
-                        value = name,
-                        onValueChange = onNameChange,
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !creating,
-                        singleLine = true,
-                        placeholder = stringResource(R.string.new_session_project_name_placeholder),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = {
-                            focus.clearFocus()
-                            keyboard?.hide()
-                        }),
-                    )
-                }
                 directoryContent()
             }
             Column(
-                modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(start = AASpace.Page, end = AASpace.Page, top = 10.dp, bottom = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(start = AASpace.Page, end = AASpace.Page, top = 8.dp, bottom = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 error?.let { AuthErrorNotice(message = it) }
                 StartChatButton(

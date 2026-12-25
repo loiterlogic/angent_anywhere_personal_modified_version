@@ -12,6 +12,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -34,7 +35,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.shape.CircleShape
@@ -47,7 +47,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -76,13 +78,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import com.agentary.app.R
-import com.agentary.app.feature.sessions.ProjectSessionStatusFilter
-import com.agentary.app.feature.sessions.ProjectDeviceAgentFilter
+import com.agentary.app.feature.sessions.SessionListIndicator
+import com.agentary.app.feature.sessions.listIndicator
 import com.agentary.app.model.AgentDevice
 import com.agentary.app.model.AgentProject
 import com.agentary.app.model.AgentSession
@@ -95,6 +98,7 @@ import com.agentary.app.ui.designsystem.AAConfirmDialog
 import com.agentary.app.ui.designsystem.AAMotion
 import com.agentary.app.ui.designsystem.AARadius
 import com.agentary.app.ui.designsystem.AASpace
+import com.agentary.app.ui.designsystem.AAStatusDot
 import com.agentary.app.ui.designsystem.AAText
 import com.agentary.app.ui.designsystem.AATextField
 import com.agentary.app.ui.designsystem.AuthErrorNotice
@@ -107,12 +111,14 @@ import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronLeft
 import com.composables.icons.lucide.Folder
 import com.composables.icons.lucide.FolderOpen
+import com.composables.icons.lucide.GripVertical
 import com.composables.icons.lucide.Ellipsis
 import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Pencil
 import com.composables.icons.lucide.Pin
 import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.SquarePen
+import com.composables.icons.lucide.Trash2
 import com.composables.icons.lucide.X
 import kotlin.math.roundToInt
 
@@ -123,21 +129,85 @@ internal data class HomeProjectActionMenu(
     val expanded: Boolean = false,
 )
 
+private enum class ProjectActivityLight { Running, Unread }
+
+private fun projectActivityLight(sessions: List<AgentSession>): ProjectActivityLight? {
+    val indicators = sessions.map(AgentSession::listIndicator)
+    return when {
+        indicators.any { it == SessionListIndicator.Busy || it == SessionListIndicator.WaitingApproval } ->
+            ProjectActivityLight.Running
+        indicators.any { it == SessionListIndicator.Unread } -> ProjectActivityLight.Unread
+        else -> null
+    }
+}
+
+private class ProjectReorderState(initial: List<AgentProject>) {
+    var order by mutableStateOf(initial)
+    var draggedId by mutableStateOf<String?>(null)
+    var dragOffsetY by mutableFloatStateOf(0f)
+    private var dragAnchorCenterY = 0f
+    val itemBounds = mutableMapOf<String, Rect>()
+    val rowBounds = mutableMapOf<String, Rect>()
+
+    fun sync(projects: List<AgentProject>) {
+        if (draggedId == null && projects.map(AgentProject::id) != order.map(AgentProject::id)) {
+            order = projects
+        }
+    }
+
+    fun dragStart(id: String) {
+        draggedId = id
+        dragOffsetY = 0f
+        dragAnchorCenterY = rowBounds[id]?.center?.y ?: 0f
+    }
+
+    fun drag(deltaY: Float) {
+        if (draggedId != null) dragOffsetY += deltaY
+    }
+
+    fun dragEnd(onOrder: (List<String>) -> Unit) {
+        val id = draggedId
+        val current = order
+        if (id != null) {
+            val from = current.indexOfFirst { it.id == id }
+            if (from >= 0 && rowBounds[id] != null) {
+                val pointerY = dragAnchorCenterY + dragOffsetY
+                val containing = current.indexOfFirst { project ->
+                    project.id != id && itemBounds[project.id]?.let { pointerY in it.top..it.bottom } == true
+                }
+                val firstTop = itemBounds[current.firstOrNull()?.id]?.top
+                val lastBottom = itemBounds[current.lastOrNull()?.id]?.bottom
+                val to = when {
+                    containing >= 0 -> containing
+                    firstTop != null && pointerY < firstTop -> 0
+                    lastBottom != null && pointerY > lastBottom -> current.lastIndex
+                    else -> from
+                }
+                if (to != from) {
+                    val moved = current.toMutableList().apply { add(to, removeAt(from)) }
+                    order = moved
+                    onOrder(moved.map(AgentProject::id))
+                }
+            }
+        }
+        draggedId = null
+        dragOffsetY = 0f
+    }
+
+    fun dragCancel() {
+        draggedId = null
+        dragOffsetY = 0f
+    }
+}
+
 @Composable
 internal fun HomeProjectList(
     projects: List<AgentProject>,
-    devices: List<AgentDevice>,
-    agentRuntimes: List<String>,
-    deviceAgentFilter: ProjectDeviceAgentFilter,
-    hasProjectsInOtherStatuses: Boolean,
     allSessions: List<AgentSession>,
     projectPreferences: HomeProjectPreferences,
-    projectSessionStatus: ProjectSessionStatusFilter,
-    onProjectSessionStatusChange: (ProjectSessionStatusFilter) -> Unit,
     projectErrors: Map<String, String>,
     onRetryProject: (String) -> Unit,
     onCreateProject: () -> Unit,
-    pinnedSessions: List<AgentSession>,
     sessionsByProject: Map<String, List<AgentSession>>,
     loadingProjectIds: Set<String>,
     expandedProjectIds: Set<String>,
@@ -147,173 +217,96 @@ internal fun HomeProjectList(
     onSessionLongPress: (AgentSession, Rect) -> Unit,
     onOpenSession: (AgentSession) -> Unit,
     selectedSessionId: String? = null,
-    ungroupedSessions: List<AgentSession> = emptyList(),
     canManage: Boolean = true,
-    showLoadMore: Boolean = false,
-    loadingMore: Boolean = false,
-    onLoadMore: () -> Unit = {},
 ) {
-    var pinnedExpanded by rememberSaveable { mutableStateOf(true) }
     val listState = rememberLazyListState()
-    var filterAnchor by remember { mutableStateOf<Rect?>(null) }
     val projectsExpanded = projectPreferences.projectsExpanded
-    val ordered = remember(projects, allSessions) {
+    val defaultOrdered = remember(projects, allSessions) {
         com.agentary.app.feature.sessions.sortProjectsByActivity(projects, allSessions)
+            .sortedWith(compareByDescending<AgentProject> { it.pinned })
     }
-    val pinnedProjects = ordered.filter(AgentProject::pinned)
-    val regularProjects = ordered.filterNot(AgentProject::pinned)
-    val agentLabel = deviceAgentFilter.runtime?.runtimeTypeLabel()
-    val filtersActive = deviceAgentFilter.active || projectSessionStatus != ProjectSessionStatusFilter.Active
-
-    if (projects.isEmpty() && pinnedSessions.isEmpty() && ungroupedSessions.isEmpty() && !showLoadMore) {
+    val ordered = remember(defaultOrdered, projectPreferences.savedProjectOrder) {
+        val byId = defaultOrdered.associateBy(AgentProject::id)
+        val saved = projectPreferences.savedProjectOrder.mapNotNull(byId::get)
+        val savedIds = saved.mapTo(mutableSetOf(), AgentProject::id)
+        saved + defaultOrdered.filterNot { it.id in savedIds }
+    }
+    val reorderState = remember { ProjectReorderState(ordered) }
+    LaunchedEffect(ordered) { reorderState.sync(ordered) }
+    if (projects.isEmpty()) {
         Box(Modifier.fillMaxSize()) {
             AppEmptyState(
-                message = stringResource(
-                    if (!canManage && !filtersActive) R.string.dashboard_no_saved_sessions
-                    else if (deviceAgentFilter.active && loadingProjectIds.isNotEmpty()) R.string.home_project_filter_loading
-                    else if (deviceAgentFilter.active) R.string.home_project_filter_empty else when (projectSessionStatus) {
-                        ProjectSessionStatusFilter.Active -> R.string.home_no_active_projects_create
-                        ProjectSessionStatusFilter.Archived -> R.string.home_no_archived_projects_yet
-                        ProjectSessionStatusFilter.All -> R.string.home_no_projects_create
-                    },
-                ),
-                buttonLabel = if (filtersActive || canManage) stringResource(if (filtersActive) R.string.home_project_filter_clear else R.string.new_session_create_project) else null,
-                buttonIcon = if (filtersActive) Lucide.X else Lucide.Plus,
-                onButtonClick = if (filtersActive) projectPreferences::clearFilters else onCreateProject,
+                message = stringResource(if (!canManage) R.string.dashboard_no_saved_sessions else R.string.home_projects_empty),
+                buttonLabel = if (canManage) stringResource(R.string.new_session_create_project) else null,
+                buttonIcon = if (canManage) Lucide.Plus else null,
+                onButtonClick = if (canManage) onCreateProject else null,
             )
-            // Keep a way out of an empty filter without restoring the section title.
-            if (hasProjectsInOtherStatuses || filtersActive) Box(Modifier.align(Alignment.TopEnd)) {
-                HomeProjectFilterButton(
-                    expanded = filterAnchor != null,
-                    onClick = { filterAnchor = it },
-                    active = filtersActive,
-                )
-            }
         }
     } else LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 96.dp),
+        contentPadding = PaddingValues(top = 8.dp, bottom = 96.dp),
     ) {
-        if (pinnedProjects.isNotEmpty() || pinnedSessions.isNotEmpty()) {
-            item("project-pinned-title") {
-                HomeListSectionHeader(
-                    label = stringResource(R.string.home_pinned),
-                    expanded = pinnedExpanded,
-                    onClick = { pinnedExpanded = !pinnedExpanded },
-                )
-            }
-            if (pinnedExpanded) {
-                items(pinnedProjects, key = { "pinned-project-${it.id}" }) { project ->
-                    HomeProjectTreeItem(
-                        project = project,
-                        agentLabel = agentLabel,
-                        sessions = sessionsByProject[project.id].orEmpty(),
-                        expanded = project.id in expandedProjectIds,
-                        loading = project.id in loadingProjectIds,
-                        onExpandedChange = { onProjectExpandedChange(project, it) },
-                        onMenu = onProjectMenu.takeIf { canManage },
-                        error = projectErrors[project.id],
-                        onRetry = { onRetryProject(project.id) },
-                        onNewSession = if (canManage) ({ onNewSession(project) }) else null,
-                        onSessionLongPress = onSessionLongPress.takeIf { canManage },
-                        onOpenSession = onOpenSession,
-                        selectedSessionId = selectedSessionId,
-                    )
-                }
-                items(pinnedSessions, key = { "pinned-session-${it.id}" }) { session ->
-                    HomeProjectSessionRow(
-                        session = session,
-                        selected = session.id == selectedSessionId,
-                        inset = false,
-                        deviceOnline = session.connectorOnline,
-                        onClick = { onOpenSession(session) },
-                        onLongPress = if (canManage) ({ onSessionLongPress(session, it) }) else null,
-                        showPresence = canManage,
-                    )
-                }
-            }
-        }
-
-        items(ungroupedSessions, key = { "ungrouped-session-${it.id}" }) { session ->
-            HomeProjectSessionRow(
-                session = session,
-                selected = session.id == selectedSessionId,
-                inset = false,
-                deviceOnline = session.connectorOnline,
-                onClick = { onOpenSession(session) },
-                onLongPress = if (canManage) ({ onSessionLongPress(session, it) }) else null,
-                showPresence = canManage,
-            )
-        }
         item("projects-title") {
             HomeListSectionHeader(
                 label = stringResource(R.string.home_projects),
                 expanded = projectsExpanded,
                 onClick = projectPreferences::toggleSection,
-                onFilter = { filterAnchor = it },
-                filterExpanded = filterAnchor != null,
-                filterActive = filtersActive,
                 onCreate = onCreateProject.takeIf { canManage },
             )
         }
         if (projectsExpanded) {
-            if (regularProjects.isEmpty()) {
-                item("projects-empty") {
-                    HomeProjectEmptyText(stringResource(
-                        if (deviceAgentFilter.active && loadingProjectIds.isNotEmpty()) R.string.home_project_filter_loading
-                        else if (deviceAgentFilter.active) R.string.home_project_filter_empty
-                        else R.string.home_no_projects,
-                    ))
-                }
-            } else {
-                items(regularProjects, key = { "project-${it.id}" }) { project ->
-                    HomeProjectTreeItem(
-                        project = project,
-                        agentLabel = agentLabel,
-                        sessions = sessionsByProject[project.id].orEmpty(),
-                        expanded = project.id in expandedProjectIds,
-                        loading = project.id in loadingProjectIds,
-                        onExpandedChange = { onProjectExpandedChange(project, it) },
-                        onMenu = onProjectMenu.takeIf { canManage },
-                        error = projectErrors[project.id],
-                        onRetry = { onRetryProject(project.id) },
-                        onNewSession = if (canManage) ({ onNewSession(project) }) else null,
-                        onSessionLongPress = onSessionLongPress.takeIf { canManage },
-                        onOpenSession = onOpenSession,
-                        selectedSessionId = selectedSessionId,
-                    )
+            items(reorderState.order, key = { "project-${it.id}" }) { project ->
+                val dragging = reorderState.draggedId == project.id
+                val sessions = sessionsByProject[project.id].orEmpty()
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .zIndex(if (dragging) 1f else 0f)
+                        .onGloballyPositioned { reorderState.itemBounds[project.id] = it.boundsInRoot() },
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .graphicsLayer { translationY = if (dragging) reorderState.dragOffsetY else 0f },
+                    ) {
+                        HomeProjectTreeItem(
+                            project = project,
+                            sessions = sessions,
+                            expanded = project.id in expandedProjectIds,
+                            loading = project.id in loadingProjectIds,
+                            onExpandedChange = { onProjectExpandedChange(project, it) },
+                            onMenu = onProjectMenu.takeIf { canManage },
+                            error = projectErrors[project.id],
+                            onRetry = { onRetryProject(project.id) },
+                            onNewSession = if (canManage) ({ onNewSession(project) }) else null,
+                            onSessionLongPress = onSessionLongPress.takeIf { canManage },
+                            onOpenSession = onOpenSession,
+                            selectedSessionId = selectedSessionId,
+                            light = projectActivityLight(sessions),
+                            dragModifier = if (canManage) Modifier.pointerInput(project.id, reorderState) {
+                                detectDragGestures(
+                                    onDragStart = { reorderState.dragStart(project.id) },
+                                    onDrag = { change, dragAmount ->
+                                        change.consume()
+                                        reorderState.drag(dragAmount.y)
+                                    },
+                                    onDragEnd = { reorderState.dragEnd(projectPreferences::setProjectOrder) },
+                                    onDragCancel = { reorderState.dragCancel() },
+                                )
+                            } else null,
+                            onRowBounds = { reorderState.rowBounds[project.id] = it },
+                        )
+                    }
                 }
             }
         }
-        if (showLoadMore) item("dashboard-load-more") {
-            androidx.compose.material3.TextButton(
-                onClick = onLoadMore,
-                enabled = !loadingMore,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            ) { Text(stringResource(if (loadingMore) R.string.dashboard_retrying else R.string.dashboard_load_more)) }
-        }
-    }
-    filterAnchor?.let { anchor ->
-        HomeProjectFilterMenu(
-            anchorBounds = anchor,
-            selected = projectSessionStatus,
-            deviceAgentFilter = deviceAgentFilter,
-            devices = devices,
-            agentRuntimes = agentRuntimes,
-            onDismiss = { filterAnchor = null },
-            onSelectStatus = onProjectSessionStatusChange,
-            onSelectDevice = projectPreferences::selectDevice,
-            onSelectAgent = projectPreferences::selectAgent,
-            onClearFilters = projectPreferences::clearFilters,
-        )
     }
 }
 
 @Composable
 private fun HomeProjectTreeItem(
     project: AgentProject,
-    agentLabel: String?,
     sessions: List<AgentSession>,
     expanded: Boolean,
     loading: Boolean,
@@ -325,76 +318,81 @@ private fun HomeProjectTreeItem(
     onSessionLongPress: ((AgentSession, Rect) -> Unit)?,
     onOpenSession: (AgentSession) -> Unit,
     selectedSessionId: String? = null,
+    light: ProjectActivityLight? = null,
+    dragModifier: Modifier? = null,
+    onRowBounds: ((Rect) -> Unit)? = null,
 ) {
-    HomeProjectRow(
-        project = project,
-        agentLabel = agentLabel,
-        expanded = expanded,
-        onClick = { onExpandedChange(!expanded) },
-        onMenu = onMenu,
-        onNewSession = onNewSession,
-    )
-    AnimatedVisibility(
-        visible = expanded,
-        enter = expandVertically(animationSpec = aaSpec(AAMotion.accordion())) +
-            fadeIn(animationSpec = aaSpec(AAMotion.fade())),
-        exit = shrinkVertically(animationSpec = aaSpec(AAMotion.accordion())) +
-            fadeOut(animationSpec = aaSpec(AAMotion.fade())),
-    ) {
-        // AnimatedVisibility places every direct child at the same origin, so the
-        // rows must live inside a single Column; emitting them side by side drew
-        // each session on top of the previous one.
-        Column {
-            if (error != null) {
-                Text(
-                    text = stringResource(R.string.home_project_load_retry),
-                    color = LocalAAColors.current.errorText,
-                    style = AAText.secondary,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp)
-                        .noRippleClickable(onClick = onRetry)
-                        .padding(start = 34.dp, top = 10.dp, bottom = 10.dp),
-                )
-            }
-            when {
-                loading && sessions.isEmpty() -> Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .padding(start = 38.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        color = LocalAAColors.current.ink,
-                        strokeWidth = 2.dp,
-                    )
-                }
-
-                sessions.isEmpty() && error == null -> Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(42.dp)
-                        .padding(start = 38.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
+    Column {
+        HomeProjectRow(
+            project = project,
+            expanded = expanded,
+            light = light,
+            onClick = { onExpandedChange(!expanded) },
+            onMenu = onMenu,
+            onNewSession = onNewSession,
+            dragModifier = dragModifier,
+            onRowBounds = onRowBounds,
+        )
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(animationSpec = aaSpec(AAMotion.accordion())) +
+                fadeIn(animationSpec = aaSpec(AAMotion.fade())),
+            exit = shrinkVertically(animationSpec = aaSpec(AAMotion.accordion())) +
+                fadeOut(animationSpec = aaSpec(AAMotion.fade())),
+        ) {
+            Column {
+                if (error != null) {
                     Text(
-                        text = stringResource(R.string.home_project_no_sessions),
-                        color = LocalAAColors.current.faint,
-                        style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+                        text = stringResource(R.string.home_project_load_retry),
+                        color = LocalAAColors.current.errorText,
+                        style = AAText.secondary,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .noRippleClickable(onClick = onRetry)
+                            .padding(start = 34.dp, top = 10.dp, bottom = 10.dp),
                     )
                 }
+                when {
+                    loading && sessions.isEmpty() -> Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .padding(start = 38.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = LocalAAColors.current.ink,
+                            strokeWidth = 2.dp,
+                        )
+                    }
 
-                else -> sessions.forEach { session ->
-                    HomeProjectSessionRow(
-                        session = session,
-                        selected = session.id == selectedSessionId,
-                        deviceOnline = session.connectorOnline,
-                        onClick = { onOpenSession(session) },
-                        onLongPress = onSessionLongPress?.let { callback -> { callback(session, it) } },
-                        showPresence = onSessionLongPress != null,
-                    )
+                    sessions.isEmpty() && error == null -> Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(42.dp)
+                            .padding(start = 38.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.home_project_no_sessions),
+                            color = LocalAAColors.current.faint,
+                            style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                    }
+
+                    else -> sessions.forEachIndexed { index, session ->
+                        HomeProjectSessionRow(
+                            session = session,
+                            selected = session.id == selectedSessionId,
+                            deviceOnline = session.connectorOnline,
+                            onClick = { onOpenSession(session) },
+                            onLongPress = onSessionLongPress?.let { callback -> { callback(session, it) } },
+                            showPresence = onSessionLongPress != null,
+                            showDivider = index < sessions.lastIndex,
+                        )
+                    }
                 }
             }
         }
@@ -404,11 +402,13 @@ private fun HomeProjectTreeItem(
 @Composable
 private fun HomeProjectRow(
     project: AgentProject,
-    agentLabel: String?,
     expanded: Boolean,
+    light: ProjectActivityLight?,
     onClick: () -> Unit,
     onMenu: ((HomeProjectActionMenu) -> Unit)?,
     onNewSession: (() -> Unit)?,
+    dragModifier: Modifier?,
+    onRowBounds: ((Rect) -> Unit)?,
 ) {
     val colors = LocalAAColors.current
     val haptic = LocalHapticFeedback.current
@@ -417,8 +417,11 @@ private fun HomeProjectRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(if (agentLabel == null) 56.dp else 64.dp)
-            .onGloballyPositioned { bounds = it.boundsInRoot() }
+            .height(48.dp)
+            .onGloballyPositioned {
+                bounds = it.boundsInRoot()
+                onRowBounds?.invoke(bounds)
+            }
             .pointerInput(onClick, onMenu, bounds, expanded) {
                 detectTapGestures(
                     onTap = {
@@ -433,7 +436,7 @@ private fun HomeProjectRow(
             }
             .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Crossfade(
             targetState = expanded,
@@ -444,18 +447,25 @@ private fun HomeProjectRow(
                 imageVector = if (open) Lucide.FolderOpen else Lucide.Folder,
                 contentDescription = null,
                 tint = colors.faint,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(18.dp),
             )
         }
         Column(modifier = Modifier.weight(1f)) {
-            HomeProjectTitle(project, Modifier.fillMaxWidth())
-            if (agentLabel != null) Text(
-                text = agentLabel,
-                color = colors.faint,
-                style = AAText.caption,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                HomeProjectTitle(project, Modifier.weight(1f, fill = false))
+                light?.let { state ->
+                    AAStatusDot(
+                        color = when (state) {
+                            ProjectActivityLight.Running -> colors.signalWarm
+                            ProjectActivityLight.Unread -> colors.signalLive
+                        },
+                        size = 6.dp,
+                    )
+                }
+            }
         }
         if (onMenu != null) HomeProjectIconButton(Lucide.Ellipsis, stringResource(R.string.home_project_options)) { anchor ->
             onMenu(HomeProjectActionMenu(project, bounds, anchorBounds = anchor, expanded = expanded))
@@ -475,7 +485,21 @@ private fun HomeProjectRow(
                 imageVector = Lucide.SquarePen,
                 contentDescription = stringResource(R.string.home_new_session_in_project, project.name),
                 tint = colors.faint,
-                modifier = Modifier.size(20.dp),
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        if (dragModifier != null) Box(
+            modifier = Modifier
+                .size(36.dp)
+                .clip(CircleShape)
+                .then(dragModifier),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Lucide.GripVertical,
+                contentDescription = stringResource(R.string.home_project_reorder),
+                tint = colors.faint,
+                modifier = Modifier.size(18.dp),
             )
         }
     }
@@ -486,8 +510,8 @@ private fun HomeProjectTitle(project: AgentProject, modifier: Modifier = Modifie
     Text(
         text = project.name,
         modifier = modifier,
-        color = LocalAAColors.current.inkSoft,
-        style = AAText.pageTitle,
+        color = LocalAAColors.current.ink,
+        style = AAText.rowTitle,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
     )
@@ -498,9 +522,6 @@ internal fun HomeListSectionHeader(
     label: String,
     expanded: Boolean,
     onClick: () -> Unit,
-    onFilter: ((Rect) -> Unit)? = null,
-    filterExpanded: Boolean = false,
-    filterActive: Boolean = false,
     onCreate: (() -> Unit)? = null,
 ) {
     val colors = LocalAAColors.current
@@ -544,33 +565,10 @@ internal fun HomeListSectionHeader(
                     .graphicsLayer { rotationZ = chevronRotation },
             )
         }
-        onFilter?.let { onShow ->
-            HomeProjectFilterButton(
-                expanded = filterExpanded,
-                active = filterActive,
-                onClick = onShow,
-            )
-        }
         onCreate?.let { create ->
             HomeProjectIconButton(Lucide.Plus, stringResource(R.string.new_session_create_project)) { create() }
         }
     }
-}
-
-@Composable
-private fun HomeProjectFilterButton(expanded: Boolean, active: Boolean, onClick: (Rect) -> Unit) {
-    val rotation by animateFloatAsState(
-        targetValue = if (expanded) -90f else 0f,
-        animationSpec = aaSpec(AAMotion.snappy()),
-        label = "project-filter-chevron-rotation",
-    )
-    HomeProjectIconButton(
-        icon = Lucide.ChevronLeft,
-        description = stringResource(R.string.home_project_filter_sessions),
-        active = active,
-        iconRotation = rotation,
-        onClick = onClick,
-    )
 }
 
 @Composable
@@ -586,23 +584,7 @@ private fun HomeProjectIconButton(icon: ImageVector, description: String, active
             icon,
             contentDescription = description,
             tint = if (active) LocalAAColors.current.inkSoft else LocalAAColors.current.faint,
-            modifier = Modifier.size(20.dp).rotate(iconRotation),
-        )
-    }
-}
-
-@Composable
-private fun HomeProjectEmptyText(message: String) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(72.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = message,
-            color = LocalAAColors.current.faint,
-            style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
+            modifier = Modifier.size(18.dp).rotate(iconRotation),
         )
     }
 }
@@ -614,12 +596,13 @@ internal fun HomeProjectActionOverlay(
     onEdit: () -> Unit,
     onTogglePinned: () -> Unit,
     onArchive: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     val colors = LocalAAColors.current
     val darkMode = colors.isDark
     val density = LocalDensity.current
     var overlayOrigin by remember { mutableStateOf(Offset.Zero) }
-    val menuHeight = 168.dp
+    val menuHeight = 216.dp
     val gapPx = with(density) { 10.dp.toPx() }
     val marginPx = with(density) { 18.dp.toPx() }
     val menuHeightPx = with(density) { menuHeight.toPx() }
@@ -632,7 +615,7 @@ internal fun HomeProjectActionOverlay(
         val menuWidth = minOf(252.dp, (maxWidth - 36.dp).coerceAtLeast(0.dp))
         menu.anchorBounds?.let { anchor ->
             HomeProjectAnchoredPopup(anchor, onDismiss) {
-                HomeProjectActionCard(menu.project, Modifier.width(menuWidth), onEdit, onTogglePinned, onArchive)
+                HomeProjectActionCard(menu.project, Modifier.width(menuWidth), onEdit, onTogglePinned, onArchive, onDelete)
             }
             return@BoxWithConstraints
         }
@@ -676,6 +659,7 @@ internal fun HomeProjectActionOverlay(
                     onEdit = onEdit,
                     onTogglePinned = onTogglePinned,
                     onArchive = onArchive,
+                    onDelete = onDelete,
                 )
             }
         }
@@ -692,7 +676,7 @@ private fun HomeProjectHighlightRow(project: AgentProject, expanded: Boolean) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Icon(if (expanded) Lucide.FolderOpen else Lucide.Folder, contentDescription = null, tint = colors.faint, modifier = Modifier.size(20.dp))
+        Icon(if (expanded) Lucide.FolderOpen else Lucide.Folder, contentDescription = null, tint = colors.faint, modifier = Modifier.size(18.dp))
         Column(modifier = Modifier.weight(1f)) {
             HomeProjectTitle(project, Modifier.fillMaxWidth())
             Text(
@@ -713,6 +697,7 @@ private fun HomeProjectActionCard(
     onEdit: () -> Unit,
     onTogglePinned: () -> Unit,
     onArchive: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     val colors = LocalAAColors.current
     Column(
@@ -730,6 +715,7 @@ private fun HomeProjectActionCard(
             onTogglePinned,
         )
         HomeProjectActionRow(Lucide.Archive, stringResource(R.string.home_project_archive), true, onArchive)
+        HomeProjectActionRow(Lucide.Trash2, stringResource(R.string.home_project_delete), true, onDelete)
     }
 }
 
@@ -818,11 +804,6 @@ internal fun HomeProjectEditSheet(
             )
             ProjectReadOnlyRow(stringResource(R.string.home_project_device), deviceName, mono = false)
             ProjectReadOnlyRow(stringResource(R.string.home_project_path), project.workspacePath, mono = true)
-            Text(
-                text = stringResource(R.string.home_project_path_immutable),
-                style = AAText.caption,
-                color = colors.faint,
-            )
             errorMessage?.takeIf(String::isNotBlank)?.let { AuthErrorNotice(it) }
         }
     }
@@ -852,6 +833,24 @@ private fun ProjectReadOnlyRow(label: String, value: String, mono: Boolean) {
             )
         }
     }
+}
+
+@Composable
+internal fun HomeDeleteProjectDialog(
+    project: AgentProject,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AAConfirmDialog(
+        title = stringResource(R.string.home_project_delete_title),
+        body = stringResource(R.string.home_project_delete_description, project.name),
+        confirmLabel = stringResource(R.string.home_project_delete),
+        busy = busy,
+        danger = true,
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+    )
 }
 
 /** Archiving is reversible, so this is a plain confirm rather than a danger one. */

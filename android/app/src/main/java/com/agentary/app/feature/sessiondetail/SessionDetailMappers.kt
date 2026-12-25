@@ -48,8 +48,22 @@ private fun RemoteRuntimeNotice.toRuntimeNotice(): RuntimeNotice {
         createdAt = createdAt,
         updatedAt = updatedAt,
         resolvedAt = resolvedAt,
+        kind = kind,
     )
 }
+
+internal fun com.agentary.app.api.RemoteSessionUsage.toSessionUsageSnapshot(
+    updatedAtFallback: String? = null,
+): SessionUsageSnapshot = SessionUsageSnapshot(
+    inputTokens = inputTokens,
+    cacheCreationInputTokens = cacheCreationInputTokens,
+    cacheReadInputTokens = cacheReadInputTokens,
+    outputTokens = outputTokens,
+    contextTokens = contextTokens,
+    contextWindow = contextWindow,
+    model = model,
+    updatedAt = updatedAt ?: updatedAtFallback,
+)
 
 internal fun RemoteSessionRuntimeState?.toSessionRuntimeState(serverTime: String?): SessionRuntimeState {
     if (this == null) {
@@ -86,6 +100,7 @@ internal fun RemoteSessionRuntimeState?.toSessionRuntimeState(serverTime: String
         runtimeId = runtimeId,
         runtimeType = runtimeType,
         runtimeName = runtimeName,
+        runId = runId,
     )
 }
 

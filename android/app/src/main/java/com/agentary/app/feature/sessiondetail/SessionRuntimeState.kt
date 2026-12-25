@@ -35,6 +35,8 @@ data class SessionRuntimeState(
     val runtimeId: String? = runtime,
     val runtimeType: String? = runtime,
     val runtimeName: String? = runtimeType,
+    /** Connector-assigned identity of the current executing run; stops target it. */
+    val runId: String? = null,
 )
 
 enum class SessionRuntimeStatus {
@@ -147,6 +149,8 @@ data class RuntimeNotice(
     val createdAt: String?,
     val updatedAt: String?,
     val resolvedAt: String?,
+    /** Primary notice discriminator from the contract (`approval`/`question`/`form`/`usage_limit`/`compact`/`auth_error`/`retry`/`notice`). */
+    val kind: String? = null,
 ) {
     val respondable: Boolean
         get() = type == "interaction" && responseRequired && status in RESPONDABLE_NOTICE_STATUSES &&
@@ -217,6 +221,7 @@ data class RuntimeInputRequestQuestion(
     val multiple: Boolean,
     val allowCustom: Boolean,
     val options: List<RuntimeInputRequestOption>,
+    val required: Boolean = true,
 )
 
 data class RuntimeInputRequestForm(
@@ -241,28 +246,37 @@ data class RuntimeCatalogs(
     val modelErrorMessage: String? = null,
     val permissionErrorMessage: String? = null,
     val generation: Long = 0,
+    // Model and permission catalogs load independently (the settings sheet
+    // requests both at once), so each has its own request key; sharing one
+    // key made the later begin() orphan the earlier response and left the
+    // model picker loading forever.
+    val modelRequestKey: SessionRuntimeRequestKey? = null,
+    val permissionRequestKey: SessionRuntimeRequestKey? = null,
+    /** The most recently started catalog request, kept for callers that only need ordering. */
     val requestKey: SessionRuntimeRequestKey? = null,
 ) {
     fun beginModel(sessionId: String): RuntimeCatalogs {
         val nextGeneration = generation + 1
+        val key = SessionRuntimeRequestKey(sessionId, nextGeneration)
         return copy(
             modelLoading = true,
             modelStale = false,
             modelErrorMessage = null,
             generation = nextGeneration,
-            requestKey = SessionRuntimeRequestKey(sessionId, nextGeneration),
+            modelRequestKey = key,
+            requestKey = key,
         )
     }
 
     fun applyModel(key: SessionRuntimeRequestKey, value: RemoteRuntimeModelCatalog): RuntimeCatalogs =
-        if (requestKey == key) {
+        if (modelRequestKey == key) {
             copy(model = value, modelLoading = false, modelStale = false, modelErrorMessage = null)
         } else {
             this
         }
 
     fun failModel(key: SessionRuntimeRequestKey, message: String): RuntimeCatalogs =
-        if (requestKey == key) {
+        if (modelRequestKey == key) {
             copy(modelLoading = false, modelStale = model != null, modelErrorMessage = message)
         } else {
             this
@@ -270,17 +284,19 @@ data class RuntimeCatalogs(
 
     fun beginPermission(sessionId: String): RuntimeCatalogs {
         val nextGeneration = generation + 1
+        val key = SessionRuntimeRequestKey(sessionId, nextGeneration)
         return copy(
             permissionLoading = true,
             permissionStale = false,
             permissionErrorMessage = null,
             generation = nextGeneration,
-            requestKey = SessionRuntimeRequestKey(sessionId, nextGeneration),
+            permissionRequestKey = key,
+            requestKey = key,
         )
     }
 
     fun applyPermission(key: SessionRuntimeRequestKey, value: RemoteRuntimePermissionCatalog): RuntimeCatalogs =
-        if (requestKey == key) {
+        if (permissionRequestKey == key) {
             copy(
                 permission = value,
                 permissionLoading = false,
@@ -292,7 +308,7 @@ data class RuntimeCatalogs(
         }
 
     fun failPermission(key: SessionRuntimeRequestKey, message: String): RuntimeCatalogs =
-        if (requestKey == key) {
+        if (permissionRequestKey == key) {
             copy(permissionLoading = false, permissionStale = permission != null, permissionErrorMessage = message)
         } else {
             this
@@ -372,6 +388,11 @@ internal enum class RuntimePermissionTranslation {
     RequestApproval,
     AutoReview,
     FullAccess,
+    ClaudeDefault,
+    ClaudeAcceptEdits,
+    ClaudePlan,
+    ClaudeAuto,
+    ClaudeBypassPermissions,
     DshReadOnly,
     DshWorkspaceWrite,
     DshFullAccess,
@@ -401,7 +422,18 @@ internal fun runtimePermissionTranslation(
         "request_approval" -> RuntimePermissionTranslation.RequestApproval
         "auto_review" -> RuntimePermissionTranslation.AutoReview
         "full_access" -> RuntimePermissionTranslation.FullAccess
-        else -> null
+        else -> if (runtime.orEmpty().trim().lowercase().contains("claude")) {
+            when (normalizedId) {
+                "default" -> RuntimePermissionTranslation.ClaudeDefault
+                "acceptedits" -> RuntimePermissionTranslation.ClaudeAcceptEdits
+                "plan" -> RuntimePermissionTranslation.ClaudePlan
+                "auto" -> RuntimePermissionTranslation.ClaudeAuto
+                "bypasspermissions" -> RuntimePermissionTranslation.ClaudeBypassPermissions
+                else -> null
+            }
+        } else {
+            null
+        }
     }
 }
 
@@ -414,6 +446,12 @@ private fun permissionTranslationByLabelKey(labelKey: String?): RuntimePermissio
         "dashboard.new.permissionModes.requestApproval.label" -> RuntimePermissionTranslation.RequestApproval
         "dashboard.new.permissionModes.autoReview.label" -> RuntimePermissionTranslation.AutoReview
         "dashboard.new.permissionModes.fullAccess.label" -> RuntimePermissionTranslation.FullAccess
+        "dashboard.new.permissionModes.claude.default.label" -> RuntimePermissionTranslation.ClaudeDefault
+        "dashboard.new.permissionModes.claude.acceptEdits.label" -> RuntimePermissionTranslation.ClaudeAcceptEdits
+        "dashboard.new.permissionModes.claude.plan.label" -> RuntimePermissionTranslation.ClaudePlan
+        "dashboard.new.permissionModes.claude.auto.label" -> RuntimePermissionTranslation.ClaudeAuto
+        "dashboard.new.permissionModes.claude.bypassPermissions.label" ->
+            RuntimePermissionTranslation.ClaudeBypassPermissions
         else -> null
     }
 
@@ -587,6 +625,7 @@ internal fun RuntimeNotice.inputRequestForm(): RuntimeInputRequestForm? {
                 multiple = question["multiple"] == true,
                 allowCustom = question["allowCustom"] != false,
                 options = options,
+                required = question["required"] != false,
             )
         }
         return RuntimeInputRequestForm(action = action, questions = questions)
@@ -600,10 +639,11 @@ internal fun RuntimeInputRequestForm.initialDrafts(): Map<String, RuntimeInputRe
 internal fun RuntimeInputRequestForm.isComplete(
     drafts: Map<String, RuntimeInputRequestDraft>,
 ): Boolean = questions.all { question ->
-    val draft = drafts[question.id] ?: return@all false
+    val draft = drafts[question.id] ?: RuntimeInputRequestDraft()
     val optionCount = draft.optionIds.size
-    (question.multiple || optionCount <= 1) &&
-        (optionCount > 0 || (draft.useCustom && draft.customText.isNotBlank()))
+    if (!question.multiple && optionCount > 1) return@all false
+    if (!question.required) return@all true
+    optionCount > 0 || (draft.useCustom && draft.customText.isNotBlank())
 }
 
 internal fun RuntimeInputRequestForm.buildPayload(
@@ -613,7 +653,7 @@ internal fun RuntimeInputRequestForm.buildPayload(
         val draft = drafts[question.id] ?: RuntimeInputRequestDraft()
         val customText = draft.customText.trim().takeIf { draft.useCustom && it.isNotEmpty() }
         question.id to buildMap<String, Any?> {
-            put("optionIds", draft.optionIds)
+            put("optionIds", if (question.multiple) draft.optionIds else draft.optionIds.take(1))
             if (customText != null) put("customText", customText)
         }
     },

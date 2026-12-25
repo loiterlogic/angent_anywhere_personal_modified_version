@@ -172,7 +172,6 @@ internal fun DeviceRuntimeConfigureSheet(
             if (instanceName != null) {
                 ConfigFieldFrame(
                     title = stringResource(R.string.runtime_config_instance_name),
-                    description = null,
                     required = true,
                     issue = nameIssue,
                 ) {
@@ -260,14 +259,12 @@ private fun RuntimeConfigFieldEditor(
     onChange: (RuntimeConfigInput) -> Unit,
 ) {
     val title = runtimeConfigTitle(field)
-    val description = runtimeConfigDescription(field)
     val issueText = issue?.let { stringResource(runtimeConfigIssueRes(it)) }
     when (val kind = field.kind) {
         RuntimeConfigFieldKind.Toggle -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     ConfigLabel(title, field.required)
-                    description?.let { ConfigDescription(it) }
                 }
                 AgentSwitch(
                     checked = (input as? RuntimeConfigInput.Toggle)?.value == true,
@@ -277,7 +274,7 @@ private fun RuntimeConfigFieldEditor(
             }
             issueText?.let { ConfigErrorText(it) }
         }
-        is RuntimeConfigFieldKind.Text -> ConfigFieldFrame(title, description, field.required, issueText) {
+        is RuntimeConfigFieldKind.Text -> ConfigFieldFrame(title, field.required, issueText) {
             RuntimeTextInput(
                 value = (input as? RuntimeConfigInput.Text)?.value.orEmpty(),
                 placeholder = field.defaultValue as? String ?: "",
@@ -287,7 +284,7 @@ private fun RuntimeConfigFieldEditor(
                 onValueChange = { onChange(RuntimeConfigInput.Text(it)) },
             )
         }
-        is RuntimeConfigFieldKind.Number -> ConfigFieldFrame(title, description, field.required, issueText) {
+        is RuntimeConfigFieldKind.Number -> ConfigFieldFrame(title, field.required, issueText) {
             RuntimeTextInput(
                 value = (input as? RuntimeConfigInput.Text)?.value.orEmpty(),
                 placeholder = (field.defaultValue as? Number)?.toString().orEmpty(),
@@ -301,9 +298,8 @@ private fun RuntimeConfigFieldEditor(
             val current = kind.options.firstOrNull { sameJsonValue(it.value, value) }
             ConfigFieldFrame(
                 title = title,
-                description = listOfNotNull(description, current?.disabledReason ?: current?.description).joinToString("\n").ifEmpty { null },
                 required = field.required,
-                issue = issueText,
+                issue = listOfNotNull(issueText, current?.disabledReason).joinToString("\n").ifEmpty { null },
             ) {
                 ChoiceInput(
                     options = kind.options,
@@ -314,14 +310,14 @@ private fun RuntimeConfigFieldEditor(
                 )
             }
         }
-        RuntimeConfigFieldKind.KeyValue -> ConfigFieldFrame(title, description, field.required, issueText) {
+        RuntimeConfigFieldKind.KeyValue -> ConfigFieldFrame(title, field.required, issueText) {
             EnvironmentEditor(
                 rows = (input as? RuntimeConfigInput.Environment)?.rows.orEmpty(),
                 enabled = enabled,
                 onChange = { onChange(RuntimeConfigInput.Environment(it)) },
             )
         }
-        is RuntimeConfigFieldKind.ModelGateway -> ConfigFieldFrame(title, description, field.required, issueText) {
+        is RuntimeConfigFieldKind.ModelGateway -> ConfigFieldFrame(title, field.required, issueText) {
             ModelGatewayEditor(
                 kind = kind,
                 value = (input as? RuntimeConfigInput.Gateway)?.value ?: RuntimeGatewayDraft(),
@@ -330,14 +326,14 @@ private fun RuntimeConfigFieldEditor(
                 onChange = { onChange(RuntimeConfigInput.Gateway(it)) },
             )
         }
-        RuntimeConfigFieldKind.CustomModels -> ConfigFieldFrame(title, description, field.required, issueText) {
+        RuntimeConfigFieldKind.CustomModels -> ConfigFieldFrame(title, field.required, issueText) {
             CustomModelsEditor(
                 rows = (input as? RuntimeConfigInput.Models)?.rows.orEmpty(),
                 enabled = enabled,
                 onChange = { onChange(RuntimeConfigInput.Models(it)) },
             )
         }
-        RuntimeConfigFieldKind.Json -> ConfigFieldFrame(title, description, field.required, issueText) {
+        RuntimeConfigFieldKind.Json -> ConfigFieldFrame(title, field.required, issueText) {
             RuntimeTextInput(
                 value = (input as? RuntimeConfigInput.Text)?.value.orEmpty(),
                 placeholder = if (field.schema["type"] == "array") "[]" else "{}",
@@ -353,7 +349,6 @@ private fun RuntimeConfigFieldEditor(
 @Composable
 private fun ConfigFieldFrame(
     title: String,
-    description: String?,
     required: Boolean,
     issue: String?,
     content: @Composable () -> Unit,
@@ -361,7 +356,6 @@ private fun ConfigFieldFrame(
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         ConfigLabel(title, required)
         content()
-        description?.let { ConfigDescription(it) }
         issue?.let { ConfigErrorText(it) }
     }
 }
@@ -436,7 +430,7 @@ private fun ChoiceInput(
                     text = if (option.disabled) stringResource(R.string.runtime_config_option_unavailable, option.label) else option.label,
                     selected = option == current,
                     enabled = !option.disabled,
-                    supportingText = option.disabledReason ?: option.description,
+                    supportingText = option.disabledReason,
                     onClick = {
                         expanded = false
                         onSelect(option.value)
@@ -520,8 +514,8 @@ private fun ModelGatewayEditor(
     onChange: (RuntimeGatewayDraft) -> Unit,
 ) {
     val colors = LocalAAColors.current
-    val (urlTitle, urlDescription) = runtimeConfigText(kind.baseUrl, R.string.runtime_config_gateway_url)
-    val (keyTitle, keyDescription) = runtimeConfigText(kind.apiKey, R.string.runtime_config_gateway_key)
+    val urlTitle = runtimeConfigCopyTitle(kind.baseUrl, R.string.runtime_config_gateway_url)
+    val keyTitle = runtimeConfigCopyTitle(kind.apiKey, R.string.runtime_config_gateway_key)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -539,7 +533,6 @@ private fun ModelGatewayEditor(
             keyboardType = KeyboardType.Uri,
             onValueChange = { onChange(value.copy(baseUrl = it)) },
         )
-        urlDescription?.let { ConfigDescription(it) }
         SubLabel(if (required) "$keyTitle *" else keyTitle, Modifier.padding(top = 6.dp))
         RuntimeTextInput(
             value = value.apiKey,
@@ -549,7 +542,6 @@ private fun ModelGatewayEditor(
             secure = true,
             onValueChange = { onChange(value.copy(apiKey = it)) },
         )
-        keyDescription?.let { ConfigDescription(it) }
     }
 }
 

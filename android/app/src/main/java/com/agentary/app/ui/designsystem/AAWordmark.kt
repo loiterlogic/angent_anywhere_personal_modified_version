@@ -4,23 +4,17 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.Font
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.TextUnit
-import com.agentary.app.R
-
-private val AAWordmarkFontFamily = FontFamily(
-    Font(R.font.caveat_wght, weight = FontWeight.Medium),
-)
+import androidx.compose.ui.unit.sp
 
 @Composable
 fun AAWordmark(
     modifier: Modifier = Modifier,
     color: Color = LocalAAColors.current.ink,
-    fontSize: TextUnit,
-    lineHeight: TextUnit,
+    fontSize: TextUnit = 20.sp,
+    lineHeight: TextUnit = 24.sp,
     textAlign: TextAlign? = null,
 ) {
     Text(
@@ -28,8 +22,8 @@ fun AAWordmark(
         modifier = modifier,
         color = color,
         fontSize = fontSize,
-        fontFamily = AAWordmarkFontFamily,
-        fontWeight = FontWeight.Medium,
+        fontFamily = AAFont.SerifDisplay,
+        fontWeight = FontWeight.SemiBold,
         lineHeight = lineHeight,
         letterSpacing = TextUnit.Unspecified,
         textAlign = textAlign,

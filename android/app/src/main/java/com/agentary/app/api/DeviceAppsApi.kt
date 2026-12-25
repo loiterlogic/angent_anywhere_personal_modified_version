@@ -15,6 +15,15 @@ data class RemoteDeviceAppLaunch(
     val appId: String,
     val launched: Boolean,
     val alreadyRunning: Boolean,
+    /** Set for FlClash: whether the system proxy was switched on. */
+    val proxyEnabled: Boolean = false,
+)
+
+/** Result of remotely stopping a desktop app on a work device. */
+data class RemoteDeviceAppStop(
+    val appId: String,
+    val stopped: Boolean,
+    val wasRunning: Boolean,
 )
 
 class DeviceAppsApi(
@@ -71,6 +80,30 @@ class DeviceAppsApi(
             appId = response.optString("appId").takeIf { it.isNotEmpty() } ?: fallbackAppId,
             launched = response.optBoolean("launched", false),
             alreadyRunning = response.optBoolean("alreadyRunning", false),
+            proxyEnabled = response.optJSONObject("proxy")?.optBoolean("enabled", false) ?: false,
+        )
+    }
+
+    fun stopApp(
+        serverUrl: String,
+        authorizationToken: String,
+        deviceId: String,
+        appId: String,
+    ): RemoteDeviceAppStop {
+        val response = client.postJson(
+            serverUrl = serverUrl,
+            path = "/connectors/${deviceId.urlEncode()}/apps/${appId.urlEncode()}/stop",
+            body = JSONObject(),
+            authorizationToken = authorizationToken,
+        )
+        return parseStop(response, fallbackAppId = appId)
+    }
+
+    internal fun parseStop(response: JSONObject, fallbackAppId: String): RemoteDeviceAppStop {
+        return RemoteDeviceAppStop(
+            appId = response.optString("appId").takeIf { it.isNotEmpty() } ?: fallbackAppId,
+            stopped = response.optBoolean("stopped", false),
+            wasRunning = response.optBoolean("wasRunning", false),
         )
     }
 }

@@ -82,7 +82,7 @@ internal fun ChoosePathSection(
     }
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
             modifier = Modifier
@@ -93,7 +93,7 @@ internal fun ChoosePathSection(
         ) {
             Text(
                 text = title ?: stringResource(R.string.new_session_choose_path),
-                style = AAText.pageTitle,
+                style = AAText.sectionTitle,
                 color = colors.ink,
             )
             if (onBack != null) SmallPill(darkMode = darkMode, onClick = onBack, enabled = enabled) {
@@ -165,7 +165,7 @@ internal fun ChoosePathSection(
                             }
                         }
                         if (entries.isEmpty()) {
-                            item { PathMessage(stringResource(R.string.new_session_empty_directory), darkMode) }
+                            item { PathMessage(stringResource(R.string.files_empty_directory), darkMode) }
                         }
                         items(entries, key = { it.path }) { entry ->
                             PathRow(
@@ -205,20 +205,20 @@ private fun CurrentDirectoryBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(56.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .height(50.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(colors.well)
-            .border(1.dp, outlineColor, RoundedCornerShape(16.dp))
+            .border(1.dp, outlineColor, RoundedCornerShape(10.dp))
             .then(if (onOpenList != null) Modifier.noRippleClickable(enabled = enabled, onClick = onOpenList) else Modifier)
-            .padding(start = 12.dp, end = 8.dp),
+            .padding(start = 12.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Icon(
             imageVector = Lucide.Folder,
             contentDescription = null,
-            tint = colors.inkSoft,
-            modifier = Modifier.size(20.dp),
+            tint = colors.muted,
+            modifier = Modifier.size(18.dp),
         )
         Text(
             text = currentPath,
@@ -279,18 +279,18 @@ private fun PathRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(58.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .height(48.dp)
+            .clip(RoundedCornerShape(10.dp))
             .noRippleClickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 4.dp),
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
             tint = colors.muted,
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier.size(18.dp),
         )
         Text(
             text = name,
@@ -304,7 +304,7 @@ private fun PathRow(
             imageVector = Lucide.ChevronRight,
             contentDescription = null,
             tint = colors.faint,
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier.size(18.dp),
         )
     }
 }
@@ -315,6 +315,6 @@ internal fun PathMessage(message: String, darkMode: Boolean) {
         text = message,
         style = AAText.secondary,
         color = LocalAAColors.current.muted,
-        modifier = Modifier.padding(top = 18.dp, start = 4.dp),
+        modifier = Modifier.padding(top = 12.dp, start = 4.dp),
     )
 }

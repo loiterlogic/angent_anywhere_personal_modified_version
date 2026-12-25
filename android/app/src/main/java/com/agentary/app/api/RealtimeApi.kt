@@ -8,34 +8,10 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 interface RealtimeTransport {
-    fun createDashboardTicket(serverUrl: String, authorizationToken: String, clientId: String): RemoteWsTicket
-    fun createSessionTicket(
-        serverUrl: String,
-        authorizationToken: String,
-        clientId: String,
-        sessionId: String,
-    ): RemoteWsTicket
-    fun dashboardWebSocketUrl(serverUrl: String, ticket: String): String
-    fun dashboardDeltaWebSocketUrl(serverUrl: String, ticket: String): String = dashboardWebSocketUrl(serverUrl, ticket)
-    fun sessionWebSocketUrl(serverUrl: String, sessionId: String, ticket: String): String
-    fun recoverSessionEvents(
-        serverUrl: String,
-        authorizationToken: String,
-        sessionId: String,
-        after: String,
-    ): RemoteEventRecoveryResponse
-    fun parseDashboardMessage(text: String): RemoteDashboardSnapshot?
-    fun parseDashboardFrame(text: String): RemoteDashboardFrame? =
-        parseDashboardMessage(text)?.let { RemoteDashboardFrame.Snapshot(it, revision = null) }
-    fun parseSessionMessage(text: String): RemoteSessionEventEnvelope?
+    fun createControlTicket(serverUrl: String, authorizationToken: String, clientId: String): RemoteWsTicket
+    fun controlWebSocketUrl(serverUrl: String, ticket: String, clientId: String): String
     fun openWebSocket(url: String, listener: WebSocketListener): WebSocket
-    /** Whether the server supports the multiplexed v3 control socket. */
-    val supportsRealtimeV3: Boolean get() = false
-    fun createControlTicket(serverUrl: String, authorizationToken: String, clientId: String): RemoteWsTicket =
-        throw UnsupportedOperationException("realtime v3 is not available")
-    fun controlWebSocketUrl(serverUrl: String, ticket: String, clientId: String): String =
-        throw UnsupportedOperationException("realtime v3 is not available")
-    fun parseRealtimeFrame(text: String): RemoteRealtimeFrame? = null
+    fun parseRealtimeFrame(text: String): RemoteRealtimeFrame?
 }
 
 class RealtimeApi(
@@ -44,44 +20,6 @@ class RealtimeApi(
     private val devicesApi: DevicesApi = DevicesApi(client),
     private val socketClient: OkHttpClient = DEFAULT_SOCKET_CLIENT,
 ) : RealtimeTransport {
-    override fun createDashboardTicket(
-        serverUrl: String,
-        authorizationToken: String,
-        clientId: String,
-    ): RemoteWsTicket = createTicket(
-        serverUrl = serverUrl,
-        authorizationToken = authorizationToken,
-        clientId = clientId,
-        scope = JSONObject().put("dashboard", true),
-    )
-
-    override fun createSessionTicket(
-        serverUrl: String,
-        authorizationToken: String,
-        clientId: String,
-        sessionId: String,
-    ): RemoteWsTicket = createTicket(
-        serverUrl = serverUrl,
-        authorizationToken = authorizationToken,
-        clientId = clientId,
-        scope = JSONObject().put("sessionId", sessionId),
-    )
-
-    override fun dashboardWebSocketUrl(serverUrl: String, ticket: String): String = webSocketApiUrl(
-        serverUrl,
-        "/dashboard/ws?ticket=${ticket.urlEncode()}",
-    )
-
-    override fun dashboardDeltaWebSocketUrl(serverUrl: String, ticket: String): String =
-        dashboardWebSocketUrl(serverUrl, ticket) + "&mode=$DASHBOARD_DELTA_PROTOCOL"
-
-    override fun sessionWebSocketUrl(serverUrl: String, sessionId: String, ticket: String): String = webSocketApiUrl(
-        serverUrl,
-        "/sessions/${sessionId.urlEncode()}/ws?ticket=${ticket.urlEncode()}",
-    )
-
-    override val supportsRealtimeV3: Boolean = true
-
     override fun createControlTicket(
         serverUrl: String,
         authorizationToken: String,
@@ -106,14 +44,15 @@ class RealtimeApi(
             "keepalive", "pong" -> RemoteRealtimeFrame.Keepalive
             "snapshot", "delta" -> {
                 val payload = message.optJSONObject("payload") ?: return null
-                val frame = parseDashboardFrame(payload.toString()) ?: return null
+                val frame = parseDashboardFrameObject(payload) ?: return null
                 RemoteRealtimeFrame.Dashboard(frame)
             }
             "event" -> {
                 val channel = message.optString("channel")
+                if (!channel.startsWith("session:")) return null
                 val sessionId = channel.removePrefix("session:")
                 val payload = message.optJSONObject("payload") ?: return null
-                val event = parseSessionMessage(payload.toString()) ?: return null
+                val event = runCatching { sessionsApi.parseSessionEvent(payload) }.getOrNull() ?: return null
                 RemoteRealtimeFrame.SessionEvent(sessionId, event)
             }
             "error" -> {
@@ -128,7 +67,8 @@ class RealtimeApi(
         }
     }
 
-    override fun recoverSessionEvents(
+    /** HTTP compensation endpoint (`GET /sessions/{id}/events?after=`). */
+    fun recoverSessionEvents(
         serverUrl: String,
         authorizationToken: String,
         sessionId: String,
@@ -147,31 +87,25 @@ class RealtimeApi(
         )
     }
 
-    override fun parseDashboardMessage(text: String): RemoteDashboardSnapshot? =
-        (parseDashboardFrame(text) as? RemoteDashboardFrame.Snapshot)?.inventory
+    /** Parse a dashboard snapshot/delta frame; only the v3 delta-v1 protocol is accepted. */
+    fun parseDashboardFrame(text: String): RemoteDashboardFrame? =
+        runCatching { JSONObject(text) }.getOrNull()?.let(::parseDashboardFrameObject)
 
-    override fun parseDashboardFrame(text: String): RemoteDashboardFrame? = runCatching {
-        val message = JSONObject(text)
+    /** Parse an already-decoded frame object; v3 payloads must not round-trip through a string. */
+    private fun parseDashboardFrameObject(message: JSONObject): RemoteDashboardFrame? = runCatching {
         if (message.optString("type") == "keepalive") return RemoteDashboardFrame.Keepalive
-        val revision = if (!message.has("dashboardProtocol") && !message.has("revision")) {
-            null
-        } else {
-            require(message.get("dashboardProtocol") == DASHBOARD_DELTA_PROTOCOL)
-            val rawRevision = message.get("revision")
-            require(rawRevision is Int || rawRevision is Long)
-            (rawRevision as Number).toLong().also { require(it > 0L) }
-        }
+        require(message.get("dashboardProtocol") == DASHBOARD_DELTA_PROTOCOL)
+        val rawRevision = message.get("revision")
+        require(rawRevision is Int || rawRevision is Long)
+        val revision = (rawRevision as Number).toLong()
+        require(revision > 0L)
         when (message.optString("type")) {
             "dashboard.snapshot" -> {
                 val sessionPages = message.getJSONObject("sessionPages")
-                val sessions = if (revision != null) {
-                    message.getJSONArray("sessions").let { array ->
-                        List(array.length()) { i -> sessionsApi.parseSession(array.getJSONObject(i)) }
-                    }
-                } else {
-                    message.optJSONArray("sessions").toObjectList { sessionsApi.parseSession(this) }
+                val sessions = message.getJSONArray("sessions").let { array ->
+                    List(array.length()) { i -> sessionsApi.parseSession(array.getJSONObject(i)) }
                 }
-                if (revision != null) require(sessions.map { it.id }.toSet().size == sessions.size)
+                require(sessions.map { it.id }.toSet().size == sessions.size)
                 RemoteDashboardFrame.Snapshot(
                     inventory = RemoteDashboardSnapshot(
                         devices = message.getJSONArray("connectors").toObjectList { devicesApi.parseDevice(this) },
@@ -188,10 +122,11 @@ class RealtimeApi(
                 )
             }
             "dashboard.delta" -> {
-                requireNotNull(revision)
                 val upsert = message.getJSONArray("sessionsUpsert")
                 val remove = message.getJSONArray("sessionIdsRemoved")
-                require(upsert.length() <= 64 && remove.length() <= 64 && upsert.length() + remove.length() in 1..64)
+                // A hidden subagent can legitimately produce an empty delta;
+                // the revision still advances and must be applied.
+                require(upsert.length() <= 64 && remove.length() <= 64 && upsert.length() + remove.length() <= 64)
                 val sessions = List(upsert.length()) { i -> sessionsApi.parseSession(upsert.getJSONObject(i)) }
                 val removedIds = List(remove.length()) { i ->
                     (remove.get(i) as String).also { require(it.isNotBlank()) }
@@ -204,12 +139,6 @@ class RealtimeApi(
             else -> null
         }
     }.getOrNull()
-
-    override fun parseSessionMessage(text: String): RemoteSessionEventEnvelope? {
-        val message = runCatching { JSONObject(text) }.getOrNull() ?: return null
-        if (message.optString("type") == "keepalive") return null
-        return runCatching { sessionsApi.parseSessionEvent(message) }.getOrNull()
-    }
 
     override fun openWebSocket(url: String, listener: WebSocketListener): WebSocket {
         return socketClient.newWebSocket(Request.Builder().url(url).build(), listener)

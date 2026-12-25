@@ -6,6 +6,7 @@ import com.agentary.app.api.DevicesApi
 import com.agentary.app.api.RemoteDevice
 import com.agentary.app.api.RemoteDeviceApp
 import com.agentary.app.api.RemoteDeviceAppLaunch
+import com.agentary.app.api.RemoteDeviceAppStop
 import com.agentary.app.api.RemoteDeviceMetrics
 import com.agentary.app.api.RemoteDevicePowerState
 import com.agentary.app.feature.auth.AuthSessionStore
@@ -14,10 +15,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 
-/** Device apps operations: list launchable desktop apps and launch them remotely. */
+/** Device apps operations: list launchable desktop apps, launch and stop them remotely. */
 interface DeviceAppsOperations {
     suspend fun listDeviceApps(connectorId: String): Result<List<RemoteDeviceApp>>
     suspend fun launchDeviceApp(connectorId: String, appId: String): Result<RemoteDeviceAppLaunch>
+    suspend fun stopDeviceApp(connectorId: String, appId: String): Result<RemoteDeviceAppStop> =
+        Result.failure(IllegalStateException("Stopping apps is not supported by this client."))
 }
 
 class DevicesController(
@@ -409,6 +412,27 @@ class DevicesController(
             }.recoverCatching { error ->
                 if (error is ApiException) throw error
                 throw IllegalStateException(error.message ?: "Could not launch the app.", error)
+            }
+        }
+    }
+
+    override suspend fun stopDeviceApp(
+        connectorId: String,
+        appId: String,
+    ): Result<RemoteDeviceAppStop> {
+        val auth = authSession()
+            ?: return Result.failure(IllegalStateException("Sign in again to stop apps."))
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                deviceAppsApi.stopApp(
+                    serverUrl = auth.serverUrl,
+                    authorizationToken = auth.accessToken,
+                    deviceId = connectorId,
+                    appId = appId,
+                )
+            }.recoverCatching { error ->
+                if (error is ApiException) throw error
+                throw IllegalStateException(error.message ?: "Could not stop the app.", error)
             }
         }
     }

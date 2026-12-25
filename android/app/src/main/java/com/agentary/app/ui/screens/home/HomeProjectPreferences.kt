@@ -7,7 +7,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import com.agentary.app.feature.sessions.ProjectSessionStatusFilter
 import org.json.JSONArray
 
 internal class HomeProjectPreferences(private val storage: SharedPreferences, private val key: String) {
@@ -15,46 +14,29 @@ internal class HomeProjectPreferences(private val storage: SharedPreferences, pr
         private set
     var projectsExpanded by mutableStateOf(storage.getBoolean("$key:section", true))
         private set
-    var sessionStatus by mutableStateOf(
-        ProjectSessionStatusFilter.entries.firstOrNull { it.name == storage.getString("$key:status", null) }
-            ?: ProjectSessionStatusFilter.Active,
-    )
-        private set
-    var selectedDeviceId by mutableStateOf(storage.getString("$key:device", null)?.takeIf(String::isNotBlank))
-        private set
-    var selectedAgentRuntime by mutableStateOf(storage.getString("$key:agent", null)?.takeIf(String::isNotBlank))
+    var savedProjectOrder by mutableStateOf(readProjectOrder())
         private set
 
-    fun selectSessionStatus(status: ProjectSessionStatusFilter) {
-        sessionStatus = status
-        storage.edit().putString("$key:status", status.name).apply()
-    }
-
-    fun selectDevice(id: String?) {
-        selectedDeviceId = id
-        storage.edit().apply {
-            if (id == null) remove("$key:device") else putString("$key:device", id)
-        }.apply()
-    }
-
-    fun selectAgent(runtime: String?) {
-        selectedAgentRuntime = runtime
-        storage.edit().apply {
-            if (runtime == null) remove("$key:agent") else putString("$key:agent", runtime)
-        }.apply()
-    }
-
-    fun clearFilters() {
-        sessionStatus = ProjectSessionStatusFilter.Active
-        selectedDeviceId = null
-        selectedAgentRuntime = null
-        storage.edit().putString("$key:status", ProjectSessionStatusFilter.Active.name)
-            .remove("$key:device").remove("$key:agent").apply()
+    private fun readProjectOrder(): List<String> {
+        val raw = storage.getString("$key:order", null) ?: return emptyList()
+        return runCatching {
+            val array = JSONArray(raw)
+            buildList {
+                for (index in 0 until array.length()) {
+                    array.optString(index).takeIf(String::isNotBlank)?.let(::add)
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     fun setProjectExpanded(id: String, expanded: Boolean) {
         expandedIds = if (expanded) expandedIds + id else expandedIds - id
         storage.edit().putStringSet("$key:ids", expandedIds).apply()
+    }
+
+    fun setProjectOrder(ids: List<String>) {
+        savedProjectOrder = ids
+        storage.edit().putString("$key:order", JSONArray(ids).toString()).apply()
     }
 
     fun toggleSection() {

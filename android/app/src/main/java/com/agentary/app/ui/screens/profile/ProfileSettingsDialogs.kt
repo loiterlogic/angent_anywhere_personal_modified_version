@@ -110,7 +110,7 @@ internal fun ProfileDialog(
             Text(
                 text = title,
                 color = colors.ink,
-                style = AAText.pageTitle,
+                style = AAText.sectionTitle,
             )
             content()
         }

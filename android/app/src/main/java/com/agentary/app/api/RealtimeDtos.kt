@@ -16,13 +16,21 @@ data class RemoteDashboardSnapshot(
     val serverTime: String?,
     /** Every runtime instance the user can see, across devices. */
     val runtimes: List<RemoteDeviceRuntime> = emptyList(),
+    /**
+     * When [incremental] is true these are the rows upserted/removed by the
+     * delta that produced this inventory; consumers can patch their state
+     * without rebuilding every session row.
+     */
+    val changedSessions: List<RemoteSession> = emptyList(),
+    val removedSessionIds: Set<String> = emptySet(),
+    val incremental: Boolean = false,
 )
 
 internal const val DASHBOARD_DELTA_PROTOCOL = "delta-v1"
 
 sealed interface RemoteDashboardFrame {
     data object Keepalive : RemoteDashboardFrame
-    data class Snapshot(val inventory: RemoteDashboardSnapshot, val revision: Long?) : RemoteDashboardFrame
+    data class Snapshot(val inventory: RemoteDashboardSnapshot, val revision: Long) : RemoteDashboardFrame
     data class Delta(
         val revision: Long,
         val sessionsUpsert: List<RemoteSession>,
@@ -62,6 +70,9 @@ data class RemoteSessionEventPayload(
     val permissionCatalog: RemoteRuntimePermissionCatalog? = null,
     val eventCursor: String? = null,
     val queue: RemoteSessionQueueState? = null,
+    /** `runtime.usage.updated`: `{sessionId, usage, updatedAt}`. */
+    val usage: RemoteSessionUsage? = null,
+    val updatedAt: String? = null,
 )
 
 data class RemoteEventRecoveryResponse(

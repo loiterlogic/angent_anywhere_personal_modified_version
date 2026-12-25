@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="dashboard_cached">Showing saved sessions and projects. Some actions are unavailable until refreshed.</string>
-    <string name="dashboard_realtime_unavailable">Live updates are unavailable. The list may be out of date.</string>
-    <string name="dashboard_unavailable">Could not refresh the dashboard.</string>
+    <string name="dashboard_cached">Offline · cached</string>
+    <string name="dashboard_realtime_unavailable">Live updates unavailable</string>
+    <string name="dashboard_unavailable">Could not refresh</string>
     <string name="dashboard_retry">Retry</string>
     <string name="dashboard_retrying">Refreshing…</string>
     <string name="dashboard_load_more">Load more sessions</string>

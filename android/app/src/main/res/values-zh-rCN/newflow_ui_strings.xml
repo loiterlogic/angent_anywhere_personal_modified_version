@@ -2,7 +2,12 @@
 <resources>
     <string name="newflow_file_preview_empty_source">文件为空。</string>
     <string name="new_session_first_task">首个任务（可选）</string>
-    <string name="new_session_first_task_hint">写下要交给 Agent 的第一件事</string>
+    <string name="new_session_first_task_placeholder">描述任务</string>
     <string name="new_session_model_and_permissions">模型与执行权限</string>
     <string name="new_session_adjust">调整</string>
+    <string name="new_session_no_projects_short">暂无项目</string>
+    <string name="new_session_no_online_agent_short">无在线设备</string>
+    <string name="new_session_no_attached_agents_short">无可用 Agent</string>
+    <string name="new_session_no_available_agents_short">无在线 Agent</string>
+    <string name="new_session_catalog_stale_short">选项已过期</string>
 </resources>

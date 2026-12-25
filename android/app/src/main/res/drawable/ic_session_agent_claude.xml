@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Claude Code: Anthropic's rounded eight-ray spark with a hollow centre. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="16dp"
+    android:height="16dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M13.35 8.90 L12.55 1.20 A0.55 0.55 0 0 1 11.45 1.20 L10.65 8.90 A1.35 1.35 0 0 1 13.35 8.90 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M15.15 10.76 L19.18 5.60 A0.55 0.55 0 0 1 18.40 4.82 L13.24 8.85 A1.35 1.35 0 0 1 15.15 10.76 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M15.10 13.35 L22.80 12.55 A0.55 0.55 0 0 1 22.80 11.45 L15.10 10.65 A1.35 1.35 0 0 1 15.10 13.35 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M13.24 15.15 L18.40 19.18 A0.55 0.55 0 0 1 19.18 18.40 L15.15 13.24 A1.35 1.35 0 0 1 13.24 15.15 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.65 15.10 L11.45 22.80 A0.55 0.55 0 0 1 12.55 22.80 L13.35 15.10 A1.35 1.35 0 0 1 10.65 15.10 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8.85 13.24 L4.82 18.40 A0.55 0.55 0 0 1 5.60 19.18 L10.76 15.15 A1.35 1.35 0 0 1 8.85 13.24 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8.90 10.65 L1.20 11.45 A0.55 0.55 0 0 1 1.20 12.55 L8.90 13.35 A1.35 1.35 0 0 1 8.90 10.65 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.76 8.85 L5.60 4.82 A0.55 0.55 0 0 1 4.82 5.60 L8.85 10.76 A1.35 1.35 0 0 1 10.76 8.85 Z" />
+</vector>

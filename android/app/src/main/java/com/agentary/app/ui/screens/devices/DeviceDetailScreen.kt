@@ -1,14 +1,7 @@
 package com.agentary.app.ui.screens.devices
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,11 +16,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,7 +33,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -51,48 +42,37 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentary.app.R
-import com.agentary.app.feature.devices.DeviceDetailState
 import com.agentary.app.feature.devices.DeviceAgentOperations
 import com.agentary.app.feature.devices.DeviceAppsOperations
-import com.agentary.app.feature.devices.DeviceMetricsOperations
+import com.agentary.app.feature.devices.DeviceDataCache
 import com.agentary.app.feature.devices.DeviceMetricsController
-import com.agentary.app.feature.devices.DevicePowerOperations
+import com.agentary.app.feature.devices.DeviceMetricsOperations
 import com.agentary.app.feature.devices.DevicePowerController
+import com.agentary.app.feature.devices.DevicePowerOperations
 import com.agentary.app.feature.devices.DeviceRuntime
-import com.agentary.app.feature.devices.deviceDetailState
 import com.agentary.app.feature.devices.DeviceSettingsOperations
 import com.agentary.app.feature.devices.DeviceSettingsState
+import com.agentary.app.feature.devices.deviceDetailState
 import com.agentary.app.feature.devices.hasDeviceSettings
 import com.agentary.app.feature.sessions.SessionsState
-import com.agentary.app.feature.sessions.SessionBatchUpdate
 import com.agentary.app.model.AgentDevice
-import com.agentary.app.model.AgentSession
 import com.agentary.app.navigation.AppDestination
-import com.agentary.app.ui.designsystem.AAMotion
 import com.agentary.app.ui.designsystem.AASpace
 import com.agentary.app.ui.designsystem.AAText
 import com.agentary.app.ui.designsystem.AAToastHost
 import com.agentary.app.ui.designsystem.AAToastVisuals
-import com.agentary.app.ui.designsystem.AAUnderlineTabs
 import com.agentary.app.ui.designsystem.AuthErrorNotice
 import com.agentary.app.ui.designsystem.BackIconButton
 import com.agentary.app.ui.designsystem.LocalAAColors
 import com.agentary.app.ui.designsystem.ScreenScaffold
-import com.agentary.app.ui.designsystem.aaSpec
 import com.agentary.app.ui.designsystem.noRippleClickable
 import com.composables.icons.lucide.ChevronLeft
-import com.composables.icons.lucide.Check
-import com.composables.icons.lucide.Circle
-import com.composables.icons.lucide.CircleCheck
-import com.composables.icons.lucide.List as ListIcon
-import com.composables.icons.lucide.Lucide
 import com.composables.icons.lucide.Ellipsis
+import com.composables.icons.lucide.Lucide
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
-
-private enum class DeviceSessionsFilter { Active, Archived, All }
 
 @Composable
 fun DeviceDetailScreen(
@@ -100,7 +80,6 @@ fun DeviceDetailScreen(
     state: SessionsState,
     selectedDeviceId: String?,
     backDestination: AppDestination = AppDestination.Devices,
-    onOpenSession: (AgentSession) -> Unit,
     onRenameDevice: suspend (String, String) -> Result<AgentDevice>,
     onDeleteDevice: suspend (String) -> Result<Unit>,
     agentOperations: DeviceAgentOperations,
@@ -108,12 +87,9 @@ fun DeviceDetailScreen(
     appsOperations: DeviceAppsOperations? = null,
     metricsOperations: DeviceMetricsOperations,
     powerOperations: DevicePowerOperations,
-    /** Changes when Agents may have changed elsewhere, e.g. in the setup sheet over this page. */
-    agentsRefreshKey: Long = 0L,
-    onBulkSetSessionsArchived: suspend (List<String>, Boolean) -> Result<SessionBatchUpdate>,
-    onArchiveAllDeviceSessions: suspend (String, Boolean, String) -> Result<List<AgentSession>>,
     appVisible: Boolean = true,
     dashboardRuntimes: List<DeviceRuntime>? = null,
+    deviceDataCache: DeviceDataCache? = null,
 ) {
     val context = LocalContext.current
     val detail = remember(state, selectedDeviceId) { state.deviceDetailState(selectedDeviceId) }
@@ -132,33 +108,38 @@ fun DeviceDetailScreen(
     }
     val agentsVisible = appVisible && "agents" in visibleSections
     val metricsVisible = appVisible && "device-metrics" in visibleSections
-    val powerVisible = appVisible && "device-power" in visibleSections
-    val settingsVisible = appVisible && "device-settings" in visibleSections
     val agentsController = detail.device?.let { device ->
         rememberDeviceAgentsController(
             device.id, device.online, agentOperations,
             visible = agentsVisible,
             dashboardRuntimes = dashboardRuntimes,
-            refreshKey = agentsRefreshKey,
+            cache = deviceDataCache,
         )
     }
-    val metricsController = remember(detail.device?.id, metricsOperations) { DeviceMetricsController(metricsOperations) }
+    val metricsController = remember(detail.device?.id, metricsOperations, deviceDataCache) {
+        DeviceMetricsController(
+            metricsOperations,
+            cache = deviceDataCache,
+            initialConnectorId = detail.device?.id,
+        )
+    }
     val powerController = detail.device?.let { device ->
         remember(device.id, powerOperations) { DevicePowerController(device.id, powerOperations.bindCurrentPowerSession()) }
     }
-    val livePower = powerVisible && detail.device?.online == true
-    LaunchedEffect(powerController, livePower) {
-        powerController?.setAvailable(livePower)
-        if (livePower) powerController?.refresh()
+    val actionsLivePower = actionsSheetOpen && detail.device?.online == true
+    LaunchedEffect(powerController, actionsLivePower) {
+        powerController?.setAvailable(actionsLivePower)
+        if (actionsLivePower) powerController?.refresh()
     }
-    var sessionsFilter by remember(selectedDeviceId) { mutableStateOf(DeviceSessionsFilter.Active) }
-    var sessionSelectMode by remember(selectedDeviceId) { mutableStateOf(false) }
-    var selectedSessionIds by remember(selectedDeviceId) { mutableStateOf(setOf<String>()) }
-    var sessionBulkBusy by remember { mutableStateOf(false) }
-    var sessionBulkMessage by remember { mutableStateOf<String?>(null) }
-    var pendingArchiveAll by remember { mutableStateOf<DeviceArchiveAllRequest?>(null) }
     val settingsDeviceId = detail.device?.takeIf { it.hasDeviceSettings }?.id
-    var deviceSettingsState by remember(settingsDeviceId, deviceSettings) { mutableStateOf(DeviceSettingsState()) }
+    var deviceSettingsState by remember(settingsDeviceId, deviceSettings, deviceDataCache) {
+        mutableStateOf(
+            settingsDeviceId
+                ?.let { id -> deviceDataCache?.settings(id) }
+                ?.let { DeviceSettingsState(settings = it) }
+                ?: DeviceSettingsState(),
+        )
+    }
 
     fun showToast(message: String, isError: Boolean = false) {
         scope.launch {
@@ -167,33 +148,38 @@ fun DeviceDetailScreen(
         }
     }
 
-    suspend fun loadDeviceSettings(connectorId: String) {
+    suspend fun loadDeviceSettings(connectorId: String, quiet: Boolean = false) {
         if (deviceSettingsState.loading || deviceSettingsState.saving) return
-        deviceSettingsState = deviceSettingsState.loadStarted()
+        if (!quiet || deviceSettingsState.settings == null) {
+            deviceSettingsState = deviceSettingsState.loadStarted()
+        }
         try {
             val result = deviceSettings.getDeviceSettings(connectorId)
             currentCoroutineContext().ensureActive()
-            result.onSuccess { deviceSettingsState = deviceSettingsState.loaded(it) }
-                .onFailure { deviceSettingsState = deviceSettingsState.loadFailed() }
+            result.onSuccess {
+                deviceSettingsState = deviceSettingsState.loaded(it)
+                deviceDataCache?.putSettings(connectorId, it.settings)
+            }.onFailure { deviceSettingsState = deviceSettingsState.loadFailed() }
         } finally {
             if (deviceSettingsState.loading) deviceSettingsState = deviceSettingsState.copy(loading = false)
         }
     }
 
-    LaunchedEffect(settingsDeviceId, deviceSettings, settingsVisible) {
-        if (settingsVisible && deviceSettingsState.settings == null && !deviceSettingsState.loadFailed) {
-            settingsDeviceId?.let { loadDeviceSettings(it) }
+    LaunchedEffect(settingsDeviceId, deviceSettings, deviceDataCache, actionsSheetOpen) {
+        if (actionsSheetOpen && !deviceSettingsState.loadFailed) {
+            settingsDeviceId?.let { loadDeviceSettings(it, quiet = deviceSettingsState.settings != null) }
         }
     }
 
     fun setConfirmQuitOnShutdown(connectorId: String, value: Boolean) {
-        if (!settingsVisible || !deviceSettingsState.canEdit) return
+        if (!actionsSheetOpen || !deviceSettingsState.canEdit) return
         val previous = deviceSettingsState.settings
         deviceSettingsState = deviceSettingsState.saveStarted(value)
         scope.launch {
             deviceSettings.updateDeviceSettings(connectorId, value)
                 .onSuccess { result ->
                     deviceSettingsState = deviceSettingsState.saved(result)
+                    connectorId.let { deviceDataCache?.putSettings(it, result.settings) }
                     if (result.delivered == false) {
                         showToast(context.getString(R.string.device_settings_saved_offline))
                     }
@@ -208,45 +194,18 @@ fun DeviceDetailScreen(
     fun confirmCurrentAction() {
         val action = confirmAction ?: return
         val device = detail.device ?: return
-        if (actionBusy) return
+        if (actionBusy || action !is DeviceConfirmAction.DeleteDevice) return
         actionBusy = true
         actionError = null
         scope.launch {
-            when (action) {
-                DeviceConfirmAction.DeleteDevice -> {
-                    onDeleteDevice(device.id)
-                        .onSuccess {
-                            confirmAction = null
-                            actionError = null
-                        }
-                        .onFailure { error ->
-                            actionError = error.message ?: context.getString(R.string.device_detail_delete_failed)
-                        }
+            onDeleteDevice(device.id)
+                .onSuccess {
+                    confirmAction = null
+                    actionError = null
                 }
-                // The Agent panel confirms its own deletions.
-                is DeviceConfirmAction.DeleteRuntimeConfig -> Unit
-                is DeviceConfirmAction.ArchiveAllSessions -> {
-                    val request = pendingArchiveAll ?: return@launch
-                    onArchiveAllDeviceSessions(device.id, request.archived, request.scope)
-                        .onSuccess { sessions ->
-                            confirmAction = null
-                            pendingArchiveAll = null
-                            actionError = null
-                            sessionSelectMode = false
-                            selectedSessionIds = emptySet()
-                            sessionBulkMessage = null
-                            showToast(
-                                context.getString(
-                                    if (request.archived) R.string.device_detail_archived_sessions_toast else R.string.device_detail_unarchived_sessions_toast,
-                                    sessions.size,
-                                ),
-                            )
-                        }
-                        .onFailure { error ->
-                            actionError = error.message ?: context.getString(R.string.device_detail_update_sessions_failed)
-                        }
+                .onFailure { error ->
+                    actionError = error.message ?: context.getString(R.string.device_detail_delete_failed)
                 }
-            }
             actionBusy = false
         }
     }
@@ -293,104 +252,16 @@ fun DeviceDetailScreen(
                                 DeviceMetricsSection(device.id, device.online, metricsController, metricsVisible)
                             }
                         }
-                        item("device-power") {
-                            if (powerController != null) key(device.id) {
-                                DevicePowerSection(device.online, livePower, powerController)
-                            }
-                        }
                     }
                     agentsController?.let { controller ->
                         item("agents") {
-                            DeviceAgentsPanel(
+                            DeviceAgentsStatusPanel(
                                 controller = controller,
-                                online = detail.device.online,
+                                online = detail.device?.online == true,
                                 onMessage = ::showToast,
                                 scope = scope,
                             )
                         }
-                    }
-                    settingsDeviceId?.let { connectorId ->
-                        item("device-settings") {
-                            DeviceSettingsSection(
-                                state = deviceSettingsState,
-                                onConfirmQuitOnShutdownChange = { setConfirmQuitOnShutdown(connectorId, it) },
-                                onRetry = { if (settingsVisible) scope.launch { loadDeviceSettings(connectorId) } },
-                            )
-                        }
-                    }
-                    item("sessions") {
-                        SessionsSection(
-                            detail = detail,
-                            selectedFilter = sessionsFilter,
-                            selectMode = sessionSelectMode,
-                            selectedIds = selectedSessionIds,
-                            busy = sessionBulkBusy,
-                            message = sessionBulkMessage,
-                            onFilterSelected = {
-                                sessionsFilter = it
-                                selectedSessionIds = emptySet()
-                                sessionBulkMessage = null
-                            },
-                            onToggleSelectMode = {
-                                sessionSelectMode = !sessionSelectMode
-                                selectedSessionIds = emptySet()
-                                sessionBulkMessage = null
-                            },
-                            onToggleSession = { sessionId ->
-                                selectedSessionIds = if (sessionId in selectedSessionIds) {
-                                    selectedSessionIds - sessionId
-                                } else {
-                                    selectedSessionIds + sessionId
-                                }
-                            },
-                            onSelectAll = { visibleSessions ->
-                                selectedSessionIds = if (visibleSessions.isNotEmpty() && visibleSessions.all { it.id in selectedSessionIds }) {
-                                    emptySet()
-                                } else {
-                                    visibleSessions.map { it.id }.toSet()
-                                }
-                            },
-                            onOpenSession = onOpenSession,
-                            onBulkArchive = { visibleSessions ->
-                                if (sessionBulkBusy || selectedSessionIds.isEmpty()) return@SessionsSection
-                                val targetArchived = targetArchivedForSelection(sessionsFilter, visibleSessions, selectedSessionIds)
-                                sessionBulkBusy = true
-                                sessionBulkMessage = null
-                                scope.launch {
-                                    onBulkSetSessionsArchived(selectedSessionIds.toList(), targetArchived)
-                                        .onSuccess { update ->
-                                            sessionSelectMode = false
-                                            selectedSessionIds = emptySet()
-                                            sessionBulkMessage = update.notFound.takeIf { it.isNotEmpty() }?.let {
-                                                context.getString(R.string.device_detail_sessions_not_found, it.size)
-                                            }
-                                            showToast(
-                                                context.getString(
-                                                    if (targetArchived) R.string.device_detail_archived_sessions_toast else R.string.device_detail_unarchived_sessions_toast,
-                                                    update.sessions.size,
-                                                ),
-                                            )
-                                        }
-                                        .onFailure { error ->
-                                            sessionBulkMessage = error.message ?: context.getString(R.string.device_detail_update_sessions_failed)
-                                        }
-                                    sessionBulkBusy = false
-                                }
-                            },
-                            onArchiveAll = { visibleSessions ->
-                                if (visibleSessions.isEmpty() || sessionBulkBusy) return@SessionsSection
-                                val archived = sessionsFilter != DeviceSessionsFilter.Archived
-                                val scope = sessionsFilter.archiveScope()
-                                val scopeLabel = context.getString(sessionsFilter.archiveScopeLabelRes())
-                                pendingArchiveAll = DeviceArchiveAllRequest(archived = archived, scope = scope)
-                                actionError = null
-                                confirmAction = DeviceConfirmAction.ArchiveAllSessions(
-                                    deviceName = detail.device?.name.orEmpty(),
-                                    archived = archived,
-                                    scopeLabel = scopeLabel,
-                                )
-                            },
-                        )
                     }
                 }
             }
@@ -418,23 +289,35 @@ fun DeviceDetailScreen(
         )
     }
 
-    if (actionsSheetOpen && detail.device != null) {
-        DeviceActionsSheet(
-            device = detail.device,
-            onDismiss = { actionsSheetOpen = false },
-            onRenameDevice = onRenameDevice,
-            onDeleteDevice = {
-                actionsSheetOpen = false
-                actionError = null
-                confirmAction = DeviceConfirmAction.DeleteDevice
-            },
-            onOpenApps = appsOperations?.let {
-                {
+    detail.device?.let { device ->
+        if (actionsSheetOpen) {
+            DeviceActionsSheet(
+                device = device,
+                onDismiss = { actionsSheetOpen = false },
+                onRenameDevice = onRenameDevice,
+                onDeleteDevice = {
                     actionsSheetOpen = false
-                    appsSheetOpen = true
-                }
-            },
-        )
+                    actionError = null
+                    confirmAction = DeviceConfirmAction.DeleteDevice
+                },
+                onOpenApps = appsOperations?.let {
+                    {
+                        actionsSheetOpen = false
+                        appsSheetOpen = true
+                    }
+                },
+                online = device.online,
+                powerAvailable = actionsLivePower,
+                powerController = powerController,
+                settingsState = settingsDeviceId?.let { deviceSettingsState },
+                onConfirmQuitOnShutdownChange = { value ->
+                    settingsDeviceId?.let { setConfirmQuitOnShutdown(it, value) }
+                },
+                onRetryDeviceSettings = {
+                    settingsDeviceId?.let { id -> if (actionsSheetOpen) scope.launch { loadDeviceSettings(id) } }
+                },
+            )
+        }
     }
 
     if (appsSheetOpen && detail.device != null && appsOperations != null) {
@@ -442,15 +325,10 @@ fun DeviceDetailScreen(
             device = detail.device,
             appsOperations = appsOperations,
             onDismiss = { appsSheetOpen = false },
+            cache = deviceDataCache,
         )
     }
-
 }
-
-private data class DeviceArchiveAllRequest(
-    val archived: Boolean,
-    val scope: String,
-)
 
 @Composable
 private fun MissingDevice(onBack: () -> Unit) {
@@ -467,13 +345,7 @@ private fun MissingDevice(onBack: () -> Unit) {
         Text(
             text = stringResource(R.string.device_detail_not_found),
             color = colors.ink,
-            style = AAText.display,
-        )
-        Spacer(Modifier.height(AASpace.Sm))
-        Text(
-            text = stringResource(R.string.device_detail_refresh_try_again),
-            color = colors.muted,
-            style = AAText.body,
+            style = AAText.pageTitle,
         )
     }
 }
@@ -490,7 +362,7 @@ private fun DeviceDetailHeader(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(64.dp),
+            .height(54.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -500,21 +372,14 @@ private fun DeviceDetailHeader(
             danger = false,
             onClick = onBack,
         )
-        Row(
+        Text(
+            text = device.name,
             modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(9.dp),
-        ) {
-            Text(
-                text = device.name,
-                modifier = Modifier.weight(1f, fill = false),
-                color = colors.ink,
-                style = AAText.pageTitle,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            DeviceStatusLabel(online = device.online)
-        }
+            color = colors.ink,
+            style = AAText.pageTitle,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         RoundIconAction(
             icon = Lucide.Ellipsis,
             contentDescription = stringResource(R.string.device_detail_device_actions),
@@ -522,288 +387,6 @@ private fun DeviceDetailHeader(
             onClick = onMore,
         )
     }
-}
-
-@Composable
-private fun DeviceStatusLabel(online: Boolean) {
-    val colors = LocalAAColors.current
-    val statusColor by animateColorAsState(
-        targetValue = if (online) colors.signalLive else colors.muted,
-        animationSpec = aaSpec(AAMotion.fade()),
-        label = "device-status-color",
-    )
-
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Icon(
-            imageVector = if (online) Lucide.CircleCheck else Lucide.Circle,
-            contentDescription = null,
-            tint = if (online) statusColor else statusColor.copy(alpha = 0.4f),
-            modifier = Modifier.size(16.dp),
-        )
-        Text(
-            text = if (online) stringResource(R.string.devices_online) else stringResource(R.string.devices_offline),
-            color = statusColor,
-            style = AAText.caption,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun SessionsSection(
-    detail: DeviceDetailState,
-    selectedFilter: DeviceSessionsFilter,
-    selectMode: Boolean,
-    selectedIds: Set<String>,
-    busy: Boolean,
-    message: String?,
-    onFilterSelected: (DeviceSessionsFilter) -> Unit,
-    onToggleSelectMode: () -> Unit,
-    onToggleSession: (String) -> Unit,
-    onSelectAll: (List<AgentSession>) -> Unit,
-    onOpenSession: (AgentSession) -> Unit,
-    onBulkArchive: (List<AgentSession>) -> Unit,
-    onArchiveAll: (List<AgentSession>) -> Unit,
-) {
-    val sessions = remember(detail.activeSessions, detail.archivedSessions, selectedFilter) {
-        when (selectedFilter) {
-            DeviceSessionsFilter.Active -> detail.activeSessions
-            DeviceSessionsFilter.Archived -> detail.archivedSessions
-            DeviceSessionsFilter.All -> (detail.activeSessions + detail.archivedSessions).sortedByDescending { it.sortKey }
-        }
-    }
-    val selectedCount = sessions.count { it.id in selectedIds }
-    val allSelected = sessions.isNotEmpty() && sessions.all { it.id in selectedIds }
-
-    SectionBlock(
-        title = stringResource(R.string.device_detail_sessions_section),
-        action = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MiniTextAction(
-                    label = if (selectMode) stringResource(R.string.common_cancel) else stringResource(R.string.common_select),
-                    enabled = sessions.isNotEmpty() && !busy,
-                    onClick = onToggleSelectMode,
-                )
-                if (!selectMode) {
-                    MiniTextAction(
-                        label = if (selectedFilter == DeviceSessionsFilter.Archived) {
-                            stringResource(R.string.device_detail_unarchive_all)
-                        } else {
-                            stringResource(R.string.device_detail_archive_all)
-                        },
-                        enabled = sessions.isNotEmpty() && !busy,
-                        onClick = { onArchiveAll(sessions) },
-                    )
-                }
-            }
-        },
-    ) {
-        val sessionFilters = listOf(
-            DeviceSessionsFilter.Active,
-            DeviceSessionsFilter.Archived,
-            DeviceSessionsFilter.All,
-        )
-        AAUnderlineTabs(
-            labels = listOf(
-                stringResource(R.string.home_tab_active),
-                stringResource(R.string.home_tab_archived),
-                stringResource(R.string.common_all),
-            ),
-            selectedIndex = sessionFilters.indexOf(selectedFilter),
-            onSelect = { index -> onFilterSelected(sessionFilters[index]) },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 8.dp),
-        )
-        if (selectMode) {
-            AnimatedVisibility(
-                visible = true,
-                enter = fadeIn(animationSpec = aaSpec(AAMotion.fade())) +
-                    expandVertically(animationSpec = aaSpec(AAMotion.accordion())),
-            ) {
-                SessionBulkBar(
-                    allSelected = allSelected,
-                    selectedCount = selectedCount,
-                    actionLabel = bulkActionLabel(selectedFilter, sessions, selectedIds),
-                    busy = busy,
-                    enabled = selectedCount > 0,
-                    onSelectAll = { onSelectAll(sessions) },
-                    onAction = { onBulkArchive(sessions) },
-                )
-            }
-        }
-        message?.let {
-            Text(
-                text = it,
-                color = LocalAAColors.current.muted,
-                style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
-                modifier = Modifier.padding(top = 2.dp, bottom = 2.dp),
-            )
-        }
-        if (sessions.isEmpty()) {
-            EmptyText(
-                when (selectedFilter) {
-                    DeviceSessionsFilter.Active -> stringResource(R.string.device_detail_no_active_sessions)
-                    DeviceSessionsFilter.Archived -> stringResource(R.string.device_detail_no_archived_sessions)
-                    DeviceSessionsFilter.All -> stringResource(R.string.device_detail_no_sessions)
-                },
-            )
-        } else {
-            sessions.forEachIndexed { index, session ->
-                SessionDetailRow(
-                    session = session,
-                    selectMode = selectMode,
-                    selected = session.id in selectedIds,
-                    onClick = {
-                        if (selectMode) onToggleSession(session.id) else onOpenSession(session)
-                    },
-                )
-                if (index != sessions.lastIndex) SessionDivider()
-            }
-        }
-    }
-}
-
-@Composable
-private fun SessionBulkBar(
-    allSelected: Boolean,
-    selectedCount: Int,
-    actionLabel: String,
-    busy: Boolean,
-    enabled: Boolean,
-    onSelectAll: () -> Unit,
-    onAction: () -> Unit,
-) {
-    val colors = LocalAAColors.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(colors.subtle)
-            .border(1.dp, colors.border, RoundedCornerShape(8.dp))
-            .padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .heightIn(min = AASpace.Touch)
-                .noRippleClickable(enabled = !busy, onClick = onSelectAll),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            SelectionCircle(selected = allSelected)
-            Text(
-                text = stringResource(R.string.common_all),
-                color = colors.muted,
-                style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
-            )
-        }
-        Text(
-            text = stringResource(R.string.device_detail_selected_count, selectedCount),
-            modifier = Modifier.weight(1f),
-            color = colors.faint,
-            style = AAText.numeric,
-            maxLines = 1,
-        )
-        MiniTextAction(
-            label = if (busy) stringResource(R.string.common_working) else actionLabel,
-            enabled = enabled && !busy,
-            primary = true,
-            onClick = onAction,
-        )
-    }
-}
-
-@Composable
-private fun SessionDetailRow(
-    session: AgentSession,
-    selectMode: Boolean,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = LocalAAColors.current
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(52.dp)
-            .noRippleClickable(onClick = onClick)
-            .padding(vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        if (selectMode) {
-            AnimatedVisibility(
-                visible = true,
-                enter = fadeIn(animationSpec = aaSpec(AAMotion.fade())) +
-                    expandHorizontally(animationSpec = aaSpec(AAMotion.accordion())),
-            ) {
-                SelectionCircle(selected = selected)
-            }
-        }
-        Icon(
-            imageVector = Lucide.ListIcon,
-            contentDescription = null,
-            tint = colors.faint,
-            modifier = Modifier.size(16.dp),
-        )
-        Text(
-            text = session.title,
-            modifier = Modifier.weight(1f),
-            color = colors.inkSoft,
-            style = AAText.cardTitle,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = session.updatedAtLabel.ifBlank { stringResource(R.string.common_now) },
-            color = colors.faint,
-            style = AAText.caption,
-            maxLines = 1,
-        )
-    }
-}
-
-@Composable
-private fun SelectionCircle(selected: Boolean) {
-    val colors = LocalAAColors.current
-    val fill = if (selected) colors.primaryAction else Color.Transparent
-    val border = if (selected) fill else colors.border
-
-    Box(
-        modifier = Modifier
-            .size(20.dp)
-            .clip(CircleShape)
-            .background(fill)
-            .border(1.dp, border, CircleShape),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (selected) {
-            Icon(
-                imageVector = Lucide.Check,
-                contentDescription = null,
-                tint = colors.onPrimaryAction,
-                modifier = Modifier.size(16.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun SessionDivider() {
-    val colors = LocalAAColors.current
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(1.dp)
-            .background(colors.border),
-    )
 }
 
 @Composable
@@ -834,8 +417,8 @@ internal fun SectionBlock(
 private fun SectionTitle(title: String) {
     Text(
         text = title,
-        color = LocalAAColors.current.faint,
-        style = AAText.label,
+        color = LocalAAColors.current.ink,
+        style = AAText.sectionTitle,
         maxLines = 1,
     )
 }
@@ -860,74 +443,6 @@ internal fun DetailDivider() {
             .height(1.dp)
             .background(LocalAAColors.current.border),
     )
-}
-
-@Composable
-private fun MiniTextAction(
-    label: String,
-    enabled: Boolean,
-    primary: Boolean = false,
-    onClick: () -> Unit,
-) {
-    val colors = LocalAAColors.current
-    val surface = if (primary) colors.primaryAction else colors.subtle
-    val content = if (primary) colors.onPrimaryAction else colors.ink
-
-    Box(
-        modifier = Modifier
-            .heightIn(min = AASpace.Touch)
-            .clip(CircleShape)
-            .background(surface.copy(alpha = if (enabled) 1f else 0.45f))
-            .noRippleClickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 11.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = content.copy(alpha = if (enabled) 1f else 0.6f),
-            style = AAText.secondary.copy(fontWeight = FontWeight.SemiBold),
-            maxLines = 1,
-        )
-    }
-}
-
-private fun targetArchivedForSelection(
-    filter: DeviceSessionsFilter,
-    sessions: List<AgentSession>,
-    selectedIds: Set<String>,
-): Boolean {
-    if (filter == DeviceSessionsFilter.Archived) return false
-    if (filter == DeviceSessionsFilter.Active) return true
-    return sessions.any { it.id in selectedIds && !it.archived }
-}
-
-@Composable
-private fun bulkActionLabel(
-    filter: DeviceSessionsFilter,
-    sessions: List<AgentSession>,
-    selectedIds: Set<String>,
-): String {
-    return if (targetArchivedForSelection(filter, sessions, selectedIds)) {
-        stringResource(R.string.device_detail_archive_selected)
-    } else {
-        stringResource(R.string.device_detail_unarchive_selected)
-    }
-}
-
-private fun DeviceSessionsFilter.archiveScope(): String {
-    return when (this) {
-        DeviceSessionsFilter.Active -> "active"
-        DeviceSessionsFilter.Archived -> "archived"
-        DeviceSessionsFilter.All -> "all"
-    }
-}
-
-private fun DeviceSessionsFilter.archiveScopeLabelRes(): Int {
-    return when (this) {
-        DeviceSessionsFilter.Active -> R.string.device_detail_all_active_sessions
-        DeviceSessionsFilter.Archived -> R.string.device_detail_all_archived_sessions
-        DeviceSessionsFilter.All -> R.string.device_detail_all_sessions
-    }
 }
 
 @Composable

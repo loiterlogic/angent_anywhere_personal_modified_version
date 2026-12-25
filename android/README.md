@@ -24,12 +24,15 @@ downloads. The client supports Android 8.0+ (API 26), sessions, devices, runtime
 configuration, approvals and files through the v2 API. A self-hosted address can
 be selected in the login flow.
 
-QR sign-in stores a mobile refresh token valid for 30 days. Authenticated JSON
-and file-upload requests that return 401 refresh the access token through
-`POST /api/v2/auth/mobile-login/refresh` and retry once. Concurrent 401s share
-one refresh. A missing or rejected refresh token, or a retry that still returns
-401, sends the user back to sign-in; network and server errors preserve the
-saved session. Refreshing does not extend the original refresh-token expiry.
+WebView OAuth sign-in stores the OAuth refresh token (valid for 30 days) returned by
+`POST /api/v2/oauth/token`. Authenticated JSON and file-upload requests that return 401
+refresh the access token through the OAuth `grant_type=refresh_token` flow and retry once.
+Concurrent 401s share one refresh. A missing or rejected refresh token, or a retry that still
+returns 401, sends the user back to sign-in; network and server errors preserve the saved
+session. Refreshing does not extend the original refresh-token expiry. Signing out revokes
+the refresh token through `POST /api/v2/oauth/revoke` when online. The old QR sign-in flow
+and `/auth/mobile-login/*` endpoints were removed; old saved sessions re-authenticate when
+their credential cannot be renewed.
 Project loading tracks the saved login independently of the access token, so a
 successful refresh keeps the request's results and clears its loading state.
 

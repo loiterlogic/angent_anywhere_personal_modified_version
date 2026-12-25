@@ -32,7 +32,6 @@ import com.agentary.app.ui.designsystem.LocalAAColors
 import com.agentary.app.ui.designsystem.noRippleClickable
 
 internal enum class NewSessionConfigurationKey {
-    Device,
     Agent,
     Model,
     Effort,
@@ -71,8 +70,6 @@ internal fun NewSessionConfigurationCard(
     val colors = LocalAAColors.current
     AASurfaceCard(
         modifier = modifier.fillMaxWidth(),
-        color = colors.raisedSurface,
-        borderColor = colors.border,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             fields.forEachIndexed { index, field ->
@@ -119,8 +116,8 @@ private fun NewSessionConfigurationRow(
         ) {
             Text(
                 text = field.label,
-                style = AAText.secondary,
-                color = colors.inkSoft.copy(alpha = 0.72f),
+                style = AAText.caption,
+                color = colors.muted,
                 maxLines = 1,
             )
             if (field.loading) {

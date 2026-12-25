@@ -1,12 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="home_app_title">Agentary</string>
     <string name="home_session_row_pinned">置顶</string>
     <string name="home_session_row_device_offline">设备离线</string>
     <string name="home_session_row_waiting_approval">待批准</string>
     <string name="home_session_row_running">运行中</string>
-    <string name="home_metrics_alert">设备指标有预警</string>
     <string name="home_undo">撤销</string>
+    <string name="home_projects_empty">暂无项目</string>
     <string name="home_approval_title">等待批准</string>
     <string name="home_approval_open">查看详情</string>
     <string name="home_approval_next">下一个</string>

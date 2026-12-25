@@ -137,11 +137,12 @@ import com.agentary.app.ui.designsystem.AAText
 import com.agentary.app.ui.designsystem.aaSpec
 import com.agentary.app.ui.designsystem.rememberReducedMotion
 import com.composables.icons.lucide.Check
+import com.composables.icons.lucide.Circle
+import com.composables.icons.lucide.CircleCheck
 import com.composables.icons.lucide.Copy
+import com.composables.icons.lucide.ListChecks
+import com.composables.icons.lucide.LoaderCircle
 
-private const val SESSION_WELCOME_WRITE_MS = 58L
-private const val SESSION_WELCOME_ERASE_MS = 22L
-private const val SESSION_WELCOME_HOLD_MS = 15_000L
 private const val LOAD_OLDER_VISIBLE_THRESHOLD = 3
 private const val RETURN_TO_LATEST_ANIMATION_WINDOW = 12
 
@@ -161,13 +162,6 @@ internal sealed interface TimelineRenderItem {
     data class Reconnect(override val messages: List<TimelineMessage>) : TimelineRenderItem {
         override val key: String = "reconnect:${messages.firstOrNull()?.id ?: "unknown"}"
     }
-
-    data class AgentCalls(
-        val parentItemId: String,
-        override val messages: List<TimelineMessage>,
-    ) : TimelineRenderItem {
-        override val key: String = "agent-calls:$parentItemId:${messages.firstOrNull()?.id ?: "unknown"}"
-    }
 }
 
 @Composable
@@ -179,9 +173,9 @@ internal fun SessionDetailLoadingState() {
             .fillMaxSize()
             .shimmer()
             .padding(horizontal = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item(key = "loading-top-space") { Spacer(Modifier.height(82.dp)) }
+        item(key = "loading-top-space") { Spacer(Modifier.height(64.dp)) }
         item(key = "loading-agent-1") {
             AgentMessageSkeleton(baseColor = baseColor, widths = listOf(0.88f, 0.72f, 0.54f))
         }
@@ -229,7 +223,7 @@ private fun UserMessageSkeleton(baseColor: Color, widthFraction: Float) {
                 .fillMaxWidth(widthFraction)
                 .height(52.dp),
             baseColor = baseColor,
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(16.dp),
         )
     }
 }
@@ -275,8 +269,6 @@ internal fun MessageList(
     planDocuments: List<PlanDocument> = emptyList(),
     planEntry: (@Composable (PlanDocument) -> Unit)? = null,
     hideMessage: (TimelineMessage) -> Boolean = { false },
-    /** Session usage for the per-turn cost line; null hides it. */
-    usageSession: com.agentary.app.api.UsageSession? = null,
     messages: List<TimelineMessage>,
     darkMode: Boolean,
     sessionId: String,
@@ -294,7 +286,7 @@ internal fun MessageList(
     noticeResponseErrors: Map<String, String> = emptyMap(),
     bottomContentPadding: Dp = 168.dp,
     /** Space the transcript keeps clear for whatever sits over its top edge. */
-    topContentPadding: Dp = 74.dp,
+    topContentPadding: Dp = 58.dp,
     hasMore: Boolean,
     loadingOlder: Boolean,
     historyError: Boolean = false,
@@ -509,7 +501,7 @@ internal fun MessageList(
                             }
                         }
                         .padding(horizontal = AASpace.Page),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     item(key = "bottom-space") { Spacer(Modifier.height(bottomContentPadding)) }
                     if (planningContent != null || planPlacement.end.isNotEmpty()) item(key = "planning") {
@@ -540,11 +532,11 @@ internal fun MessageList(
                         CompositionLocalProvider(LocalReadingMessage provides item.messages.first().id) {
                             Column(
                                 modifier = Modifier.animateItem(),
-                                verticalArrangement = Arrangement.spacedBy(7.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 // Plans that preceded this group, e.g. the plan an implementation started from.
                                 val plans = planPlacement.before[item.key].orEmpty()
-                                if (planEntry != null && plans.isNotEmpty()) Column(Modifier.padding(bottom = 9.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                if (planEntry != null && plans.isNotEmpty()) Column(Modifier.padding(bottom = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     plans.forEach { key("plan:${it.planId}:${it.revision}") { planEntry(it) } }
                                 }
                                 when (item) {
@@ -571,27 +563,11 @@ internal fun MessageList(
                                     is TimelineRenderItem.ToolRun -> ToolRunGroup(
                                         messages = item.messages,
                                         darkMode = darkMode,
-                                        workspaceRoot = workspaceRoot,
-                                        onOpenFile = onOpenFile,
-                                        loadWorkspaceImage = loadWorkspaceImage,
                                     )
                                     is TimelineRenderItem.Reconnect -> ReconnectGroup(
                                         messages = item.messages,
                                         darkMode = darkMode,
                                     )
-                                    is TimelineRenderItem.AgentCalls -> AgentCallGroup(
-                                        messages = item.messages,
-                                        darkMode = darkMode,
-                                    )
-                                }
-                                if (usageSession != null) {
-                                    agentActionsByTurnEnd[item.key]?.let { action ->
-                                        SessionTurnCost(
-                                            session = usageSession,
-                                            turnId = usageSession.turns.keys.elementAtOrNull(action.turnIndex - 1),
-                                            darkMode = darkMode,
-                                        )
-                                    }
                                 }
                                 agentActionsByTurnEnd[item.key]?.let { action ->
                                     DisableSelection {
@@ -658,28 +634,16 @@ private fun AgentReplyActions(
     action: AgentReplyAction,
     onCopyMessage: (String) -> Unit,
 ) {
-    val divider = LocalAAColors.current.border.copy(alpha = 0.5f)
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 4.dp, end = 4.dp, top = 3.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp),
+            .padding(top = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(divider),
+        MessageCopyButton(
+            darkMode = darkMode,
+            onClick = { onCopyMessage(action.copyText) },
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            MessageCopyButton(
-                darkMode = darkMode,
-                onClick = { onCopyMessage(action.copyText) },
-            )
-        }
     }
 }
 
@@ -690,14 +654,12 @@ internal fun groupTimelineMessages(
     val result = mutableListOf<TimelineRenderItem>()
     val pendingTools = mutableListOf<TimelineMessage>()
     val pendingReconnects = mutableListOf<TimelineMessage>()
-    val pendingAgentCalls = mutableListOf<TimelineMessage>()
-    var pendingAgentParentId: String? = null
 
     fun flushTools() {
-        when (pendingTools.size) {
-            0 -> Unit
-            1 -> result += TimelineRenderItem.Single(pendingTools.first())
-            else -> result += TimelineRenderItem.ToolRun(pendingTools.toList())
+        if (pendingTools.isNotEmpty()) {
+            // Reasoning, commands, file changes and tool calls collapse into one
+            // summary line; their detail is not rendered on the phone.
+            result += TimelineRenderItem.ToolRun(pendingTools.toList())
         }
         pendingTools.clear()
     }
@@ -711,45 +673,19 @@ internal fun groupTimelineMessages(
         pendingReconnects.clear()
     }
 
-    fun flushAgentCalls() {
-        val parentItemId = pendingAgentParentId
-        if (pendingAgentCalls.size >= 2 && parentItemId != null) {
-            result += TimelineRenderItem.AgentCalls(parentItemId, pendingAgentCalls.toList())
-        } else {
-            pendingAgentCalls.forEach { result += TimelineRenderItem.Single(it) }
-        }
-        pendingAgentCalls.clear()
-        pendingAgentParentId = null
-    }
-
     for (message in messages) {
-        val agentParentId = message.agentCall
-            ?.parentItemId
-            ?.takeIf(String::isNotBlank)
-        if (agentParentId != null && message.sourceItemId !in interactionTargetIds) {
-            flushReconnects()
-            flushTools()
-            if (pendingAgentParentId != null && pendingAgentParentId != agentParentId) {
-                flushAgentCalls()
-            }
-            pendingAgentParentId = agentParentId
-            pendingAgentCalls += message
-        } else if (message.isReconnectError() && message.sourceItemId !in interactionTargetIds) {
-            flushAgentCalls()
+        if (message.isReconnectError() && message.sourceItemId !in interactionTargetIds) {
             flushTools()
             pendingReconnects += message
         } else if (message.isToolRunItem() && message.sourceItemId !in interactionTargetIds) {
-            flushAgentCalls()
             flushReconnects()
             pendingTools += message
         } else {
-            flushAgentCalls()
             flushReconnects()
             flushTools()
             result += TimelineRenderItem.Single(message)
         }
     }
-    flushAgentCalls()
     flushReconnects()
     flushTools()
     return result
@@ -870,187 +806,39 @@ private fun OlderMessagesLoadingIndicator() {
 private fun ToolRunGroup(
     messages: List<TimelineMessage>,
     darkMode: Boolean,
-    workspaceRoot: String?,
-    onOpenFile: (String) -> Unit = {},
-    loadWorkspaceImage: WorkspaceImageLoader = UnavailableWorkspaceImageLoader,
 ) {
     val colors = LocalAAColors.current
-    val primary = colors.ink
     val muted = colors.muted
-    val surface = colors.sessionTimelineActivitySurface
-    val haptic = LocalHapticFeedback.current
     val active = messages.any { it.status in setOf("pending", "running", "waiting_approval") }
     val failed = messages.any { it.status in setOf("failed", "cancelled", "interrupted") }
-    // Member identities survive append, regrouping and lazy-item disposal.
     val reading = checkNotNull(LocalTimelineReading.current)
     val members = messages.map { it.id }
     val header = "group:tools:${members.first()}"
-    val expanded = reading.groupExpanded("tools", members)
-    fun toggleExpanded() {
-        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-        reading.toggleGroup("tools", members, header)
-    }
-    val modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp).readingRegion(header)
-
-    if (!expanded) {
-        Row(
-            modifier = modifier
-                .heightIn(min = 44.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(surface)
-                .noRippleClickable(onClick = ::toggleExpanded)
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TimelineChevron(expanded = false, tint = muted)
-            Icon(
-                imageVector = Lucide.Hammer,
-                contentDescription = null,
-                tint = if (failed) colors.errorIcon else muted,
-                modifier = Modifier.size(16.dp),
-            )
-            TimelineShimmerText(
-                text = toolRunSummary(messages),
-                active = active,
-                darkMode = darkMode,
-                modifier = Modifier.weight(1f),
-                color = if (failed) LocalAAColors.current.errorIcon else muted,
-                style = AAText.code.copy(fontWeight = FontWeight.Bold),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        return
-    }
-
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+    val modifier = Modifier.fillMaxWidth().readingRegion(header)
+    // One summary line only: the tool-call detail is not rendered on the phone.
+    Row(
+        modifier = modifier
+            .heightIn(min = 44.dp)
+            .padding(horizontal = 2.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 44.dp)
-                .noRippleClickable(onClick = ::toggleExpanded)
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TimelineChevron(expanded = true, tint = muted)
-            Icon(
-                imageVector = Lucide.Hammer,
-                contentDescription = null,
-                tint = if (failed) colors.errorIcon else muted,
-                modifier = Modifier.size(16.dp),
-            )
-            TimelineShimmerText(
-                text = toolRunSummary(messages),
-                active = active,
-                darkMode = darkMode,
-                modifier = Modifier.weight(1f),
-                color = if (failed) LocalAAColors.current.errorIcon else primary,
-                style = AAText.code.copy(fontWeight = FontWeight.Bold),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        messages.forEach { message ->
-            key(message.id) {
-                ReadingMessage(message.id) {
-                    if (message.kind == TimelineMessageKind.Reasoning) {
-                        ReasoningSection(
-                            message = message,
-                            darkMode = darkMode,
-                            embedded = true,
-                        )
-                    } else if (message.kind == TimelineMessageKind.AgentCall) {
-                        AgentCallMarkerRow(message = message, darkMode = darkMode)
-                    } else {
-                        ToolActivityCard(
-                            message = message,
-                            darkMode = darkMode,
-                            embedded = true,
-                            workspaceRoot = workspaceRoot,
-                            onOpenFile = onOpenFile,
-                            loadWorkspaceImage = loadWorkspaceImage,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun AgentCallGroup(
-    messages: List<TimelineMessage>,
-    darkMode: Boolean,
-) {
-    val colors = LocalAAColors.current
-    val muted = colors.muted
-    val active = messages.any { it.status in setOf("pending", "running", "waiting_approval") }
-    val failed = messages.any { it.status in setOf("failed", "cancelled", "interrupted") }
-    val reading = checkNotNull(LocalTimelineReading.current)
-    val members = messages.map { it.id }
-    val groupKind = if (messages.first().isReconnectError()) "reconnect" else "agent-calls"
-    val header = "group:$groupKind:${members.first()}"
-    val expanded = reading.groupExpanded(groupKind, members)
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 34.dp)
-                .readingRegion(header)
-                .noRippleClickable { reading.toggleGroup(groupKind, members, header) }
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TimelineChevron(expanded = expanded, tint = muted)
-            Icon(
-                imageVector = Lucide.Bot,
-                contentDescription = null,
-                tint = if (failed) colors.errorIcon else muted,
-                modifier = Modifier.size(16.dp),
-            )
-            TimelineShimmerText(
-                text = stringResource(R.string.session_agent_call_group_summary, messages.size),
-                active = active,
-                darkMode = darkMode,
-                modifier = Modifier.weight(1f),
-                color = if (failed) colors.errorIcon else muted,
-                style = AAText.code,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (expanded) {
-            Column(
-                modifier = Modifier
-                    .padding(start = 20.dp)
-                    .drawBehind {
-                        drawLine(
-                            color = colors.faint.copy(alpha = 0.38f),
-                            start = Offset.Zero,
-                            end = Offset(0f, size.height),
-                            strokeWidth = 1.dp.toPx(),
-                        )
-                    }
-                    .padding(start = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                messages.forEach { message ->
-                    key(message.id) { ReadingMessage(message.id) { AgentCallMarkerRow(message = message, darkMode = darkMode) } }
-                }
-            }
-        }
+        Icon(
+            imageVector = Lucide.Hammer,
+            contentDescription = null,
+            tint = if (failed) colors.errorIcon else muted,
+            modifier = Modifier.size(15.dp),
+        )
+        TimelineShimmerText(
+            text = toolRunSummary(messages),
+            active = active,
+            darkMode = darkMode,
+            modifier = Modifier.weight(1f),
+            color = if (failed) colors.errorIcon else muted,
+            style = AAText.code,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1068,17 +856,17 @@ private fun AgentCallMarkerRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 34.dp)
+                .heightIn(min = 44.dp)
                 .noRippleClickable(enabled = hasDetail) { expanded = !expanded }
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 2.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 imageVector = Lucide.Bot,
                 contentDescription = null,
                 tint = if (failed) colors.errorIcon else colors.muted,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(15.dp),
             )
             TimelineShimmerText(
                 text = agentCallSummary(message),
@@ -1094,8 +882,8 @@ private fun AgentCallMarkerRow(
         }
         if (expanded) {
             Column(
-                modifier = Modifier.padding(start = 30.dp, end = 8.dp, bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(start = 24.dp, end = 4.dp, bottom = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 if (message.input.isNotBlank()) {
                     Text(text = message.input, color = colors.muted, style = AAText.caption)
@@ -1110,19 +898,16 @@ private fun AgentCallMarkerRow(
 
 @Composable
 private fun toolRunSummary(messages: List<TimelineMessage>): String {
-    val commands = messages.count { it.kind == TimelineMessageKind.Command }
     val reasoning = messages.count { it.kind == TimelineMessageKind.Reasoning }
-    val changes = messages.flatMap { it.fileChanges }
-    val fileChanges = changes.count { it.action != "add" }
-    val createdFiles = changes.count { it.action == "add" }
-    val parts = buildList {
-        if (reasoning > 0) add(stringResource(R.string.session_tool_summary_reasoning, reasoning))
-        if (commands > 0) add(stringResource(R.string.session_tool_summary_commands, commands))
-        if (fileChanges > 0) add(stringResource(R.string.session_tool_summary_changed_files, fileChanges))
-        if (createdFiles > 0) add(stringResource(R.string.session_tool_summary_created_files, createdFiles))
-    }
-    return parts.joinToString(", ").ifBlank {
-        stringResource(R.string.session_tool_summary_items, messages.size)
+    // Everything that is not a reasoning step is a tool run (command, file
+    // change, agent call, tool call); the phone shows only these two counts.
+    val commands = messages.count { it.kind != TimelineMessageKind.Reasoning }
+    return when {
+        reasoning > 0 && commands > 0 ->
+            stringResource(R.string.session_tool_summary_combined, reasoning, commands)
+        reasoning > 0 -> stringResource(R.string.session_tool_summary_reasoning, reasoning)
+        commands > 0 -> stringResource(R.string.session_tool_summary_commands, commands)
+        else -> stringResource(R.string.session_tool_summary_items, messages.size)
     }
 }
 
@@ -1140,14 +925,15 @@ private fun ReconnectGroup(messages: List<TimelineMessage>, darkMode: Boolean) {
     val first = attempts.firstOrNull()
     val last = attempts.lastOrNull()
     val range = if (first != null && last != null && first != last) "$first–$last" else last ?: messages.size.toString()
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 6.dp)
+                .heightIn(min = 44.dp)
+                .padding(horizontal = 2.dp, vertical = 4.dp)
                 .readingRegion(header)
                 .noRippleClickable { reading.toggleGroup(groupKind, members, header) },
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TimelineChevron(expanded = expanded, tint = muted)
@@ -1155,12 +941,12 @@ private fun ReconnectGroup(messages: List<TimelineMessage>, darkMode: Boolean) {
                 imageVector = Lucide.WifiOff,
                 contentDescription = null,
                 tint = muted,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(15.dp),
             )
             Text(
                 text = stringResource(R.string.session_reconnect_summary, range),
                 color = muted,
-                style = AAText.code.copy(fontWeight = FontWeight.Bold),
+                style = AAText.code,
             )
         }
         if (expanded) {
@@ -1311,6 +1097,7 @@ private fun TimelineMessageRow(
             interactionError = interaction?.noticeId?.let(noticeResponseErrors::get),
             onRespondNotice = { notice, action, input -> onRespondNotice(notice, action, input) },
         )
+        TimelineMessageKind.Plan -> PlanCard(message = message)
         TimelineMessageKind.Marker,
         TimelineMessageKind.Error,
         TimelineMessageKind.Diagnostic,
@@ -1357,7 +1144,7 @@ private fun AgentMessageContent(
     onOpenAttachment: (TimelineAttachment) -> Unit,
     onOpenFile: (String) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (message.text.isNotBlank()) {
             AgentMarkdownText(
                 message.text, darkMode, onOpenFile = onOpenFile,
@@ -1386,7 +1173,7 @@ private fun PlatformMessageContent(
     onPreviewAttachment: (TimelineAttachment) -> Unit,
     onOpenAttachment: (TimelineAttachment) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (message.text.isNotBlank()) ToolPlaceholder(message, darkMode)
         UserAttachmentStrip(
             attachments = message.attachments,
@@ -1413,8 +1200,11 @@ private fun UserBubble(
 ) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val maxBubbleWidth = maxWidth * 0.78f
-        val meta = when (message.status) {
-            "failed" -> stringResource(R.string.session_status_failed)
+        val pendingLocal = message.optimistic && message.status == "pending"
+        val meta = when {
+            message.status == "failed" -> stringResource(R.string.session_status_failed)
+            pendingLocal && message.localOutboxWaiting -> stringResource(R.string.session_local_outbox_waiting)
+            pendingLocal -> stringResource(R.string.session_sending)
             else -> ""
         }
 
@@ -1424,7 +1214,7 @@ private fun UserBubble(
         ) {
             Column(
                 horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(7.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 val hasAttachments = message.attachments.isNotEmpty()
                 val text = message.text
@@ -1452,21 +1242,21 @@ private fun UserBubble(
                             MessageCopyButton(
                                 darkMode = darkMode,
                                 onClick = { onCopyMessage(text) },
-                                modifier = Modifier.padding(bottom = 3.dp),
+                                modifier = Modifier.padding(bottom = 2.dp),
                             )
                         }
                         Box(
                             modifier = Modifier
                                 .widthIn(max = maxBubbleWidth)
-                                .clip(RoundedCornerShape(22.dp))
+                                .clip(RoundedCornerShape(16.dp))
                                 .background(LocalAAColors.current.sessionMessageBubble)
-                                .padding(horizontal = 17.dp, vertical = 13.dp),
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(
                                     text = text,
                                     color = LocalAAColors.current.sessionMessageText,
-                                    style = AAText.pageTitle.copy(fontWeight = FontWeight.Normal),
+                                    style = AAText.bubble,
                                     maxLines = if (expanded) Int.MAX_VALUE else 8,
                                     overflow = TextOverflow.Ellipsis,
                                     onTextLayout = { result ->
@@ -1599,7 +1389,7 @@ private fun UserAttachmentStrip(
     if (attachments.isEmpty()) return
     Column(
         horizontalAlignment = if (alignEnd) Alignment.End else Alignment.Start,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         attachments.forEach { attachment ->
             if (attachment.isImage) {
@@ -1636,11 +1426,11 @@ private fun UserFileAttachmentCard(
     Row(
         modifier = Modifier
             .width(224.dp)
-            .height(72.dp)
-            .clip(RoundedCornerShape(18.dp))
+            .height(64.dp)
+            .clip(RoundedCornerShape(14.dp))
             .background(colors.sessionMessageBubble)
             .noRippleClickable(onClick = onOpen)
-            .padding(10.dp),
+            .padding(8.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1676,6 +1466,81 @@ private fun UserFileAttachmentCard(
 }
 
 @Composable
+private fun PlanCard(message: TimelineMessage) {
+    val colors = LocalAAColors.current
+    val steps = message.planSteps
+    val completed = steps.count { it.status == "completed" }
+    val title = if (steps.isEmpty()) stringResource(R.string.session_plan_empty) else
+        stringResource(R.string.session_plan_title, completed, steps.size)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.canvas)
+            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Lucide.ListChecks,
+                contentDescription = null,
+                tint = colors.muted,
+                modifier = Modifier.size(15.dp),
+            )
+            Text(
+                text = title,
+                color = colors.ink,
+                style = AAText.cardTitle,
+            )
+        }
+        steps.forEach { step ->
+            val active = step.status == "in_progress"
+            val done = step.status == "completed"
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                when {
+                    done -> Icon(
+                        imageVector = Lucide.CircleCheck,
+                        contentDescription = null,
+                        tint = colors.noticeSuccess,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    active -> Icon(
+                        imageVector = Lucide.LoaderCircle,
+                        contentDescription = null,
+                        tint = colors.noticeWarning,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    else -> Icon(
+                        imageVector = Lucide.Circle,
+                        contentDescription = null,
+                        tint = colors.faint,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Text(
+                    text = step.title,
+                    color = when {
+                        done -> colors.muted
+                        active -> colors.ink
+                        else -> colors.inkSoft
+                    },
+                    style = AAText.body.copy(fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ReasoningSection(
     message: TimelineMessage,
     darkMode: Boolean,
@@ -1698,17 +1563,16 @@ private fun ReasoningSection(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .readingRegion("header:${message.id}")
-            .then(if (embedded) Modifier else Modifier.padding(horizontal = 4.dp)),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .readingRegion("header:${message.id}"),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 34.dp)
+                .heightIn(min = 44.dp)
                 .then(if (expandable) Modifier.noRippleClickable(onClick = ::toggleExpanded) else Modifier)
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 2.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (expandable) {
@@ -1718,19 +1582,19 @@ private fun ReasoningSection(
                 imageVector = Lucide.Sparkles,
                 contentDescription = null,
                 tint = muted,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(15.dp),
             )
             Text(
                 text = title,
                 modifier = Modifier.weight(1f),
-                color = colors.ink,
-                style = AAText.code.copy(fontWeight = TimelineActivityLabelWeight),
+                color = muted,
+                style = AAText.code,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
         }
         if (expanded && expandable) {
-            Box(modifier = Modifier.padding(start = 30.dp, end = 6.dp)) {
+            Box(modifier = Modifier.padding(start = 24.dp, end = 4.dp)) {
                 AgentMarkdownText(
                     text = segments.joinToString("\n\n"),
                     darkMode = darkMode,
@@ -1771,11 +1635,7 @@ private fun ToolActivityCard(
     onRespondNotice: (RuntimeNotice, RuntimeNoticeAction, Map<String, Any?>?) -> Unit = { _, _, _ -> },
 ) {
     val colors = LocalAAColors.current
-    val surface = colors.subtle
-    val border = colors.border
-    val primary = colors.ink
     val muted = colors.muted
-    val collapsedSurface = colors.sessionTimelineActivitySurface
     val hasDetail = message.kind == TimelineMessageKind.Command ||
         message.kind == TimelineMessageKind.FileChange ||
         (message.kind == TimelineMessageKind.ToolCall && message.hasToolCallDetail) ||
@@ -1797,18 +1657,15 @@ private fun ToolActivityCard(
     val cardModifier = Modifier
         .fillMaxWidth()
         .readingRegion("header:${message.id}")
-        .then(if (embedded) Modifier else Modifier.padding(horizontal = 4.dp))
 
     Column(
         modifier = cardModifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 34.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(collapsedSurface)
+                .heightIn(min = 44.dp)
                 .then(
                     when {
                         expandable -> Modifier.noRippleClickable { toggleExpanded() }
@@ -1818,14 +1675,14 @@ private fun ToolActivityCard(
                         else -> Modifier
                     },
                 )
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = 2.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (expandable) {
                 TimelineChevron(expanded = expanded, tint = muted)
             } else {
-                Spacer(Modifier.width(16.dp))
+                Spacer(Modifier.width(14.dp))
             }
             ToolActivityIcon(kind = message.kind, failed = failed)
             TimelineShimmerText(
@@ -1833,7 +1690,8 @@ private fun ToolActivityCard(
                 active = active,
                 darkMode = darkMode,
                 modifier = Modifier.weight(1f),
-                color = if (failed) LocalAAColors.current.errorIcon else primary,
+                color = if (failed) LocalAAColors.current.errorIcon else muted,
+                style = AAText.code,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1863,9 +1721,7 @@ private fun ToolActivityCard(
                         loadWorkspaceImage = loadWorkspaceImage,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(surface)
-                            .border(1.dp, border, RoundedCornerShape(14.dp)),
+                            .padding(start = 20.dp, bottom = 4.dp),
                     )
                 }
             }
@@ -1948,15 +1804,10 @@ private fun ToolActivityDetailCard(
     modifier: Modifier = Modifier,
 ) {
     val muted = LocalAAColors.current.muted
-    val contentModifier = if (message.kind == TimelineMessageKind.Command) {
-        modifier.padding(start = 16.dp, top = 10.dp, end = 16.dp, bottom = 14.dp)
-    } else {
-        modifier.padding(16.dp)
-    }
 
     Column(
-        modifier = contentModifier,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         when (message.kind) {
             TimelineMessageKind.Command -> {
@@ -2182,12 +2033,20 @@ private val TimelineMessage.hasToolCallDetail: Boolean
 
 @Composable
 private fun CommandPreview(command: String, output: String, darkMode: Boolean) {
+    val colors = LocalAAColors.current
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         CommandLineBar(command = command.ifBlank { stringResource(R.string.session_command_fallback) }, darkMode = darkMode)
         if (output.isNotBlank()) {
+            // Long tool output is truncated for preview with its original size
+            // shown so the user knows more exists.
+            val preview = truncateToolOutput(output)
             CommandPreviewSection(
-                label = stringResource(R.string.session_output),
-                text = output,
+                label = if (preview.truncated) {
+                    stringResource(R.string.session_output_truncated, preview.originalLength)
+                } else {
+                    stringResource(R.string.session_output)
+                },
+                text = preview.text,
                 languageHint = null,
                 darkMode = darkMode,
                 maxHeight = 300.dp,
@@ -2196,10 +2055,22 @@ private fun CommandPreview(command: String, output: String, darkMode: Boolean) {
     }
 }
 
+internal data class ToolOutputPreview(val text: String, val truncated: Boolean, val originalLength: Int)
+
+private const val MAX_TOOL_OUTPUT_PREVIEW_CHARS = 64 * 1024
+
+/** Cap very long tool output; returns the original size so the UI can show it. */
+internal fun truncateToolOutput(output: String, maxChars: Int = MAX_TOOL_OUTPUT_PREVIEW_CHARS): ToolOutputPreview {
+    if (output.length <= maxChars) return ToolOutputPreview(output, false, output.length)
+    val head = output.take(maxChars * 2 / 3)
+    val tail = output.takeLast(maxChars - head.length)
+    return ToolOutputPreview("$head\n…\n$tail", true, output.length)
+}
+
 @Composable
 private fun CommandLineBar(command: String, darkMode: Boolean) {
     val colors = LocalAAColors.current
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -2208,7 +2079,7 @@ private fun CommandLineBar(command: String, darkMode: Boolean) {
             Text(
                 text = stringResource(R.string.session_command),
                 color = colors.muted,
-                style = AAText.caption.copy(fontWeight = FontWeight.Bold),
+                style = AAText.label,
                 maxLines = 1,
             )
             CopyToolValueButton(value = command, darkMode = darkMode)
@@ -2216,10 +2087,9 @@ private fun CommandLineBar(command: String, darkMode: Boolean) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(colors.sessionCodeSurface)
-                .border(1.dp, colors.border, RoundedCornerShape(14.dp))
-                .padding(horizontal = 10.dp, vertical = 9.dp),
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.well)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.Top,
         ) {
@@ -2231,7 +2101,7 @@ private fun CommandLineBar(command: String, darkMode: Boolean) {
             Text(
                 text = command,
                 color = colors.inkSoft,
-                style = AAText.code.copy(fontWeight = FontWeight.SemiBold, letterSpacing = 0.sp),
+                style = AAText.code,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -2249,7 +2119,7 @@ private fun CommandPreviewSection(
     maxHeight: Dp = 360.dp,
 ) {
     val muted = LocalAAColors.current.muted
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -2258,7 +2128,7 @@ private fun CommandPreviewSection(
             Text(
                 text = label,
                 color = muted,
-                style = AAText.caption.copy(fontWeight = FontWeight.Bold),
+                style = AAText.label,
                 maxLines = 1,
             )
             CopyToolValueButton(value = text, darkMode = darkMode)
@@ -2306,7 +2176,7 @@ private fun ToolActivityIcon(
         imageVector = imageVector,
         contentDescription = null,
         tint = if (failed) colors.errorIcon else colors.muted,
-        modifier = Modifier.size(16.dp),
+        modifier = Modifier.size(15.dp),
     )
 }
 
@@ -2322,7 +2192,7 @@ private fun TimelineChevron(expanded: Boolean, tint: Color) {
         contentDescription = null,
         tint = tint,
         modifier = Modifier
-            .size(16.dp)
+            .size(14.dp)
             .rotate(rotation),
     )
 }
@@ -2455,13 +2325,13 @@ private fun ToolPlaceholder(
     val expanded = reading.expanded[message.id] ?: false
     val colors = LocalAAColors.current
     val muted = if (destructive) colors.errorIcon else colors.muted
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier
-                .padding(horizontal = 4.dp)
                 .readingRegion("header:${message.id}")
-                .then(if (expandable) Modifier.noRippleClickable { reading.toggle(message.id, "header:${message.id}") } else Modifier),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .then(if (expandable) Modifier.noRippleClickable { reading.toggle(message.id, "header:${message.id}") } else Modifier)
+                .padding(horizontal = 2.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (expandable) {
@@ -2471,13 +2341,13 @@ private fun ToolPlaceholder(
                 imageVector = if (destructive) Lucide.CircleAlert else Lucide.Clock,
                 contentDescription = null,
                 tint = muted,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(15.dp),
             )
             Text(
                 text = displayText,
                 modifier = Modifier.weight(1f, fill = false),
                 color = muted,
-                style = AAText.body,
+                style = AAText.secondary,
             )
             if (message.kind == TimelineMessageKind.Diagnostic && onCopyMessage != null) {
                 MessageCopyButton(
@@ -2553,60 +2423,6 @@ internal fun EmptyDetailMessage(message: String) {
             text = message,
             color = LocalAAColors.current.muted,
             style = AAText.cardTitle.copy(fontWeight = FontWeight.Medium),
-        )
-    }
-}
-
-@Composable
-internal fun SessionWelcomeMessage() {
-    val colors = LocalAAColors.current
-    val titles = listOf(
-        stringResource(R.string.session_welcome_1),
-        stringResource(R.string.session_welcome_2),
-        stringResource(R.string.session_welcome_3),
-        stringResource(R.string.session_welcome_4),
-        stringResource(R.string.session_welcome_5),
-        stringResource(R.string.session_welcome_6),
-        stringResource(R.string.session_welcome_7),
-        stringResource(R.string.session_welcome_8),
-        stringResource(R.string.session_welcome_9),
-        stringResource(R.string.session_welcome_10),
-        stringResource(R.string.session_welcome_11),
-        stringResource(R.string.session_welcome_12),
-        stringResource(R.string.session_welcome_13),
-        stringResource(R.string.session_welcome_14),
-        stringResource(R.string.session_welcome_15),
-        stringResource(R.string.session_welcome_16),
-    )
-    var titleIndex by remember { mutableStateOf(0) }
-    var typedTitle by remember { mutableStateOf("") }
-
-    LaunchedEffect(titleIndex, titles) {
-        val title = titles[titleIndex % titles.size]
-        for (count in 0..title.length) {
-            typedTitle = title.take(count)
-            if (count < title.length) delay(SESSION_WELCOME_WRITE_MS)
-        }
-        delay(SESSION_WELCOME_HOLD_MS)
-        for (count in title.length downTo 0) {
-            typedTitle = title.take(count)
-            if (count > 0) delay(SESSION_WELCOME_ERASE_MS)
-        }
-        titleIndex = (titleIndex + 1) % titles.size
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 30.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = typedTitle,
-            color = colors.ink,
-            style = AAText.display,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.width(310.dp),
         )
     }
 }

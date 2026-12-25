@@ -58,6 +58,7 @@ import com.agentary.app.feature.sessions.NewSessionDraft
 import com.agentary.app.feature.sessions.NewSessionModelCatalog
 import com.agentary.app.feature.sessions.NewSessionPathEntry
 import com.agentary.app.feature.sessions.NewSessionPermissionCatalog
+import com.agentary.app.feature.sessions.NewSessionPreference
 import com.agentary.app.feature.sessions.NewSessionPreferenceStore
 import com.agentary.app.feature.sessions.NewSessionRuntimeCapabilities
 import com.agentary.app.feature.sessions.NewSessionRuntimeSelectionState
@@ -89,6 +90,43 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
+private fun initialNewSessionSelection(
+    deviceId: String?,
+    preference: NewSessionPreference?,
+    inventory: NewSessionRuntimeInventory,
+    dataCache: NewSessionDataCache?,
+): NewSessionRuntimeSelectionState {
+    val connectorId = preference?.connectorId?.takeIf { it == deviceId } ?: deviceId ?: preference?.connectorId
+    var selection = NewSessionRuntimeSelectionState(
+        connectorId = connectorId,
+        selectedRuntimeId = preference?.runtimeId,
+        selectionHints = preference?.selections.orEmpty(),
+    )
+    val runtimes = connectorId?.let { inventory.results[it] }
+        ?.let { activeNewSessionRuntimes(it.runtimes) }
+        .orEmpty()
+    if (runtimes.isNotEmpty()) {
+        selection = selection.copy(
+            runtimes = runtimes,
+            runtimesLoading = false,
+            runtimesErrorMessage = null,
+            selectedRuntimeId = preference?.runtimeId?.takeIf { id -> runtimes.any { it.id == id } }
+                ?: runtimes.firstOrNull()?.id,
+        )
+    }
+    val runtimeId = selection.selectedRuntimeId
+    if (connectorId != null && runtimeId != null) {
+        dataCache?.capabilities(connectorId, runtimeId)?.let { capabilities ->
+            selection = selection.seedRuntimeDetails(
+                capabilities = capabilities,
+                modelCatalog = dataCache.modelCatalog(connectorId, runtimeId),
+                permissionCatalog = dataCache.permissionCatalog(connectorId, runtimeId),
+            )
+        }
+    }
+    return selection
+}
+
 @Composable
 fun NewSessionScreen(
     navigate: (AppDestination) -> Unit,
@@ -110,6 +148,8 @@ fun NewSessionScreen(
     onCreateProject: suspend (String, String, String) -> Result<AgentProject> = { _, _, _ ->
         Result.failure(IllegalStateException("Project creation is not connected."))
     },
+    runtimeInventory: NewSessionRuntimeInventory? = null,
+    dataCache: NewSessionDataCache? = null,
 ) {
     val colors = LocalAAColors.current
     val darkMode = colors.isDark
@@ -129,6 +169,7 @@ fun NewSessionScreen(
         connectorIds = if (projectOnly) emptyList() else onlineDevices.map { it.id },
         onLoad = onListRuntimes,
         loadError = stringResource(R.string.new_session_runtime_load_failed),
+        existing = runtimeInventory,
     )
     LaunchedEffect(Unit) {
         if (!projectOnly) onRefreshDevices()
@@ -149,24 +190,24 @@ fun NewSessionScreen(
     var editingTitle by rememberSaveable { mutableStateOf(false) }
     var selectedProjectId by rememberSaveable(initialProjectId) { mutableStateOf(initialProjectId) }
     var pendingInitialProjectId by rememberSaveable(initialProjectId) { mutableStateOf(initialProjectId) }
-    var selectedDeviceId by rememberSaveable {
-        mutableStateOf(
-            sessionsState.projects.firstOrNull { it.id == initialProjectId }?.connectorId
-                ?: initialPreference?.connectorId?.takeIf { id -> onlineDevices.any { it.id == id } }
-                ?: onlineDevices.firstOrNull()?.id,
-        )
-    }
+    val initialSelectedDeviceId = sessionsState.projects.firstOrNull { it.id == initialProjectId }?.connectorId
+        ?: initialPreference?.connectorId?.takeIf { id -> onlineDevices.any { it.id == id } }
+        ?: onlineDevices.firstOrNull()?.id
+    var selectedDeviceId by rememberSaveable { mutableStateOf(initialSelectedDeviceId) }
     var runtimeSelection by remember {
         mutableStateOf(
-            NewSessionRuntimeSelectionState(
-                connectorId = initialPreference?.connectorId,
-                selectedRuntimeId = initialPreference?.runtimeId,
-                selectionHints = initialPreference?.selections.orEmpty(),
+            initialNewSessionSelection(
+                deviceId = initialSelectedDeviceId,
+                preference = initialPreference,
+                inventory = inventory,
+                dataCache = dataCache,
             ),
         )
     }
     var selectedWorkspacePath by rememberSaveable { mutableStateOf("") }
-    var homePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var homePath by rememberSaveable {
+        mutableStateOf(initialSelectedDeviceId?.let { dataCache?.homePath(it) })
+    }
     var choosePath by rememberSaveable { mutableStateOf(false) }
     var currentPath by rememberSaveable { mutableStateOf("~") }
     var pathEntries by remember { mutableStateOf<List<NewSessionPathEntry>>(emptyList()) }
@@ -197,7 +238,7 @@ fun NewSessionScreen(
         val connectorId = runtimeSelection.connectorId?.takeIf { it == selectedDeviceId } ?: return
         val runtimeId = runtimeSelection.selectedRuntime?.id ?: return
         preference = when (key) {
-            NewSessionConfigurationKey.Device, NewSessionConfigurationKey.Agent ->
+            NewSessionConfigurationKey.Agent ->
                 preferenceStore.saveTarget(connectorId, runtimeId)
             NewSessionConfigurationKey.Model, NewSessionConfigurationKey.Effort ->
                 runtimeSelection.selectedModelSelectionId?.takeIf { runtimeSelection.modelCatalog.fresh }?.let {
@@ -210,7 +251,7 @@ fun NewSessionScreen(
         } ?: preference
     }
 
-    fun selectDevice(id: String?, persist: Boolean = false) {
+    fun selectDevice(id: String?) {
         if (selectedDeviceId != id) {
             selectedDeviceId = id
             selectedProjectId = null
@@ -228,7 +269,6 @@ fun NewSessionScreen(
             runtimeSelection = inventory.results[id]?.let {
                 next.replaceRuntimeInventory(it, preference?.runtimeId?.takeIf { preference?.connectorId == id })
             } ?: next
-            if (persist) persistSelection(NewSessionConfigurationKey.Device)
         }
     }
 
@@ -347,40 +387,89 @@ fun NewSessionScreen(
             )
             return
         }
+        dataCache?.putCapabilities(connectorId, runtimeId, capabilities)
         runtimeSelection = runtimeSelection.applyCapabilities(requestKey, capabilities)
         if (runtimeSelection.requestKey != requestKey) return
 
         coroutineScope {
-            val modelRequest = if (runtimeSelection.canUseModelCatalog) {
-                async { onLoadModelCatalog(connectorId, runtimeId) }
-            } else {
-                null
+            // Apply each catalog as soon as it arrives; a slow model catalog
+            // must not hold back an already returned permission catalog.
+            if (runtimeSelection.canUseModelCatalog) {
+                launch {
+                    onLoadModelCatalog(connectorId, runtimeId)
+                        .onSuccess { catalog ->
+                            dataCache?.putModelCatalog(connectorId, runtimeId, catalog)
+                            runtimeSelection = runtimeSelection.applyModelCatalog(requestKey, catalog)
+                        }
+                        .onFailure {
+                            runtimeSelection = runtimeSelection.failModelCatalog(
+                                requestKey,
+                                context.getString(R.string.new_session_model_catalog_failed),
+                            )
+                        }
+                }
             }
-            val permissionRequest = if (runtimeSelection.canUsePermissionCatalog) {
-                async { onLoadPermissionCatalog(connectorId, runtimeId) }
-            } else {
-                null
+            if (runtimeSelection.canUsePermissionCatalog) {
+                launch {
+                    onLoadPermissionCatalog(connectorId, runtimeId)
+                        .onSuccess { catalog ->
+                            dataCache?.putPermissionCatalog(connectorId, runtimeId, catalog)
+                            runtimeSelection = runtimeSelection.applyPermissionCatalog(requestKey, catalog)
+                        }
+                        .onFailure {
+                            runtimeSelection = runtimeSelection.failPermissionCatalog(
+                                requestKey,
+                                context.getString(R.string.new_session_permission_catalog_failed),
+                            )
+                        }
+                }
             }
-            modelRequest?.await()
-                ?.onSuccess { catalog ->
-                    runtimeSelection = runtimeSelection.applyModelCatalog(requestKey, catalog)
+        }
+    }
+
+    suspend fun loadRuntimeCatalogs(
+        connectorId: String,
+        runtimeId: String,
+        loadModel: Boolean,
+        loadPermission: Boolean,
+    ) {
+        val requestKey = runtimeSelection.requestKey ?: run {
+            loadRuntimeDetails()
+            return
+        }
+        if (runtimeSelection.connectorId != connectorId || runtimeSelection.selectedRuntimeId != runtimeId) return
+        runtimeSelection = runtimeSelection.beginCatalogRefresh(loadModel, loadPermission)
+        coroutineScope {
+            if (loadModel && runtimeSelection.canUseModelCatalog) {
+                launch {
+                    onLoadModelCatalog(connectorId, runtimeId)
+                        .onSuccess { catalog ->
+                            dataCache?.putModelCatalog(connectorId, runtimeId, catalog)
+                            runtimeSelection = runtimeSelection.applyModelCatalog(requestKey, catalog)
+                        }
+                        .onFailure {
+                            runtimeSelection = runtimeSelection.failModelCatalog(
+                                requestKey,
+                                context.getString(R.string.new_session_model_catalog_failed),
+                            )
+                        }
                 }
-                ?.onFailure {
-                    runtimeSelection = runtimeSelection.failModelCatalog(
-                        requestKey,
-                        context.getString(R.string.new_session_model_catalog_failed),
-                    )
+            }
+            if (loadPermission && runtimeSelection.canUsePermissionCatalog) {
+                launch {
+                    onLoadPermissionCatalog(connectorId, runtimeId)
+                        .onSuccess { catalog ->
+                            dataCache?.putPermissionCatalog(connectorId, runtimeId, catalog)
+                            runtimeSelection = runtimeSelection.applyPermissionCatalog(requestKey, catalog)
+                        }
+                        .onFailure {
+                            runtimeSelection = runtimeSelection.failPermissionCatalog(
+                                requestKey,
+                                context.getString(R.string.new_session_permission_catalog_failed),
+                            )
+                        }
                 }
-            permissionRequest?.await()
-                ?.onSuccess { catalog ->
-                    runtimeSelection = runtimeSelection.applyPermissionCatalog(requestKey, catalog)
-                }
-                ?.onFailure {
-                    runtimeSelection = runtimeSelection.failPermissionCatalog(
-                        requestKey,
-                        context.getString(R.string.new_session_permission_catalog_failed),
-                    )
-                }
+            }
         }
     }
 
@@ -405,7 +494,29 @@ fun NewSessionScreen(
 
     LaunchedEffect(selectedDevice?.id, runtimeSelection.connectorId, selectedRuntime?.id, selectedRuntime?.type, creatingProject, setupState?.reason) {
         if (!creatingProject && setupState == null && selectedDevice != null && selectedRuntime != null && runtimeSelection.connectorId == selectedDevice.id) {
-            loadRuntimeDetails()
+            val connectorId = selectedDevice.id
+            val runtimeId = selectedRuntime.id
+            val cache = dataCache
+            // Each cached domain has its own timestamp: refreshing one catalog must
+            // not extend the freshness of the other two.
+            val capabilitiesFresh = cache?.isCapabilitiesFresh(connectorId, runtimeId, NEW_SESSION_DETAILS_TTL_MILLIS) == true &&
+                runtimeSelection.capabilities.data != null
+            val modelFresh = !runtimeSelection.canUseModelCatalog ||
+                (cache?.isModelCatalogFresh(connectorId, runtimeId, NEW_SESSION_DETAILS_TTL_MILLIS) == true &&
+                    runtimeSelection.modelCatalog.data != null)
+            val permissionFresh = !runtimeSelection.canUsePermissionCatalog ||
+                (cache?.isPermissionCatalogFresh(connectorId, runtimeId, NEW_SESSION_DETAILS_TTL_MILLIS) == true &&
+                    runtimeSelection.permissionCatalog.data != null)
+            if (!capabilitiesFresh) {
+                loadRuntimeDetails()
+            } else if (!modelFresh || !permissionFresh) {
+                loadRuntimeCatalogs(
+                    connectorId = connectorId,
+                    runtimeId = runtimeId,
+                    loadModel = !modelFresh,
+                    loadPermission = !permissionFresh,
+                )
+            }
         }
     }
 
@@ -457,24 +568,33 @@ fun NewSessionScreen(
     LaunchedEffect(selectedDevice?.id, creatingProject) {
         val deviceId = selectedDevice?.id
         val startPath = currentPath.ifBlank { homePath ?: "~" }
-        homePath = null
         directoryRequestId++
         pathEntries = emptyList()
         pathLoading = false
-        if (deviceId == null) return@LaunchedEffect
+        if (deviceId == null) {
+            homePath = null
+            return@LaunchedEffect
+        }
         if (creatingProject) {
             // The embedded browser's current directory is the project target.
             loadDirectory(startPath, fallbackRoot = selectedWorkspacePath, select = true)
             return@LaunchedEffect
         }
+        val cachedHome = dataCache?.homePath(deviceId)
+        homePath = cachedHome
         val result = try {
             withTimeout(8_000) { onListDirectory(deviceId, "~", ".") }
         } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
             Result.failure(error)
         }
         if (selectedDeviceId != deviceId) return@LaunchedEffect
-        val resolved = result.getOrNull()?.path?.takeIf(String::isNotBlank) ?: "~"
-        homePath = resolved
+        val resolved = result.getOrNull()?.path?.takeIf(String::isNotBlank)
+        if (resolved != null) {
+            homePath = resolved
+            dataCache?.putHomePath(deviceId, resolved)
+        } else if (cachedHome == null) {
+            homePath = "~"
+        }
     }
 
     LaunchedEffect(homePath, selectedDevice?.id, hasAvailableSelectedRuntime, creatingProject, choosePath) {
@@ -512,10 +632,9 @@ fun NewSessionScreen(
         effectiveWorkspacePath.isNotBlank()
     }
     val catalogsLoading = selectedRuntime != null && (
-        !runtimeSelection.capabilities.loaded ||
-            runtimeSelection.capabilities.loading ||
-            runtimeSelection.modelCatalog.loading ||
-            runtimeSelection.permissionCatalog.loading
+        runtimeSelection.capabilities.data == null ||
+            (runtimeSelection.modelCatalog.loading && runtimeSelection.modelCatalog.data == null) ||
+            (runtimeSelection.permissionCatalog.loading && runtimeSelection.permissionCatalog.data == null)
         )
     val loadingLabel = stringResource(R.string.new_session_catalog_loading)
     val unavailableLabel = stringResource(R.string.new_session_catalog_unavailable)
@@ -545,19 +664,6 @@ fun NewSessionScreen(
         catalogsLoading || runtimeSelection.canUsePermissionCatalog || runtimeSelection.permissionCatalog.data != null
         )
     val configurationFields = buildList {
-        add(
-            NewSessionConfigurationField(
-                key = NewSessionConfigurationKey.Device,
-                label = stringResource(R.string.new_session_device),
-                value = selectedDevice?.name ?: stringResource(R.string.new_session_no_device),
-                selectedId = selectedDevice?.id,
-                options = devices.map { device ->
-                    NewSessionConfigurationOption(id = device.id, label = device.name)
-                },
-                enabled = devices.isNotEmpty() && !projectCreating,
-                loading = checkingDevices,
-            ),
-        )
         if (!projectOnly) add(
             NewSessionConfigurationField(
                 key = NewSessionConfigurationKey.Agent,
@@ -767,7 +873,7 @@ fun NewSessionScreen(
                 }
                 val project = onCreateProject(attemptedName, device.id, path).getOrThrow()
                 localProject = project
-                selectDevice(project.connectorId, persist = true)
+                selectDevice(project.connectorId)
                 selectedProjectId = project.id
                 selectedDeviceId = project.connectorId
                 selectedWorkspacePath = project.workspacePath
@@ -821,14 +927,6 @@ fun NewSessionScreen(
             scope.launch { loadDirectory(path, fallbackRoot = currentPath, select = true) }
         }
         NewProjectScreen(
-            deviceField = configurationFields.first { it.key == NewSessionConfigurationKey.Device },
-            deviceMenuExpanded = expandedConfiguration == NewSessionConfigurationKey.Device,
-            onToggleDevice = {
-                focusManager.clearFocus()
-                expandedConfiguration = if (expandedConfiguration == NewSessionConfigurationKey.Device) null else NewSessionConfigurationKey.Device
-            },
-            onDismissDevice = { expandedConfiguration = null },
-            onSelectDevice = { selectDevice(it) },
             name = projectName,
             onNameChange = {
                 nameEdited = true
@@ -914,8 +1012,8 @@ fun NewSessionScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .padding(start = AASpace.Page, top = 12.dp, end = AASpace.Page),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
+                    .padding(start = AASpace.Page, top = 8.dp, end = AASpace.Page),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 // Progressive disclosure (DESIGN.md §5.2): the first task first, then the
                 // workspace / Agent, with model and permissions folded into one summary row.
@@ -924,13 +1022,13 @@ fun NewSessionScreen(
                         value = firstTask,
                         onValueChange = { firstTask = it },
                         label = stringResource(R.string.new_session_first_task),
-                        placeholder = stringResource(R.string.new_session_first_task_hint),
+                        placeholder = stringResource(R.string.new_session_first_task_placeholder),
                         singleLine = false,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
                 val inlineFields = configurationFields.filter {
-                    it.key == NewSessionConfigurationKey.Device || it.key == NewSessionConfigurationKey.Agent
+                    it.key == NewSessionConfigurationKey.Agent
                 }
                 val detailFields = configurationFields - inlineFields
                 NewSessionConfigurationCard(
@@ -942,9 +1040,6 @@ fun NewSessionScreen(
                     onDismiss = { expandedConfiguration = null },
                     onSelect = { key, id ->
                         when (key) {
-                            NewSessionConfigurationKey.Device -> {
-                                selectDevice(id, persist = !creatingProject)
-                            }
                             NewSessionConfigurationKey.Agent -> {
                                 runtimeSelection = runtimeSelection.selectRuntime(id)
                             }
@@ -958,13 +1053,13 @@ fun NewSessionScreen(
                                 runtimeSelection = runtimeSelection.selectPermission(id)
                             }
                         }
-                        if (key != NewSessionConfigurationKey.Device) persistSelection(key)
+                        persistSelection(key)
                     },
                 )
                 if (detailFields.isNotEmpty()) {
                     NewSessionSummaryRow(
                         title = stringResource(R.string.new_session_model_and_permissions),
-                        summary = detailFields.joinToString(" · ") { it.value },
+                        summary = detailFields.map { it.value }.distinct().joinToString(" · "),
                         onClick = { configurationSheetOpen = true },
                     )
                 }
@@ -1060,12 +1155,12 @@ fun NewSessionScreen(
                 ) {
                 val runtimeError = when {
                     checkingDevices || checkingAgents || inventory.loading -> null
-                    onlineDevices.isEmpty() -> stringResource(R.string.new_session_no_online_agent)
+                    onlineDevices.isEmpty() -> stringResource(R.string.new_session_no_online_agent_short)
                     devices.isEmpty() -> inventory.errors.values.firstOrNull()
-                        ?: stringResource(R.string.new_session_no_attached_agents)
+                        ?: stringResource(R.string.new_session_no_attached_agents_short)
                     runtimeSelection.runtimesErrorMessage != null -> runtimeSelection.runtimesErrorMessage
                     !runtimeSelection.runtimesLoading && runtimeSelection.runtimes.isEmpty() ->
-                        stringResource(R.string.new_session_no_attached_agents)
+                        stringResource(R.string.new_session_no_attached_agents_short)
                     selectedRuntime?.present == false -> stringResource(R.string.device_runtime_not_present)
                     selectedRuntime?.configured == false -> stringResource(R.string.device_runtime_not_configured)
                     selectedRuntime?.active == false -> stringResource(R.string.new_session_runtime_inactive)
@@ -1077,7 +1172,7 @@ fun NewSessionScreen(
                     runtimeSelection.permissionCatalog.errorMessage != null ->
                         stringResource(R.string.new_session_permission_catalog_failed)
                     runtimeSelection.modelCatalog.stale || runtimeSelection.permissionCatalog.stale ->
-                        stringResource(R.string.new_session_catalog_stale)
+                        stringResource(R.string.new_session_catalog_stale_short)
                     else -> null
                 }
                 val error = runtimeError
@@ -1132,7 +1227,7 @@ fun NewSessionScreen(
         ) {
             NewSessionConfigurationCard(
                 fields = configurationFields.filter {
-                    it.key != NewSessionConfigurationKey.Device && it.key != NewSessionConfigurationKey.Agent
+                    it.key != NewSessionConfigurationKey.Agent
                 },
                 expanded = expandedConfiguration,
                 onToggle = { key -> expandedConfiguration = if (expandedConfiguration == key) null else key },
@@ -1156,25 +1251,27 @@ fun NewSessionScreen(
 @Composable
 private fun NewSessionSummaryRow(title: String, summary: String, onClick: () -> Unit) {
     val colors = LocalAAColors.current
-    AASurfaceCard(
-        modifier = Modifier.fillMaxWidth(),
-        color = colors.raisedSurface,
-        borderColor = colors.border,
-    ) {
+    AASurfaceCard(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 52.dp)
+                .heightIn(min = 48.dp)
                 .noRippleClickable(onClick = onClick)
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(text = title, style = AAText.body, color = colors.ink)
+            Text(
+                text = title,
+                style = AAText.body.copy(fontWeight = FontWeight.Medium),
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(
                 text = summary,
                 modifier = Modifier.weight(1f),
-                style = AAText.secondary,
+                style = AAText.caption,
                 color = colors.muted,
                 textAlign = TextAlign.End,
                 maxLines = 1,
@@ -1183,7 +1280,7 @@ private fun NewSessionSummaryRow(title: String, summary: String, onClick: () -> 
             Icon(
                 imageVector = Lucide.ChevronRight,
                 contentDescription = stringResource(R.string.new_session_adjust),
-                tint = colors.muted,
+                tint = colors.faint,
                 modifier = Modifier.size(18.dp),
             )
         }

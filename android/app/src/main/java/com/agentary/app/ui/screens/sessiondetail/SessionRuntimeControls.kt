@@ -64,6 +64,7 @@ import com.agentary.app.feature.sessiondetail.RuntimeInputRequestDraft
 import com.agentary.app.feature.sessiondetail.RuntimeInputRequestForm
 import com.agentary.app.feature.sessiondetail.RuntimeInputRequestQuestion
 import com.agentary.app.feature.sessiondetail.RuntimeNotice
+import com.agentary.app.feature.sessiondetail.resolvedKind
 import com.agentary.app.feature.sessiondetail.RuntimeNoticeAction
 import com.agentary.app.feature.sessiondetail.argumentHint
 import com.agentary.app.feature.sessiondetail.buildPayload
@@ -110,11 +111,11 @@ internal fun RuntimeCommandSuggestions(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp)
-            .background(colors.canvas.copy(alpha = 0.98f), RoundedCornerShape(18.dp))
-            .border(1.dp, colors.border, RoundedCornerShape(18.dp))
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+            .padding(horizontal = 12.dp)
+            .background(colors.raisedSurface, RoundedCornerShape(12.dp))
+            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+            .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         when {
             loading && commands.isEmpty() -> Text(stringResource(R.string.session_commands_loading), color = colors.muted)
@@ -193,27 +194,18 @@ internal fun RuntimeNoticeCard(
     expanded: Boolean = true,
     onExpandedChange: ((Boolean) -> Unit)? = null,
 ) {
-    val runtimeDialog = notice.actions.firstOrNull { it.input.uiSchema?.get("component") == "runtimeDialog" }
-    if (runtimeDialog != null || notice.metadata["kind"] == "form") {
-        val ui = if (notice.metadata["kind"] == "form") notice.metadata else runtimeDialog?.input?.uiSchema.orEmpty()
-        val request = org.json.JSONObject().put("interactionId", notice.noticeId).put("ownerGeneration", notice.metadata["ownerGeneration"])
-            .put("kind", ui["kind"]).put("title", notice.title).put("metadata", org.json.JSONObject(ui))
-            .put("actions", org.json.JSONArray(notice.actions.map { org.json.JSONObject().put("actionId", it.actionId).put("label", it.label) }))
-        notice.message?.let { request.put("message", it) }
-        androidx.compose.runtime.key(notice.noticeId, notice.metadata["ownerGeneration"]) {
-            androidx.compose.foundation.layout.Column(modifier) {
-                com.agentary.app.ui.screens.home.RuntimeWorkflowInput(request, busy || actionsDisabled) { action, value ->
-                    notice.actions.firstOrNull { it.actionId == action }?.let { selected ->
-                        val input = value?.let { raw -> raw.keys().asSequence().associateWith { raw.get(it) } }
-                        onRespond(selected, input)
-                    }
-                }
-                if (errorMessage != null) AuthErrorNotice(errorMessage)
-            }
-        }
-        return
-    }
+    // One form contract: `inputRequest` v1 uiSchema answered as
+    // `{answers:{qid:{optionIds,customText?}}}`. `question` notices without a
+    // uiSchema (including the Codex project-trust card) render their actions
+    // directly; there is no second schema-driven form renderer.
+    val noticeKind = notice.resolvedKind()
     val colors = LocalAAColors.current
+    val draftStore = rememberRuntimeNoticeDraftStore()
+    val dismissRevision = notice.updatedAt ?: "${notice.revision}:${notice.updatedSeq}"
+    var dismissedLocally by remember(draftStore, notice.sessionId, notice.noticeId, dismissRevision) {
+        mutableStateOf(draftStore.isDismissed(notice.sessionId, notice.noticeId, dismissRevision))
+    }
+    if (notificationOnly && dismissedLocally) return
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val inputScrollState = rememberScrollState()
@@ -229,12 +221,11 @@ internal fun RuntimeNoticeCard(
     val accent = if (composerAdjacent && !destructive) colors.muted else semanticAccent
     val cardShape = RoundedCornerShape(
         when {
-            composerAdjacent -> 16.dp
-            compact -> 12.dp
-            else -> 16.dp
+            composerAdjacent -> 12.dp
+            compact -> 10.dp
+            else -> 14.dp
         },
     )
-    val draftStore = rememberRuntimeNoticeDraftStore()
     val lifecycleOwner = LocalLifecycleOwner.current
     val inputRequestForm = remember(notice.sessionId, notice.noticeId, notice.revision) { notice.inputRequestForm() }
     var noticeDraft by remember(draftStore, notice.sessionId, notice.noticeId, notice.revision) {
@@ -371,12 +362,12 @@ internal fun RuntimeNoticeCard(
             )
             .padding(
                 when {
-                    composerAdjacent -> 16.dp
-                    compact -> 12.dp
-                    else -> 14.dp
+                    composerAdjacent -> 12.dp
+                    compact -> 10.dp
+                    else -> 12.dp
                 },
             ),
-        verticalArrangement = Arrangement.spacedBy(if (composerAdjacent) 14.dp else 11.dp),
+        verticalArrangement = Arrangement.spacedBy(if (composerAdjacent) 10.dp else 8.dp),
     ) {
         if (onExpandedChange != null) {
             Row(
@@ -428,7 +419,7 @@ internal fun RuntimeNoticeCard(
             enter = fadeIn(aaSpec(AAMotion.fade<Float>())) + expandVertically(aaSpec(AAMotion.accordion<IntSize>())),
             exit = fadeOut(aaSpec(AAMotion.fade<Float>())) + shrinkVertically(aaSpec(AAMotion.accordion<IntSize>())),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(if (composerAdjacent) 14.dp else 11.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(if (composerAdjacent) 10.dp else 8.dp)) {
                 if (inputRequestForm == null) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -449,12 +440,16 @@ internal fun RuntimeNoticeCard(
                         )
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(
-                                text = localizedNoticeTitle(notice),
+                                text = if (notificationOnly) localizedNotificationTitle(notice) else localizedNoticeTitle(notice),
                                 color = colors.ink,
                                 style = AAText.cardTitle,
                             )
-                            notice.message?.takeIf(String::isNotBlank)?.let { message ->
-                                Text(text = message, color = colors.muted, style = AAText.body)
+                            if (notificationOnly) {
+                                NotificationNoticeBody(notice)
+                            } else {
+                                notice.message?.takeIf(String::isNotBlank)?.let { message ->
+                                    Text(text = message, color = colors.muted, style = AAText.body)
+                                }
                             }
                         }
                         if (useHeaderIconActions) {
@@ -487,6 +482,30 @@ internal fun RuntimeNoticeCard(
                     )
                 }
 
+                if (notice.interactionType == "approval" && noticeKind == "approval") {
+                    ApprovalNoticeDetails(
+                        notice = notice,
+                        darkMode = LocalAAColors.current.isDark,
+                        modifier = Modifier.padding(start = 26.dp),
+                    )
+                }
+                if (notificationOnly && notice.actions.isEmpty()) {
+                    // Non-interactive notices have no respond RPC: "Dismiss" only
+                    // hides the card on this device (RuntimeNoticeDraftStore).
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        AAButton(
+                            label = stringResource(R.string.session_notice_dismiss),
+                            onClick = {
+                                draftStore.dismiss(notice.sessionId, notice.noticeId, dismissRevision)
+                                dismissedLocally = true
+                            },
+                            style = AAButtonStyle.Ghost,
+                        )
+                    }
+                }
                 if (!notificationOnly && notice.actions.isNotEmpty() && !useHeaderIconActions) {
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
@@ -668,10 +687,20 @@ private fun RuntimeNoticeActionButton(
 @Composable
 internal fun localizedNoticeTitle(notice: RuntimeNotice): String {
     if (notice.interactionType == "approval") {
-        if (notice.context["approvalSource"] is Map<*, *>) when (notice.context["kind"]) {
-            "command" -> return stringResource(R.string.session_approval_title_codex_command)
-            "file_change" -> return stringResource(R.string.session_approval_title_codex_file_change)
-            "permissions" -> return stringResource(R.string.session_approval_title_codex_permissions)
+        if (notice.context["approvalSource"] is Map<*, *>) {
+            val claude = notice.context["approvalSource"].let { source ->
+                (source as Map<*, *>)["method"] == "can_use_tool"
+            }
+            if (claude) when (notice.context["kind"]) {
+                "command" -> return stringResource(R.string.session_approval_title_claude_command)
+                "file_change" -> return stringResource(R.string.session_approval_title_claude_file_change)
+                else -> return stringResource(R.string.session_approval_title_claude_tool)
+            }
+            when (notice.context["kind"]) {
+                "command" -> return stringResource(R.string.session_approval_title_codex_command)
+                "file_change" -> return stringResource(R.string.session_approval_title_codex_file_change)
+                "permissions" -> return stringResource(R.string.session_approval_title_codex_permissions)
+            }
         }
     }
     return notice.title
@@ -680,10 +709,10 @@ internal fun localizedNoticeTitle(notice: RuntimeNotice): String {
 /** AA's own commands carry translated text; native commands keep the runtime's text. */
 @Composable
 private fun localizedCommandText(command: RuntimeCommand): Pair<String, String?> = when (command.id) {
-    "compact" -> stringResource(R.string.session_command_title_compact) to stringResource(R.string.session_command_description_compact)
-    "kill-chatgpt" -> stringResource(R.string.session_command_title_kill_chatgpt) to stringResource(R.string.session_command_description_kill_chatgpt)
-    "open-in-codex-app" -> stringResource(R.string.session_command_title_open_in_codex_app) to stringResource(R.string.session_command_description_open_in_codex_app)
-    else -> command.title to command.description
+    "compact" -> stringResource(R.string.session_command_title_compact) to null
+    "kill-chatgpt" -> stringResource(R.string.session_command_title_kill_chatgpt) to null
+    "open-in-codex-app" -> stringResource(R.string.session_command_title_open_in_codex_app) to null
+    else -> command.title to null
 }
 
 @Composable
@@ -925,7 +954,7 @@ internal fun BlockingRuntimeNoticeStack(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 14.dp, end = 14.dp, top = (backing.size * 7).dp, bottom = 4.dp),
+            .padding(start = 12.dp, end = 12.dp, top = (backing.size * 7).dp, bottom = 4.dp),
     ) {
         backing.forEachIndexed { index, _ ->
             val depth = backing.size - index
@@ -938,7 +967,7 @@ internal fun BlockingRuntimeNoticeStack(
                         scaleY = 1f - depth * 0.014f
                         alpha = 1f - depth * 0.16f
                     }
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(colors.raisedSurface),
             )
         }

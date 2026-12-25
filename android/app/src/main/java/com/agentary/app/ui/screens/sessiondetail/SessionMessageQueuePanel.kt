@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -76,14 +77,15 @@ internal fun SessionMessageQueuePanel(
     val shown = if (expanded) items else items.take(COLLAPSED_QUEUE_ITEMS)
     val idle = busyId == null
 
+    val shape = RoundedCornerShape(12.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(AARadius.Card)
+            .clip(shape)
             .background(colors.raisedSurface)
-            .border(1.dp, colors.border, AARadius.Card)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .border(1.dp, colors.border, shape)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -114,8 +116,11 @@ internal fun SessionMessageQueuePanel(
             }
         }
         when (pause) {
-            QueuePause.Error -> AuthErrorNotice(stringResource(R.string.session_queue_paused_error))
-            QueuePause.Failed -> AuthErrorNotice(stringResource(R.string.session_queue_paused_failed))
+            QueuePause.Error, QueuePause.Failed -> Text(
+                text = stringResource(R.string.session_queue_paused),
+                style = AAText.caption,
+                color = colors.muted,
+            )
             null -> Unit
         }
         shown.forEach { item ->

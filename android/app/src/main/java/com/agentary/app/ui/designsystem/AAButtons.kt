@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -32,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -102,31 +104,40 @@ fun AAButton(
     enabled: Boolean = true,
     loading: Boolean = false,
     icon: ImageVector? = null,
-    height: Dp = 48.dp,
+    height: Dp = 44.dp,
 ) {
     val colors = LocalAAColors.current
     val interactionSource = remember { MutableInteractionSource() }
     val active = enabled && !loading
     val container = when (style) {
-        AAButtonStyle.Primary -> colors.primaryAction
+        AAButtonStyle.Primary -> colors.accent
         AAButtonStyle.Secondary -> colors.secondaryActionSurface
         AAButtonStyle.Ghost -> Color.Transparent
         AAButtonStyle.Danger -> colors.signalDanger
     }
     val content = when (style) {
-        AAButtonStyle.Primary, AAButtonStyle.Danger -> colors.onPrimaryAction
-        AAButtonStyle.Secondary, AAButtonStyle.Ghost -> colors.ink
+        AAButtonStyle.Primary -> colors.accentInk
+        AAButtonStyle.Danger -> colors.onDanger
+        AAButtonStyle.Secondary -> colors.ink
+        AAButtonStyle.Ghost -> colors.muted
     }
+    val shape = AARadius.Control
     Row(
         modifier = modifier
             .heightIn(min = height)
             .aaPressScale(interactionSource, AAMotion.PressCard, active)
-            .graphicsLayer { alpha = if (active) 1f else 0.38f }
-            .clip(AARadius.Control)
+            .graphicsLayer { alpha = if (active) 1f else 0.45f }
+            .shadow(
+                elevation = if (colors.isDark || style == AAButtonStyle.Ghost) 0.dp else 1.dp,
+                shape = shape,
+                ambientColor = colors.appShadow,
+                spotColor = colors.appShadow,
+            )
+            .clip(shape)
             .background(container)
             .then(
                 if (style == AAButtonStyle.Secondary) {
-                    Modifier.border(1.dp, colors.secondaryActionBorder, AARadius.Control)
+                    Modifier.border(1.dp, colors.secondaryActionBorder, shape)
                 } else {
                     Modifier
                 },
@@ -184,7 +195,7 @@ fun AASwitch(
         label = "aa-switch-thumb",
     )
     val thumbOffset by animateDpAsState(
-        targetValue = if (checked) 14.dp else 2.dp,
+        targetValue = if (checked) 19.dp else 3.dp,
         animationSpec = aaSpec(AAMotion.snappy(Dp.VisibilityThreshold)),
         label = "aa-switch-offset",
     )
@@ -219,7 +230,7 @@ fun AASwitch(
     ) {
         Box(
             modifier = Modifier
-                .size(width = 32.dp, height = 20.dp)
+                .size(width = 36.dp, height = 20.dp)
                 .alpha(if (enabled) 1f else 0.5f)
                 .clip(CircleShape)
                 .background(trackColor)
@@ -228,8 +239,8 @@ fun AASwitch(
             Box(
                 modifier = Modifier
                     .offset(x = thumbOffset)
-                    .padding(vertical = 2.dp)
-                    .size(16.dp)
+                    .padding(vertical = 3.dp)
+                    .size(14.dp)
                     .clip(CircleShape)
                     .background(thumbColor),
             )
@@ -256,11 +267,11 @@ fun AAChip(
 ) {
     val colors = LocalAAColors.current
     val container by animateColorAsState(
-        targetValue = if (selected) colors.ink else Color.Transparent,
+        targetValue = if (selected) colors.accentSoft else colors.surface,
         animationSpec = aaSpec(AAMotion.snappy()),
         label = "aa-chip-container",
     )
-    val content = if (selected) colors.onPrimaryAction else colors.inkSoft
+    val content = if (selected) colors.accent else colors.inkSoft
     Box(
         modifier = modifier
             .defaultMinSize(minWidth = AASpace.Touch, minHeight = AASpace.Touch)
@@ -273,7 +284,7 @@ fun AAChip(
                 .height(height)
                 .clip(CircleShape)
                 .background(container)
-                .border(1.dp, if (selected) colors.ink else colors.border, CircleShape)
+                .border(1.dp, if (selected) colors.accentBorder else colors.border, CircleShape)
                 .padding(start = 12.dp, end = if (trailingIcon != null) 4.dp else 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -311,7 +322,80 @@ fun AAChip(
     }
 }
 
-/** List row with the standard pressed wash, 12dp radius and 52dp minimum. */
+/**
+ * Desktop `.segmented` control: warm `surface-2` track, 3dp inset, active item
+ * on an ivory pill with a light shadow. Keeps a 44dp touch target while the
+ * visible track stays compact.
+ */
+@Composable
+fun AASegmentedControl(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    fillWidth: Boolean = false,
+) {
+    val colors = LocalAAColors.current
+    val itemShape = RoundedCornerShape(8.dp)
+    Box(
+        modifier = modifier.defaultMinSize(minWidth = AASpace.Touch, minHeight = AASpace.Touch),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .padding(vertical = 4.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(colors.subtle),
+        )
+        Row(
+            modifier = Modifier.height(AASpace.Touch).padding(horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            options.forEachIndexed { index, label ->
+                val selected = index == selectedIndex
+                Box(
+                    modifier = Modifier
+                        .then(if (fillWidth) Modifier.weight(1f) else Modifier)
+                        .height(AASpace.Touch)
+                        .noRippleClickable(role = Role.Tab) { onSelect(index) }
+                        .padding(vertical = 4.dp, horizontal = 1.dp)
+                        .clip(itemShape)
+                        .then(
+                            if (selected) {
+                                Modifier
+                                    .shadow(
+                                        elevation = if (colors.isDark) 0.dp else 1.dp,
+                                        shape = itemShape,
+                                        ambientColor = colors.appShadow,
+                                        spotColor = colors.appShadow,
+                                    )
+                                    .background(colors.surface)
+                                    .border(1.dp, colors.border, itemShape)
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(horizontal = 8.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        style = AAText.secondary.copy(
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = if (selected) colors.ink else colors.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** List row with the standard pressed wash, 10dp radius and 52dp minimum. */
 @Composable
 fun AAListRow(
     title: String,
