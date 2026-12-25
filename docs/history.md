@@ -123,7 +123,7 @@ DSH 是已运行的 GUI，AA 只能作为插件挂进去读它的会话存储。
 
 ```
 只开 DSH      → 插件自己起随包/已安装的 aa-connector 二进制（日常）
-手动 CLI      → rust/target/debug/anywhere-cli start --config ~/.agentary/connector.json
+手动 CLI      → rust/target/debug/aa-connector start --config ~/.agentary/connector.json
 ```
 
 两者共用**同一个 connector 身份** `conn_-hxrAnWXxP_t9w`，所以手机端看到的是同一台设备。
@@ -696,7 +696,7 @@ Connector 把整批当失败重试 —— **一条小浣熊记录会让同批的
 - 迁移后实测 TCP 连接 80–120ms（原 230–300ms）。
 - **IP 变了，插件四处凭据必须一起改**：`bindings/` 的文件名变成
   `sha256("https://34-180-83-53.sslip.io\n" + userId)` = `e7b5aee9…json`，旧文件留了 `.bak-tokyo`。
-- Connector 当前是用 CLI 手工拉起的：`anywhere-cli start --config connector/connector.json`，
+- Connector 当前是用 CLI 手工拉起的：`aa-connector start --config connector/connector.json`，
   stdout 在 `~/connector-start.log`。**重启 DSH 后插件会接管**，那时会按三个文件重写 `connector.json`。
 
 ### 删除 Web 控制台与桌面端

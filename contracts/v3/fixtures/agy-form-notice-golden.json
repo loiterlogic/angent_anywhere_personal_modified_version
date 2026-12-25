@@ -1,0 +1,264 @@
+{
+  "androidDrafts": {
+    "q1": {
+      "customText": "",
+      "optionIds": [
+        "o2"
+      ],
+      "useCustom": false
+    },
+    "q2": {
+      "customText": "ship it",
+      "optionIds": [],
+      "useCustom": true
+    },
+    "q3": {
+      "customText": "",
+      "optionIds": [
+        "o1",
+        "o3"
+      ],
+      "useCustom": false
+    }
+  },
+  "expectedPayload": {
+    "answers": {
+      "q1": {
+        "optionIds": [
+          "o2"
+        ]
+      },
+      "q2": {
+        "customText": "ship it",
+        "optionIds": []
+      },
+      "q3": {
+        "optionIds": [
+          "o1",
+          "o3"
+        ]
+      }
+    }
+  },
+  "expectedResult": {
+    "action": "accept",
+    "content": {
+      "color": "blue",
+      "notes": "ship it",
+      "tags": [
+        "ui",
+        "docs"
+      ]
+    }
+  },
+  "notice": {
+    "actions": [
+      {
+        "actionId": "submit",
+        "input": {
+          "required": true,
+          "schema": {
+            "additionalProperties": false,
+            "properties": {
+              "answers": {
+                "additionalProperties": false,
+                "properties": {
+                  "color": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "optionIds": {
+                        "items": {
+                          "enum": [
+                            "red",
+                            "blue"
+                          ],
+                          "type": "string"
+                        },
+                        "maxItems": 1,
+                        "type": "array",
+                        "uniqueItems": true
+                      }
+                    },
+                    "required": [
+                      "optionIds"
+                    ],
+                    "type": "object"
+                  },
+                  "notes": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "customText": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [],
+                    "type": "object"
+                  },
+                  "tags": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "optionIds": {
+                        "items": {
+                          "enum": [
+                            "ui",
+                            "api",
+                            "docs"
+                          ],
+                          "type": "string"
+                        },
+                        "maxItems": 3,
+                        "type": "array",
+                        "uniqueItems": true
+                      }
+                    },
+                    "required": [
+                      "optionIds"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "color",
+                  "tags"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "answers"
+            ],
+            "type": "object"
+          },
+          "uiSchema": {
+            "component": "inputRequest",
+            "questions": [
+              {
+                "allowCustom": false,
+                "field": "color",
+                "header": null,
+                "id": "q1",
+                "multiple": false,
+                "options": [
+                  {
+                    "description": null,
+                    "id": "o1",
+                    "label": "red"
+                  },
+                  {
+                    "description": null,
+                    "id": "o2",
+                    "label": "blue"
+                  }
+                ],
+                "prompt": "Which color?",
+                "required": true
+              },
+              {
+                "allowCustom": true,
+                "field": "notes",
+                "header": null,
+                "id": "q2",
+                "multiple": false,
+                "options": [],
+                "prompt": "Any notes?",
+                "required": false
+              },
+              {
+                "allowCustom": false,
+                "field": "tags",
+                "header": null,
+                "id": "q3",
+                "multiple": true,
+                "options": [
+                  {
+                    "description": null,
+                    "id": "o1",
+                    "label": "ui"
+                  },
+                  {
+                    "description": null,
+                    "id": "o2",
+                    "label": "api"
+                  },
+                  {
+                    "description": null,
+                    "id": "o3",
+                    "label": "docs"
+                  }
+                ],
+                "prompt": "Pick tags",
+                "required": true
+              }
+            ],
+            "requestId": "21",
+            "version": 1
+          }
+        },
+        "label": "Submit",
+        "style": "primary"
+      },
+      {
+        "actionId": "cancel",
+        "label": "Cancel",
+        "style": "secondary"
+      }
+    ],
+    "blocking": {
+      "scope": "session",
+      "targetId": "ext-golden"
+    },
+    "context": {
+      "inputStatus": "pending",
+      "kind": "form",
+      "method": "elicitation/create",
+      "requestId": "21",
+      "requestKind": "questionnaire",
+      "schema": {
+        "properties": {
+          "color": {
+            "enum": [
+              "red",
+              "blue"
+            ],
+            "title": "Which color?",
+            "type": "string"
+          },
+          "notes": {
+            "title": "Any notes?",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "enum": [
+                "ui",
+                "api",
+                "docs"
+              ],
+              "type": "string"
+            },
+            "title": "Pick tags",
+            "type": "array"
+          }
+        },
+        "required": [
+          "color",
+          "tags"
+        ],
+        "type": "object"
+      }
+    },
+    "interactionType": "input_request",
+    "metadata": {
+      "kind": "form",
+      "source": "elicitation/create"
+    },
+    "noticeId": "notice_form_agy_677cd66cb33e04fb997aa4d0",
+    "responseRequired": true,
+    "runtime": "antigravity-acp",
+    "sessionId": "ext-golden",
+    "severity": "info",
+    "status": "open",
+    "title": "Antigravity has a question",
+    "type": "interaction"
+  }
+}

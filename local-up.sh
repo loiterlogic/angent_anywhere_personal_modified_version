@@ -116,7 +116,7 @@ AGENT_SERVER_DB_URL="${AGENT_SERVER_DB_URL:-postgresql://agentary:${POSTGRES_PAS
 LOCAL_SERVER_URL="http://${LOCAL_ACCESS_HOST}:${SERVER_PORT}"
 AGENTARY_API="${AGENTARY_API:-${LOCAL_SERVER_URL}}"
 SERVER_BINARY="${RUST_DIR}/target/debug/aa-server"
-CONNECTOR_BINARY="${RUST_DIR}/target/debug/anywhere-cli"
+CONNECTOR_BINARY="${RUST_DIR}/target/debug/aa-connector"
 
 if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   RESET=$'\033[0m'; RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; CYAN=$'\033[36m'
@@ -251,12 +251,19 @@ if [[ "${WITH_CONNECTOR}" == true ]]; then
   fi
   if [[ "${SKIP_INSTALL}" != true ]]; then
     printf '%s[setup]%s Building aa-connector...\n' "${CYAN}" "${RESET}"
-    (cd "${RUST_DIR}" && cargo build -p aa-connector --bin anywhere-cli)
+    (cd "${RUST_DIR}" && cargo build -p aa-connector --bin aa-connector)
+  fi
+  if [[ -n "${AGENT_CONNECTOR_ID:-}" && -n "${AGENT_CONNECTOR_TOKEN:-}" ]]; then
+    CONNECTOR_CONFIG="${LOCAL_DIR}/connector/connector.json"
+    mkdir -p "${LOCAL_DIR}/connector"
+    (
+      umask 077
+      printf '{"serverUrl":"%s","connectorId":"%s","connectorToken":"%s","statePath":"%s"}\n' \
+        "${LOCAL_SERVER_URL}" "${AGENT_CONNECTOR_ID}" "${AGENT_CONNECTOR_TOKEN}" \
+        "${LOCAL_DIR}/connector/state.sqlite3" >"${CONNECTOR_CONFIG}"
+    )
   fi
   CONNECTOR_ARGS=(start --config "${CONNECTOR_CONFIG}")
-  if [[ -n "${AGENT_CONNECTOR_ID:-}" && -n "${AGENT_CONNECTOR_TOKEN:-}" ]]; then
-    CONNECTOR_ARGS+=(--server-url "${LOCAL_SERVER_URL}" --connector-id "${AGENT_CONNECTOR_ID}" --connector-token "${AGENT_CONNECTOR_TOKEN}")
-  fi
   start_service connector "${YELLOW}" "${RUST_DIR}" "${CONNECTOR_BINARY}" "${CONNECTOR_ARGS[@]}"
 fi
 

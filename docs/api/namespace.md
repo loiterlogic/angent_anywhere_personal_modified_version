@@ -2,7 +2,7 @@
 
 Agentary v2 serves product APIs under `/api/v2`.
 
-The server also serves the desktop app's OAuth login page at `/` (compatible with `#/plugin-oauth`). Only API, SSE, and WebSocket endpoints live under `/api/v2`.
+The server also serves the desktop app's OAuth login page at `/` (compatible with `#/desktop-oauth`). Only API, SSE, and WebSocket endpoints live under `/api/v2`.
 
 ## Route Mapping
 
@@ -20,16 +20,17 @@ The server also serves the desktop app's OAuth login page at `/` (compatible wit
 
 ## Connector Migration
 
-Connector config still stores the server origin:
+Connector config stores the server origin:
 
-```bash
-uvx anywhere-cli configure \
-  --server-url http://127.0.0.1:8000 \
-  --connector-id conn_xxx \
-  --connector-token cxt_xxx
+```json
+{
+  "serverUrl": "http://127.0.0.1:8000",
+  "connectorId": "conn_xxx",
+  "connectorToken": "cxt_xxx"
+}
 ```
 
-Do not store `/api/v2` in `serverUrl`.
+Start it with `aa-connector start --config connector.json`. Do not store `/api/v2` in `serverUrl`.
 
 `connector.server.urls` owns endpoint construction through `api_v2_path()`,
 `api_v2_url()`, and `ws_url()`. Connector HTTP and WebSocket calls now target:

@@ -5,7 +5,22 @@
 能力边界：
 
 - 只启动**当前登录用户桌面会话**里的 GUI 应用；Connector 以无头服务运行时如果没有图形会话，启动会失败并返回明确错误。
-- 不做进程管理（停止、重启）；重复启动由应用自身的单实例机制处理（多数 Electron/IDE 应用会聚焦已有窗口）。
+- 只管理白名单内的 6 个应用（见下）；其余应用 `launch`/`stop` 一律 422 `app_not_managed`。
+- 重复启动由应用自身的单实例机制处理（多数 Electron/IDE 应用会聚焦已有窗口）；`stop` 按可执行名（`/proc/<pid>/comm`）向该应用进程发 SIGTERM，3 秒后仍在的 SIGKILL。
+- 启动 FlClash 时 Connector 同时打开 GNOME 系统代理（`org.gnome.system.proxy mode=manual`，http/https/socks 指向 127.0.0.1:7890，`ignore-hosts` 含 localhost / 127.0.0.0/8 / ::1）；关闭 FlClash 时把 mode 置回 `none`。响应里的 `proxy` 字段报告结果（`{"enabled": true, "mode": "manual", "host": "127.0.0.1", "port": 7890}`）。
+
+### 受管应用白名单（Connector 端）
+
+| 客户端 `appId`（大小写不敏感） | 桌面 | 进程名（`comm`） |
+| --- | --- | --- |
+| `awesun` | 向日葵远程控制（AweSun） | `awesun`, `awesun_daemon`, `sunloginclient` |
+| `FlClash` | FlClash | `flclash`, `flclashcore`, `flclashhelperservice` |
+| `chatgpt` | ChatGPT / Codex 桌面 | `chatgpt`, `codex` |
+| `antigravity` | Antigravity | `antigravity` |
+| `com.anthropic.Claude` | Claude | `claude-desktop`, `claude` |
+| `dsh-desktop-next` | DSH NEXT | `dsh-desktop-next`, `dsh-float-chat` |
+
+`apps.list` 的 `running` 现在只对这 6 个应用做真实检测（之前恒为 `false`）。
 - 不上传应用列表到 Server 持久化；列表是 Connector 的实时读取，与 runtime catalog 同一模式。
 
 ## 客户端接口
@@ -38,6 +53,29 @@ GET /api/v2/connectors/{connectorId}/apps
 
 设备离线返回 409；Connector 版本不支持返回 502（`code` 为 Connector 错误码）。设备不存在或不属于当前用户返回 404。
 
+### 关闭应用
+
+```text
+POST /api/v2/connectors/{connectorId}/apps/{appId}/stop
+```
+
+请求体可为空 `{}`。响应：
+
+```json
+{
+  "connectorId": "conn_x",
+  "appId": "FlClash",
+  "wasRunning": true,
+  "stopped": true,
+  "serverTime": "2026-12-23T23:00:00Z"
+}
+```
+
+- `wasRunning`：调用前检测到该应用在运行。
+- `stopped`：调用后该应用的进程已不存在（应用本来就没在运行也返回 `false`）。
+- 不在白名单内的 `appId` 返回 422，`code` 为 `app_not_managed`。
+- 旧版 Connector 不认识 `apps.stop` 时返回 502（`apps unsupported`）。
+
 ### 启动应用
 
 ```text
@@ -67,6 +105,7 @@ Server 不解析应用列表内容，只做鉴权、归属校验和转发：
 ```json
 { "method": "apps.list", "params": {} }
 { "method": "apps.launch", "params": { "appId": "antigravity" } }
+{ "method": "apps.stop", "params": { "appId": "FlClash" } }
 ```
 
 Connector 返回分别为 `{"apps": [...]}` 与 `{"appId": ..., "launched": true, "alreadyRunning": false}`。旧版 Connector 不认识这两个方法时返回错误，Server 透传为 502，客户端提示「设备上的 Connector 需要更新」。

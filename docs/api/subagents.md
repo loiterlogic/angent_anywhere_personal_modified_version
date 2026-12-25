@@ -17,7 +17,7 @@
 | `kind` | `chat`（默认）或 `subagent` |
 | `parent_external_session_id` | 父会话的原生 `externalSessionId`，SQL 解析成 AA session id 后放进 `SessionView.parentSessionId` |
 
-- `GET /sessions`、`GET /sessions/list`、项目内会话、Dashboard 快照与只读历史快照的会话列表**一律排除** `kind = "subagent"`。
+- `GET /sessions`、项目内会话、Dashboard 快照与只读历史快照的会话列表**一律排除** `kind = "subagent"`。
 - 子智能体行不写 `archived`，`kind` 是唯一判据：来源状态为 `archived` 时不会把它归档，批量归档与整设备归档跳过子智能体，对单个子智能体 id 的归档返回 404。迁移 `v2_64` 已把存量行回正。
 - `SessionView` 新增 `kind` 与 `parentSessionId`；旧客户可以忽略这两个字段。
 

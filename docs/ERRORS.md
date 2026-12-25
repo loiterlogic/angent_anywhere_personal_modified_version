@@ -1,0 +1,178 @@
+# ERRORS — 运行时错误码 → 产出位置
+
+> 自动生成，勿手改：`./scripts/gen-repo-index.sh`。
+> 错误码来源：`contracts/runtime-errors/1.0/messages.json`（Server/Connector 返回 code，客户端按 code 取文案）。
+> 命中为源码里出现的字面量，排除 `.*/tests/` 之外的测试文件也可能含。
+
+共 96 个 code。
+
+- **`agent_acp_unavailable`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:10
+- **`agent_authentication_required`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:11
+- **`agent_capability_unsupported`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:12, rust/aa-connector/src/runtime/mod.rs:3619, rust/aa-connector/src/runtime/mod.rs:3660, rust/aa-connector/src/runtime/mod.rs:3686, rust/aa-connector/src/runtime/mod.rs:4673, rust/aa-connector/src/runtime/mod.rs:4893
+- **`agent_cli_missing`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:13
+- **`agent_cli_unsupported`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:14
+- **`agent_configuration_failed`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:15
+- **`agent_guarantees_missing`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:16
+- **`agent_install_busy`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:17
+- **`agent_install_failed`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:18
+- **`agent_open_failed`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:19
+- **`agent_projection_failed`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:20
+- **`agent_recovery_required`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:21
+- **`agent_resume_unsupported`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:22
+- **`agent_session_failed`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:23, rust/aa-connector/src/runtime/antigravity_acp.rs:2726, rust/aa-connector/src/runtime/mod.rs:3811
+- **`agent_session_mismatch`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:24
+- **`agent_session_missing`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:25
+- **`agent_session_unavailable`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:26
+- **`agent_steer_attachments_unsupported`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:27
+- **`agent_version_unsupported`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:28
+- **`attachment_cache_invalid`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:29, rust/aa-connector/src/runtime/attachments.rs:223, rust/aa-connector/src/runtime/attachments.rs:243, rust/aa-connector/src/runtime/attachments.rs:251, rust/aa-connector/src/runtime/attachments.rs:265, rust/aa-connector/src/runtime/attachments.rs:271, rust/aa-connector/src/runtime/attachments.rs:279, rust/aa-connector/src/runtime/attachments.rs:416
+- **`attachment_mismatch`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:30, rust/aa-connector/src/runtime/attachments.rs:113, rust/aa-connector/src/runtime/attachments.rs:122, rust/aa-connector/tests/attachments.rs:160
+- **`attachments_too_large`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:31, rust/aa-connector/src/runtime/attachments.rs:106, rust/aa-connector/src/runtime/attachments.rs:133, rust/aa-connector/src/runtime/attachments.rs:350
+- **`attachments_unsupported`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:32, rust/aa-connector/src/runtime/attachments.rs:489
+- **`auth_required`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:33, android/app/src/test/java/com/agentary/app/feature/sessiondetail/SessionDisplayContractTest.kt:319, android/app/src/test/java/com/agentary/app/feature/sessiondetail/SessionDisplayContractTest.kt:322, rust/aa-connector/src/runtime/antigravity_acp.rs:842, rust/aa-connector/src/runtime/antigravity_acp.rs:853, rust/aa-connector/src/runtime/antigravity_acp.rs:1850, rust/aa-connector/src/runtime/antigravity_acp.rs:2905, rust/aa-connector/src/runtime/antigravity_acp.rs:3692, rust/aa-connector/src/runtime/antigravity_acp.rs:3696, rust/aa-connector/src/runtime/claude_translate.rs:921, rust/aa-connector/src/runtime/claude_translate.rs:1300, rust/aa-connector/src/runtime/claude_translate.rs:1871, rust/aa-gateway/src/error.rs:56
+- **`cancel_not_supported`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:34
+- **`capability_unavailable`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:35, rust/aa-connector/src/runtime/claude.rs:1741, rust/aa-server/src/repo/workflows.rs:171, rust/aa-server/tests/postgres_data_plane.rs:8358
+- **`command_unavailable`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:36
+- **`configuration_changed`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:37
+- **`configuration_conflict`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:38
+- **`configuration_mapping_unavailable`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:39
+- **`conversation_not_found`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:40, rust/aa-connector/src/runtime/antigravity_acp.rs:3267, rust/aa-connector/src/runtime/claude.rs:1847
+- **`frame_too_large`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:41, rust/aa-connector/src/runtime/codex.rs:4938, rust/aa-connector/tests/codex_p3.rs:688, rust/aa-connector/tests/codex_p3.rs:705, rust/aa-connector/tests/codex_p3.rs:708, rust/aa-contract/src/codex.rs:12, rust/aa-contract/src/codex.rs:13, rust/aa-contract/src/codex.rs:26, rust/aa-contract/src/display.rs:522
+- **`image_input_unsupported`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:42
+- **`initialization_interrupted`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:43
+- **`interaction_capacity`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:44
+- **`interaction_closed`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:45
+- **`interaction_scope_mismatch`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:46
+- **`interaction_stale`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:47, rust/aa-server/src/repo/trust_retry.rs:179
+- **`invalid_agent_configuration`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:48
+- **`invalid_agent_executable`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:49
+- **`invalid_attachment`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:50, rust/aa-connector/src/runtime/attachments.rs:299, rust/aa-connector/src/runtime/attachments.rs:305, rust/aa-connector/src/runtime/attachments.rs:344, rust/aa-connector/src/runtime/attachments.rs:360, rust/aa-connector/src/runtime/attachments.rs:548, rust/aa-connector/src/runtime/attachments.rs:551, rust/aa-server/src/repo/attachments.rs:48
+- **`invalid_command`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:51
+- **`invalid_configuration_value`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:52, android/app/src/test/java/com/agentary/app/ui/designsystem/RuntimeErrorTextTest.kt:15
+- **`invalid_cwd`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:53
+- **`invalid_form_action`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:54
+- **`invalid_form_response`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:55, rust/aa-connector/src/runtime/antigravity_acp.rs:3062
+- **`invalid_form_schema`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:56
+- **`invalid_permission`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:57
+- **`invalid_permission_choice`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:58
+- **`invalid_runtime_response`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:59, rust/aa-server/src/repo/workflows.rs:106
+- **`invalid_selection`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:60
+- **`message_identity_required`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:61
+- **`message_rejected`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:62
+- **`model_unavailable`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:63, rust/aa-connector/src/runtime/antigravity_acp.rs:834, rust/aa-connector/src/runtime/antigravity_acp.rs:3684, rust/aa-connector/src/runtime/antigravity_acp.rs:3688, rust/aa-connector/src/runtime/claude_translate.rs:936
+- **`native_history_recovery_failed`** — android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionDetailController.kt:245, android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:64
+- **`native_history_recovery_unconfirmed`** — android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionDetailController.kt:249, android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionDetailController.kt:253, android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:65, android/app/src/test/java/com/agentary/app/ui/designsystem/RuntimeErrorTextTest.kt:25
+- **`native_history_release_unconfirmed`** — android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionDetailController.kt:233, android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:66
+- **`node_abi_unsupported`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:67
+- **`node_archive_invalid`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:68
+- **`node_archive_too_large`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:69
+- **`node_checksum_mismatch`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:70
+- **`node_checksum_missing`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:71
+- **`node_download_failed`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:72
+- **`node_install_invalid`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:73
+- **`node_platform_unsupported`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:74
+- **`not_pending`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:75
+- **`operation_input_conflict`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:76
+- **`operation_not_found`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:77
+- **`operation_outcome_unknown`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:78
+- **`outcome_unknown`** — android/app/src/main/java/com/agentary/app/feature/outbox/OutboxDispatcher.kt:441, android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:79, android/app/src/test/java/com/agentary/app/feature/outbox/OutboxDispatcherTest.kt:354, rust/aa-connector/src/runtime/codex.rs:5505, rust/aa-connector/src/runtime/codex.rs:5515, rust/aa-connector/src/runtime/codex.rs:5707, rust/aa-connector/src/runtime/codex.rs:8238, rust/aa-connector/src/runtime/codex.rs:8244, rust/aa-connector/src/runtime/codex.rs:8249, rust/aa-connector/src/runtime/mod.rs:1155, rust/aa-connector/src/runtime/mod.rs:1184, rust/aa-connector/src/runtime/mod.rs:7539, rust/aa-server/src/repo/sessions.rs:776, rust/aa-server/src/repo/sessions.rs:781, rust/aa-server/src/repo/workflows.rs:26, rust/aa-server/src/routes/sessions.rs:395, rust/aa-server/tests/postgres_data_plane.rs:11261, rust/aa-server/tests/postgres_data_plane.rs:11274
+- **`owner_changed`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:80
+- **`permission_denied`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:81, rust/aa-connector/src/runtime/antigravity_acp.rs:840, rust/aa-connector/src/runtime/antigravity_acp.rs:886
+- **`plan_review_expired`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:82
+- **`planning_unavailable`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:83, rust/aa-connector/src/runtime/mod.rs:1273, rust/aa-server/tests/postgres_data_plane.rs:6476
+- **`preparation_consumed`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:84
+- **`preparation_not_reserved`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:85
+- **`preparation_stale`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:86
+- **`project_untrusted`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:87, rust/aa-connector/src/runtime/codex_trust.rs:238, rust/aa-connector/src/runtime/codex_trust.rs:388, rust/aa-connector/src/runtime/codex_trust.rs:400, rust/aa-connector/tests/codex_p3.rs:497, rust/aa-connector/tests/codex_p3.rs:532, rust/aa-contract/src/codex.rs:23, rust/aa-server/src/queue_dispatcher.rs:335, rust/aa-server/src/queue_dispatcher.rs:342, rust/aa-server/src/repo/session_create.rs:1045, rust/aa-server/src/repo/session_create.rs:1065, rust/aa-server/src/repo/sessions.rs:740, rust/aa-server/src/repo/sessions.rs:788, rust/aa-server/src/repo/sessions.rs:793, rust/aa-server/src/repo/trust_retry.rs:263, rust/aa-server/tests/postgres_data_plane.rs:12253, rust/aa-server/tests/postgres_data_plane.rs:12261, rust/aa-server/tests/postgres_data_plane.rs:12322, rust/aa-server/tests/postgres_data_plane.rs:12331
+- **`project_workspace_mismatch`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:88, rust/aa-server/src/repo/session_create.rs:37, rust/aa-server/tests/postgres_data_plane.rs:8683
+- **`question_required`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:89
+- **`quota_exceeded`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:90, rust/aa-connector/src/runtime/antigravity_acp.rs:831, rust/aa-connector/src/runtime/antigravity_acp.rs:1844, rust/aa-connector/src/runtime/antigravity_acp.rs:3675
+- **`rate_limit`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:91, android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionMessages.kt:2477, desktop/src/codex_accounts/usage.rs:1013, desktop/src/codex_accounts/usage.rs:1041, rust/aa-connector/src/runtime/antigravity_acp.rs:850, rust/aa-connector/src/runtime/antigravity_acp.rs:3700, rust/aa-connector/src/runtime/claude_translate.rs:928, rust/aa-connector/src/runtime/claude_translate.rs:929, rust/aa-connector/src/runtime/claude_translate.rs:1256, rust/aa-connector/src/runtime/claude_translate.rs:1346, rust/aa-connector/src/runtime/claude_translate.rs:1839, rust/aa-connector/src/runtime/claude_translate.rs:1894, rust/aa-connector/src/runtime/claude_translate.rs:1954, rust/aa-gateway/src/providers/trae.rs:956, rust/aa-gateway/src/providers/trae_agent_v3.rs:645
+- **`recovery_required`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:92
+- **`response_input_conflict`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:93
+- **`resume_failed`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:94
+- **`run_capacity`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:95
+- **`runtime_not_running`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:96, android/app/src/test/java/com/agentary/app/ui/designsystem/RuntimeErrorTextTest.kt:14, android/app/src/test/java/com/agentary/app/ui/designsystem/RuntimeErrorTextTest.kt:16, android/app/src/test/java/com/agentary/app/ui/designsystem/RuntimeErrorTextTest.kt:23
+- **`runtime_stopping`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:97
+- **`session_busy`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:98, android/app/src/test/java/com/agentary/app/api/RemoteRpcResponseTest.kt:18, android/app/src/test/java/com/agentary/app/api/RemoteRpcResponseTest.kt:20, rust/aa-connector/src/runtime/mod.rs:2043, rust/aa-connector/src/runtime/mod.rs:3043, rust/aa-server/src/routes/sessions.rs:604, rust/aa-server/src/routes/sessions.rs:612, rust/aa-server/src/routes/sessions.rs:644, rust/aa-server/tests/postgres_data_plane.rs:5090
+- **`session_not_ready`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:99
+- **`sync_backpressure`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:100
+- **`unsupported_acp_version`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:101
+- **`unsupported_operation`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:102, rust/aa-connector/src/control.rs:587
+- **`usage_limit`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:103, android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionNoticeDetails.kt:370, android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionNoticeDetails.kt:389, android/app/src/test/java/com/agentary/app/feature/sessiondetail/SessionDisplayContractTest.kt:281, android/app/src/test/java/com/agentary/app/feature/sessiondetail/SessionDisplayContractTest.kt:284, android/app/src/test/java/com/agentary/app/feature/sessiondetail/SessionDisplayContractTest.kt:288, rust/aa-connector/src/runtime/antigravity_acp.rs:1789, rust/aa-connector/src/runtime/antigravity_acp.rs:1795, rust/aa-connector/src/runtime/antigravity_acp.rs:4036, rust/aa-connector/src/runtime/claude_translate.rs:919, rust/aa-connector/src/runtime/claude_translate.rs:1006, rust/aa-connector/src/runtime/claude_translate.rs:1238, rust/aa-connector/src/runtime/claude_translate.rs:1245, rust/aa-connector/src/runtime/claude_translate.rs:1256, rust/aa-connector/src/runtime/claude_translate.rs:1259, rust/aa-connector/src/runtime/claude_translate.rs:1272, rust/aa-connector/src/runtime/claude_translate.rs:1279, rust/aa-connector/src/runtime/claude_translate.rs:1849, rust/aa-connector/src/runtime/claude_translate.rs:1857, rust/aa-connector/src/runtime/codex.rs:2943, rust/aa-connector/src/runtime/codex.rs:2959, rust/aa-connector/src/runtime/driver_host.rs:818, rust/aa-connector/src/runtime/driver_host.rs:835, rust/aa-connector/src/runtime/driver_host.rs:914, rust/aa-connector/src/runtime/driver_host.rs:918, rust/aa-connector/src/runtime/driver_host.rs:919, rust/aa-connector/tests/codex_p3.rs:834, rust/aa-connector/tests/codex_p3.rs:909, rust/aa-connector/tests/codex_p3.rs:917, rust/aa-contract/src/display.rs:59, rust/aa-contract/src/display.rs:490, rust/aa-contract/src/display.rs:505, rust/aa-contract/src/display.rs:518, rust/aa-contract/src/display.rs:529, rust/aa-contract/src/display.rs:761, rust/aa-contract/src/display.rs:762, rust/aa-contract/src/display.rs:769, rust/aa-contract/src/display.rs:771, rust/aa-contract/src/display.rs:772
+- **`worker_capacity`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:104
+- **`workflow_unsupported`** — android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt:105
+
+## 源码出现但不在 contracts/runtime-errors 的 code
+
+> 这些是 `RuntimeFailure::new(..)` / `coded(..)` / `"code": "..."` 里的字面量，客户端 `runtimeErrorRes` 拿到会走未知码兜底。
+
+- **`app_not_managed`** — rust/aa-server/src/routes/device_tools.rs:353
+- **`attachment_download_failed`** — rust/aa-connector/src/runtime/attachments.rs:494, rust/aa-connector/src/runtime/attachments.rs:518, rust/aa-connector/src/runtime/attachments.rs:78, rust/aa-connector/src/runtime/attachments.rs:90, rust/aa-connector/src/runtime/attachments.rs:99
+- **`attachment_not_found`** — rust/aa-connector/src/runtime/attachments.rs:93, rust/aa-server/src/repo/attachments.rs:54
+- **`attachment_too_large`** — rust/aa-server/src/repo/attachments.rs:222
+- **`codex_empty_selection_update`** — rust/aa-connector/src/runtime/codex.rs:6159
+- **`codex_error`** — rust/aa-connector/src/runtime/codex.rs:1099, rust/aa-connector/src/runtime/codex.rs:3165, rust/aa-connector/src/runtime/codex.rs:5274
+- **`codex_exited`** — rust/aa-connector/src/runtime/codex.rs:1070, rust/aa-connector/src/runtime/codex.rs:1104, rust/aa-connector/src/runtime/codex.rs:1108, rust/aa-connector/src/runtime/codex.rs:1128
+- **`codex_invalid_selection`** — rust/aa-connector/src/runtime/codex.rs:6184, rust/aa-connector/src/runtime/codex.rs:6203
+- **`codex_ipc_error`** — rust/aa-connector/src/runtime/codex_ipc.rs:102, rust/aa-connector/src/runtime/codex_ipc.rs:96
+- **`codex_ipc_offline`** — rust/aa-connector/src/runtime/codex.rs:7251, rust/aa-connector/src/runtime/codex.rs:7254, rust/aa-connector/src/runtime/codex.rs:7903, rust/aa-connector/src/runtime/codex_ipc.rs:306, rust/aa-connector/src/runtime/codex_ipc.rs:310, rust/aa-connector/src/runtime/codex_ipc.rs:313 …（+1）
+- **`codex_ipc_owner_unavailable`** — rust/aa-connector/src/runtime/codex.rs:8008
+- **`codex_ipc_timeout`** — rust/aa-connector/src/runtime/codex.rs:8245, rust/aa-connector/src/runtime/codex_ipc.rs:351
+- **`codex_no_active_turn`** — rust/aa-connector/src/runtime/codex.rs:5890, rust/aa-connector/src/runtime/codex.rs:6013
+- **`codex_session_busy`** — rust/aa-connector/src/runtime/codex.rs:5645, rust/aa-connector/src/runtime/codex.rs:8251
+- **`codex_session_unavailable`** — rust/aa-connector/src/runtime/codex.rs:5803
+- **`codex_thread_settings_rejected`** — rust/aa-connector/src/runtime/codex.rs:6276
+- **`codex_timeout`** — rust/aa-connector/src/runtime/codex.rs:1131, rust/aa-connector/src/runtime/codex.rs:8240
+- **`command_outcome_unknown`** — rust/aa-server/src/repo/planning.rs:86, rust/aa-server/src/repo/session_create.rs:901, rust/aa-server/src/routes/sessions.rs:916
+- **`commands_unavailable`** — rust/aa-connector/src/runtime/mod.rs:3681
+- **`conflict`** — rust/aa-server/src/routes/sessions.rs:1096
+- **`connector_error`** — rust/aa-server/src/repo/capabilities.rs:76, rust/aa-server/src/repo/session_create.rs:263, rust/aa-server/src/repo/session_runtime.rs:437, rust/aa-server/src/repo/sessions.rs:1056, rust/aa-server/src/repo/trust_retry.rs:366, rust/aa-server/src/routes/device_tools.rs:49 …（+2）
+- **`connector_offline`** — rust/aa-server/src/repo/capabilities.rs:20, rust/aa-server/src/repo/capabilities.rs:63, rust/aa-server/src/repo/session_create.rs:255, rust/aa-server/src/repo/session_runtime.rs:321, rust/aa-server/src/repo/session_runtime.rs:424, rust/aa-server/src/repo/session_runtime.rs:511 …（+12）
+- **`connector_timeout`** — rust/aa-server/src/repo/sessions.rs:1051, rust/aa-server/src/repo/sessions.rs:761, rust/aa-server/src/repo/trust_retry.rs:361, rust/aa-server/src/routes/device_tools.rs:43, rust/aa-server/src/routes/device_tools.rs:73
+- **`connector_unauthorized`** — rust/aa-server/src/repo/usage_ingest.rs:420
+- **`database_error`** — rust/aa-server/src/repo/trust_retry.rs:295
+- **`goal_outcome_unknown`** — rust/aa-server/src/repo/goals.rs:436, rust/aa-server/src/repo/goals.rs:612, rust/aa-server/src/repo/goals.rs:625, rust/aa-server/src/repo/goals.rs:676, rust/aa-server/src/repo/session_create.rs:870
+- **`goal_state_unavailable`** — rust/aa-server/src/repo/goals.rs:555
+- **`goal_unavailable`** — rust/aa-connector/src/runtime/mod.rs:1279
+- **`idempotency_key_conflict`** — rust/aa-connector/src/runtime/mod.rs:1148, rust/aa-server/src/repo/idempotency.rs:52, rust/aa-server/src/repo/sessions.rs:769, rust/aa-server/src/routes/sessions.rs:496
+- **`invalid_apps_response`** — rust/aa-server/src/routes/device_tools.rs:283
+- **`invalid_capability_set`** — rust/aa-server/src/repo/capabilities.rs:51, rust/aa-server/src/repo/session_runtime.rs:343
+- **`invalid_command_catalog`** — rust/aa-server/src/routes/sessions.rs:889
+- **`invalid_json`** — rust/aa-connector/src/control.rs:702
+- **`invalid_launch_response`** — rust/aa-server/src/routes/device_tools.rs:318
+- **`invalid_metrics_response`** — rust/aa-server/src/routes/device_tools.rs:130
+- **`invalid_power_response`** — rust/aa-server/src/routes/device_tools.rs:178
+- **`invalid_request`** — rust/aa-connector/src/runtime/antigravity_acp.rs:3220, rust/aa-connector/src/runtime/claude.rs:1713, rust/aa-connector/src/runtime/codex.rs:5208, rust/aa-connector/src/runtime/codex.rs:5901, rust/aa-connector/src/runtime/codex.rs:6648, rust/aa-connector/src/runtime/codex.rs:8061 …（+9）
+- **`invalid_runtime_binding`** — rust/aa-server/src/repo/session_create.rs:1113
+- **`invalid_runtime_catalog`** — rust/aa-server/src/repo/session_runtime.rs:542
+- **`invalid_runtime_config`** — rust/aa-connector/src/runtime/mod.rs:4377, rust/aa-server/src/repo/runtime_config.rs:263
+- **`invalid_runtime_notices`** — rust/aa-server/src/routes/sessions.rs:1002
+- **`message_in_progress`** — rust/aa-server/src/routes/sessions.rs:501
+- **`notice_not_found`** — rust/aa-connector/src/runtime/antigravity_acp.rs:3126, rust/aa-connector/src/runtime/claude.rs:1801, rust/aa-connector/src/runtime/codex.rs:6603, rust/aa-connector/src/runtime/codex.rs:6613, rust/aa-connector/src/runtime/mod.rs:2423, rust/aa-connector/src/runtime/mod.rs:2437 …（+2）
+- **`operation_ledger_unavailable`** — rust/aa-connector/src/runtime/mod.rs:1144
+- **`project_name_conflict`** — rust/aa-server/src/repo/projects.rs:279
+- **`ready`** — rust/aa-connector/src/runtime/mod.rs:4443, rust/aa-connector/src/runtime/mod.rs:4500, rust/aa-connector/src/runtime/mod.rs:4537, rust/aa-connector/src/runtime/mod.rs:4595
+- **`run_mismatch`** — rust/aa-connector/src/runtime/codex.rs:5878, rust/aa-connector/src/runtime/codex.rs:6001, rust/aa-connector/src/runtime/mod.rs:2266, rust/aa-connector/src/runtime/mod.rs:3167, rust/aa-connector/src/runtime/mod.rs:4075, rust/aa-connector/src/runtime/mod.rs:4917 …（+1）
+- **`running`** — rust/aa-connector/src/runtime/codex.rs:5316, rust/aa-connector/src/runtime/codex.rs:5336
+- **`runtime_capabilities_timeout`** — android/app/src/test/java/com/agentary/app/feature/sessiondetail/SessionCapabilityFreshnessTest.kt:355, rust/aa-server/src/repo/capabilities.rs:68, rust/aa-server/src/repo/session_runtime.rs:429
+- **`runtime_conflict`** — rust/aa-server/src/routes/runtimes.rs:471
+- **`runtime_invalid_request`** — rust/aa-connector/src/runtime/mod.rs:5247
+- **`runtime_not_configured`** — rust/aa-server/src/routes/runtime_control.rs:305
+- **`runtime_not_found`** — android/app/src/test/java/com/agentary/app/feature/sessiondetail/SessionCapabilityFreshnessTest.kt:350, rust/aa-server/src/repo/session_runtime.rs:463, rust/aa-server/src/routes/runtime_control.rs:286
+- **`runtime_not_started`** — rust/aa-server/src/routes/runtime_control.rs:296
+- **`runtime_operation_failed`** — rust/aa-server/src/repo/sessions.rs:801
+- **`runtime_starting`** — rust/aa-server/src/routes/runtime_control.rs:331
+- **`runtime_unavailable`** — rust/aa-connector/src/runtime/antigravity_acp.rs:2656, rust/aa-connector/src/runtime/antigravity_acp.rs:2701, rust/aa-connector/src/runtime/antigravity_acp.rs:2800, rust/aa-connector/src/runtime/antigravity_acp.rs:3132, rust/aa-connector/src/runtime/claude.rs:1133, rust/aa-connector/src/runtime/claude.rs:1141 …（+33）
+- **`runtime_unsupported`** — rust/aa-connector/src/runtime/mod.rs:252
+- **`runtime_upstream_error`** — rust/aa-connector/src/runtime/antigravity_acp.rs:3270, rust/aa-connector/src/runtime/claude.rs:1850, rust/aa-connector/src/runtime/claude.rs:986, rust/aa-connector/src/runtime/claude.rs:996, rust/aa-connector/src/runtime/claude_translate.rs:938, rust/aa-connector/src/runtime/mod.rs:2576 …（+6）
+- **`session_active`** — rust/aa-connector/src/runtime/mod.rs:5237
+- **`session_conflict`** — rust/aa-server/src/repo/session_runtime.rs:23, rust/aa-server/src/repo/sessions.rs:668
+- **`session_create_invalid`** — rust/aa-server/src/repo/session_create.rs:22
+- **`session_not_found`** — rust/aa-connector/src/runtime/codex.rs:5760, rust/aa-connector/src/runtime/codex.rs:5872, rust/aa-connector/src/runtime/codex.rs:5995, rust/aa-connector/src/runtime/codex.rs:6089, rust/aa-connector/src/runtime/codex.rs:6172, rust/aa-connector/src/runtime/mod.rs:1931 …（+10）
+- **`session_run_upstream_error`** — rust/aa-server/src/repo/session_runtime.rs:27
+- **`session_unavailable`** — rust/aa-connector/src/runtime/mod.rs:5242
+- **`turn_not_running`** — rust/aa-connector/src/runtime/mod.rs:4887
+- **`turn_running`** — rust/aa-connector/src/runtime/mod.rs:4009
+- **`unavailable`** — rust/aa-server/src/routes/realtime_v3.rs:180
+- **`unsupported_method`** — rust/aa-connector/src/runtime/codex.rs:8081, rust/aa-connector/src/runtime/mod.rs:1283, rust/aa-connector/src/runtime/mod.rs:1431, rust/aa-connector/src/runtime/mod.rs:1526

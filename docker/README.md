@@ -1,7 +1,7 @@
 # Docker
 
 自托管部署只需要一个镜像：Rust `aa-server` 同时提供 API、WebSocket，以及桌面端 OAuth
-登录页（`rust/aa-server/web/index.html`，编译时用 `include_str!` 内嵌进二进制，兼容 `#/plugin-oauth` 路径）。
+登录页（`rust/aa-server/web/index.html`，编译时用 `include_str!` 内嵌进二进制，兼容 `#/desktop-oauth` 路径）。
 没有独立的 Web 前端构建，也没有 Electron 桌面端，不再包含 Python Server、uvicorn 或 Redis。
 历史 Python `server/`、`connector/` 参考实现已删除（2026-12-17 Phase 8）。
 
@@ -64,5 +64,5 @@ docker compose -f docker/docker-compose.postgres.yml up --build
 
 根目录的 `./local-up.sh` 会起 PostgreSQL 容器（`docker/docker-compose.local.yml`）
 并编译运行 `rust/target/debug/aa-server`，加 `--with-connector` 还会编译并启动
-`rust/target/debug/anywhere-cli`（Rust Connector）。登录页由 `aa-server` 内嵌提供：
+`rust/target/debug/aa-connector`（Rust Connector）。登录页由 `aa-server` 内嵌提供：
 `http://127.0.0.1:8000/`。不要加 `--reset-data`，除非明确要清空本地数据库。

@@ -8,15 +8,19 @@ All Server HTTP, SSE, and WebSocket API documentation should live under this dir
 ## Documents
 
 - [运行中排队消息](session-message-queue.md)：会话运行中继续发送、Server 排队与派发、打断并发送、队列管理接口。
+- [消息发送幂等与超时预算](message-idempotency.md)：普通发送/Steer 的 `clientMessageId` 去重、结果回放与三层超时预算。
 - [统一目标模式](goals.md)：Codex 的目标栏、操作回执、原生续跑和数据库恢复（Claude Code 运行时已删除）。
 - [统一原生 Plan](planning.md)：规划命令、流式卡片、不可变版本、审阅和回执 API。
 - [API v2 namespace](./namespace.md): `/api/v2` namespace and client/connector URL rules.
 - [Effective capability API](./capabilities.md): global and session-scoped effective capability semantics, paths, and realtime events.
 - [设备电源](device-power.md)：保持唤醒、关闭显示器、切换电源方案（`/connectors/{connectorId}/power*`）。
 - [设备应用](device-apps.md)：列出工作设备上可启动的桌面应用并从客户端远程拉起（`/connectors/{connectorId}/apps`）。
+- [模型渠道网关](gateway.md)：`/api/v2/gateway/*` 只读配置（桌面与 Android 共享的 `gateway.json` 视图）。
 - [Realtime API](./realtime.md): session, dashboard, and connector realtime channel semantics.
-- [用量与费用](model-usage.md)：桌面用量采集、历史导入、报表与人民币定价接口。
+- [用量与费用](model-usage.md)：桌面用量采集、报表与人民币定价接口。
 - [子智能体会话](subagents.md)：子对话的父链接、列表排除与 `/sessions/{id}/subagents` 接口。
+- [会话运行实例与中断目标](session-run-targets.md)：`runId`、`expectedRunId`、`run_mismatch` 与兼容语义。
+- [会话附件](attachments.md)：附件上传、新会话临时上传、消息转发、Connector 下载与运行时投递。
 
 ## Current API groups
 
@@ -35,6 +39,13 @@ All product endpoints are mounted under `/api/v2`.
 ```
 
 The connector channel endpoints are intentionally stable. Runtime protocol refactors should happen behind this channel, not by renaming these endpoints.
+
+OAuth first-party clients are `agentary-mobile` (Android, `agentary://oauth/callback`) and
+`agentary-desktop-app` (desktop, loopback `http://127.0.0.1:<port>/oauth/callback`). `POST /oauth/token`
+supports `authorization_code` (returns `refresh_token` and `refresh_expires_in`) and
+`grant_type=refresh_token`; `POST /oauth/revoke` revokes a refresh token. Desktop login opens
+`#/desktop-oauth`; Android opens `#/mobile-oauth`. The old `/auth/mobile-login/*` QR routes and
+`#/plugin-oauth` client were removed.
 
 ### Connector and runtime management
 
@@ -84,9 +95,9 @@ snapshot read model and [Realtime API](./realtime.md) for live updates.
 Realtime API is split by lifecycle:
 
 ```text
-client dashboard lifecycle -> /dashboard/ws
-client session lifecycle   -> /sessions/{sessionId}/ws and /sessions/{sessionId}/events
-connector lifecycle        -> /connector/ws
+client dashboard+session lifecycle -> /realtime/v3 (multiplexed control socket)
+client session HTTP recovery       -> /sessions/{sessionId}/events and /sessions/{sessionId}/snapshot
+connector lifecycle                -> /connector/ws
 ```
 
 See [Realtime API](./realtime.md).

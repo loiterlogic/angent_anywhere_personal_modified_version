@@ -58,3 +58,8 @@ desktop/Cargo.lock
 
 # 临时任务产物
 .box-agent-scratch/
+.box-agent/
+# Trae 编辑器本地 spec / 分享包（不进仓库）
+.trae/
+.trae-html-share-packages/
+.__wtest

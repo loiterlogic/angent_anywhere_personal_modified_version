@@ -1,6 +1,6 @@
 # Agentary — 界面设计参考 (`DESIGN.md`)
 
-> 本文记录当前线上两端的视觉语言：**第一部分为桌面端 UI（当前实现）**，**第二部分为 Android 客户端既有规范**。
+> 本文记录当前线上两端的视觉语言：**两端共用暖羊皮纸体系（Warm Alabaster Parchment）**，第一部分为桌面端实现，第二部分为移动端适配。
 > 桌面端实现以 `desktop/charts/`（React 源码）与 `desktop/ui/style.css` 为准；Android 实现以
 > `android/app/src/main/java/com/agentary/app/ui/designsystem/` 为准。本文仅作参考记录，不是流程约束。
 
@@ -188,7 +188,7 @@ Tailwind 的 `accent`（悬停底）单独映射到 `--ui-accent → --surface-h
 - **Codex 账号**：所有账号平等，统一使用同一张完整额度卡片（名称就地重命名、当前/Pro 徽标、切换/删除按钮）+ 双列额度仪表（5 小时窗口 / 7 天周额度），细进度条 + 剩余百分比 + 语义色（>50% 正常、20–50% 偏低、<20% 危险）；不区分「主/备用账号」表格，当前选中的账号固定排在最上方并显示「当前」徽标。重置时间显示精确到分钟的本地时间（`YYYY-MM-DD HH:mm`），不再使用相对倒计时。
 - **模型定价**：搜索/新增工具栏（无说明文字）+ 6 列表格（模型与生效状态、4 档单价、操作）；**模型列表按 Token 用量降序排列**（通过 `get_usage(period=all)` 的 `options.models` 排序，无用量模型保持原序置后）；单价使用无边框 `.ledger-input`（hover 显底、dirty 用陶土浅底与陶土文字、invalid 错误描边）；底部出现保存条；模型编辑器包含谷价 4 项、峰价开关与 4 项、IANA 时区、峰价时段卡片（周一到周日胶囊按钮 + 起止 HH:mm + 移除/添加），以及 `<details>` 定价历史。
 - **运行状态**：分段只有「总览 / 日志」；总览先显示两张 `.status-card`（Connector / 设备与账号），下方直接展示运行时区块（SectionHeader + 折叠卡片 `.runtime-card`：标题 / 类型 / 状态徽标 / 可配置字段 / 保存）；日志页为 `.logs-card`（搜索过滤 + 暂停/刷新 + 双栏 `stdout/stderr` 与 `trace` 深色日志框 `--log-bg`）。
-- **系统设置**：`SettingsLayout` 五个分区：账号、服务器、设备、Connector、应用；应用页含开机自启开关、三选一外观模式卡片（跟随系统/浅色/深色）与应用信息。
+- **系统设置**：`SettingsLayout` 四个分区：账号、设备、Connector、应用（固定服务器地址，不提供切换页；设备页含重新绑定与服务迁移）；应用页含开机自启开关、三选一外观模式卡片（跟随系统/浅色/深色）与应用信息。
 - **命令面板**：居中 520px 象牙浮层，`Ctrl/Cmd+K` 唤起，↑↓ 选择、Enter 执行、Esc 关闭；项目包括 5 个页面跳转与明暗主题切换。
 - **Toast**：固定右下角（24px 边距）、最大宽度 420px 的深色胶囊 `.toast`（`--tooltip-bg` + `--tooltip-ink`，圆角 10px），左侧 6px 语义色条（成功绿 / 错误红 / 信息陶土），3.2 秒自动消失。
 
@@ -235,186 +235,157 @@ Tailwind 的 `accent`（悬停底）单独映射到 `--ui-accent → --surface-h
 
 ---
 
-# 第二部分：Android 客户端（Quiet Monochrome Editorial，既有规范）
+# 第二部分：Android 客户端（暖羊皮纸移动端适配）
 
-> 记录 Android 客户端采用的视觉语言、Design Token、排版、空间与触控规范、组件结构与动效参数。
-> 实现以 `android/app/src/main/java/com/agentary/app/ui/designsystem/` 为准。
+> 视觉语言与桌面端同源：暖白画布、象牙卡片、陶土强调、文学衬线、低饱和 Agent 数据色；
+> 针对手机做尺寸、触控与安全区适配。实现位于
+> `android/app/src/main/java/com/agentary/app/ui/designsystem/`。
 
-## 1. 设计哲学：Quiet Monochrome Editorial（克制单色编辑风）
+## 1. 设计哲学
 
-Agentary 是一款面向开发者的自托管移动工作台，核心气质为 **冷静、克制、高信息密度但零视觉噪音**：
+1. **同一套暖色体系**：画布 `#F4F1EA`、象牙卡片 `#FFFEFB`、暖咖深色 `#181614 / #211E1B`；不使用冷蓝灰与纯黑 CTA。
+2. **陶土只做强调**：`accent` `#C96442`（深色 `#DF7B57`）用于主按钮、选中态、链接、焦点环与主操作；图标、描边和常规状态保持暖灰。
+3. **衬线收敛，无衬线承担层级**：衬线只用于页面标题（`pageTitle`）、登录/空态大标题（`display`）与品牌字（`wordmark`）；区块、卡片、列表项与多数弹窗标题统一使用 Plus Jakarta Sans 600；大号 KPI 与遥测读数使用 Fraunces，路径、价格、时间、行内数字使用 JetBrains Mono `tnum`。
+4. **单层象牙卡片与细分割列表**：常规卡片 16dp 圆角 + 1dp 暖色描边 + 极轻暖影；大面板/空态 20dp 圆角，可在右上角使用陶土径向柔光（`--hero-glow`）；列表优先用细分割线与留白，而不是每行套一张卡片。
+5. **状态色先于装饰**：设备遥测正常读数使用绿色 `signalLive`，仅超阈值才切换 `signalWarm` / `signalDanger`；陶土色只用于主操作、选中态与图表强调。
+6. **移动端触控优先**：保留 44dp 最小热区、系统安全区、底部抽屉、顶部 Toast 与 FAB 底部避让；不复制桌面端的固定宽侧栏。
+7. **单职责且对齐桌面**：首页只看未归档会话，设备页只看实时状态，用量页复刻桌面报表，会话详情聚焦对话；不新增桌面端独有的 Codex 账号、运行状态或独立模型定价页（模型定价放在用量页「更多」）。
 
-1. **单色为主，信号色只在必要时出现**：界面 90% 以上由中性纸白 / 曜石黑与极细 `1px` 描边构成；绿、琥珀、红三种语义色仅用于表达**实时状态、高优审批、硬件预警与危险操作**，绝不用于装饰性渐变或无意义彩色标签。
-2. **扁平单层海拔（Single Elevation）**：主页面不堆叠重阴影或玻璃拟态，卡片统一使用 `.aa-surface-card`（实底 + `1px` hairline 边框 + 浅色极微阴影 / 深色零阴影）；仅模态弹窗与底部抽屉使用遮罩与浮层海拔 (`--aa-surface-elevated`)。
-3. **操作直达与渐进披露**：高频关键决策（如「待批准执行」）直接浮出至首页首屏可操作；低频高级参数（模型/推理强度/权限、筛选器）收敛进底部抽屉 (`ModalBottomSheet`)。
-4. **移动优先的触控人体工学**：所有可点击图标与按钮最小触控热区不小于 `44 × 44px`，严格预留安全区与悬浮按钮防遮挡空间。
+## 2. 色彩系统（`Theme.kt`）
 
----
+浅色 / 深色成对定义在 `AgentaryColors`，全部通过 `LocalAAColors` 取色。
 
-## 2. 色彩系统与 Token（Android 实现见 `ui/designsystem/Theme.kt`）
+| 角色 | Light | Dark |
+| --- | --- | --- |
+| `canvas` | `#F4F1EA` | `#181614` |
+| `sidebar`（导航抽屉） | `#ECE8DF` | `#13110F` |
+| `surface` | `#FFFEFB` | `#211E1B` |
+| `well` / 代码凹槽 | `#F7F4EE` | `#1C1A17` |
+| `subtle` / 分段轨道 | `#EAE5DB` | `#2A2622` |
+| `surfaceHover` | `#F1ECE3` | `#2E2A25` |
+| `activeNav` | `#FFFEFB` | `#292521` |
+| `input` | `#FFFEFB` | `#1A1815` |
+| `border` | `rgba(45,38,28,.085)` | `rgba(255,244,230,.085)` |
+| `borderStrong` | `rgba(45,38,28,.16)` | `rgba(255,244,230,.16)` |
+| `ink` | `#1D1A16` | `#F4EFE7` |
+| `inkSoft` | `#4A443C` | `#C2B9AC` |
+| `muted` | `#787166` | `#8F877B` |
+| `faint` | `#A79F93` | `#605A51` |
+| `accent` | `#C96442` | `#DF7B57` |
+| `accentSoft` | `rgba(201,100,66,.10)` | `rgba(223,123,87,.15)` |
+| `accentBorder` | `rgba(201,100,66,.28)` | `rgba(223,123,87,.36)` |
+| `accentInk` | `#FFFEFB` | `#171310` |
+| `signalLive`（在线/正常/遥测正常） | `#2F7A52` | `#5CC48B` |
+| `signalWarm`（审批/遥测偏高） | `#B86E1D` | `#EAB056` |
+| `signalDanger`（危险/错误） | `#BD3E37` | `#EB726B` |
+| `tooltipBg` / `tooltipInk` | `#221E1A` / `#FAF7F2` | `#2A2520` / `#F5F0E8` |
 
-颜色通过 Token 引用，深色模式由 `AgentaryColors` 切换。
+设备遥测（首页健康条与设备详情）正常读数一律使用 `signalLive`；仅读数超过 Warm/Danger 阈值时才切换为 `signalWarm` / `signalDanger`，不再用陶土色表示正常值。
 
-### 2.1 表面层级（Surface Ladder）
+Material `ColorScheme` 同步映射：`primary = accent`、`background = canvas`、`surfaceVariant = subtle`、
+`outline = borderStrong`、`error = signalDanger`，不保留 Material 默认紫灰。
 
-| Token | 浅色 Light | 深色 Dark | 用途 |
-| :--- | :--- | :--- | :--- |
-| `--aa-canvas` | `#f7f7f5` | `#0b0b0d` | App 主画布背景、顶栏/底栏底色 |
-| `--aa-surface` | `#ffffff` | `#131317` | 常规卡片、列表容器 (`.aa-surface-card`) |
-| `--aa-surface-elevated` | `#ffffff` | `#1a1a20` | 模态确认框、底部抽屉 (`ModalBottomSheet`) |
-| `--aa-subtle` | `#eeeeea` | `#1c1c22` | 次级按钮底色、内凹轨道 (`.aa-recess`)、Hover 反馈 |
-| `--aa-well` | `#f2f2ee` | `#15151a` | 代码块/命令预览凹槽、附件预览底色 |
-| `--aa-border` | `rgba(17, 17, 19, 0.085)` | `rgba(255, 255, 255, 0.085)` | 常规 `1px` 分割线与卡片描边 |
-| `--aa-border-strong` | `rgba(17, 17, 19, 0.16)` | `rgba(255, 255, 255, 0.155)` | 聚焦边框、抽屉顶部描边、弹窗边框 |
+### 2.1 Agent 与图表数据色
 
-### 2.2 文字层级（Text Ladder — 均满足 WCAG AA ≥ 4.5:1）
+| 用途 | Light | Dark |
+| --- | --- | --- |
+| codex (`chart1`) | `#2B2521` | `#DBD7D0` |
+| antigravity (`chart2`) | `#9279D8` | `#A48CEC` |
+| dsh (`chart3`) | `#5FB6E2` | `#6CC3EF` |
+| trae (`chart4`) | `#2D6D42` | `#5A9E6E` |
+| 小浣熊 (`chart5`) | `#D871A1` | `#ED83B4` |
+| 输入 / 缓存 / 输出 | `#DA8663` / `#4CB2A8` / `#8B77C7` | 同左 |
 
-| Token | 浅色 Light | 深色 Dark | 用途 |
-| :--- | :--- | :--- | :--- |
-| `--aa-ink` | `#111113` | `#f5f5f7` | 主标题、核心数值、选中态文字 |
-| `--aa-ink-soft` | `#323238` | `#d4d4dc` | 正文段落、次级按钮标签、图标主体 |
-| `--aa-muted` | `#5a5a63` | `#9c9ca8` | 辅助说明、时间戳、分区小标题、1 行会话摘要 |
-| `--aa-faint` | `#6c6c75` | `#848492` | 离线态提示、弱元数据、非活跃图标 |
+`AAChartPalette` 按工具 key 固定解析颜色（codex / antigravity / dsh / trae / raccoon，未知 key 回退服务端 shade），
+趋势折线、趋势读数、排行占比条共用同一解析；Token 分布环形图使用 `splitInput` / `splitCache` / `splitOutput` 三色。
 
-> **深色模式补偿原则**：深色下禁止使用低于 `#848492` 的灰字承载可读文案，以保证户外强光移动端可读性。
+## 3. 字体与排版（`AATypography.kt`）
 
-### 2.3 主行动色（Monochrome Primary CTA）
+- **Noto Serif SC**（`AAFont.Serif`）：仅用于页面标题（`pageTitle`）与登录/空态大标题（`display`）。
+- **Fraunces**（`AAFont.SerifDisplay`）：品牌字 `AAWordmark`（`wordmark`）、大号 KPI `heroValue` 与遥测 `metricValue`。
+- **Plus Jakarta Sans**（`AAFont.Sans`）：正文、摘要、标签、区块/卡片/列表标题、弹窗与消息正文。
+- **JetBrains Mono**（`AAFont.Mono`）：路径、命令、价格、时间、行内数字与 `numericLarge`，全部 `tnum`。
 
-| Token | 浅色 Light | 深色 Dark | 用途 |
-| :--- | :--- | :--- | :--- |
-| `--aa-accent` | `#111113` | `#f5f5f7` | 主按钮、悬浮 FAB、选中态 Tab 胶囊 (`.aa-accent-button`) |
-| `--aa-accent-ink` | `#ffffff` | `#0b0b0d` | 主按钮内文字与图标反色 |
-| `--aa-accent-soft` | `rgba(17, 17, 19, 0.065)` | `rgba(255, 255, 255, 0.09)` | 图标按钮 Hover 底色、轻量选中态 |
+衬线只保留在页面标题、品牌与登录/空态大标题（少量弹窗标题沿用 `pageTitle`）；列表项、卡片、区块与多数弹窗/抽屉标题统一使用无衬线半粗体。
 
-### 2.4 语义信号色（Disciplined Semantic Signals）
+| 样式 | 规格 | 用途 |
+| --- | --- | --- |
+| `display` | Noto Serif SC 24sp / 32sp，600，-0.02em | 登录、空态大标题 |
+| `pageTitle` | Noto Serif SC 20sp / 26sp，600，-0.02em | PageHeader、详情页顶栏 |
+| `sectionTitle` | Plus Jakarta Sans 14sp / 20sp，600 | 区块标题、底部弹窗与确认弹窗标题 |
+| `cardTitle` | Plus Jakarta Sans 14.5sp / 20sp，600 | 卡片标题、弹窗内标题 |
+| `rowTitle` | Plus Jakarta Sans 14.5sp / 20sp，600 | 列表项/项目行标题 |
+| `heroValue` | Fraunces 24sp / 28sp，500，`tnum` | 用量页大号 KPI |
+| `metricValue` | Fraunces 18sp / 22sp，500，`tnum` | 遥测读数、指标卡 |
+| `body` | Plus Jakarta Sans 13sp / 19sp，400 | 正文、控件、输入框 |
+| `secondary` | Plus Jakarta Sans 12sp / 17sp，400 | 摘要、副文本 |
+| `caption` | Plus Jakarta Sans 11sp / 14sp，500 | 状态文字、时间戳、元信息 |
+| `label` | Plus Jakarta Sans 10.5sp / 14sp，600，tracking 0.05em | 分组标签、表头、eyebrow |
+| `wordmark` | Fraunces 20sp / 24sp，600，-0.02em | 抽屉品牌名 |
+| `numericLarge` | JetBrains Mono 13sp / 17sp，500，`tnum` | 金额、Token 等指标 |
+| `numeric` | JetBrains Mono 11.5sp / 15sp，500，`tnum` | 行内数字（CPU · 内存 · 温度） |
+| `code` | JetBrains Mono 11.5sp / 17sp，`tnum` | 路径、命令、代码块 |
+| `reading` | Plus Jakarta Sans 14.5sp / 22sp，400 | Agent 回复正文 |
+| `readingCompact` | Plus Jakarta Sans 13sp / 20sp，400 | 展开的推理/紧凑正文 |
+| `bubble` | Plus Jakarta Sans 14sp / 21sp，400 | 用户消息气泡、输入框 |
 
-| 语义 | 主色 Light / Dark | 浅底 Tint Light / Dark | 描边 Border Light / Dark | 适用场景 |
-| :--- | :--- | :--- | :--- | :--- |
-| **Live（在线/运行）** | `#15803d` / `#34d399` | `rgba(21,128,61,0.08)` / `rgba(52,211,153,0.11)` | — | 设备在线点、运行中状态、正常健康进度条 |
-| **Warm（审批/预警）** | `#b45309` / `#fbbf24` | `rgba(180,83,9,0.065)` / `rgba(251,191,36,0.085)` | `rgba(180,83,9,0.24)` / `rgba(251,191,36,0.28)` | 待批准卡片 (`.aa-approval-surface`)、温度/内存偏高预警 |
-| **Danger（危险/错误）** | `#b91c1c` / `#f87171` | `rgba(185,28,28,0.075)` / `rgba(248,113,113,0.11)` | `rgba(185,28,28,0.24)` / `rgba(248,113,113,0.28)` | 删除/解绑确认、出错状态、严重过热/过载 |
-| **Info（中性信息）** | `#3f3f46` / `#a1a1aa` | — | — | 中性系统标签与辅助图标 |
+## 4. 空间、圆角与组件（`AATokens.kt` / 共用组件）
 
-### 2.5 硬件遥测语义阈值（`getMetricSeverity`）
+- 页面左右内边距 16dp，顶栏 12dp，最小触控 44dp；卡片内边距 16dp、卡片间距 12dp、页面区块间距 16dp、大面板内边距 18dp。
+- 圆角：小徽标/图标容器 7dp、控件 10dp、卡片/确认弹窗 16dp、大面板 20dp、底部抽屉顶部 24dp。
+- **AASurfaceCard / AASurfacePanel**：象牙底、1dp 暖色描边、浅色 1dp 暖影（深色 0dp）；Panel 20dp 圆角并支持 `glow`。
+- **AAButton**：Primary 陶土底 + `accentInk`；Secondary 象牙底 + 描边；Ghost `muted`；Danger `signalDanger` + `onDanger`；高 44dp、圆角 10dp。
+- **AASegmentedControl**：`subtle` 轨道（11dp 圆角、上下 4dp 内缩）+ 激活象牙底轻影与细描边；用于外观三选一、用量周期、Token/费用等。
+- **AAChip**：选中 `accentSoft` 底 + `accentBorder` + `accent` 字；未选中象牙底 + 描边；视觉高 36dp，保留 44dp 触控。
+- **AASwitch**：32×20dp 轨道（44dp 触控），开启轨道 `accent`，关闭轨道 `subtle`，14dp 暖白滑块。
+- **AATextField**：48dp 高、`input` 底、10dp 圆角；标签 `caption` `muted`，聚焦陶土描边，错误 `signalDanger`。
+- **AADropdownMenu**：象牙浮层 13dp 圆角、浅色 8dp 暖影；选中项加粗 + 陶土勾选，选项悬停 `surfaceHover`。
+- **AABottomSheet**：`raisedSurface` 容器、顶部 24dp 圆角、`sectionTitle` 标题、暖黑遮罩；列表项最小 52dp。
+- **AAConfirmDialog**：象牙 16dp 面板、`sectionTitle`（无衬线）标题、`body` 正文、取消/主操作等宽按钮；危险操作显示 `signalDanger` 图标与危险按钮。
+- **AAToast**：顶部居中避开 Composer/FAB；最大宽 340dp、最小高 44dp；`tooltipBg` 底 + `tooltipInk` 字 + 10dp 圆角 + 左侧 4dp 语义色条；支持内联撤销。
+- **AAUnderlineTabs**：激活指示条 `accent`，选中字 `ink`，未选中 `muted`（保留组件，当前主要页面已改用分段控件）。
+- **AAWordmark**：Fraunces 20sp/24sp 600，不再使用手写体。
+- **AppEmptyState**：`AASurfacePanel(glow = true)` + `sectionTitle` 短标签 + 陶土主按钮，不再使用旧插画或引导长句。
+- **AAMetricCard**：紧凑遥测读数卡（标签 + Fraunces 读数 + 可选副信息），正常值 `signalLive`，超阈值切换 `signalWarm` / `signalDanger`；不渲染 sparkline、进度条或健康条。
 
-| 指标 | 正常 (`normal`) | 警告 (`warn` · 琥珀) | 危险 (`danger` · 红) |
-| :--- | :--- | :--- | :--- |
-| CPU | `< 75%` | `75% – 89%` | `≥ 90%` |
-| 内存 | `< 78%` | `78% – 89%` | `≥ 90%` |
-| 温度 | `< 72°C` | `72°C – 84°C` | `≥ 85°C` |
-| 电量（未插电） | `> 25%` | `16% – 25%` | `≤ 15%` |
+## 5. 左侧导航抽屉
 
----
+`ProfileSettingsDrawer` 复刻桌面侧栏：
 
-## 3. 字体与排版系统
+1. 品牌 `AAWordmark` + 关闭按钮。
+2. 分组导航：小号 `label` 分组标签（**工作区**：会话、项目；**分析**：用量，仅在可用时显示；主入口为会话、项目、用量、设置，设备状态由首页顶栏与健康卡进入）；导航行高 48dp，激活项 `activeNav` 底 + 细描边 + 轻影 + 陶土图标与文字。
+3. **设置**分组：外观（跟随系统 / 浅色 / 深色三选一分段）、会话通知开关、归档会话（进入 `ArchivedSessionsScreen`）、退出登录（确认弹窗）。
+4. 底部固定身份卡（头像 + 名称 + 服务器标签，无顶部分隔线），点击进入账号详情。
+5. 抽屉宽 `min(320dp, 86%)`，底色 `sidebar`，保留状态栏/导航栏安全区；不显示说明性文案。
+6. 首页顶部左侧为菜单按钮（`nav_open`），设备页与用量页同样提供菜单入口；详情页保留返回按钮。用量返回回到进入前目的地，不重开抽屉。
 
-### 3.1 字体栈
+## 6. 页面结构
 
-- **UI 与正文 (`--font-sans`)**：`"Plus Jakarta Sans", "Noto Sans SC", -apple-system, BlinkMacSystemFont, sans-serif`
-- **数据、路径、命令与代码 (`--font-mono`)**：`"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`
-- **数字对齐**：所有百分比、温度、时钟、内存容量、计数徽标**必须**同时添加 `font-mono tabular-nums`，杜绝实时刷新时数字横向抖动。
+- **首页**：顶栏（菜单 + 衬线「会话」+ 设备入口，右上有在线绿点）→ 离线/陈旧提示（仅异常时，短状态 + 重试）→ 待审批卡（仅存在时，`HomeApprovalCard` 分页 `1/N` + 打开/下一个）→ 紧凑设备健康卡（象牙控件卡两行：在线点 + 绑定设备名；下行 `内存 · 温度 · 电池 · 风扇` 读数，无 CPU、无预警条）→ 单列表（显示全部项目，除非手动删除；项目行 + 展开后的未归档会话，默认折叠且展开/收起状态持久化；项目右侧拖拽手柄支持手动排序并持久化；项目名旁运行中黄灯、跑完未打开绿灯；不再有置顶区、未分组会话或活跃/归档/全部标签）→ 陶土胶囊 FAB。项目菜单含编辑、置顶、归档会话、删除项目。会话行两行结构：Agent 图标 + 单行标题（`rowTitle`），第二行元信息（Agent · 时间 · 置顶/离线 + 状态点），行间细分割线；列表底部保留 FAB 避让。
+- **设备**：列表页为顶栏（菜单/返回 + 衬线「设备」）+ 象牙列表卡（设备行：名称 + 在线状态点 + 在线 Agent 数 + 右箭头，细分割线）；详情页 54dp 顶栏（返回 + 设备名 + 更多）→ 系统指标（2×2 紧凑读数卡：风扇/内存/温度/电池，标签在上、Fraunces 读数在下、可选副信息；正常绿色、超阈值变色，无 CPU、无 sparkline/健康条）→ Agents 区（已接好的 Agent 状态行 + 启停开关，无添加/配置/重命名/删除入口）。详情页不显示会话列表；「更多」底部弹窗承载打开电脑应用、电源控制（保持唤醒/显示器/电源方案）、设备设置（关机确认开关）、重命名、删除；设备页内不内嵌电源/设置区、会话筛选标签、批量选择与归档全部，删除走确认弹窗。
+- **用量**：与桌面端同构——顶栏（菜单/返回 + 衬线「用量统计」+ 刷新 + 更多）→ 周期分段（横向滚动：今天 / 7 天 / 30 天 / 90 天 / 全部 / 自定义）→ Agent/模型自定义下拉（选中 Agent 后模型选项联动过滤）→ 2×2 KPI（总 Token / 总费用 / 缓存命中率 / 调用次数，小标签 + 大号数值）→ 按天趋势卡（今日为今日分时；标题条右侧 Token/费用分段；浅色总量柱 + Agent 固定色折线 + 水平网格 + 点击/拖动读数，不堆叠底部图例）→ Token 分布环形图（输入/缓存/输出三色 + 数值占比列表，中心显示总量或选中项）→ 工具消耗排行（序号 + 名称 + 费用 + 细占比条 + 百分比，点击行切换筛选）→ 模型消耗排行（同构，展示 Agent · 模型）。「更多」仅保留「模型定价」与「自定义日期」；模型定价保留台账式 Mono 输入与底部保存条。已删除预算/预算编辑、热力图、历史日账单、最大会话、峰谷组件、总览卡、展示设置、渠道/分组、导入导出。
+- **会话详情**：48dp 顶栏（返回 + 单行无衬线标题 ≤16sp + 更多菜单收纳文件浏览/朗读最新回复/打开父会话，仅可用时出现）→ 消息区：Assistant 正文直接排在画布上（`reading` 14.5/22 无衬线），Markdown 标题无衬线加粗且 ≤16sp；用户消息为右对齐淡底（`surface-2`）16dp 圆角气泡（`bubble` 14/21，内边距 10×12dp）；推理/工具/命令/Diff/子智能体默认折叠为紧凑摘要行（图标 + 摘要 + 箭头，点击展开），展开详情使用 `well` 凹槽 + Mono → 底部按需显示阻塞审批、队列、目标、计划、恢复、原生历史面板，无内容时不占位；输入卡为象牙 16dp 圆角（附件入口 + 输入框 + 模型/权限胶囊 + 发送/停止），运行中发送按钮变危险红停止。已删除会话用量条、费用条与用量弹层。
+- **新建会话/项目**：54dp 顶栏（返回 + 可编辑 `pageTitle` 标题）→ 首任务输入 → Agent 选择卡（默认使用已绑定电脑，不显示设备选择）→ 模型与权限摘要行（点击打开底部弹窗）→ 工作区/项目选择 → 底部陶土主 CTA；空态/加载态只显示一句短标签 + 操作按钮，底部保留安全区。
+- **归档会话**：顶栏（返回 + 衬线标题 + 刷新）+ 项目选择器 + 项目分组/会话行（时间 + 恢复按钮）；空态只显示短标签与重试/加载更多，无引导文案。
+- **项目**：独立主入口页，列出项目名称 / 工作区路径，支持新建会话、编辑、置顶、归档会话与删除项目（复用首页项目菜单与确认弹窗）。
+- **登录/授权**：`AASurfacePanel(glow)` 承载 `AAWordmark` + `display` 标题与登录按钮，无说明句；QR/服务器设置沿用象牙卡片与陶土 CTA。
+- **文件预览**：应用内卡片/代码块使用暖 Token；`PreviewHtml` 的文档纸面为 `#FFFEFB`、暖色边框、陶土链接、衬线标题，表格/代码块使用 `#F7F4EE` 凹槽。
 
-### 3.2 字号阶梯
+## 7. 文案规范
 
-| 角色 | 字号 & 字重 | 字距 / 行高 | 典型位置 |
-| :--- | :--- | :--- | :--- |
-| 页面标题 / 品牌名 | `15px–16px` `font-semibold` | `tracking-[-0.02em]` | 顶栏标题、设备名、会话名 |
-| 卡片主标题 / 弹窗标题 | `14px–15px` `font-semibold` | `leading-snug` | 审批标题、会话行标题、弹窗标题 |
-| 遥测大数值 | `20px–22px` `font-semibold` `font-mono tabular-nums` | `tracking-tight` | 硬件遥测 CPU / 内存主读数 |
-| 常规正文 / 输入框 | `13px–14px` `font-normal` | `leading-relaxed` | 对话气泡、表单输入、弹窗说明 |
-| 列表摘要 / 副文本 | `12px–12.5px` | `leading-relaxed` | 首页 1 行会话预览、次级说明 |
-| 分区小标题 / 标签 | `11px–11.5px` `font-semibold` / `font-medium` | `tracking-tight` | 分区 Header、状态文字、时间戳、文件路径 |
+- 不保留解释性/引导性文案：页面副标题、设置说明、帮助长句、空态引导句、输入提示说明、旧模块提示语均已删除。
+- 只保留错误文案、状态短词（加载/离线/权限/审批等）、操作标签与按钮，以及必要的安全提示（破坏性确认标题与单行后果）。
+- 空态使用「一句短标签 + 操作按钮」；加载中与失败直接使用短状态词；输入框 placeholder 使用短标签（如「描述任务」「输入消息」）。
+- Runtime config 表单只显示字段标签与校验错误，不再显示 `runtime_config_*_description` 说明副文本；命令建议只保留命令标题与参数提示，不显示解释性副标题；扫码帮助保留两行紧凑步骤。
+- 通知与晨报文案保持短句：晨报正文为「%d 个运行 · %d 个待处理 · %d 个失败」（英文 `running / pending / failed`），通知渠道描述一句话以内。
 
----
+## 8. 动效与维护约定
 
-## 4. 空间网格、圆角与触控规范
-
-### 4.1 布局容器
-
-- 手机端占满屏幕，顶栏与底部操作区分别预留系统安全区（刘海与手势条）。原 Web 预览壳层已随前端删除。
-
-### 4.2 间距与圆角规范
-
-- **页面左右内边距**：主内容区统一 `px-4`（16px）；Header 左右 `px-3`（配合 `44px` 图标按钮边缘视觉对齐）。
-- **区块垂直间距**：大模块之间 `space-y-4` 或 `space-y-5`；卡片内部紧凑分组 `space-y-2.5` 或 `space-y-3`。
-- **FAB 防遮挡留白**：带有右下角悬浮主按钮（如首页 `+ 新会话`）的滚动列表底部**必须**设置 `pb-28`（112px），避免最后一项内容被 FAB 遮挡。
-- **圆角层级**：
-  - `rounded-lg` (`8px`)：小图标容器、代码/命令内嵌条
-  - `rounded-xl` (`12px`)：常规按钮、表单输入框、设备/Agent 选择项
-  - `rounded-2xl` (`16px`)：核心卡片 (`.aa-surface-card`)、待审批卡片 (`.aa-approval-surface`)、确认弹窗
-  - `rounded-t-[24px]` (`24px`)：底部抽屉 (`ModalBottomSheet`)
-  - `rounded-full`：状态指示点、图标按钮热区、Toast、FAB、桌面导航胶囊
-
-### 4.3 触控与无障碍红线
-
-- **最小热区**：所有按钮与图标触发器最小 `44 × 44px`（`w-11 h-11` 或 `min-h-[44px]`）。
-- **焦点环**：全站 `button`、`input`、`textarea` 在 `:focus-visible` 时显示 `2px solid var(--aa-ink)`、`outline-offset: 2px`。
-- **键盘与关闭**：所有弹窗、底部抽屉、侧边抽屉均通过 `useEscapeKey` 支持 `Esc` 关闭与点击遮罩关闭。
-- **可访问名称去重**：同一路由过渡中相邻或嵌套的返回按钮必须提供清晰区分的 `aria-label`（例如会话页顶栏用 `返回上一页`，文件抽屉用 `返回文件列表` / `关闭文件列表`）。
-
----
-
-## 5. 核心组件与页面设计模式
-
-### 5.1 通用基础组件
-
-1. **毛玻璃顶栏（Frosted Header）**
-   - `min-h-[54px] px-3 border-b border-[var(--aa-border)]/70 bg-[var(--aa-canvas)]/82 backdrop-blur-xl aa-pt-safe`
-2. **下划线式分段标签（Underline Tabs）**
-   - 首页（`活跃 / 已归档 / 全部`）与设备详情页会话列表保持完全一致的下划线 Tab 样式，激活态底部 `2px` 指示条使用 `motion.span` + `layoutId` 弹性过渡，不使用笨重的胶囊分段条。
-3. **底部抽屉（`ModalBottomSheet`）与二次确认（`ConfirmDialog`）**
-   - 所有选择面板、筛选器、更多操作菜单、模型配置均使用 `ModalBottomSheet`（顶部 `36 × 4px` 拖拽条 + 标题 + `44px` 关闭按钮，最大高度 `82%`）。
-   - **禁止使用原生 `<select>` 与 `window.confirm`/`window.alert`**。
-   - 所有破坏性或高影响操作（删除会话、删除项目、批量归档项目下全部会话、立即关屏、解绑设备）**必须**经过 `ConfirmDialog`，危险操作配左侧 `AlertTriangle` 图标与 `--aa-signal-danger` 主按钮。
-4. **顶部轻提示（`PhoneToast`）**
-   - 固定于 `top-[62px]` 水平居中（避开底部输入框与 FAB），反色胶囊（`bg-[var(--aa-ink)] text-[var(--aa-canvas)]`），归档类操作必须附带内联「撤销」按钮。
-5. **图标规范（Material Icons + `AgentGlyph`）**
-   - 图标语义区分：新建项目用文件夹加号，新建会话用加号；模型配置用芯片图标；电源模式用火焰（性能）/ 仪表（平衡）/ 叶子（省电）；Agent 运行时使用 `RuntimeBadgeIcon` 极简无框矢量字形，不套卡通彩色方块底。
-
-### 5.2 五大核心页面结构规范
-
-- **首页（`HomeScreen`）**：
-  - 顶部状态条：单行紧凑展示当前在线设备（支持多设备 `1/N` 切换）与 `CPU · 内存 · 温度`（异常项高亮语义色），若存在硬件预警则下方出现轻提示横条。
-  - 首屏焦点：若存在待审批任务，顶部渲染暖色微底 `.aa-approval-surface` 卡片（支持多条审批 `1/N` 翻页），展示命令凹槽与直达按钮：`批准执行`（主色大按钮）+ `拒绝`（次级按钮）+ `查看详情 >`。
-  - 项目与会话列表：折叠项目卡片内展示会话标题 + **1 行最近内容预览** + 左侧无框 Runtime 图标 + 底部元数据与右侧语义状态点（`待批准` / `运行中` / `未读` / `出错`）；离线设备归属项目/会话显示柔和离线提示。
-- **设备详情（`DeviceDetailScreen`）**：
-  - **硬件遥测驾驶舱**：采用紧凑 2 列卡片，呈现大号等宽读数 + **局部归一化域（normalized local-domain）SVG 趋势折线图**（带低透明面积填充与实时端点圆点）+ 细比例健康条；避免使用占空间且信息密度低的巨大空心圆环仪表。
-  - **电源控制**：`立即关屏` 需二次确认，触发后进入 5 秒冷却并显示「已于 X 秒前 发送熄屏指令」。
-  - **批量会话管理**：多选时根据实际勾选的活跃/归档分布精确计算「归档 N 项 / 恢复 N 项」按钮文案与可用状态。
-- **新建会话 / 新建项目（`NewSessionScreen`）**：
-  - 采用**渐进披露**：将「首个任务（可选）」提升至首屏最上方，随后是工作区项目与 Agent 运行时选择；将模型、推理强度、执行权限折叠为 1 行摘要卡（「模型与执行权限 · 调整 >」），点击后通过 `ModalBottomSheet` 精调。
-  - 当所选设备全部运行时均已停止时，给出可操作的引导空态（「前往设备设置开启」）。
-- **会话详情（`SessionDetailScreen`）**：
-  - **时间线**：用户消息与 Agent 回复层次分明；工具调用、Diff 与命令输出块统一放入 `--aa-well` 凹槽，支持 `overflow-x-auto whitespace-pre` 横向滚动、行号显示与一键复制；附件卡片可点击打开预览弹窗。
-  - **审批闭环**：在会话内或首页批准/拒绝后，立即更新审批状态并追加工具执行结果或取消反馈，支持「本会话始终允许」。
-  - **输入栏（Composer）**：默认紧凑单行自动增高（`rows={1}` 最高 `120px`）；当会话 `running` 且输入为空时，右下角发送按钮切换为可点击的**停止/中断按钮**（`aria-label="停止当前运行"`），真实中止运行并写入中断记录。
-  - **项目文件抽屉**：严格按当前 `session.projectId` 读取文件列表（无文件则展示空态，禁止静默回退到其他项目），支持代码预览与一键「引用到对话 (`@file`)」。
-- **个人设置抽屉（`ProfileDrawer`）**：
-  - 左侧滑出，展示连接状态与外观模式（跟随系统 / 浅色 / 深色；选「跟随系统」时明确标注当前生效的浅色或深色状态）。
-
----
-
-## 6. 动效参数（Android 实现见 `ui/designsystem/AAMotion.kt`）
-
-交互动效在系统开启「减少动态效果」时自动降级为瞬时切换：
-
-| 常量名 | 参数 | 适用场景 |
-| :--- | :--- | :--- |
-| `SPRING_SNAPPY` | `stiffness: 500, damping: 36, mass: 0.72` | Tab 下划线、胶囊指示器、确认弹窗、Toast、微交互 |
-| `SPRING_NAVIGATION` | `stiffness: 390, damping: 34, mass: 0.85` | 页面级 Push / Pop 切换（配合 `returnTo` 返回栈） |
-| `SPRING_SHEET` | `stiffness: 420, damping: 36, mass: 0.8` | 底部抽屉滑入滑出 |
-| `SPRING_ACCORDION` | `duration: 0.24, ease: [0.16, 1, 0.3, 1]` | 项目折叠展开、工具输出卡片折叠 |
-
-按钮按压统一使用轻触缩放 `whileTap={{ scale: 0.92 }}`（图标按钮）或 `whileTap={{ scale: 0.97 }}`（卡片/主按钮）。
-
----
-
-## 7. 历史迭代检查清单（记录，非强制）
-
-- **Do**：始终使用 `--aa-*` Token 与 `.aa-surface-card` / `.aa-approval-surface` / `.aa-accent-button` 语义类。
-- **Do**：所有实时数字与代码路径使用 `font-mono tabular-nums`；所有破坏性操作接入 `ConfirmDialog`；所有可撤销操作接入带「撤销」的顶部 `PhoneToast`。
-- **Do**：页面跳转维护 `returnTo` 返回栈（例如 首页 → 设备详情 → 返回首页），不硬编码返回目标。
-- **Do**：新增底部抽屉与弹窗一律复用 `ModalBottomSheet` / `ConfirmDialog`，确保 `44px` 触控热区、安全区与 `Esc` 关闭。
-- **Don't**：不要引入品牌外的高饱和渐变、发光阴影、厚左边框警告条或卡通彩色图标盒。
-- **Don't**：不要在底部放 Toast（会遮挡输入框和 FAB），也不要在滚动页忘记加 `pb-28` 避让 FAB。
-- **Don't**：不要引入全局搜索框或原生 `<select>` / `window.confirm`。
+- 动效沿用桌面 `cubic-bezier` 节奏的轻过渡（150–220ms）、按压缩放与弹簧；不做弹跳或发光；支持系统「减少动态效果」。
+- **Do**：视觉与桌面同源，颜色/圆角/间距/阴影优先复用 `AATokens`、`LocalAAColors` 与 `desktop/ui/style.css` 比例（手机屏宽按 0.85–0.9 等比适配）。
+- **Do**：列表优先用细分割线与克制留白，不逐行套卡片；页面与卡片使用 `AASurfaceCard` / `AASurfacePanel` / `AAButton` / `AASegmentedControl` / `AAText` Token；所有实时数字使用 Mono `tnum`，大号 KPI 用 `heroValue`，遥测读数用 `metricValue` 且正常值为 `signalLive`。
+- **Do**：图表与桌面同构：Agent 固定色 `AAChartPalette`，趋势卡浅色总量柱 + 多 Agent 折线 + Token/费用切换，Token 分布三色环形图 + 数值占比，排行细占比条 + 百分比。
+- **Do**：保持 44dp 触控热区、安全区、底部抽屉、顶部 Toast 与 FAB 避让；破坏性操作使用 `AAConfirmDialog`；可撤销操作提供内联撤销。
+- **Don't**：不要恢复 NowPanel、收件箱入口、首页活跃/归档/全部标签与状态筛选；不要恢复设备页内嵌电源/设置/会话筛选/批量归档、设备预警条、sparkline 或健康条，也不要用陶土/红色显示正常遥测。
+- **Don't**：不要恢复用量页预算、热力图、日账单、最大会话、峰谷、总览、展示设置、渠道与导入导出；「更多」只留模型定价与自定义日期；不要恢复会话内用量条/费用条/用量弹层。
+- **Don't**：不要恢复解释性/引导性文案、多句空态引导、纯黑主按钮、冷白画布、Caveat 手写品牌字或旧空态插画；不要在页面里硬编码十六进制颜色；不要新增桌面端独有的功能页。

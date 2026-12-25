@@ -53,7 +53,7 @@ Connector 的 `rust/aa-connector/src/runtime/dsh.rs` 不再依赖 DSH 插件或 
 - **限制**：ACP 不支持 transcript 回放、计划/命令/提问表单等富交互，`session/request_permission`
   自动允许；没有 token 级流式，回合结束后发布历史时间线；会话恢复可能受 DSH 活跃占用限制。
 
-小浣熊走 ACP stdio，Antigravity 走本机桌面桥接，Codex 走 `codex app-server` / IPC。
+小浣熊走 ACP stdio，Antigravity 走官方 `agy acp`（运行时 `antigravity-acp`），Codex 走 `codex app-server` / IPC。
 
 ### 2. 桌面应用双进程
 
@@ -133,6 +133,10 @@ CLI 手动启动 → rust/target/{debug,release}/aa-connector start --config <co
   `aa_rust_test` → 隔离库 `aa_p3_drill` 升 0014 → 校验行计数与删表 → `pg_restore` 到
   `aa_p3_restore` 并校验恢复。生产迁移仍走 `sync-to-vm.sh --prod` 重建镜像后的 `aa-server migrate`。
 
+## 多 Agent 协同（DAG 编排）已取消（2026-12）
+
+原方案 `docs/design/adapters-and-orchestration.md` 的 P5（Server 编排表/API/调度 + Connector `orchestration/`）与 P6（Android/桌面编排页 + CLI）**已取消，不实施**。代码库里没有编排表、`/api/v2/orchestration` 路由、`orchestration.*` RPC/通知，也没有对应错误码；`docs/design/adapters-and-orchestration.md` 的 §3 与 P5/P6 行仅作历史存档。P1–P4（三家适配器升级 + 三端会话展示）不受影响，仍是当前实现。
+
 ## 当前已知问题
 
 - Claude（P1 常驻 stream-json）：真机端到端已对 `claude 2.1.354` 验证——同一会话两轮只起一个进程、
@@ -144,15 +148,42 @@ CLI 手动启动 → rust/target/{debug,release}/aa-connector start --config <co
   2.1.354 不支持（`unsupported_request`），模型列表取自 `initialize` 的 `models`。审批能力靠
   `initialize` 响应是否带 `models`/`commands` 判定，无 `can_use_tool` 时 capability 标
   `approval: unsupported`。`permissionMode = "auto"` 是唯一本地自动放行的档位。
+  权限目录（`runtime.permissionCatalog`）与 `catalog.permission` 能力已补齐：五种模式
+  `default`/`acceptEdits`/`plan`/`auto`/`bypassPermissions`，`selectionId` 用旧的
+  `protocol_selection_id` 配方（`sel_permission_...`），`permission` 选择在新会话、首次发送和
+  `session.selections.update` 三处都经 `resolve_permission_selection` 还原成模式名。CLI 恒带
+  `--allow-dangerously-skip-permissions` 启动（不带时运行中 `set_permission_mode` 到 bypass 会返回
+  `bypass_not_launched`），运行中换档后会把新档写回 `launch`，空闲回收重启的进程不回退。
 - 本机模型网关（`aa-gateway`）的 workbuddy 渠道新增对 Claude Agent SDK 开场白
   （`You are a Claude agent, built on Anthropic's Claude Agent SDK.`）的中和，否则 2.1.354 CLI
   经桌面桥接的所有请求都会被上游 11128 拒绝（429 重试）。修改在
   `rust/aa-gateway/src/providers/workbuddy.rs` 的 `UNAPPROVED_OPENINGS`。
-- Codex：真机端到端已验证，但 `create-and-start` 后 Codex 适配器会同时产生平台会话（空）与
-  inventory 原生会话（承载时间线）；会话详情仍显示「设备已离线，暂时不能聊天。」占位（发送实际可用）。
-  后续需让 inventory 与事件复用已绑定的平台会话，并修复手机端实时连接状态。
-- Antigravity 桌面桥接已实现并随 Connector 发现；桌面未运行 Bridge 插件时 `available=false`，
-  会话闭环待验证。
+- Codex（P3）：已补齐项目信任预检（`$CODEX_HOME/config.toml` 的 `[projects."<path>"] trust_level`、
+  git root 优先级按本机 codex-cli 0.172.0 实测、交互式信任问题卡确认后原子写回并重试 `thread/start`；
+  非交互/队列返回 `project_untrusted`，Server 落一次性信任问题卡 `repo/trust_retry.rs` 并返回 HTTP 409
+  `detail.code="project_untrusted"`，客户端确认后 Server 原子认领卡片并带 `interactive:false, trustGrant: true`
+  重发原请求）、`config.toml` configured model 与 profile / feature flags 读取并标模型目录
+  `default: true`（只读不回写）、按 item id 合并 `agentMessage/delta`/`reasoning`/`plan/delta` 并回写
+  `live_items`、16 MiB 单帧超限保护（`frame_too_large` 通知与截断预览，连接不断）、审批 notice 补
+  `context.args`/`commandParsed`/`toolInput` 与 fileChange `diffSummary`/`diff`/`changes`。共享 server 池本轮不做。
+  残余已知边界：① 信任问题卡交互窗口为 40s（`TRUST_QUESTION_TIMEOUT_SECS`），超时/拒绝返回 `project_untrusted`，
+  用户需重新发送（Server 重试卡仍 `open` 时可直接再点允许）；② fileChange 审批 diff 取自 Connector 缓存的
+  `item/started` `fileChange` 条目，若 `item/started` 的 changes 为空则 `diffSummary` 可能为空，需点工具卡片看最终 patch；
+  ③ Codex 桌面/IDE 持有 writer 的线程走 IPC follower，绕过 `session_create` 信任预检（不执行 `thread/start`）。
+  既有历史问题仍在：`create-and-start` 后可能同时出现平台会话（空）与 inventory 原生会话，需后续统一绑定。
+- Antigravity（P2）：`antigravity-desktop` 桌面桥接及 `runtime/antigravity_desktop.rs`、
+  `runtime/http.rs` 已全部删除（存量 `antigravity-desktop` 会话在 Server 侧按历史数据保留只读）。
+  新增 `runtime/antigravity_acp.rs`（运行时 `antigravity-acp`，显示名 Antigravity），每会话一个常驻
+  `agy acp` 进程（懒启动、空闲 30s 回收），每会话独立 `--app-data-dir` 槽位（共享文件硬链接、失败复制、
+  关闭后清理）。`initialize` 就绪要求 `Antigravity ACP Server` ≥ `1.5.5`、`protocolVersion=1`、
+  `loadSession`/`resume`/`list`/system prompt 能力齐全；不满足时报原因、不回退。审批（`session/request_permission`，
+  含 `_meta["agy.security.warning"]`）、`interaction_` 提问、form elicitation 问题表单全部上行 notice，
+  仅 `permissionMode = "auto"` 才本地放行（`interaction_` 提问永不自动放行）。环境变量按 `authMode`
+  （`agy-login` 默认 / `api-key` / `agent-platform`）清理。quota / 模型 / 鉴权错误映射到已有
+  `quota_exceeded`（带 `resetsAt`）/ `model_unavailable` / `auth_required` / `rate_limit`。
+  **本机 `agy` 未安装（用户当前也未开启代理，按用户要求不碰真机 agy），端到端未执行**；单测以假
+  `agy` 进程覆盖。P2 未改 Server 表结构，`GET /sessions/{id}/runtime/notices` 与 `interaction.respond`
+  直接透传新 notice。
 - Android：`:macrobenchmark` 可编译；未做 Baseline Profile 生成（Gradle 插件网络不可达）与真机
   前后台/杀进程/飞行模式验收。
 - DSH ACP：仅投影 user/assistant 文本消息（工具调用/推理未投影），无 token 级流式（回合结束后
@@ -160,6 +191,13 @@ CLI 手动启动 → rust/target/{debug,release}/aa-connector start --config <co
   由 `runtime/acp.rs` 读循环自动回包，优先选 `allow_once`/`allow_always`，没有允许选项时回复
   `cancelled`，不会挂起请求（P3 已核查并补单测）；会话恢复可能受 DSH 活跃占用限制。
 - 桌面应用：OAuth 完整浏览器登录与运行时配置保存尚未做人工点击验收。
+- P4 三端会话展示（已落地）：
+  - 契约：`rust/aa-contract/src/display.rs`（item type / content.kind / plan / tool 信封 / notice 判别 / `UsageSnapshot` / `runtime.usage.updated`）。
+  - Connector：plan 统一 `DriverEvent::Plan` 稳定 item id 原地更新（Claude `TodoWrite`、Codex `turn/plan/updated`+`plan/delta`、Agy plan 更新）；三家工具统一信封（ACP `kind` → `toolKind`，`content.kind` 归一化，`command`/`target`/`output`/`exitCode`/`changes`/`diff`）；Codex 接入 `thread/tokenUsage/updated`、`account/rateLimits/updated`（去重 `usage_limit` notice）、`thread/compacted`（`compact` notice）；Agy/Claude form notice 与 `respond` 统一 `inputRequest` v1 往返；notice 顶层 `kind` 由 `DriverHost` 统一写入，`auth_error` 带 `context.code`。选择器统一 `model`/`permission` key；Claude 运行中思考强度走 `apply_flag_settings`，Agy `set_config_option` 用 `model`/`mode` 并在下次 prompt 前应用暂存选择，Agy `runtime.modelCatalog` 来自活连接 `configOptions`。
+  - Server：`GET /runtime/usage` 归属校验 + 平铺 `{sessionId, usage|null, updatedAt, serverTime}`；`session.usage.updated` 值不变不写不推；Hub `runtime.usage.updated`（`HubEvent::RuntimeUsageChanged`）；未知 sessionId 拒绝不建孤儿。
+  - Android：plan 卡片（`TimelineMessageKind.Plan`，原地更新）、thinking/reasoning 默认折叠、工具卡（命令/文件变更/输出截断/退出码）；notice 卡片（approval 命令/参数/diff 摘要/警告条、usage_limit 重置倒计时单调时钟、compact/auth/retry 本地化文案、本地 dismissed、inputRequest 表单多选+必填）；上下文用量胶囊（`ContextUsageCapsule`，60%/85% 阈值）；usage REST + 实时 + `LiveDomainNames.USAGE` 缓存失效。
+  - 桌面：`StatusPage`「按会话的实时状态」只读列表（`get_session_runtime_status`，4s 轮询，页面不可见时停）。
+  - 残余边界：① 桌面列表为轮询而非 WS 实时；② `contextWindow` 依赖 Provider 上报（Claude `system/init`/`result`、Codex `modelContextWindow`、Agy `usage_update.size`），缺失时只显示 token 数；③ 非交互通知（usage_limit/compact/auth_error/retry）关闭为本地隐藏，不落 Server；④ 桌面 StatusPage 列表按绑定 connector 过滤、取前 100 条会话中的活跃 + 最近 50 条；⑤ Agy/Codex 真机端到端未执行（同 P2/P3 边界）；⑥ `rust/aa-server/tests/postgres_data_plane.rs` 的 usage 断言随 HTTP 形状统一改为 `body["usage"]["contextTokens"]`。
 
 ## 部署与构建
 

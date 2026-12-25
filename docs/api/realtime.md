@@ -1,15 +1,12 @@
 # Realtime API
 
-Status: proposal and current-behavior map.
+Status: current behavior (2026-12-22).
 
-Agentary uses realtime channels for three different lifecycles:
+Agentary uses realtime channels for three lifecycles:
 
-- session detail updates;
-- dashboard connector/session list updates;
-- connector RPC/ingest presence;
-
-Connector channel endpoint names stay stable. Session and dashboard realtime
-semantics should be tightened around the new session model:
+- dashboard and session detail updates share one multiplexed control socket;
+- HTTP `GET /sessions/{sessionId}/events?after=seq:...` remains the cursor recovery API;
+- connector RPC/ingest presence stays on `/api/v2/connector/ws`.
 
 ```text
 SessionMeta and SessionTimeline are durable Server facts.
@@ -17,51 +14,69 @@ Runtime state, notices, catalogs, capabilities, commands, and selections are
 non-durable RuntimeLive facts.
 ```
 
-## Session realtime
-
-Primary realtime channel:
+## Control WebSocket (v3)
 
 ```text
-WS /api/v2/sessions/{sessionId}/ws?ticket=...
+WS /api/v2/realtime/v3?ticket=...&clientId=...
 ```
 
-Recovery endpoint:
+The ticket comes from `POST /api/v2/ws-ticket` with `{"clientId":"...","scope":{"control":true}}`.
+Without a ticket the endpoint also accepts `Authorization: Bearer <user token>`.
+The legacy `/api/v2/dashboard/ws` and `/api/v2/sessions/{sessionId}/ws` endpoints and the
+`dashboard`/`sessionId` ticket scopes were removed. Clients must not create separate
+dashboard and per-session sockets.
+
+Client frames:
+
+```json
+{"type":"subscribe","channel":"dashboard","clientId":"android-..."}
+{"type":"subscribe","channel":"session:<sessionId>","clientId":"android-...","cursor":"seq:123"}
+{"type":"unsubscribe","channel":"session:<sessionId>"}
+{"type":"ping"}
+```
+
+Server frames are wrapped as `{type, channel, payload}`:
+
+- `realtime.ready` — connection greeting with `protocol: "v3"` and `connectionId`;
+- `keepalive` / `pong` — connection liveness;
+- `snapshot` / `delta` on `channel: "dashboard"` — the delta-v1 dashboard inventory;
+- `event` on `channel: "session:<id>"` — one durable or live session event payload;
+- `error` — channel-scoped error such as `session_not_found` or `unavailable`.
+
+One physical socket carries the dashboard channel plus any number of session channels.
+Each session `subscribe` and its cursor replay run in a per-channel task, while a dedicated
+writer serializes every outbound frame, so a slow replay does not delay other channels,
+dashboard frames or keepalive. When replay finishes the channel cursor is registered and
+the loop immediately catches up any commit that landed during the read.
+
+### Session realtime
 
 ```text
 GET /api/v2/sessions/{sessionId}/events?after=seq:123
-```
-
-Ticket endpoint:
-
-```text
-POST /api/v2/ws-ticket
-```
-
-### Intended lifecycle
-
-Returning to a cached session reuses its applied event cursor before subscribing
-and reconciling. Cache lifetime, reading restoration and invalidation rules for
-Android are defined in `android/app/src/main/java/com/agentary/app/feature/realtime/`.
-
-```text
-GET /sessions/{sessionId}/snapshot
-  -> reads durable meta/timeline from Server and RuntimeLive facts from runtime RPC
-  -> receive durable eventCursor
-POST /ws-ticket
-  -> session scope ticket
-WS /sessions/{sessionId}/ws?ticket=...
+GET /api/v2/sessions/{sessionId}/snapshot
+POST /api/v2/ws-ticket {"clientId":"...","scope":{"control":true}}
+WS /api/v2/realtime/v3?ticket=...
+  -> subscribe session:<sessionId> with cursor
   -> receive session.subscribed
-  -> receive incremental events
-GET /sessions/{sessionId}/events?after=seq:...
-  -> post-subscription cursor reconciliation and reconnect recovery
+  -> receive recovered incremental events
+  -> receive live events
 ```
 
-`/events` is not snapshot polling. It is a cursor recovery API. If WebSocket is healthy, the client should not call `/events` on a fixed interval.
+Returning to a cached session reuses its applied event cursor before subscribing and
+reconciling. Cache lifetime, reading restoration and invalidation rules for Android are
+defined in `android/app/src/main/java/com/agentary/app/feature/realtime/`.
 
-### Target event types
+`/events` is not snapshot polling. It is a cursor recovery API. If the WebSocket is healthy,
+the client should not call `/events` on a fixed interval. The v3 `session:` subscription
+performs the same recovery inline from its `cursor` field; the HTTP endpoint remains available
+for compensation and diagnostics.
+
+### Event types
 
 ```text
 session.subscribed
+session.snapshotRequired
+session.refetch_required
 session.meta.updated
 timeline.item_created
 timeline.item_updated
@@ -72,9 +87,27 @@ runtime.notice.updated
 runtime.capability.updated
 runtime.catalog.updated
 runtime.queue.updated
+runtime.usage.updated
 runtime.refetch_required
-session.refetch_required
+planning.state.updated
+goal.state.updated
 ```
+
+Persisted live projections pushed by the Connector (`session.capability.updated`,
+`runtime.capability.updated`, `runtime.catalog.updated`, `catalog.model.update`,
+`catalog.permission.update`, `session.planning.updated`, `planning.observed`,
+`session.goal.updated`) are stored per `(session, kind)` and forwarded to v3
+subscribers as `runtime.capability.updated`, `runtime.catalog.updated`,
+`planning.state.updated` and `goal.state.updated`. They carry a live
+projection and do not advance the durable session sequence. `/events` recovery
+and a fresh v3 `session:` subscribe replay the latest projection of each kind,
+so a reconnecting client sees pushed facts it missed. Stored projections are
+pruned after 24 hours without updates.
+
+While the connector is online, stored `runtime.capability.updated` projections are omitted
+from recovery/replay: their revision is a connector clock and can be older than a live push.
+The client re-reads live capabilities over HTTP after subscribing. When the connector is
+offline, the stored capability projection is replayed because no live read can succeed.
 
 Removed compatibility event types:
 
@@ -92,14 +125,44 @@ current queue. See [运行中排队消息](session-message-queue.md).
 Use `runtime.state.updated`, `runtime.capability.updated`,
 `runtime.notice.updated`, and `runtime.notice.snapshot` for live Runtime facts.
 
+`runtime.usage.updated` is the live context-usage projection (`aa-contract::display`,
+`USAGE_EVENT_TYPE`). It is a non-durable live event (does not advance the durable
+session sequence); a fresh v3 `session:` subscribe replays the stored snapshot once
+after the notice snapshot. Payload:
+
+```json
+{
+  "sessionId": "sess_...",
+  "usage": {
+    "inputTokens": 1000,
+    "cacheCreationInputTokens": 20,
+    "cacheReadInputTokens": 3000,
+    "outputTokens": 400,
+    "contextTokens": 45200,
+    "contextWindow": 200000,
+    "model": "claude-sonnet-5-6"
+  },
+  "updatedAt": "2026-01-01T00:00:00Z"
+}
+```
+
+`usage` is the normalized `UsageSnapshot` (`contextWindow`/`model` may be `null` when the
+provider did not report them). The Server writes `session.usage.updated` (Connector ingest)
+into `session_runtime_usage`, dedupes on the snapshot value (everything except `updatedAt`;
+an unchanged value produces no write and no push), and pushes `runtime.usage.updated` to
+every subscriber of that session. `GET /api/v2/sessions/{id}/runtime/usage` returns the
+same snapshot shape: `{sessionId, usage: <snapshot>|null, updatedAt, serverTime}` (owned
+session with no report → `200` + `usage: null`; another user's session → `404`).
+
 ### Recovery rules
 
 - Event cursor format is `seq:{number}`.
 - Timeline items are upsert-only.
 - A sequence gap does not automatically require snapshot.
-- Server returns `snapshotRequired=true` only when durable meta/timeline
-  recovery is explicitly impossible.
-- Client pulls snapshot only for initial load or `snapshotRequired=true`.
+- Server returns `snapshotRequired=true` (or a `session.snapshotRequired` event) only when
+  durable meta/timeline recovery is explicitly impossible.
+- Client pulls snapshot only for initial load or `snapshotRequired=true`. A failed snapshot
+  request is retained across reconnects even when live events move the cursor in between.
 - Runtime state and catalogs are not recovered from Server DB. After the
   initial session subscription and reconnect, the Android client reads
   `GET /sessions/{sessionId}/runtime/state` after successful event recovery.
@@ -110,50 +173,36 @@ Use `runtime.state.updated`, `runtime.capability.updated`,
   the existing state and buffered events. Catalogs use their runtime live
   endpoints when needed.
 - Runtime notices are recovered when Server has a sequence-backed projection.
-  Session meta and the latest persisted effective capability projection are
-  also returned when recovery starts at the current cursor, because presence
-  and capabilities can change without advancing the durable session sequence.
-  When the connector is online, Android reads the live session capability endpoint
-  after recovery and keeps that Runtime result authoritative.
+  Session meta is also returned when recovery starts at the current cursor,
+  because presence can change without advancing the durable session sequence.
 - `runtime.capability.updated` carries effective capabilities. On a session
-  WebSocket, it is session-scoped and controls current session actions. On a
-  dashboard/runtime WebSocket, it is runtime-scoped and controls setup,
+  channel, it is session-scoped and controls current session actions. On the
+  dashboard/runtime side, it is runtime-scoped and controls setup,
   create-session, catalog, and feature entry points.
 - Android should not derive action availability from `runtime.state.updated` when a
   matching effective capability exists.
+- A transient control-socket disconnect only changes realtime transport state; it does
+  not clear HTTP-observed live facts or show a false device-offline placeholder.
 
 ## Dashboard realtime
 
-Primary realtime channel:
+The dashboard channel is subscribed on the same v3 control socket:
 
-```text
-WS /api/v2/dashboard/ws?ticket=...
+```json
+{"type":"subscribe","channel":"dashboard","clientId":"android-..."}
 ```
 
-Removed legacy SSE:
+A snapshot contains the owned `connectors`, `projects`, `runtimes`, and the first pages of
+the `sessions` inventory (initially 50 active and 25 archived rows, excluding subagents).
+The Server halves those page sizes until the encoded frame fits `max_ws_message_bytes`, and
+`sessionPages` reports the real `hasMore`/`nextCursor` values. The remaining rows stay
+reachable through the existing cursor pages on `GET /api/v2/sessions`; Android keeps
+already-loaded pages when a new snapshot or delta arrives. Concurrent same-account
+connections share the first snapshot build through a short-lived cache keyed by the hub
+epoch: every published hint bumps the epoch, so a cached snapshot cannot hide a commit.
 
-```text
-GET /api/v2/sessions/events/dashboard?token=...
-```
-
-Do not add new clients for this route. Dashboard lifecycle updates use
-`/dashboard/ws`.
-
-The Android client should prefer dashboard WebSocket and stop fixed-interval polling of:
-
-```text
-GET /api/v2/connectors
-GET /api/v2/projects
-GET /api/v2/sessions/list
-```
-
-### Dashboard wire modes
-
-`WS /api/v2/dashboard/ws?ticket=...` without a recognized `mode` keeps the legacy protocol: an unversioned `dashboard.snapshot` on connect and another complete snapshot on invalidation. Clients may request `&mode=delta-v1`. A delta-capable server acknowledges this by including `dashboardProtocol: "delta-v1"` and `revision: 1` on the first `dashboard.snapshot`. An old server ignores the query parameter and replies with the legacy snapshot; clients then use legacy mode for that socket. Tickets and their scope are unchanged.
-
-A snapshot contains the complete owned `connectors`, `projects`, `sessions` (active and archived), and `runtimes`. Both `sessionPages` report `hasMore: false`. A negotiated connection may share the first snapshot build with other same-account connections that have registered before the build starts; no completed snapshot or previous socket state is reused. The first WS snapshot is still atomic and can be large. This is independent of the HTTP active-page request used for a bounded home first paint.
-
-A negotiated socket then sends either another complete `dashboard.snapshot` (replace all inventories) or a `dashboard.delta`:
+Every snapshot and delta carries `dashboardProtocol: "delta-v1"` and a positive consecutive
+`revision` within one connection:
 
 ```json
 {
@@ -166,11 +215,28 @@ A negotiated socket then sends either another complete `dashboard.snapshot` (rep
 }
 ```
 
-Revisions are consecutive within one WebSocket, not global DB revisions or resume tokens. `keepalive` does not advance the revision. Upserts replace rows by ID; removals delete IDs. An ID cannot be in both arrays. The initial Server implementation sends an empty removal array: if a targeted row is no longer visible, the Server instead replaces the complete inventory since related device or project visibility may also have changed. Clients apply a frame atomically and must discard the delta baseline and reconnect on a gap, invalid frame, local queue overflow or disconnect. Do not apply a frame to a previous socket's baseline or another account's inventory.
+Revisions are consecutive within one WebSocket, not global DB revisions or resume tokens.
+`keepalive` does not advance the revision. Upserts replace rows by ID; removals delete IDs.
+An ID cannot be in both arrays. A delta can be empty for hidden subagents; the revision still
+advances. Clients apply a frame atomically and discard the delta baseline and reconnect on a
+gap, invalid frame, local queue overflow or disconnect. Do not apply a frame to a previous
+socket's baseline or another account's inventory.
 
-Only committed single-session timeline writes use delta scope initially. The Server reads the latest authorized session metadata by ID after the invalidation; it never sends item bodies or event-time copies. Changes to devices, runtime state/lifecycle, projects, grants/revocations, and unknown invalidations fall back to a complete snapshot. Publisher debounce and subscriber throttle union IDs, rather than replacing them with the last ID. The first delivery after a quiet period can go out immediately; changes inside `AGENT_SERVER_DASHBOARD_MIN_INTERVAL_SECONDS` (default 2 seconds) produce a trailing delivery. More than 64 IDs, oversized deltas or unread queue overflow also fall back to a snapshot. Redis subscription loss terminates the socket so reconnect takes a new authoritative snapshot. The negotiated stream also periodically reconciles from a snapshot because Redis Pub/Sub is not durable.
+Only committed session timeline writes use delta scope initially. Hints that arrive while a
+batch is being processed are drained and unioned by session ID, so a streaming burst
+produces one timeline push and one dashboard delta per batch. The Server reads the latest
+authorized session metadata once; when that session is also subscribed, the metadata row
+read for the timeline push is reused for the dashboard delta, and a short-lived shared
+session-view cache may serve other same-account connections when its `updatedSeq` covers the
+commit. It never sends item bodies or event-time copies. Changes to devices, runtime
+state/lifecycle, projects, grants/revocations, and unknown invalidations fall back to a
+complete snapshot. More than 64 IDs, oversized deltas or unread queue overflow also fall
+back to a snapshot. A lagged hub subscription sends a fresh dashboard snapshot and
+`session.snapshotRequired` to session subscribers.
 
-The session inventory uses the newest timeline item's summary stored on the session row in the same transaction. `lastItemAt`, `lastItemOrderSeq` and `sortAt` retain their meaning. Client project/grouping and explicit HTTP refresh behavior do not change.
+The session inventory uses the newest timeline item's summary stored on the session row in
+the same transaction. `lastItemAt`, `lastItemOrderSeq` and `sortAt` retain their meaning.
+Client project/grouping and explicit HTTP refresh behavior do not change.
 
 ## Connector realtime
 
@@ -216,6 +282,21 @@ turn.start
 turn.steer
 turn.interrupt
 ```
+
+`interaction.respond` also answers Codex P3 notices:
+approval notices keep `interactionType = "approval"` and carry `context.command`,
+`context.args`, `context.toolInput` plus file-change `context.diffSummary` /
+`context.diff` / `context.changes`; project-trust questions use
+`kind = "question"` with `interactionType = "input_request"`
+(`context.requestKind = "project_trust"`, actions `approve`/`reject`). Non-interactive
+oversized frames surface as non-interactive notifications with
+`kind = "frame_too_large"` and `context.code = "frame_too_large"`. When a non-interactive
+caller gets `project_untrusted`, Server stores a one-shot `project_untrusted` trust
+question (`metadata.source = "server.project_untrusted"`) in `session_runtime_notices`;
+clients resolve it through HTTP `POST /api/v2/sessions/{id}/runtime/notices/{noticeId}/respond`
+with `{"actionId": "approve"|"reject", "input": {...}}` (Server answers it locally instead of
+forwarding to the Connector, retrying once with `trustGrant: true` on `approve`). Full client
+conventions are in `docs/api/session-run-targets.md` § Codex 运行（P3）.
 
 `interaction.respond` also answers Runtime questionnaires projected as
 `input_request` notices. Codex synchronous questions reply to the pending
