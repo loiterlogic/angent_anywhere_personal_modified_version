@@ -3,23 +3,23 @@
 > 自动生成，勿手改：`./scripts/gen-repo-index.sh`。按目录分组；行数可取整。
 > 列：`文件 | 行 | 一句话（文件头注释 / KDoc 首行）`。无注释的写出其最大符号。
 
-## android/java  (318)
+## android/java  (319)
 
 | 文件 | 行 | 说明 |
 |---|---:|---|
 | `android/app/src/androidTest/java/com/agentary/app/app/AgentaryNavHostWorkspaceTest.kt` | 305 | Real assembly smoke tests; no network authentication, so remote loading fails locally. |
 | `android/app/src/androidTest/java/com/agentary/app/app/SessionWorkspaceTest.kt` | 186 | 符号: SessionWorkspaceTest, actualParentConstraintsChooseSinglePaneAndBoundedSidebar, collapseRestoresAndNeverHidesNarrowListOrLosesAccessibleReopen, sessionIdent |
 | `android/app/src/androidTest/java/com/agentary/app/ui/screens/home/HomeSidebarTest.kt` | 206 | The header strip is not under test here; it must simply never resolve a sample. |
-| `android/app/src/androidTest/java/com/agentary/app/ui/screens/sessiondetail/MessageListRestorationTest.kt` | 341 | Real MessageList, the same external per-session saveable boundary as the workspace, no cached UI/controller. |
-| `android/app/src/androidTest/java/com/agentary/app/ui/screens/sessiondetail/MessageListScrollFollowTest.kt` | 943 | Regression coverage for issue #427: while an agent was streaming, reading an |
+| `android/app/src/androidTest/java/com/agentary/app/ui/screens/sessiondetail/MessageListRestorationTest.kt` | 334 | Real MessageList, the same external per-session saveable boundary as the workspace, no cached UI/controller. |
+| `android/app/src/androidTest/java/com/agentary/app/ui/screens/sessiondetail/MessageListScrollFollowTest.kt` | 880 | Regression coverage for issue #427: while an agent was streaming, reading an |
 | `android/app/src/debug/java/com/agentary/app/ui/designsystem/AABottomSheetPreview.kt` | 85 |  |
 | `android/app/src/main/java/com/agentary/app/MainActivity.kt` | 92 | 符号: MainActivity, attachBaseContext, onCreate, onNewIntent |
-| `android/app/src/main/java/com/agentary/app/api/ApiClient.kt` | 600 | Streams a GET response to [consume]. A 401 refreshes the access token and |
+| `android/app/src/main/java/com/agentary/app/api/ApiClient.kt` | 608 | Streams a GET response to [consume]. A 401 refreshes the access token and |
 | `android/app/src/main/java/com/agentary/app/api/ApiJson.kt` | 126 | JSON text, such as a configuration field the user typed, as Kotlin values. Trailing text is an error. |
 | `android/app/src/main/java/com/agentary/app/api/ApiUrls.kt` | 79 |  |
 | `android/app/src/main/java/com/agentary/app/api/Auth.kt` | 136 | 符号: AuthApi, me, authConfig, requireHealthyServer |
 | `android/app/src/main/java/com/agentary/app/api/AuthDtos.kt` | 40 | 符号: AuthResponse, AuthMeResponse, AuthConfigResponse, OAuthTokenResponse |
-| `android/app/src/main/java/com/agentary/app/api/DeviceAppsApi.kt` | 109 | A launchable desktop app on a work device (docs/api/device-apps.md). |
+| `android/app/src/main/java/com/agentary/app/api/DeviceAppsApi.kt` | 122 | A launchable desktop app on a work device (docs/api/device-apps.md). |
 | `android/app/src/main/java/com/agentary/app/api/DevicesApi.kt` | 602 | Saves the given switches only; the Server keeps the others. |
 | `android/app/src/main/java/com/agentary/app/api/DevicesDtos.kt` | 187 | "cli", "desktop" and so on; null when the Server does not say. |
 | `android/app/src/main/java/com/agentary/app/api/FilesApi.kt` | 199 | Upper bound for files the preview page downloads to share or save. |
@@ -105,7 +105,7 @@
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/RuntimeNoticeContent.kt` | 178 | Pure readers for the notice `context` contract (`rust/aa-contract/src/display.rs`). |
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionAttachmentTransfer.kt` | 126 | 符号: SessionAttachmentTransfer, upload, uploadDraft, imageRequest |
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionCacheMemoryCallbacks.kt` | 45 | Android 14+ primarily sends UI_HIDDEN and BACKGROUND; keep older pressure levels supported. |
-| `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionDetailController.kt` | 1549 | CacheManager entry point: drops cached visits, markdown parses and pending |
+| `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionDetailController.kt` | 1548 | CacheManager entry point: drops cached visits, markdown parses and pending |
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionDetailMappers.kt` | 144 | 符号: toRuntimeNotice, toEffectiveCapabilities, toRuntimeCapabilities, toEffectiveCapability |
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionDetailReducer.kt` | 486 | 符号: applyTimelineRealtimeItems, applyMetaObservation, applyRuntimeObservation, applyCapabilitiesObservation |
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionDetailState.kt` | 169 | The server-owned message queue; replaced whole, newest revision wins. |
@@ -114,7 +114,7 @@
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionMessageQueue.kt` | 103 | How the composer hands a message to the session. |
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionOfflineHistory.kt` | 101 | A single committed history page and its matching cursor, never a View/WS state dump. |
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionOptimisticMessageStore.kt` | 80 | Process-local storage for user messages that have not yet been confirmed by the server. |
-| `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionRuntimeState.kt` | 665 | Connector-assigned identity of the current executing run; stops target it. |
+| `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionRuntimeState.kt` | 687 | Connector-assigned identity of the current executing run; stops target it. |
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionStateCache.kt` | 250 | Data only. Leave room for the child to publish a final reading position during disposal. |
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionTimelineProjection.kt` | 1026 | Fast path for one live timeline item: replaces a single row in place or |
 | `android/app/src/main/java/com/agentary/app/feature/sessiondetail/SessionTimelineState.kt` | 167 | Server-owned ordering data kept separately from visible Android rows. |
@@ -167,7 +167,7 @@
 | `android/app/src/main/java/com/agentary/app/ui/designsystem/NoRippleClickable.kt` | 81 | Click without a Material ripple, but with a quiet pressed / focused wash so the |
 | `android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeErrorText.kt` | 107 |  |
 | `android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimeOperationLocalization.kt` | 53 | The stable code an API, workflow or native-history failure carries, if any. |
-| `android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimePermissionLocalization.kt` | 64 | 符号: LocalizedRuntimePermission, RuntimePermissionLocalizer, localize, runtimePermissionLocalizer |
+| `android/app/src/main/java/com/agentary/app/ui/designsystem/RuntimePermissionLocalization.kt` | 84 | 符号: LocalizedRuntimePermission, RuntimePermissionLocalizer, localize, runtimePermissionLocalizer |
 | `android/app/src/main/java/com/agentary/app/ui/designsystem/ScreenScaffold.kt` | 38 |  |
 | `android/app/src/main/java/com/agentary/app/ui/designsystem/Theme.kt` | 461 | Design tokens mirror DESIGN.md §1–3 (Warm Alabaster Parchment). |
 | `android/app/src/main/java/com/agentary/app/ui/screens/auth/AuthScreens.kt` | 150 |  |
@@ -188,10 +188,10 @@
 | `android/app/src/main/java/com/agentary/app/ui/screens/devices/DeviceSettingsSection.kt` | 81 | Switches the user chose for this device, saved on the Server and sent to the device. |
 | `android/app/src/main/java/com/agentary/app/ui/screens/devices/DevicesScreen.kt` | 403 |  |
 | `android/app/src/main/java/com/agentary/app/ui/screens/devices/RuntimeConfigText.kt` | 70 | Runtime schemas name their copy with the Web translation keys; these are the ones Android translates. |
-| `android/app/src/main/java/com/agentary/app/ui/screens/files/FileActions.kt` | 163 | The explicit entry points the preview page offers for every file. |
+| `android/app/src/main/java/com/agentary/app/ui/screens/files/FileActions.kt` | 144 | The explicit entry points the preview page offers for every file. |
 | `android/app/src/main/java/com/agentary/app/ui/screens/files/FilePreviewRenderers.kt` | 528 | What the preview body needs from the screen around it. |
-| `android/app/src/main/java/com/agentary/app/ui/screens/files/RemoteFilePreviewScreen.kt` | 699 | What the content area of the preview page shows. |
-| `android/app/src/main/java/com/agentary/app/ui/screens/gateway/GatewayScreen.kt` | 228 | Read-only view of the desktop gateway config. No editing or request forwarding. |
+| `android/app/src/main/java/com/agentary/app/ui/screens/files/RemoteFilePreviewScreen.kt` | 756 | What the content area of the preview page shows. |
+| `android/app/src/main/java/com/agentary/app/ui/screens/gateway/GatewayScreen.kt` | 235 | Read-only view of the desktop gateway config. No editing or request forwarding. |
 | `android/app/src/main/java/com/agentary/app/ui/screens/home/ArchivedProjectPicker.kt` | 95 |  |
 | `android/app/src/main/java/com/agentary/app/ui/screens/home/ArchivedSessionComponents.kt` | 291 | 符号: archivedGroupBorder |
 | `android/app/src/main/java/com/agentary/app/ui/screens/home/ArchivedSessionsScreen.kt` | 242 | 符号: ArchivedSessionsStore, ArchivedSessionsScreen, load, restoreProject |
@@ -239,17 +239,17 @@
 | `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionComposerDraftStore.kt` | 236 | Persist immediately (restore, clear, explicit checkpoints). |
 | `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionDetailGlyphs.kt` | 120 |  |
 | `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionDetailHeader.kt` | 184 | Height of the compact session header; the transcript and subagent row clear it. |
-| `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionDetailScreen.kt` | 2776 | Success belongs to the submitted snapshot, not to whatever is typed now. |
+| `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionDetailScreen.kt` | 2784 | Success belongs to the submitted snapshot, not to whatever is typed now. |
 | `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionGoalPanel.kt` | 163 |  |
 | `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionMessageQueuePanel.kt` | 289 | What the user asked the queue to do. |
-| `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionMessages.kt` | 2616 | Space the transcript keeps clear for whatever sits over its top edge. |
+| `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionMessages.kt` | 2428 | Space the transcript keeps clear for whatever sits over its top edge. |
 | `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionNoticeDetails.kt` | 420 | Display fields shared by the three runtimes' approval cards |
 | `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionPlanningPanel.kt` | 294 | Planning status and the live draft; finished plan versions are placed in the timeline. |
 | `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionRuntimeControls.kt` | 991 | Prefix-matched catalog commands for a slash draft. Blocked rows stay visible |
 | `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionRuntimeSettingsSheet.kt` | 536 | 符号: RuntimeSettingsPage, ModelOptionGroup, effortDisplayLabel, List |
 | `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionSelectionCopy.kt` | 155 | 符号: SessionSelectionClipboard, getClipEntry, setClipEntry, rewriteClipEntry |
 | `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/SessionSubagentEntry.kt` | 81 | Subagents belong to the conversation that spawned them, so the only way in sits |
-| `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/TimelineReadingState.kt` | 476 | Session-owned UI state. Layout callbacks observe; one coroutine owns scroll corrections, except |
+| `android/app/src/main/java/com/agentary/app/ui/screens/sessiondetail/TimelineReadingState.kt` | 475 | Session-owned UI state. Layout callbacks observe; one coroutine owns scroll corrections, except |
 | `android/app/src/main/java/com/agentary/app/ui/screens/usage/UsageComponents.kt` | 333 | `.aa-surface-card`: 16dp card, hairline border, 16dp inset. |
 | `android/app/src/main/java/com/agentary/app/ui/screens/usage/UsageDashboard.kt` | 762 | Same order as the desktop `TOOL_ORDER`; unknown agents sort after the known four. |
 | `android/app/src/main/java/com/agentary/app/ui/screens/usage/UsageFilters.kt` | 176 | Custom range on a month grid: 7 × 44dp cells, no typing. |
@@ -259,7 +259,7 @@
 | `android/app/src/main/java/com/agentary/app/ui/screens/usage/UsageScreen.kt` | 524 | 符号: UsagePanel, UsageReport, UsageReport, rankFilter |
 | `android/app/src/test/java/com/agentary/app/api/ApiClientTokenRefreshTest.kt` | 295 | 符号: ApiClientTokenRefreshTest, expiredAccessTokenRefreshesAndRetries, retryPreservesJsonMethodAndBody, multipartAlsoRefreshesAndRetries |
 | `android/app/src/test/java/com/agentary/app/api/AttachmentUploadTest.kt` | 218 | 符号: AttachmentUploadTest, sha256, streamingMultipartMeasuresBytesAndDigestAndUploadsContent, streamingMultipartEnforcesActualByteLimitWithoutDeclaredSize |
-| `android/app/src/test/java/com/agentary/app/api/DeviceAppsApiTest.kt` | 111 | 符号: DeviceAppsApiTest, parsesAppsList, missingFieldsUseDefaultsAndInvalidEntriesAreSkipped, emptyOrMissingAppsYieldsEmptyList |
+| `android/app/src/test/java/com/agentary/app/api/DeviceAppsApiTest.kt` | 127 | 符号: DeviceAppsApiTest, parsesAppsList, missingFieldsUseDefaultsAndInvalidEntriesAreSkipped, unmanagedAppsAreFilteredOut |
 | `android/app/src/test/java/com/agentary/app/api/DevicesApiDeviceSettingsTest.kt` | 48 | 符号: DevicesApiDeviceSettingsTest, parsesDeviceSettingsResponse, readResponseHasNoDeliveryAndMissingFieldsUseDefaults, parsesConnectorKind |
 | `android/app/src/test/java/com/agentary/app/api/DevicesApiMetricsTest.kt` | 131 | 符号: DevicesApiMetricsTest, parsesFullMetricsPayload, nullSectionsStayNullInsteadOfZero, absentSectionsAndFieldsAreNull |
 | `android/app/src/test/java/com/agentary/app/api/DevicesApiRuntimeTypesTest.kt` | 72 | 符号: DevicesApiRuntimeTypesTest, parsesRuntimeTypesAndSkipsInvalidIdentities, nestedConfigBecomesNestedJson, jsonTextRoundTripsThroughKotlinValues |
@@ -301,6 +301,7 @@
 | `android/app/src/test/java/com/agentary/app/feature/sessiondetail/RuntimeCatalogsRequestKeyTest.kt` | 35 | Slow permission response must still apply after the model was applied. |
 | `android/app/src/test/java/com/agentary/app/feature/sessiondetail/RuntimeCommandModelTest.kt` | 128 | 符号: RuntimeCommandModelTest, command, pathsAndProseAreNotCommands, exactMatchUsesIdOrAliasCaseInsensitively |
 | `android/app/src/test/java/com/agentary/app/feature/sessiondetail/RuntimeModelSectionsTest.kt` | 138 | 符号: RuntimeModelSectionsTest, Item, group, List |
+| `android/app/src/test/java/com/agentary/app/feature/sessiondetail/RuntimePermissionTranslationTest.kt` | 53 | 符号: RuntimePermissionTranslationTest, claudeModesMapToTheirOwnTranslations, claudeModesComeFromCatalogLabelKeyToo, codexIdsStillResolveWithoutClaudeBranch |
 | `android/app/src/test/java/com/agentary/app/feature/sessiondetail/SessionCacheRecoveryTest.kt` | 201 | 符号: SessionCacheRecoveryTest, returningRefreshesPlanningWithoutReloadingTheTimeline, temporaryPlanningReadFailureRetainsTheCachedPlan, revokedPlanningAccessIsPr |
 | `android/app/src/test/java/com/agentary/app/feature/sessiondetail/SessionCapabilityFreshnessTest.kt` | 564 | Mirrors the server: stored capability projections are not replayed while online. |
 | `android/app/src/test/java/com/agentary/app/feature/sessiondetail/SessionDisplayContractTest.kt` | 530 | P4 display contract tests: shared tool envelope for the three runtimes, |
@@ -495,20 +496,20 @@
 | `rust/aa-connector/src/cli.rs` | 112 | `aa-connector` local commands. |
 | `rust/aa-connector/src/config.rs` | 113 | Connector configuration, matching the JSON schema used by `connector.json`. |
 | `rust/aa-connector/src/control.rs` | 776 | Local control plane and shared runtime state for `aa-connector rpc`. |
-| `rust/aa-connector/src/delivery.rs` | 376 | Durable ordered delivery for Connector ingest notifications.  Runtime adapters enqueue notifications instead of waiting on the Server. A single worker sends the |
+| `rust/aa-connector/src/delivery.rs` | 645 | Durable ordered delivery for Connector ingest notifications.  Runtime adapters enqueue notifications instead of waiting on the Server. A single worker sends the |
 | `rust/aa-connector/src/error.rs` | 21 | 符号: ConnectorError |
 | `rust/aa-connector/src/http.rs` | 326 | Shared HTTP/1.1 client for connector-to-Server traffic.  Every request goes through one pooled client so TCP/TLS setup is paid once per connection instead of pe |
-| `rust/aa-connector/src/ingest.rs` | 456 | HTTP ingest reporter used by native runtime adapters and the DSH sync service. |
+| `rust/aa-connector/src/ingest.rs` | 507 | HTTP ingest reporter used by native runtime adapters and the DSH sync service. |
 | `rust/aa-connector/src/lib.rs` | 28 | `aa-connector`: Rust implementation of the connector's local data plane.  Implemented here: - SQLite WAL state store + transactional checkpoints - persistent ou |
-| `rust/aa-connector/src/local.rs` | 1427 | Native local operations for the Rust connector: workspace files, host metrics, power controls and desktop applications. These replace the Python `connector.loca |
+| `rust/aa-connector/src/local.rs` | 1479 | Native local operations for the Rust connector: workspace files, host metrics, power controls and desktop applications. These replace the Python `connector.loca |
 | `rust/aa-connector/src/main.rs` | 33 | Send tracing diagnostics to a per-process log file when `AA_CONNECTOR_TRACE_LOG` |
-| `rust/aa-connector/src/queue.rs` | 321 | Bounded, persistent sync outbox backed by SQLite.  Every pending/inflight row counts against a byte budget. Leases expire so a crashed process can recover its i |
+| `rust/aa-connector/src/queue.rs` | 477 | Bounded, persistent sync outbox backed by SQLite.  Every pending/inflight row counts against a byte budget. Leases expire so a crashed process can recover its i |
 | `rust/aa-connector/src/runtime/acp.rs` | 715 | Native ACP (Agent Client Protocol) client over stdio.  Used by the `dsh` and `antigravity-acp` runtime adapters. ACP messages are newline-delimited JSON-RPC; th |
-| `rust/aa-connector/src/runtime/antigravity_acp.rs` | 4290 | Antigravity runtime adapter over the official `agy acp` stdio server.  Replaces the removed `antigravity-desktop` bridge. One resident `agy acp` subprocess per  |
+| `rust/aa-connector/src/runtime/antigravity_acp.rs` | 4293 | Antigravity runtime adapter over the official `agy acp` stdio server.  Replaces the removed `antigravity-desktop` bridge. One resident `agy acp` subprocess per  |
 | `rust/aa-connector/src/runtime/attachments.rs` | 575 | Download and materialize Server-stored session attachments for runtimes.  The Server exposes every uploaded attachment to its owning Connector over `GET /api/v2 |
-| `rust/aa-connector/src/runtime/claude.rs` | 2206 | Claude Code runtime adapter over a resident `claude --print --input-format stream-json --output-format stream-json` connection.  One long-lived CLI subprocess p |
-| `rust/aa-connector/src/runtime/claude_protocol.rs` | 696 | Claude Code CLI stream-json wire protocol: launch arguments, control request/response framing and message classification.  Reference: orca `src/main/claude/stru |
-| `rust/aa-connector/src/runtime/claude_translate.rs` | 2132 | Pure translation of Claude CLI stream-json frames into [`DriverEvent`]s.  One [`ClaudeTranslator`] per session connection. It owns: * streaming block state (`st |
+| `rust/aa-connector/src/runtime/claude.rs` | 3569 | Claude Code runtime adapter over a resident `claude --print --input-format stream-json --output-format stream-json` connection.  One long-lived CLI subprocess p |
+| `rust/aa-connector/src/runtime/claude_protocol.rs` | 1014 | Claude Code CLI stream-json wire protocol: launch arguments, control request/response framing and message classification.  Reference: orca `src/main/claude/stru |
+| `rust/aa-connector/src/runtime/claude_translate.rs` | 2206 | Pure translation of Claude CLI stream-json frames into [`DriverEvent`]s.  One [`ClaudeTranslator`] per session connection. It owns: * streaming block state (`st |
 | `rust/aa-connector/src/runtime/codex.rs` | 8254 | Native Codex runtime backed by the installed `codex app-server` process.  The adapter speaks newline-delimited JSON-RPC over stdio. It never proxies model traff |
 | `rust/aa-connector/src/runtime/codex_approval.rs` | 531 | Approval notice display fields for Codex: command args tokenizer and fileChange diff summaries (orca `acp-simple-command-tokenizer` semantics, adapted to approv |
 | `rust/aa-connector/src/runtime/codex_config.rs` | 617 | Read-only `$CODEX_HOME/config.toml` mirror for Codex defaults and feature flags (orca `configuration/settings/codex-config-mirror.ts` + `configuration/toml/conf |
@@ -517,10 +518,10 @@
 | `rust/aa-connector/src/runtime/codex_frame.rs` | 285 | Oversized NDJSON frame protection for `codex app-server` stdout (orca `app-server/codex-app-server-frame-size-error.ts` + `shared/json-stream/main-process-ndjso |
 | `rust/aa-connector/src/runtime/codex_ipc.rs` | 398 | Client for the Codex IPC owner/follower protocol.  Codex Desktop (and the IDE extension) coordinate thread ownership over a length-prefixed JSON socket at `$COD |
 | `rust/aa-connector/src/runtime/codex_trust.rs` | 643 | Codex project trust store (orca `codex/trust/project-trust/` + `trust/toml/`).  Storage format (verified on codex-cli 0.172.0): `$CODEX_HOME/config.toml` ```tom |
-| `rust/aa-connector/src/runtime/driver.rs` | 387 | Unified agent-session driver abstraction (design doc `docs/design/adapters-and-orchestration.md` §2.1).  Every native runtime adapter (Claude stream-json, Codex |
-| `rust/aa-connector/src/runtime/driver_host.rs` | 1009 | Turns [`DriverEvent`]s from any [`AgentDriver`] into the Server's existing notification contract. This is the *only* place that knows how a driver event maps on |
+| `rust/aa-connector/src/runtime/driver.rs` | 406 | Unified agent-session driver abstraction (design doc `docs/design/adapters-and-orchestration.md` §2.1).  Every native runtime adapter (Claude stream-json, Codex |
+| `rust/aa-connector/src/runtime/driver_host.rs` | 1061 | Turns [`DriverEvent`]s from any [`AgentDriver`] into the Server's existing notification contract. This is the *only* place that knows how a driver event maps on |
 | `rust/aa-connector/src/runtime/dsh.rs` | 1939 | Native DSH runtime adapters for the Rust connector.  Drives the official DSH ACP stdio profile (`dsh --profile acp`) and projects local persisted session logs u |
-| `rust/aa-connector/src/runtime/mod.rs` | 7654 | Native runtime manager for the Rust connector.  Replaces the Python runtime worker. The manager owns configured runtime instances and routes the connector RPC s |
+| `rust/aa-connector/src/runtime/mod.rs` | 8366 | Native runtime manager for the Rust connector.  Replaces the Python runtime worker. The manager owns configured runtime instances and routes the connector RPC s |
 | `rust/aa-connector/src/state.rs` | 758 | Embedded SQLite state store (WAL + schema version + transactions).  This is the single writable store for sync checkpoints, key/value state, credentials and the |
 | `rust/aa-connector/src/time.rs` | 10 | 符号: utc_now |
 | `rust/aa-connector/src/transport.rs` | 881 | Authenticated connector transport to the Server (HTTP auth + WebSocket JSON-RPC). |
@@ -532,7 +533,7 @@
 | `rust/aa-connector/src/usage/sync.rs` | 446 | Background usage collection and upload.  Mirrors the Python connector's `_usage_loop`: scan every local desktop usage source on an interval, stage normalized re |
 | `rust/aa-connector/tests/attachments.rs` | 174 | Connector attachment download and runtime materialization tests. |
 | `rust/aa-connector/tests/codex_p3.rs` | 944 | End-to-end P3 tests for Codex adapter against a fake `codex` executable and an in-memory mock ingest endpoint. Never touches real `~/.codex`. |
-| `rust/aa-connector/tests/delivery.rs` | 283 | Delivery and pooled-HTTP behaviour for Connector ingest. |
+| `rust/aa-connector/tests/delivery.rs` | 270 | Delivery and pooled-HTTP behaviour for Connector ingest. |
 | `rust/aa-connector/tests/ingest_token.rs` | 148 | The reporter must keep working after the 900 s access token expires.  A connector WebSocket stays connected for hours, so every HTTP upload used to carry the to |
 | `rust/aa-connector/tests/transport_control.rs` | 376 | 符号: MockState, auth_handler, ws_handler, handle_socket |
 | `rust/aa-connector/tests/usage_golden.rs` | 90 | 符号: fixture_dir, dsh_codex_and_antigravity_projection_matches_golden_records, scans_65500_line_log |
@@ -555,30 +556,29 @@
 | `rust/aa-core/src/timeline.rs` | 235 | Pure protocol/domain logic shared by Server, Connector and generated clients.  Nothing in this crate performs IO or owns state: callers pass immutable values an |
 | `rust/aa-core/tests/golden_contract.rs` | 66 | 符号: fixture, canonical_json_matches_checked_in_golden_vectors, legacy_content_hash_matches_checked_in_golden_vectors, title_projection_matches_checked_in_golden |
 
-## rust/aa-gateway  (20)
+## rust/aa-gateway  (19)
 
 | 文件 | 行 | 说明 |
 |---|---:|---|
-| `rust/aa-gateway/src/checkin.rs` | 474 | Daily check-in ("签到") and account availability probes for the gateway channels. Every channel's check-in wire differs; all results are normalized to `{ status:  |
-| `rust/aa-gateway/src/config.rs` | 420 | Shared gateway configuration and credential storage.  `~/.agentary/desktop/gateway.json` is the single source of truth shared by the desktop UI, the Android rea |
-| `rust/aa-gateway/src/credits.rs` | 340 | Remaining-credit queries for the four gateway channels.  Each channel exposes a different upstream billing endpoint, so this module keeps the wire quirks next t |
+| `rust/aa-gateway/src/checkin.rs` | 452 | Daily check-in ("签到") and account availability probes for the gateway channels. Every channel's check-in wire differs; all results are normalized to `{ status:  |
+| `rust/aa-gateway/src/config.rs` | 413 | Shared gateway configuration and credential storage.  `~/.agentary/desktop/gateway.json` is the single source of truth shared by the desktop UI, the Android rea |
+| `rust/aa-gateway/src/credits.rs` | 339 | Remaining-credit queries for the four gateway channels.  Each channel exposes a different upstream billing endpoint, so this module keeps the wire quirks next t |
 | `rust/aa-gateway/src/error.rs` | 126 | 符号: GatewayResult, GatewayError, status, code |
 | `rust/aa-gateway/src/lib.rs` | 19 | `aa-gateway`: local OpenAI/Anthropic-compatible model gateway for Agentary.  The gateway exposes a single local HTTP surface (`/v1/*`) backed by the `trae`, `ra |
 | `rust/aa-gateway/src/main.rs` | 152 | `aa-gateway` entry point: run the local `/v1/*` gateway, refresh model catalogs, or print status. |
 | `rust/aa-gateway/src/model.rs` | 190 | Internal unified chat model shared by every provider and protocol adapter. |
-| `rust/aa-gateway/src/pool.rs` | 1080 | Account pool: ordered fallback and per-account concurrency.  The order in `gateway.json` is the fallback order. The first account that is enabled and has a free |
+| `rust/aa-gateway/src/pool.rs` | 1719 | Account pool: ordered fallback and per-account concurrency.  The order in `gateway.json` is the fallback order. The first account that is enabled and has a free |
 | `rust/aa-gateway/src/protocol/mod.rs` | 1213 | Protocol adapters: OpenAI Chat Completions, Anthropic Messages and Responses API. |
 | `rust/aa-gateway/src/providers/common.rs` | 188 | Small helpers shared by the four provider adapters. |
 | `rust/aa-gateway/src/providers/http.rs` | 64 | Shared upstream HTTP helpers: timeouts, error mapping and stream handoff. |
-| `rust/aa-gateway/src/providers/minimax.rs` | 1256 | MiniMax Code channel adapter.  Mirrors the `minimax` implementation in the `dsh-our-free-model` channel pack: OAuth2 device-code login against `account.minimax. |
-| `rust/aa-gateway/src/providers/mod.rs` | 83 | Provider adapters for the four channel backends.  Every provider implements the same [`Provider`] contract: model discovery, credential expiry/refresh, display  |
+| `rust/aa-gateway/src/providers/mod.rs` | 81 | Provider adapters for the four channel backends.  Every provider implements the same [`Provider`] contract: model discovery, credential expiry/refresh, display  |
 | `rust/aa-gateway/src/providers/raccoon.rs` | 1055 | Raccoon (商汤小浣熊) channel adapter.  Mirrors the `raccoon` implementation in the EcoViny/dsh-our-free-model channel pack (MIT): OpenAI-compatible SSE chat at `http |
 | `rust/aa-gateway/src/providers/raccoon_login.rs` | 436 | Raccoon (商汤小浣熊) web login.  Mirrors the desktop client's loopback web-login flow (the client itself falls back to it when the `office-raccoon://` deep link is n |
 | `rust/aa-gateway/src/providers/trae.rs` | 1045 | TRAE SOLO channel adapter.  The wire contract mirrors the `trae` implementation in the `dsh-our-free-model` channel pack (MIT, Copyright (c) 2026 Ebony-Vinyl):  |
 | `rust/aa-gateway/src/providers/trae_agent_v3.rs` | 1405 | TRAE agent-v3 (`create_agent_task`) transport.  Trae CN rejects the lightweight `/api/agent/v3/llm_utils_chat` helper with HTTP 403 `{"code":4011,"message":"acc |
-| `rust/aa-gateway/src/providers/workbuddy.rs` | 1064 | WorkBuddy (TechBuddy / CodeBuddy, CN + global) channel adapter.  Mirrors the `dsh-connect-workbuddy` plugin wire contract (MIT, Copyright (c) 2026 LaoDing): `PO |
+| `rust/aa-gateway/src/providers/workbuddy.rs` | 1093 | WorkBuddy (TechBuddy / CodeBuddy, CN + global) channel adapter.  Mirrors the `dsh-connect-workbuddy` plugin wire contract (MIT, Copyright (c) 2026 LaoDing): `PO |
 | `rust/aa-gateway/src/providers/workbuddy_login.rs` | 310 | WorkBuddy (CN + global) web login.  Mirrors the `dsh-connect-workbuddy` plugin's `src/oauth.ts` flow: 1. `POST {base}/v2/plugin/auth/state?platform=workbuddy` → |
-| `rust/aa-gateway/src/server.rs` | 1551 | Local HTTP surface (`/v1/*`) for the gateway.  Only `127.0.0.1` is bound by the caller. Every `/v1/*` route requires the API key from `gateway.json` (Bearer tok |
+| `rust/aa-gateway/src/server.rs` | 1513 | Local HTTP surface (`/v1/*`) for the gateway.  Only `127.0.0.1` is bound by the caller. Every `/v1/*` route requires the API key from `gateway.json` (Bearer tok |
 
 ## rust/aa-server  (77)
 
@@ -592,7 +592,7 @@
 | `rust/aa-server/src/files.rs` | 503 | Local blob storage for uploaded attachments.  Mirrors Python `agent_server/infra/files/local.py`: one directory per session containing a `<file_id>.bin` blob an |
 | `rust/aa-server/src/fs_transfers.rs` | 223 | Ephemeral in-process relay for connector-to-client file downloads.  Mirrors Python `agent_server/infra/fs_downloads.py` single-process mode: a transfer is creat |
 | `rust/aa-server/src/hub.rs` | 114 | In-process broadcast hub. PostgreSQL remains the sole authority: hints only wake subscribers, which then read committed rows. |
-| `rust/aa-server/src/lib.rs` | 416 | `aa-server`: Rust data-plane slice of the Agentary server.  Phase 2 scope implemented here: compatible auth token formats, connector HTTP ingest with per-sessio |
+| `rust/aa-server/src/lib.rs` | 438 | `aa-server`: Rust data-plane slice of the Agentary server.  Phase 2 scope implemented here: compatible auth token formats, connector HTTP ingest with per-sessio |
 | `rust/aa-server/src/main.rs` | 199 | 符号: main, shutdown_signal, flag_value |
 | `rust/aa-server/src/maintenance.rs` | 33 | Periodic data-plane maintenance.  Runs a slow sweep (hourly) for data that can accumulate without anyone reading it: uploaded attachments that no message refere |
 | `rust/aa-server/src/migrations.rs` | 299 | Embedded SQL migrations.  `aa-server migrate` is the only migration authority. Fresh databases apply the consolidated v2.64 baseline (`0000_baseline_v2_64.sql`) |

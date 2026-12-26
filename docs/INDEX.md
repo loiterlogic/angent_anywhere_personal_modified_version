@@ -47,14 +47,14 @@
 
 ## 文件地图（自动汇总）
 
-- **android/java** — 318 文件，71538 行 → `docs/MAP.md` 搜 `## android/java`
+- **android/java** — 319 文件，71463 行 → `docs/MAP.md` 搜 `## android/java`
 - **desktop/charts** — 136 文件，30658 行 → `docs/MAP.md` 搜 `## desktop/charts`
 - **desktop/host** — 16 文件，9658 行 → `docs/MAP.md` 搜 `## desktop/host`
-- **rust/aa-connector** — 44 文件，43183 行 → `docs/MAP.md` 搜 `## rust/aa-connector`
+- **rust/aa-connector** — 44 文件，46239 行 → `docs/MAP.md` 搜 `## rust/aa-connector`
 - **rust/aa-contract** — 5 文件，1165 行 → `docs/MAP.md` 搜 `## rust/aa-contract`
 - **rust/aa-core** — 3 文件，308 行 → `docs/MAP.md` 搜 `## rust/aa-core`
-- **rust/aa-gateway** — 20 文件，12471 行 → `docs/MAP.md` 搜 `## rust/aa-gateway`
-- **rust/aa-server** — 77 文件，41619 行 → `docs/MAP.md` 搜 `## rust/aa-server`
+- **rust/aa-gateway** — 19 文件，11813 行 → `docs/MAP.md` 搜 `## rust/aa-gateway`
+- **rust/aa-server** — 77 文件，41641 行 → `docs/MAP.md` 搜 `## rust/aa-server`
 
 ## 统计
 
