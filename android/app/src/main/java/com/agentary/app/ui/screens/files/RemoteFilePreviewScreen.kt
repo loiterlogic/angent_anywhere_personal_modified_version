@@ -87,7 +87,6 @@ import com.composables.icons.lucide.ExternalLink
 import com.composables.icons.lucide.File
 import com.composables.icons.lucide.FileWarning
 import com.composables.icons.lucide.Lucide
-import com.composables.icons.lucide.Share2
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -118,7 +117,7 @@ internal data class FilePreviewUiState(
 /**
  * Full-screen preview of a file on a work device, opened from a session link
  * or a file browser. Shows the file when the format is supported and always
- * offers Download, Share and Open with. Links inside Markdown documents open
+ * offers Download and Open with. Links inside Markdown documents open
  * further files on top; Back returns to the previous one.
  */
 @Composable
@@ -176,6 +175,10 @@ private fun RemoteFilePreviewPage(
     var local by remember { mutableStateOf<LocalRemoteFile?>(null) }
     var phase by remember { mutableStateOf<FilePreviewPhase>(FilePreviewPhase.Preparing) }
     var downloading by remember { mutableStateOf(false) }
+    // 预览下载（download，forPreview=true）只在 >AUTO_PREVIEW_MAX_BYTES 的大文件上触发；
+    // 「下载」「其他应用打开」走 performRemoteAction，二者共享下载进度状态，但各自有
+    // downloading / actionDownloading 两个互斥标志。
+    var actionDownloading by remember { mutableStateOf(false) }
     var pendingAction by remember { mutableStateOf<FileAction?>(null) }
     val messages = FilePreviewMessages(
         notFound = stringResource(R.string.file_preview_not_found),
@@ -196,6 +199,7 @@ private fun RemoteFilePreviewPage(
         if (downloading) return
         downloading = true
         progress.value = 0L
+        // 其他地方（用户点下载）复用 progress，预览进度结束时必须清掉，否则两处互串。
         if (forPreview) phase = FilePreviewPhase.Downloading
         scope.launch {
             filesController.downloadRemoteFile(source, context.cacheDir) { done, _ -> progress.value = done }
@@ -207,17 +211,47 @@ private fun RemoteFilePreviewPage(
                     } else {
                         FilePreviewPhase.Ready
                     }
-                    pendingAction?.let { action ->
-                        pendingAction = null
-                        performAction(action, ActionFile(result.file, result.info.name, result.info.mediaType))
-                    }
                 }
                 .onFailure { error ->
-                    pendingAction = null
                     val message = filePreviewErrorMessage(error, messages)
                     if (forPreview) phase = FilePreviewPhase.Failed(message) else showError(message)
                 }
+            if (forPreview) progress.value = 0L
             downloading = false
+        }
+    }
+
+    fun performRemoteAction(action: FileAction) {
+        if (actionDownloading) return
+        actionDownloading = true
+        pendingAction = action
+        scope.launch {
+            val source = info
+            val ready = if (source != null) {
+                filesController.downloadRemoteFile(source, context.cacheDir) { done, _ -> progress.value = done }
+                    .onSuccess { result ->
+                        info = result.info
+                        local = result
+                        // 用户显式下载后即为可预览格式时顺手显示，省一次操作。
+                        val kind = kindOf(result.info)
+                        if (kind != FilePreviewKind.Unsupported && phase == FilePreviewPhase.LargeFile) {
+                            phase = FilePreviewPhase.Ready
+                        }
+                    }
+            } else {
+                Result.failure(IllegalStateException("File info is not ready."))
+            }
+            ready
+                .onSuccess { result ->
+                    pendingAction = null
+                    performAction(action, ActionFile(result.file, result.info.name, result.info.mediaType))
+                }
+                .onFailure { error ->
+                    pendingAction = null
+                    showError(filePreviewErrorMessage(error, messages))
+                }
+            progress.value = 0L
+            actionDownloading = false
         }
     }
 
@@ -255,7 +289,7 @@ private fun RemoteFilePreviewPage(
         phase = phase,
         localFile = local?.file,
         downloadedBytes = downloadedBytes,
-        downloading = downloading,
+        downloading = downloading || actionDownloading,
         pendingAction = pendingAction,
     )
     val host = remember(target, current?.path) {
@@ -291,9 +325,33 @@ private fun RemoteFilePreviewPage(
                 ready != null -> performAction(action, ActionFile(ready.file, ready.info.name, ready.info.mediaType))
                 phase == FilePreviewPhase.Preparing -> Unit
                 else -> {
-                    pendingAction = action
                     val source = info
-                    if (source == null) prepare() else download(source, forPreview = phase == FilePreviewPhase.LargeFile)
+                    if (source == null) {
+                        // 元信息还没回来（首次 prepare 失败等）：重新 prepare，成功且本地有
+                        // 缓存则直接执行；否则转成待下载的远程动作，避免 prepare 走预览路径时
+                        // 丢掉用户意图。
+                        pendingAction = action
+                        scope.launch {
+                            filesController.prepareRemoteFile(target)
+                                .onSuccess { prepared ->
+                                    info = prepared
+                                    val cached = filesController.cachedRemoteFile(prepared, context.cacheDir)
+                                    if (cached != null) {
+                                        local = LocalRemoteFile(prepared, cached)
+                                        pendingAction = null
+                                        performAction(action, ActionFile(cached, prepared.name, prepared.mediaType))
+                                    } else {
+                                        performRemoteAction(action)
+                                    }
+                                }
+                                .onFailure { error ->
+                                    pendingAction = null
+                                    showError(filePreviewErrorMessage(error, messages))
+                                }
+                        }
+                    } else {
+                        performRemoteAction(action)
+                    }
                 }
             }
         },
@@ -302,7 +360,7 @@ private fun RemoteFilePreviewPage(
 
 /**
  * The preview page itself: header, content for the current phase and the
- * Download / Share / Open with bar. Stateless so it also renders local files.
+ * Download / Open with bar. Stateless so it also renders local files.
  */
 @Composable
 internal fun FilePreviewScaffold(
@@ -641,7 +699,6 @@ private fun FileActionBar(
     ) {
         listOf(
             Triple(FileAction.Download, Lucide.Download, R.string.file_preview_download),
-            Triple(FileAction.Share, Lucide.Share2, R.string.file_preview_share),
             Triple(FileAction.OpenWith, Lucide.ExternalLink, R.string.file_preview_open_with),
         ).forEach { (action, icon, label) ->
             val primary = action == FileAction.Download

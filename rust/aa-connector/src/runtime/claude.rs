@@ -340,6 +340,24 @@ fn parse_iso_ms(value: Option<&str>) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
+/// App message delivered into a desktop CLI peer inbox whose row has not been
+/// confirmed in the transcript yet. While it is pending, the sync/projection
+/// layers inject it as a user row (dropped by `origin.kind == "peer"`); once
+/// the CLI writes the row the same text shows up in the transcript and the
+/// pending entry is no longer injected, so the App message never disappears
+/// from the phone view.
+#[derive(Debug, Clone)]
+pub struct PendingPeerUser {
+    pub text: String,
+    pub sent_at_ms: i64,
+    /// The CLI's own reply row after delivery proves the row belongs to this
+    /// branch (the CLI may anchor a peer turn above its written row). The
+    /// pending row is then retired without patching the transcript.
+    pub saw_reply: bool,
+    /// Patches applied to the transcript so far (first-turn and after-reply).
+    pub injected_iters: u8,
+}
+
 /// Connector-side state for the local transcript sync loop (one per namespace).
 pub struct ClaudeSyncState {
     pub namespace: String,
@@ -353,6 +371,9 @@ pub struct ClaudeSyncState {
     /// Connector restarts so a transcript deleted while the Connector was
     /// down is still reported as `missing` on the next scan.
     pub seen_path: Option<PathBuf>,
+    /// external session id → App messages delivered into the peer inbox and
+    /// not yet confirmed in the transcript.
+    pub pending_peer: StdMutex<HashMap<String, Vec<PendingPeerUser>>>,
 }
 
 impl ClaudeSyncState {
@@ -364,6 +385,7 @@ impl ClaudeSyncState {
             published: StdMutex::new(HashMap::new()),
             last_status: StdMutex::new(HashMap::new()),
             seen_path: None,
+            pending_peer: StdMutex::new(HashMap::new()),
         }
     }
 
@@ -1266,8 +1288,13 @@ pub fn project_history(
             && !blocks
                 .iter()
                 .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+            && (entry.get("isMeta").and_then(Value::as_bool) != Some(true)
+                || proto::is_peer_user_message(&entry)
+                || proto::is_peer_envelope_user_message(&entry))
         {
-            let text = if proto::is_peer_user_message(&entry) {
+            let text = if proto::is_peer_user_message(&entry)
+                || proto::is_peer_envelope_user_message(&entry)
+            {
                 // Peer-delivered App message: show what the user typed, not
                 // the CLI's "Another Claude session sent a message" wrapper.
                 match proto::peer_message_text(&entry) {
@@ -1478,7 +1505,247 @@ pub fn project_history(
         }
     }
     let _ = platform_id;
+    items.sort_by_key(|item| item.order_seq);
     Ok(items)
+}
+
+/// Whether the transcript already carries `text` as a real peer/app user row
+/// written at or after `sent_at_ms`.
+pub fn transcript_has_user_text(path: &std::path::Path, text: &str, sent_at_ms: i64) -> bool {
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let needle = text.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    for line in body.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        if parse_iso_ms(entry.get("timestamp").and_then(Value::as_str))
+            .is_some_and(|ms| ms + 2000 < sent_at_ms)
+        {
+            continue;
+        }
+        let extracted = proto::peer_message_text(&entry).or_else(|| {
+            let content = entry.get("message").and_then(|m| m.get("content"))?;
+            match content {
+                Value::String(s) => Some(s.clone()),
+                Value::Array(blocks) => blocks.iter().find_map(|b| {
+                    (b.get("type").and_then(Value::as_str) == Some("text"))
+                        .then(|| b.get("text").and_then(Value::as_str))
+                        .flatten()
+                        .map(str::to_string)
+                }),
+                _ => None,
+            }
+        });
+        let from_app = entry
+            .get("origin")
+            .and_then(|origin| origin.get("kind"))
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind == "peer" || kind == "human");
+        let wrapped = entry
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .is_some_and(|raw| raw.starts_with("Another Claude session sent a message"));
+        if (from_app || wrapped) && extracted.is_some_and(|found| found.contains(needle)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The last final assistant reply at or after `sent_at_ms` — proof that the
+/// desktop CLI received and answered a peer-delivered App message, also when
+/// the CLI anchored its written user row above the projected conversation.
+pub fn reply_after(path: &std::path::Path, sent_at_ms: i64) -> Option<i64> {
+    let body = std::fs::read_to_string(path).ok()?;
+    let mut last: Option<i64> = None;
+    for line in body.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let ts = parse_iso_ms(entry.get("timestamp").and_then(Value::as_str));
+        // An assistant row counts as the answer only when it is written
+        // after the message was sent. No skew allowance here: a reply
+        // to an earlier message is timestamped before the send.
+        if ts.is_some_and(|ms| ms <= sent_at_ms) {
+            continue;
+        }
+        let stop = entry
+            .get("message")
+            .and_then(|msg| msg.get("stop_reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(stop, "end_turn" | "stop_sequence" | "max_tokens") {
+            last = ts;
+        }
+    }
+    last
+}
+
+/// How a pending peer-delivered App message reconciles with the transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingPeerState {
+    /// Still waiting for the CLI to write the row or finish the reply.
+    Pending,
+    /// The CLI wrote its own row with the same text: nothing left to inject.
+    RowWritten,
+    /// The CLI re-anchored the row above the projected conversation and the
+    /// reply is in: splice the user row right above the reply.
+    ReplyWithoutRow,
+}
+
+/// Classify a pending entry against the transcript.
+pub fn pending_peer_state(path: &std::path::Path, entry: &PendingPeerUser) -> PendingPeerState {
+    if transcript_has_user_text(path, &entry.text, entry.sent_at_ms) {
+        return PendingPeerState::RowWritten;
+    }
+    if entry.saw_reply || reply_after(path, entry.sent_at_ms).is_some() {
+        return PendingPeerState::ReplyWithoutRow;
+    }
+    PendingPeerState::Pending
+}
+
+/// Splice one synthetic user row into the transcript so `project_history` and
+/// `scan_one` (title) see the App message the CLI left out of its chain.
+/// The row is anchored by `at_ms`: before the first entry newer than it, or
+/// right above the CLI reply when `above_reply` is set. Returns the spliced
+/// line, or None when the file could not be rewritten.
+pub fn inject_pending_peer_row(
+    path: &std::path::Path,
+    entry: &PendingPeerUser,
+    state: PendingPeerState,
+) -> Option<String> {
+    let Ok(mut lines) = std::fs::read_to_string(path).map(|body| {
+        body.lines()
+            .filter(|line| !line.contains("agentary-pending-peer"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    }) else {
+        return None;
+    };
+    let mut anchor = lines.len();
+    let ts_ms = entry.sent_at_ms;
+    match state {
+        PendingPeerState::ReplyWithoutRow => {
+            let mut reply_at = lines.len();
+            for (index, line) in lines.iter().enumerate() {
+                let Ok(value) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if value.get("type").and_then(Value::as_str) == Some("assistant") {
+                    let at = parse_iso_ms(value.get("timestamp").and_then(Value::as_str))
+                        .unwrap_or(entry.sent_at_ms);
+                    if at >= entry.sent_at_ms {
+                        reply_at = index;
+                    }
+                }
+            }
+            anchor = reply_at;
+        }
+        PendingPeerState::Pending => {
+            for (index, line) in lines.iter().enumerate() {
+                let Ok(value) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let at = parse_iso_ms(value.get("timestamp").and_then(Value::as_str));
+                if at.is_some_and(|ms| ms > entry.sent_at_ms) {
+                    anchor = index;
+                    break;
+                }
+            }
+        }
+        PendingPeerState::RowWritten => return None,
+    }
+    let ts_ms = ts_ms.max(1);
+    let uuid = pending_peer_uuid(entry);
+    let user_line = json!({
+        "type": "user",
+        "uuid": uuid,
+        "parentUuid": Value::Null,
+        "isSidechain": false,
+        "timestamp": super::dsh::millis_iso(ts_ms),
+        "agentary-pending-peer": true,
+        "message": {"role": "user", "content": entry.text},
+    });
+    let row = user_line.to_string();
+    lines.insert(anchor.min(lines.len()), row.clone());
+    let body = lines.join("\n") + "\n";
+    std::fs::write(path, body).ok()?;
+    Some(row)
+}
+
+/// Stable synthetic row uuid for one pending entry (same id in the transcript
+/// splice and the in-memory projection).
+pub fn pending_peer_uuid(entry: &PendingPeerUser) -> String {
+    format!(
+        "pending-peer-{}",
+        &super::dsh::sha256_hex(&format!("{}:{}", entry.sent_at_ms, entry.text))[..16]
+    )
+}
+
+/// Append the pending App messages as user rows to a projected timeline, so a
+/// `timeline.sync` built in memory (before any scan saw the spliced row) does
+/// not drop them.
+pub fn append_pending_items(
+    items: &mut Vec<DriverItem>,
+    external_id: &str,
+    platform_id: &str,
+    pending: &[PendingPeerUser],
+) {
+    let _ = platform_id;
+    for entry in pending {
+        let text = entry.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let ts = super::dsh::millis_iso(entry.sent_at_ms.max(1));
+        let uuid = pending_peer_uuid(entry);
+        let id = super::driver::item_id(external_id, "message", &format!("user:{uuid}"));
+        if items.iter().any(|item| item.id == id) {
+            continue;
+        }
+        // Same anchor rule as the transcript splice: the first existing row
+        // newer than the message (when the entry is at monotic index), and
+        // when every row is older the row goes right after the last one.
+        let anchor = items
+            .iter()
+            .position(|item| {
+                item.created_at
+                    .as_deref()
+                    .and_then(|value| parse_iso_ms(Some(value)))
+                    .is_some_and(|ms| ms > entry.sent_at_ms)
+            })
+            .unwrap_or(items.len());
+        items.insert(
+            anchor,
+            DriverItem {
+                id,
+                item_type: "message".into(),
+                status: "done".into(),
+                role: Some("user".into()),
+                content: json!({"kind": "markdown", "format": "markdown", "text": entry.text}),
+                order_seq: anchor as i64 + 1,
+                revision: 1,
+                created_at: ts.clone(),
+                updated_at: ts,
+                client_message_id: None,
+            },
+        );
+        for (index, item) in items.iter_mut().enumerate() {
+            item.order_seq = index as i64 + 1;
+        }
+    }
 }
 
 /// Tool card content shared by live events (driver host) and history replay.
@@ -3153,6 +3420,128 @@ done"#
             lines[1]["message"]["content"],
             "<cross-session-message from-mode=\"bypass\">\nhello\nworld\n</cross-session-message>"
         );
+    }
+
+    #[test]
+    fn envelope_peer_row_is_a_user_message_even_without_peer_origin() {
+        // The App relay on the user's desktop writes the wrapped text as an
+        // isMeta row without origin.kind=peer. It must project as the user's
+        // own message (unwrapped), not be dropped as injected context.
+        let row = serde_json::json!({
+            "type": "user",
+            "isMeta": true,
+            "timestamp": "2026-12-26T02:20:19.204Z",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "Another Claude session sent a message\n<cross-session-message from-mode=\"prompting\">\n这里可以看到两个问题\n</cross-session-message>"
+                }]
+            }
+        });
+        assert!(proto::is_peer_envelope_user_message(&row));
+        assert!(!proto::is_injected_user_message(&row));
+        assert_eq!(
+            proto::peer_message_text(&row).as_deref(),
+            Some("这里可以看到两个问题")
+        );
+        let meta = serde_json::json!({
+            "type": "user",
+            "isMeta": true,
+            "message": {"role": "user", "content": [{"type": "text", "text": "[Image: ...]"}]}
+        });
+        assert!(!proto::is_peer_envelope_user_message(&meta));
+        assert!(proto::is_injected_user_message(&meta));
+        let note = serde_json::json!({
+            "type": "user",
+            "origin": {"kind": "task-notification"},
+            "message": {"role": "user", "content": "Another Claude session sent a message\n<cross-session-message from-mode=\"prompting\">\nx\n</cross-session-message>"}
+        });
+        assert!(!proto::is_peer_envelope_user_message(&note));
+        assert!(proto::is_injected_user_message(&note));
+    }
+
+    #[test]
+    fn pending_peer_row_is_spliced_and_reconciled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ext-1.jsonl");
+        let body = [
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"2026-12-26T02:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"first"}]}}),
+            serde_json::json!({"type":"assistant","uuid":"a1","timestamp":"2026-12-26T02:00:10.000Z","message":{"id":"m1","stop_reason":"end_turn","content":[{"type":"text","text":"one"}]}}),
+            serde_json::json!({"type":"user","uuid":"u2","timestamp":"2026-12-26T02:10:00.000Z","message":{"role":"user","content":[{"type":"text","text":"second"}]}}),
+            serde_json::json!({"type":"assistant","uuid":"a2","timestamp":"2026-12-26T02:10:10.000Z","message":{"id":"m2","stop_reason":"end_turn","content":[{"type":"text","text":"two"}]}}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        std::fs::write(&path, &body).unwrap();
+        let sent_at = chrono::DateTime::parse_from_rfc3339("2026-12-26T02:20:19.204Z")
+            .unwrap()
+            .timestamp_millis();
+        let mut entry = PendingPeerUser {
+            text: "从手机发的".into(),
+            sent_at_ms: sent_at,
+            saw_reply: false,
+            injected_iters: 0,
+        };
+        // No reply yet: pending, spliced at the end.
+        assert_eq!(pending_peer_state(&path, &entry), PendingPeerState::Pending);
+        let row = inject_pending_peer_row(&path, &entry, PendingPeerState::Pending).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after.lines().count(), 5);
+        let items = project_history("ext-1", "plat", &path).unwrap();
+        let texts: Vec<&str> = items
+            .iter()
+            .filter_map(|item| item.content.get("text").and_then(Value::as_str))
+            .collect();
+        assert_eq!(texts, vec!["first", "one", "second", "two", "从手机发的"]);
+        let _ = row;
+        entry.injected_iters = 1;
+        // A reply lands but the CLI never wrote the user row.
+        let reply = serde_json::json!({"type":"assistant","uuid":"a3","timestamp":"2026-12-26T02:20:40.000Z","message":{"id":"m3","stop_reason":"end_turn","content":[{"type":"text","text":"three"}]}});
+        std::fs::write(&path, format!("{}{}\n", after, reply)).unwrap();
+        assert_eq!(
+            pending_peer_state(&path, &entry),
+            PendingPeerState::ReplyWithoutRow
+        );
+        // Re-injecting above the CLI reply removes the old synthetic row and
+        // places the user row right before the reply (order is by timestamp).
+        let row =
+            inject_pending_peer_row(&path, &entry, PendingPeerState::ReplyWithoutRow).unwrap();
+        let after2 = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after2.lines().count(), 6);
+        assert!(after2.lines().any(|line| line == row));
+        let items = project_history("ext-1", "plat", &path).unwrap();
+        let texts: Vec<&str> = items
+            .iter()
+            .filter_map(|item| item.content.get("text").and_then(Value::as_str))
+            .collect();
+        assert!(texts.contains(&"从手机发的"));
+        assert!(texts.contains(&"three"));
+        // The CLI then writes its own row with the same text: row written.
+        let written = serde_json::json!({"type":"user","uuid":"u9","origin":{"kind":"peer"},"timestamp":"2026-12-26T02:20:19.204Z","message":{"role":"user","content":"Another Claude session sent a message\n<cross-session-message from-mode=\"prompting\">\n从手机发的\n</cross-session-message>"}});
+        std::fs::write(&path, format!("{}{}\n", after2, written)).unwrap();
+        assert_eq!(
+            pending_peer_state(&path, &entry),
+            PendingPeerState::RowWritten
+        );
+        // In-memory append for a sync before any scan: orderSeq stays monotonic.
+        let mut items = project_history("ext-1", "plat", &path).unwrap();
+        let before = items.len();
+        let extra = PendingPeerUser {
+            text: "还没扫描到".into(),
+            sent_at_ms: sent_at + 60000,
+            saw_reply: false,
+            injected_iters: 0,
+        };
+        append_pending_items(&mut items, "ext-1", "plat", &[extra]);
+        assert_eq!(items.len(), before + 1);
+        let orders: Vec<i64> = items.iter().map(|item| item.order_seq).collect();
+        let mut sorted = orders.clone();
+        sorted.sort();
+        assert_eq!(orders, sorted);
     }
 
     #[tokio::test]

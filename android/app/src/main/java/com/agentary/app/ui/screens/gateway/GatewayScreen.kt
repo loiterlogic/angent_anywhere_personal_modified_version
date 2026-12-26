@@ -36,6 +36,8 @@ import com.agentary.app.ui.designsystem.AAText
 import com.agentary.app.ui.designsystem.BackIconButton
 import com.agentary.app.ui.designsystem.LocalAAColors
 import com.agentary.app.ui.designsystem.ScreenScaffold
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private val CHANNEL_TITLES = mapOf(
     "trae" to "TRAE",
@@ -65,7 +67,12 @@ fun GatewayScreen(
     LaunchedEffect(reloadTick) {
         loading = true
         error = null
-        runCatching { api.config(origin, token) }
+        // LaunchedEffect 跑在 Main 线程，里面直接调同步 HTTP 会在 21+ 上抛
+        // NetworkOnMainThreadException；IO 线程拿数据，回主线程写状态。
+        val result = withContext(Dispatchers.IO) {
+            runCatching { api.config(origin, token) }
+        }
+        result
             .onSuccess { config = it }
             .onFailure { error = it.message ?: it.javaClass.simpleName }
         loading = false

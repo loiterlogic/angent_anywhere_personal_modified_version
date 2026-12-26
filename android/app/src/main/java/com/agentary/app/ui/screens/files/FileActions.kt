@@ -32,7 +32,6 @@ import java.io.File
 /** The explicit entry points the preview page offers for every file. */
 internal enum class FileAction {
     Download,
-    Share,
     OpenWith,
 }
 
@@ -44,9 +43,8 @@ internal data class ActionFile(
 )
 
 /**
- * Performs [FileAction]s: saving to `Download/Agentary`, the system
- * share sheet, and "open with" another app. Results are reported through
- * [toastHostState].
+ * Performs [FileAction]s: saving to `Download/Agentary` and "open with"
+ * another app. Results are reported through [toastHostState].
  */
 @Composable
 internal fun rememberFileActionPerformer(toastHostState: SnackbarHostState): (FileAction, ActionFile) -> Unit {
@@ -99,8 +97,6 @@ internal fun rememberFileActionPerformer(toastHostState: SnackbarHostState): (Fi
                         save(target)
                     }
                 }
-                FileAction.Share -> runCatching { shareFile(context, target) }
-                    .onFailure { toast(context.getString(R.string.file_preview_share_failed), isError = true) }
                 FileAction.OpenWith -> runCatching { openFileWith(context, target) }
                     .onFailure { error ->
                         val message = if (error is ActivityNotFoundException) {
@@ -125,21 +121,6 @@ private fun actionMimeType(target: ActionFile): String {
     return fileMimeType(target.name, target.mediaType) { extension ->
         MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
     }
-}
-
-private fun shareFile(context: Context, target: ActionFile) {
-    val uri = contentUri(context, target.file)
-    val send = Intent(Intent.ACTION_SEND).apply {
-        type = actionMimeType(target)
-        putExtra(Intent.EXTRA_STREAM, uri)
-        putExtra(Intent.EXTRA_SUBJECT, target.name)
-        clipData = ClipData.newRawUri(target.name, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    context.startActivity(
-        Intent.createChooser(send, context.getString(R.string.file_preview_share_chooser))
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
-    )
 }
 
 private fun openFileWith(context: Context, target: ActionFile) {

@@ -1205,7 +1205,13 @@ fn enable_flclash_system_proxy() -> Result<Value, ConnectorError> {
 }
 
 fn apps_list() -> Value {
-    let apps = discover_apps();
+    // Only report apps that `apps.launch`/`apps.stop` actually accept (the
+    // MANAGED_APPS whitelist). discover_apps() walks every installed .desktop
+    // entry, so unfiltered it would list apps the client can never open.
+    let apps: Vec<DesktopApp> = discover_apps()
+        .into_iter()
+        .filter(|app| managed_app_entry(&app.app_id).is_some())
+        .collect();
     let views: Vec<Value> = apps
         .iter()
         .map(|app| {
@@ -1363,6 +1369,8 @@ pub const LOCAL_METHODS: &[&str] = &[
 mod tests {
     use super::*;
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn reads_and_writes_workspace_text() {
         let dir = tempfile::tempdir().unwrap();
@@ -1415,6 +1423,50 @@ mod tests {
         let error = apps_stop_command(&json!({"appId": "org.gnome.Calculator"}))
             .expect_err("non-whitelisted stop must fail");
         assert!(error.to_string().contains("app not managed"));
+    }
+
+    #[test]
+    fn apps_list_only_reports_managed_apps() {
+        // Isolate discovery to a temp XDG_DATA_HOME with one managed and one
+        // arbitrary desktop entry; apps.list must return only the managed one.
+        let dir = tempfile::tempdir().unwrap();
+        let apps_dir = dir.path().join("applications");
+        fs::create_dir_all(&apps_dir).unwrap();
+        fs::write(
+            apps_dir.join("FlClash.desktop"),
+            "[Desktop Entry]\nType=Application\nName=FlClash\nExec=flclash\n",
+        )
+        .unwrap();
+        fs::write(
+            apps_dir.join("org.gnome.Calculator.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Calculator\nExec=gnome-calculator\n",
+        )
+        .unwrap();
+        let prev_home = std::env::var_os("XDG_DATA_HOME");
+        let prev_dirs = std::env::var_os("XDG_DATA_DIRS");
+        // Serialize env mutation against other tests in this module.
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("XDG_DATA_HOME", dir.path());
+        std::env::set_var("XDG_DATA_DIRS", dir.path().join("empty"));
+        let listed = apps_list();
+        match prev_home {
+            Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+            None => std::env::remove_var("XDG_DATA_HOME"),
+        }
+        match prev_dirs {
+            Some(v) => std::env::set_var("XDG_DATA_DIRS", v),
+            None => std::env::remove_var("XDG_DATA_DIRS"),
+        }
+        if std::env::consts::OS != "linux" {
+            return;
+        }
+        let ids: Vec<&str> = listed["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|app| app["appId"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["FlClash"], "only managed apps may be listed");
     }
 
     #[test]

@@ -1,9 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="file_preview_download">下载</string>
-    <string name="file_preview_share">分享</string>
     <string name="file_preview_open_with">其他应用打开</string>
-    <string name="file_preview_share_chooser">分享文件</string>
     <string name="file_preview_open_chooser">选择打开方式</string>
     <string name="file_preview_preparing">正在获取文件信息…</string>
     <string name="file_preview_downloading">正在下载 %1$s / %2$s</string>
@@ -19,7 +17,6 @@
     <string name="file_preview_save_failed">保存文件失败。</string>
     <string name="file_preview_save_permission_required">需要存储权限才能保存文件。</string>
     <string name="file_preview_no_app">没有可以打开此文件的应用。</string>
-    <string name="file_preview_share_failed">分享文件失败。</string>
     <string name="file_preview_mode_preview">预览</string>
     <string name="file_preview_mode_source">源码</string>
     <string name="file_preview_page_indicator">%1$d / %2$d</string>
@@ -36,6 +33,6 @@
     <string name="file_preview_too_large">超过 %1$s 的文件无法在手机端下载。</string>
     <string name="file_preview_device_offline">工作设备离线，请让它上线后再打开文件。</string>
     <string name="file_preview_file_type">文件</string>
-    <string name="file_preview_open_files">下载、分享或用其他应用打开</string>
+    <string name="file_preview_open_files">下载或用其他应用打开</string>
     <string name="file_preview_card_hint">点击预览</string>
 </resources>

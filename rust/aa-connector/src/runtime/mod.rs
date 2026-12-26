@@ -817,6 +817,33 @@ impl RuntimeManager {
         self.attachment_source.read().await.clone()
     }
 
+    /// Record an App message delivered into the desktop CLI peer inbox as
+    /// pending against `external_id` (test seam for the peer-row splice).
+    pub async fn remember_pending_peer_message(
+        &self,
+        runtime_id: &str,
+        external_id: &str,
+        text: &str,
+        sent_at_ms: i64,
+    ) {
+        let instance = self.instance("claude", runtime_id).await;
+        let state = instance.lock().await.claude.clone();
+        if let Some(state) = state {
+            state
+                .pending_peer
+                .lock()
+                .unwrap()
+                .entry(external_id.to_string())
+                .or_default()
+                .push(claude::PendingPeerUser {
+                    text: text.to_string(),
+                    sent_at_ms,
+                    saw_reply: false,
+                    injected_iters: 0,
+                });
+        }
+    }
+
     pub async fn set_reporter(&self, reporter: IngestReporter) {
         *self.reporter.write().await = Some(reporter);
     }
@@ -2367,6 +2394,12 @@ impl RuntimeManager {
             .await
             .map_err(|error| RuntimeFailure::new("runtime_unavailable", error))?;
         let sent_at_ms = chrono::Utc::now().timestamp_millis();
+        // Remember the App message against the transcript until the CLI's own
+        // user row is visible there: the desktop CLI does not reliably put
+        // peer rows into the projected chain, and without this the phone view
+        // never shows what the user just sent.
+        self.remember_pending_peer_message(runtime_id, external_id, text, sent_at_ms)
+            .await;
         let run_id = uuid::Uuid::new_v4().to_string();
         let instance = self.instance("claude", runtime_id).await;
         let external = external_id.to_string();
@@ -2821,27 +2854,42 @@ impl RuntimeManager {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| claude::platform_session_id(&state.namespace, &external));
+        apply_pending_peer_rows(&state).await;
+        let pending_here: Vec<claude::PendingPeerUser> = state
+            .pending_peer
+            .lock()
+            .unwrap()
+            .get(&external)
+            .cloned()
+            .unwrap_or_default();
         let ext = external.clone();
         let plat = platform.clone();
         let path_for_meta = path.clone();
-        let items =
-            match tokio::task::spawn_blocking(move || claude::project_history(&ext, &plat, &path))
-                .await
-            {
-                Ok(Ok(items)) => items,
-                Ok(Err(error)) => {
-                    return Err(RuntimeFailure::new(
-                        "runtime_upstream_error",
-                        format!("读取历史失败：{error}"),
-                    ))
-                }
-                Err(error) => {
-                    return Err(RuntimeFailure::new(
-                        "runtime_upstream_error",
-                        format!("读取历史失败：{error}"),
-                    ))
-                }
-            };
+        let pending_for_proj = pending_here.clone();
+        let items = match tokio::task::spawn_blocking(move || {
+            claude::project_history(&ext, &plat, &path).map(|mut items| {
+                // A spliced row exists only in the transcript; project it
+                // in memory as well so this explicit sync stays complete.
+                claude::append_pending_items(&mut items, &ext, &plat, &pending_for_proj);
+                items
+            })
+        })
+        .await
+        {
+            Ok(Ok(items)) => items,
+            Ok(Err(error)) => {
+                return Err(RuntimeFailure::new(
+                    "runtime_upstream_error",
+                    format!("读取历史失败：{error}"),
+                ))
+            }
+            Err(error) => {
+                return Err(RuntimeFailure::new(
+                    "runtime_upstream_error",
+                    format!("读取历史失败：{error}"),
+                ))
+            }
+        };
         let count = items.len();
         // Refresh the in-memory record from the transcript metadata: a session
         // imported from history has no record after a Connector restart, and
@@ -5605,12 +5653,105 @@ fn dsh_meta_payload(
     })
 }
 
+/// Reconcile App messages delivered into the desktop CLI's peer inbox with
+/// the transcript: the desktop CLI (2.1.35x) may write the peer user row as
+/// an isMeta envelope row outside the projected chain, or re-anchor the
+/// branch so the App message never shows up in the phone timeline. While the
+/// row is not visible in the transcript, splice a synthetic user row in so
+/// projection and title calculation keep the message; retire the synthetic
+/// row as soon as the CLI's own row with the same text appears (or after the
+/// reply has been projected once from the spliced state).
+async fn apply_pending_peer_rows(state: &Arc<claude::ClaudeSyncState>) {
+    let pending: Vec<(String, Vec<claude::PendingPeerUser>)> = state
+        .pending_peer
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(external, entries)| (external.clone(), entries.clone()))
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let home = state.home.clone();
+    for (external, entries) in pending {
+        let home = home.clone();
+        let external_for_scan = external.clone();
+        // (entry, Some(line) written to the transcript, None = only update)
+        let outcome: Option<Vec<(claude::PendingPeerUser, Option<String>)>> =
+            tokio::task::spawn_blocking(move || {
+                let starting = entries.clone();
+                let path = claude::find_transcript(&home, &external_for_scan)?;
+                let mut next: Vec<(claude::PendingPeerUser, Option<String>)> = Vec::new();
+                for (index, original) in entries.into_iter().enumerate() {
+                    let mut entry = original.clone();
+                    match claude::pending_peer_state(&path, &entry) {
+                        claude::PendingPeerState::RowWritten => {
+                            // The CLI wrote its own row with the text. While
+                            // a synthetic row from an earlier pass is inside,
+                            // the boundary scan (when it ran) carried the
+                            // entry into the new conversation; otherwise the
+                            // fingerprint change makes this scan project it.
+                            let carried = original.injected_iters > 0
+                                && starting
+                                    .get(index + 1)
+                                    .is_some_and(|later| later.injected_iters == 0);
+                            if carried {
+                                next.push((entry, None));
+                            }
+                        }
+                        claude::PendingPeerState::ReplyWithoutRow => {
+                            if entry.injected_iters == 0 {
+                                let row = claude::inject_pending_peer_row(
+                                    &path,
+                                    &entry,
+                                    claude::PendingPeerState::ReplyWithoutRow,
+                                );
+                                entry.injected_iters = 1;
+                                entry.saw_reply = true;
+                                next.push((entry, row));
+                            } else {
+                                entry.saw_reply = true;
+                                next.push((entry, None));
+                            }
+                        }
+                        claude::PendingPeerState::Pending => {
+                            if entry.injected_iters == 0 {
+                                let row = claude::inject_pending_peer_row(
+                                    &path,
+                                    &entry,
+                                    claude::PendingPeerState::Pending,
+                                );
+                                entry.injected_iters = 1;
+                                next.push((entry, row));
+                            } else {
+                                next.push((entry, None));
+                            }
+                        }
+                    }
+                }
+                Some(next)
+            })
+            .await
+            .ok()
+            .flatten();
+        if let Some(next) = outcome {
+            let mut guard = state.pending_peer.lock().unwrap();
+            if next.is_empty() {
+                guard.remove(&external);
+            } else {
+                guard.insert(external, next.into_iter().map(|(entry, _)| entry).collect());
+            }
+        }
+    }
+}
+
 /// One round of the periodic Claude transcript sync: scan `~/.claude/projects`
 /// and publish metadata/inventory/timeline for every session.
 async fn claude_sync_once(state: &Arc<claude::ClaudeSyncState>, reporter: Option<IngestReporter>) {
     let Some(reporter) = reporter else {
         return;
     };
+    apply_pending_peer_rows(state).await;
     let scan_state = state.clone();
     let scan =
         match tokio::task::spawn_blocking(move || claude::scan_sessions(&scan_state.home)).await {
@@ -7596,6 +7737,208 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (format!("http://{addr}"), state, server)
+    }
+
+    fn make_sync_state(home: &std::path::Path) -> Arc<claude::ClaudeSyncState> {
+        Arc::new(claude::ClaudeSyncState::new(
+            format!("conn_test:claude:rti_claude:{}", home.display()),
+            "rti_claude".into(),
+            home.to_path_buf(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn pending_peer_row_ribbon_across_three_phases() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("claude-home");
+        let projects = home.join("projects/-tmp-proj");
+        std::fs::create_dir_all(&projects).unwrap();
+        let external = "ext-ribbon-1";
+        let sent_at = chrono::Utc::now().timestamp_millis() - 120_000;
+        let sent_iso = dsh::millis_iso(sent_at).unwrap();
+        let reply_iso = dsh::millis_iso(sent_at + 30_000).unwrap();
+        let transcript = projects.join(format!("{external}.jsonl"));
+        let base = [
+            json!({"type":"user","uuid":"u1","sessionId":external,"timestamp":sent_iso,"origin":{"kind":"human"},"message":{"role":"user","content":"你好"}}),
+            json!({"type":"assistant","uuid":"a1","sessionId":external,"timestamp":sent_iso,"message":{"id":"m1","stop_reason":"end_turn","content":[{"type":"text","text":"你好"}]}}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        std::fs::write(&transcript, base).unwrap();
+        let state = make_sync_state(&home);
+        let fresh = |injected_iters: u8, saw_reply: bool| claude::PendingPeerUser {
+            text: "app 消息".into(),
+            sent_at_ms: sent_at,
+            saw_reply,
+            injected_iters,
+        };
+        let put = |entry: claude::PendingPeerUser| {
+            state
+                .pending_peer
+                .lock()
+                .unwrap()
+                .insert(external.into(), vec![entry]);
+        };
+        // Phase 1: pending, no reply yet → spliced at the end.
+        put(fresh(0, false));
+        apply_pending_peer_rows(&state).await;
+        assert_eq!(
+            std::fs::read_to_string(&transcript)
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        let entry = state.pending_peer.lock().unwrap()[external][0].clone();
+        assert_eq!(entry.injected_iters, 1);
+        assert!(!entry.saw_reply);
+        // Phase 2: CLI answered but wrote no user row → splice above reply.
+        let reply = json!({"type":"assistant","uuid":"a2","sessionId":external,"timestamp":reply_iso,"message":{"id":"m2","stop_reason":"end_turn","content":[{"type":"text","text":"收到"}]}});
+        let body = std::fs::read_to_string(&transcript).unwrap() + &reply.to_string() + "\n";
+        std::fs::write(&transcript, body).unwrap();
+        put(fresh(1, false));
+        apply_pending_peer_rows(&state).await;
+        let text = std::fs::read_to_string(&transcript).unwrap();
+        assert_eq!(text.lines().count(), 4);
+        let entry = state.pending_peer.lock().unwrap()[external][0].clone();
+        assert!(entry.saw_reply);
+        // Phase 3: the CLI wrote its own row after the reply. A sync that
+        // alternates splice → scan → splice → scan produces, at the second
+        // scan: a stale splice at the tail (starting entry, iters=1) followed
+        // by the new conversation entry (iters=0) that the CLI row satisfied.
+        let cli_row = json!({"type":"user","uuid":"u9","sessionId":external,"origin":{"kind":"peer"},"timestamp":reply_iso,"message":{"role":"user","content":"Another Claude session sent a message\n<cross-session-message from-mode=\"prompting\">\napp 消息\n</cross-session-message>"}});
+        let body = text.clone() + &cli_row.to_string() + "\n";
+        std::fs::write(&transcript, body).unwrap();
+        state
+            .pending_peer
+            .lock()
+            .unwrap()
+            .insert(external.into(), vec![fresh(1, true), fresh(0, false)]);
+        apply_pending_peer_rows(&state).await;
+        let list = state
+            .pending_peer
+            .lock()
+            .unwrap()
+            .get(external)
+            .cloned()
+            .unwrap_or_default();
+        // The stale splice does not duplicate: exactly one entry survives.
+        assert_eq!(list.len(), 1, "entry is carried, not duplicated");
+        assert!(list[0].saw_reply);
+        // A further scan finds the row written and retires the entry.
+        put(fresh(1, false));
+        apply_pending_peer_rows(&state).await;
+        assert!(!state.pending_peer.lock().unwrap().contains_key(external));
+    }
+
+    #[tokio::test]
+    async fn session_sync_projects_pending_peer_message_into_timeline() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("claude-home");
+        let projects = home.join("projects/-tmp-proj");
+        std::fs::create_dir_all(&projects).unwrap();
+        let external = "ext-peer-1";
+        let namespace = format!("conn_test:claude:rti_claude:{}", home.display());
+        let platform = claude::platform_session_id(&namespace, external);
+        let transcript = projects.join(format!("{external}.jsonl"));
+        let sent_at = chrono::Utc::now().timestamp_millis() - 60_000;
+        let sent_iso = dsh::millis_iso(sent_at).unwrap();
+        let reply_iso = dsh::millis_iso(sent_at + 30_000).unwrap();
+        let body = [
+            json!({"type":"user","uuid":"u1","sessionId":external,"timestamp":sent_iso,"origin":{"kind":"human"},"message":{"role":"user","content":"你好"}}),
+            json!({"type":"assistant","uuid":"a1","sessionId":external,"timestamp":sent_iso,"message":{"id":"m1","stop_reason":"end_turn","content":[{"type":"text","text":"你好，有什么可以帮你"}]}}),
+            // The CLI answered the App message but never wrote a user row for it.
+            json!({"type":"assistant","uuid":"a2","sessionId":external,"timestamp":reply_iso,"message":{"id":"m2","stop_reason":"end_turn","content":[{"type":"text","text":"收到了"}]}}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        std::fs::write(&transcript, body).unwrap();
+
+        let (server_url, mock, server) = spawn_mock_ingest().await;
+        let manager = RuntimeManager::new();
+        manager
+            .set_reporter(IngestReporter::new(TokenSource::new(
+                server_url,
+                "conn_test",
+                "connector-token",
+            )))
+            .await;
+        manager.set_connector_id("conn_test").await;
+        // A sleep binary stands in for the claude CLI: starting only validates it.
+        let started = manager
+            .dispatch(
+                "runtime.start",
+                &json!({
+                    "runtime": "claude",
+                    "runtimeId": "rti_claude",
+                    "config": {"cliPath": "/bin/sleep", "claudeHome": home.to_string_lossy()}
+                }),
+            )
+            .await;
+        assert!(started.is_ok(), "runtime.start failed: {started:?}");
+        let state = {
+            let instance = manager.instance("claude", "rti_claude").await;
+            let guard = instance.lock().await;
+            guard.claude.clone().expect("claude sync state")
+        };
+        state.pending_peer.lock().unwrap().insert(
+            external.to_string(),
+            vec![claude::PendingPeerUser {
+                text: "从手机发的".into(),
+                sent_at_ms: sent_at,
+                saw_reply: false,
+                injected_iters: 0,
+            }],
+        );
+        let synced = manager
+            .dispatch(
+                "session.sync",
+                &json!({
+                    "runtime": "claude",
+                    "runtimeId": "rti_claude",
+                    "sessionId": platform,
+                    "externalSessionId": external,
+                }),
+            )
+            .await
+            .expect("session.sync");
+        assert_eq!(synced["items"], 4, "sync result: {synced}");
+        // The transcript now carries the spliced row below the CLI reply.
+        let on_disk = std::fs::read_to_string(&transcript).unwrap();
+        assert_eq!(on_disk.lines().count(), 4);
+        let notes = mock.notifications.lock().await.clone();
+        let sync = notes
+            .iter()
+            .find(|n| n.get("method").and_then(Value::as_str) == Some("timeline.sync"))
+            .expect("timeline.sync notification");
+        let items = sync["params"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        let texts: Vec<String> = items
+            .iter()
+            .filter_map(|item| {
+                item.get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .collect();
+        // The App message is projected right above the CLI reply it caused.
+        assert_eq!(
+            texts,
+            vec!["你好", "你好，有什么可以帮你", "从手机发的", "收到了"]
+        );
+        // A later scan (backup) sees the spliced row through project_history.
+        let projected = claude::project_history(external, &platform, &transcript).unwrap();
+        assert!(projected
+            .iter()
+            .any(|item| item.content["text"] == "从手机发的"));
+        server.abort();
     }
 
     #[tokio::test]

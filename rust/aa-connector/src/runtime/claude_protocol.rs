@@ -279,7 +279,7 @@ impl ApprovalPolicy {
 /// the CLI marks them `isMeta`, but they carry a real user message typed in
 /// the App (see [`is_peer_user_message`]).
 pub fn is_injected_user_message(frame: &Value) -> bool {
-    if is_peer_user_message(frame) {
+    if is_peer_user_message(frame) || is_peer_envelope_user_message(frame) {
         return false;
     }
     frame.get("type").and_then(Value::as_str) == Some("user")
@@ -307,8 +307,29 @@ pub fn is_peer_user_message(frame: &Value) -> bool {
             == Some("peer")
 }
 
-/// Extract the user's own text from a peer-delivered user row.
-pub fn peer_message_text(frame: &Value) -> Option<String> {
+/// A peer-delivered App message whose row carries the CLI's
+/// `Another Claude session sent a message` etc. envelope instead of
+/// `origin.kind == "peer"`. The App relay on this machine writes such rows
+/// (isMeta, no peer origin); they are still the user's own message and must
+/// be projected after unwrapping, not dropped as injected context.
+pub fn is_peer_envelope_user_message(frame: &Value) -> bool {
+    if frame.get("type").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    if frame
+        .get("origin")
+        .and_then(|origin| origin.get("kind"))
+        .and_then(Value::as_str)
+        == Some("task-notification")
+    {
+        return false;
+    }
+    peer_envelope_text(frame).is_some()
+}
+
+/// Text of a user row carrying a peer envelope, without requiring the
+/// `origin.kind == "peer"` marker.
+pub fn peer_envelope_text(frame: &Value) -> Option<String> {
     let content = frame.get("message").and_then(|msg| msg.get("content"))?;
     let raw = match content {
         Value::String(text) => text.clone(),
@@ -324,6 +345,11 @@ pub fn peer_message_text(frame: &Value) -> Option<String> {
         _ => return None,
     };
     unwrap_peer_message(&raw)
+}
+
+/// Extract the user's own text from a peer-delivered user row.
+pub fn peer_message_text(frame: &Value) -> Option<String> {
+    peer_envelope_text(frame)
 }
 
 /// Peer-inbox frames the CLI wraps with its "Another Claude session sent a

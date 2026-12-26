@@ -26,6 +26,16 @@ data class RemoteDeviceAppStop(
     val wasRunning: Boolean,
 )
 
+/** 设备端可启动/关闭的应用白名单（rust/aa-connector/src/local.rs MANAGED_APPS）。 */
+internal val MANAGED_APP_IDS: Set<String> = setOf(
+    "awesun",
+    "flclash",
+    "chatgpt",
+    "antigravity",
+    "com.anthropic.claude",
+    "dsh-desktop-next",
+)
+
 class DeviceAppsApi(
     private val client: ApiClient = ApiClient(),
 ) {
@@ -48,6 +58,9 @@ class DeviceAppsApi(
             for (index in 0 until apps.length()) {
                 val app = apps.optJSONObject(index) ?: continue
                 val appId = app.optString("appId").takeIf { it.isNotEmpty() } ?: continue
+                // 与 Connector 端 MANAGED_APPS 白名单保持一致（大小写不敏感）；
+                // 服务端/旧版 Connector 可能仍返回全量桌面条目，未受管的应用点了必然失败。
+                if (appId.trim().lowercase() !in MANAGED_APP_IDS) continue
                 add(
                     RemoteDeviceApp(
                         appId = appId,

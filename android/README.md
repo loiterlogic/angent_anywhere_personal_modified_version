@@ -155,9 +155,9 @@ Agent 回复提到的 PDF、Word、PowerPoint、Excel、CSV、HTML 等文件还�
 Excel 预览保留文件中存储的数值精度。PowerPoint 最多预览前 300 页，超出时显示已预览页数和总页数，
 可以下载或用其他应用查看全部内容。文档损坏、过大或受密码保护时，按当前界面语言显示提示。
 
-预览页底部始终提供「下载」「分享」「其他应用打开」。文件经 Server 的 `fs/read` 传输下载并校验
+预览页底部始终提供「下载」「其他应用打开」。文件经 Server 的 `fs/read` 传输下载并校验
 sha256，缓存在 `cacheDir/file-previews/` 下（以原文件名保存，3 天或超出 40 个 / 768 MB 后清理），
-分享和用其他应用打开通过 FileProvider 交给系统，接收方看到的仍是原文件名。「下载」保存到
+用其他应用打开通过 FileProvider 交给系统，接收方看到的仍是原文件名。「下载」保存到
 `Download/Agentary/`：Android 10 及以上使用 MediaStore，Android 8–9 需要存储权限；重名时由
 系统追加 ` (1)`。超过 32 MB 的文件需要点击后才下载预览，单个文件上限 512 MB。
 

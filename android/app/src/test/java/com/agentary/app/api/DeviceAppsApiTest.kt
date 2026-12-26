@@ -32,14 +32,30 @@ class DeviceAppsApiTest {
     fun missingFieldsUseDefaultsAndInvalidEntriesAreSkipped() {
         val apps = DeviceAppsApi().parseApps(
             JSONObject(
-                """{"apps":[{"appId":"x"},{"name":"no id"},null]}""",
+                """{"apps":[{"appId":"chatgpt"},{"name":"no id"},null]}""",
             ),
         )
 
         assertEquals(1, apps.size)
-        assertEquals("x", apps[0].name)
+        assertEquals("chatgpt", apps[0].name)
         assertNull(apps[0].icon)
         assertFalse(apps[0].running)
+    }
+
+    @Test
+    fun unmanagedAppsAreFilteredOut() {
+        val apps = DeviceAppsApi().parseApps(
+            JSONObject(
+                """{"apps":[
+                    {"appId":"org.gnome.Calculator","name":"Calculator"},
+                    {"appId":"FlClash","name":"FlClash","running":true},
+                    {"appId":"com.anthropic.Claude","name":"Claude"},
+                    {"appId":"code","name":"VS Code"}
+                ]}""",
+            ),
+        )
+
+        assertEquals(listOf("FlClash", "com.anthropic.Claude"), apps.map { it.appId })
     }
 
     @Test
